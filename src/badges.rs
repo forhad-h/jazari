@@ -1,5 +1,5 @@
-//! Badges: a rank from all-time tokens and bronze/silver/gold achievements, computed from the
-//! permanent counters and kept at their best value so pruning never revokes them.
+//! Badges: a rank from all-time tokens, bronze/silver/gold achievements and tiles, computed from
+//! the permanent counters and kept at their best value so pruning never revokes them.
 
 use crate::model::{DAY_FMT, MAIN_AGENT};
 use crate::report::Format;
@@ -31,9 +31,9 @@ pub const TIERS: [Tier; 7] = [
     Tier { name: "Grandmaster", min: 400_000_000_000 },
 ];
 
-/// Bumped whenever `TIERS` or `ACHIEVEMENTS` change, so the announced levels recorded against the
+/// Bumped whenever `TIERS`, `ACHIEVEMENTS` or the tile constants change, so the announced levels recorded against the
 /// old thresholds are reseeded instead of hiding every rise below them.
-pub const LADDER: u64 = 3;
+pub const LADDER: u64 = 4;
 
 const LADDER_KEY: &str = "ladder";
 
@@ -65,6 +65,34 @@ pub const ACHIEVEMENTS: [Achievement; 4] = [
 
 pub const RANK_KEY: &str = "rank";
 
+/// Points a day earns toward tiles, by its total tokens: the highest threshold it reaches. Any usage
+/// earns 1, so a light daily user gets a tile about every 6 days and a heavy one every 1.5 to 2.
+pub const TILE_POINTS: [(i64, i64); 4] = [(1, 1), (25_000_000, 2), (100_000_000, 3), (300_000_000, 4)];
+/// Points per tile. Above the most a day can earn, so a day never brings more than one tile.
+pub const POINTS_PER_TILE: i64 = 6;
+/// Tiles that complete one eight-pointed star.
+pub const TILES_PER_STAR: i64 = 8;
+/// All tile points ever earned; never lowered.
+pub const TILE_POINTS_KEY: &str = "tile_points";
+/// Tile points earned over the last `PACE_DAYS` days, which may go down, so it is never stored as a best.
+pub const PACE_KEY: &str = "tile_pace";
+const PACE_DAYS: i64 = 14;
+const TILES_KEY: &str = "tiles";
+
+/// The tile points one day earns from its total tokens.
+pub fn day_points(total: i64) -> i64 {
+    TILE_POINTS.iter().rev().find(|(min, _)| total >= *min).map_or(0, |(_, p)| *p)
+}
+
+/// Tile points earned on the `PACE_DAYS` days ending with `today`.
+fn recent_points<'a>(days: impl Iterator<Item = (&'a str, i64)>, today: chrono::NaiveDate) -> i64 {
+    days.filter(|(d, _)| {
+        chrono::NaiveDate::parse_from_str(d, DAY_FMT).is_ok_and(|d| (0..PACE_DAYS).contains(&today.signed_duration_since(d).num_days()))
+    })
+    .map(|(_, t)| day_points(t))
+    .sum()
+}
+
 /// The value behind every badge, keyed like `badge_best`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Stats(pub BTreeMap<&'static str, i64>);
@@ -92,6 +120,9 @@ pub fn compute(conn: &Connection, rank_total: i64) -> anyhow::Result<Stats> {
     stats.insert("skills", skills);
     stats.insert("subagents", subagents);
     stats.insert("busiest_day", days.iter().map(|(_, t)| *t).max().unwrap_or(0));
+    stats.insert(TILE_POINTS_KEY, days.iter().map(|(_, t)| day_points(*t)).sum());
+    let today = chrono::Local::now().date_naive();
+    stats.insert(PACE_KEY, recent_points(days.iter().map(|(d, t)| (d.as_str(), *t)), today));
     Ok(Stats(stats))
 }
 
@@ -112,7 +143,7 @@ fn longest_streak<'a>(days: impl Iterator<Item = &'a str>) -> i64 {
 /// sync); returns the shown values.
 pub fn record(conn: &Connection, rank_total: i64) -> anyhow::Result<Stats> {
     let now = compute(conn, rank_total)?;
-    for (key, value) in &now.0 {
+    for (key, value) in now.0.iter().filter(|(k, _)| **k != PACE_KEY) {
         store::raise_best(conn, key, *value)?;
     }
     shown_from(conn, now)
@@ -161,10 +192,45 @@ pub struct Level {
     pub progress: f64,
 }
 
+/// Tiles: a small reward every few days of use, eight to a star.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Tiles {
+    pub tiles: i64,
+    /// Stars completed.
+    pub stars: i64,
+    /// Tiles laid in the star being built, 0 to 7.
+    pub in_star: i64,
+    pub points: i64,
+    /// Points earned toward the next tile, and the points it needs.
+    pub points_into_next: i64,
+    pub points_to_next: i64,
+    /// Days to the next tile at the pace of the last two weeks; None with no recent usage.
+    pub days_to_next: Option<f64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Badges {
     pub rank: Rank,
     pub achievements: Vec<Level>,
+    pub tiles: Tiles,
+}
+
+/// Tiles from shown values.
+fn tiles(stats: &Stats) -> Tiles {
+    let points = stats.get(TILE_POINTS_KEY).max(0);
+    let tiles = points / POINTS_PER_TILE;
+    let points_into_next = points % POINTS_PER_TILE;
+    let points_to_next = POINTS_PER_TILE - points_into_next;
+    let per_day = stats.get(PACE_KEY) as f64 / PACE_DAYS as f64;
+    Tiles {
+        tiles,
+        stars: tiles / TILES_PER_STAR,
+        in_star: tiles % TILES_PER_STAR,
+        points,
+        points_into_next,
+        points_to_next,
+        days_to_next: (per_day > 0.0).then(|| points_to_next as f64 / per_day),
+    }
 }
 
 fn progress(value: i64, from: i64, to: Option<i64>) -> f64 {
@@ -208,10 +274,11 @@ pub fn badges(stats: &Stats) -> Badges {
             }
         })
         .collect();
-    Badges { rank, achievements }
+    Badges { rank, achievements, tiles: tiles(stats) }
 }
 
-/// The last announced level per stat (rank: tier index; achievements: 0 none to 3 gold), and the
+/// The last announced level per stat (rank: tier index; achievements: 0 none to 3 gold; tiles:
+/// the tile count), and the
 /// `ladder` they were measured on.
 pub type Levels = BTreeMap<String, u64>;
 
@@ -222,6 +289,7 @@ pub fn levels(b: &Badges) -> Levels {
     for a in &b.achievements {
         out.insert(a.key.into(), a.level as u64);
     }
+    out.insert(TILES_KEY.into(), b.tiles.tiles as u64);
     out
 }
 
@@ -242,6 +310,15 @@ fn diff(recorded: &Levels, b: &Badges) -> Option<String> {
         .collect();
     if !new.is_empty() {
         parts.push(format!("new: {}", new.join(", ")));
+    }
+    let t = &b.tiles;
+    if rose(TILES_KEY, t.tiles as usize) {
+        let was = recorded.get(TILES_KEY).copied().unwrap_or(0) as i64;
+        if t.stars > was / TILES_PER_STAR {
+            parts.push(format!("star {} complete", t.stars));
+        } else {
+            parts.push(format!("new tile: {} of {} in star {}", t.in_star, TILES_PER_STAR, t.stars + 1));
+        }
     }
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
@@ -324,6 +401,17 @@ pub fn run(a: BadgesArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The points the next tile needs and, at the last two weeks' pace, when it is due:
+/// "4 points to the next tile, about 2 days".
+pub fn next_tile(t: &Tiles) -> String {
+    let points = if t.points_to_next == 1 { "1 point".to_string() } else { format!("{} points", t.points_to_next) };
+    match t.days_to_next {
+        Some(d) if d <= 1.0 => format!("{points} to the next tile, within a day"),
+        Some(d) => format!("{points} to the next tile, about {} days", d.round() as i64),
+        None => format!("{points} to the next tile"),
+    }
+}
+
 /// A badge value in its unit: tokens in short form (344M, 5B), counts as they are.
 pub fn fmt_value(n: i64, unit: &str) -> String {
     match unit {
@@ -341,7 +429,7 @@ fn render(b: &Badges, format: Format) -> String {
     let r = &b.rank;
     match format {
         Format::Json => {
-            let v = json!({ "rank": r, "achievements": b.achievements });
+            let v = json!({ "rank": r, "achievements": b.achievements, "tiles": b.tiles });
             format!("{}\n", serde_json::to_string_pretty(&v).unwrap_or_default())
         }
         Format::Csv => {
@@ -360,6 +448,15 @@ fn render(b: &Badges, format: Format) -> String {
                     a.progress
                 );
             }
+            let t = &b.tiles;
+            out += &format!(
+                "tiles,{},star {},{} points,{},{:.4}\n",
+                t.tiles,
+                t.stars + 1,
+                t.points_to_next,
+                t.points,
+                t.points_into_next as f64 / POINTS_PER_TILE as f64
+            );
             out
         }
         Format::Table => {
@@ -382,6 +479,16 @@ fn render(b: &Badges, format: Format) -> String {
                     bar(a.progress)
                 );
             }
+            let t = &b.tiles;
+            out += &format!(
+                "Tiles: {} ({} stars, {} of {} in the next)  {}  {}\n",
+                t.tiles,
+                t.stars,
+                t.in_star,
+                TILES_PER_STAR,
+                bar(t.points_into_next as f64 / POINTS_PER_TILE as f64),
+                next_tile(t)
+            );
             out
         }
     }
@@ -450,13 +557,15 @@ mod tests {
     fn the_ladder_version_moves_with_the_thresholds() {
         let tiers: Vec<String> = TIERS.iter().map(|t| t.min.to_string()).collect();
         let achievements: Vec<String> = ACHIEVEMENTS.iter().map(|a| format!("{}={:?}", a.key, a.levels)).collect();
-        let fingerprint = format!("{} | {}", tiers.join(","), achievements.join(" "));
+        let tiles = format!("{TILE_POINTS:?}/{POINTS_PER_TILE}/{TILES_PER_STAR}");
+        let fingerprint = format!("{} | {} | {tiles}", tiers.join(","), achievements.join(" "));
         assert_eq!(
             (LADDER, fingerprint.as_str()),
             (
-                3,
+                4,
                 "0,1000000000,10000000000,40000000000,100000000000,200000000000,400000000000 | streak=[14, 60, 180] \
-                 skills=[25, 75, 150] subagents=[1000, 10000, 50000] busiest_day=[2000000000, 5000000000, 10000000000]"
+                 skills=[25, 75, 150] subagents=[1000, 10000, 50000] busiest_day=[2000000000, 5000000000, 10000000000] \
+                 | [(1, 1), (25000000, 2), (100000000, 3), (300000000, 4)]/6/8"
             ),
             "the thresholds changed: bump LADDER so recorded levels are reseeded, then update this fingerprint"
         );
@@ -576,10 +685,75 @@ mod tests {
         assert_eq!(v["achievements"][1]["level_name"], serde_json::Value::Null);
 
         let csv = render(&b, Format::Csv);
-        assert_eq!(csv.lines().count(), 1 + 1 + ACHIEVEMENTS.len());
+        assert_eq!(csv.lines().count(), 1 + 1 + ACHIEVEMENTS.len() + 1);
+        assert!(csv.ends_with("tiles,0,star 1,6 points,0,0.0000\n"), "{csv}");
+        assert_eq!(v["tiles"]["points_to_next"], 6);
         assert!(csv.lines().nth(1).unwrap().starts_with("rank,150000000000,Expert,Master,200000000000,"));
         let table = render(&b, Format::Table);
         assert!(table.starts_with("Rank: Expert (150B tokens)"), "{table}");
         assert!(table.contains("next Master at 200B tokens"));
+        assert!(table.contains("Tiles: 0 (0 stars, 0 of 8 in the next)"), "{table}");
+        assert!(table.trim_end().ends_with("6 points to the next tile"), "no recent usage: no estimate");
+    }
+
+    fn tiles_at(points: i64, pace: i64) -> Badges {
+        badges(&Stats(BTreeMap::from([(TILE_POINTS_KEY, points), (PACE_KEY, pace)])))
+    }
+
+    #[test]
+    fn a_day_earns_points_by_its_tokens_and_never_a_whole_tile() {
+        let points: Vec<i64> = [0, 1, 24_999_999, 25_000_000, 100_000_000, 300_000_000, 5_000_000_000].map(day_points).to_vec();
+        assert_eq!(points, [0, 1, 1, 2, 3, 4, 4]);
+        assert!(TILE_POINTS.iter().all(|(_, p)| *p < POINTS_PER_TILE), "one day can't bring two tiles");
+    }
+
+    #[test]
+    fn tiles_come_every_few_days_at_any_pace_and_build_stars() {
+        let six: Vec<String> = (1..=6).map(|d| format!("2026-09-{d:02}")).collect();
+        let six: Vec<&str> = six.iter().map(String::as_str).collect();
+        // Six light days make one tile; two heavy days make one with points to spare.
+        let light = badges(&compute(&db(&days(&six, 1_000_000)), 0).unwrap());
+        assert_eq!((light.tiles.tiles, light.tiles.points_into_next), (1, 0));
+        let heavy = badges(&compute(&db(&days(&six[..2], 400_000_000)), 0).unwrap());
+        assert_eq!((heavy.tiles.tiles, heavy.tiles.points_into_next, heavy.tiles.points_to_next), (1, 2, 4));
+
+        let t = tiles_at(17 * POINTS_PER_TILE + 5, 0).tiles;
+        assert_eq!((t.tiles, t.stars, t.in_star, t.points_to_next, t.days_to_next), (17, 2, 1, 1, None));
+        // 42 points over the last 14 days is 3 a day: 6 points to go is 2 days.
+        assert_eq!(tiles_at(12, 42).tiles.days_to_next, Some(2.0));
+        assert_eq!(next_tile(&tiles_at(12, 42).tiles), "6 points to the next tile, about 2 days");
+        assert_eq!(next_tile(&tiles_at(11, 42).tiles), "1 point to the next tile, within a day");
+    }
+
+    #[test]
+    fn the_pace_counts_only_the_last_two_weeks() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 9, 30).unwrap();
+        let days = [("2026-09-16", 400_000_000), ("2026-09-17", 1), ("2026-09-30", 30_000_000), ("2026-10-01", 400_000_000)];
+        assert_eq!(recent_points(days.into_iter(), today), 1 + 2, "the 16th is 14 days back, the 1st is tomorrow");
+    }
+
+    #[test]
+    fn pruned_days_never_lower_tiles_and_the_pace_is_never_kept() {
+        let conn = db(&days(&["2026-09-01", "2026-09-02", "2026-09-03"], 400_000_000));
+        assert_eq!(badges(&record(&conn, 0).unwrap()).tiles.tiles, 2);
+        conn.execute_batch("DELETE FROM token_days;").unwrap();
+        assert_eq!(badges(&shown(&conn, 0).unwrap()).tiles.tiles, 2);
+        assert!(!store::badge_best(&conn).unwrap().contains_key(PACE_KEY));
+    }
+
+    #[test]
+    fn a_new_tile_and_a_finished_star_are_announced() {
+        let recorded = |tiles: u64| {
+            let mut l = levels(&tiles_at(0, 0));
+            l.insert(TILES_KEY.into(), tiles);
+            l
+        };
+        let at = |tiles: i64| tiles_at(tiles * POINTS_PER_TILE, 0);
+        assert_eq!(diff(&recorded(4), &at(5)).as_deref(), Some("new tile: 5 of 8 in star 1"));
+        assert_eq!(diff(&recorded(7), &at(8)).as_deref(), Some("star 1 complete"));
+        assert_eq!(diff(&recorded(8), &at(8)), None);
+        let mut old = recorded(0);
+        old.remove(TILES_KEY);
+        assert_eq!(diff(&old, &at(30)), None, "a record from before tiles counts as unchanged");
     }
 }

@@ -1051,7 +1051,7 @@ pub fn cell_aspect(size: Option<ratatui::backend::WindowSize>) -> f64 {
     }
 }
 
-/// The rank, its progress, and the four achievements with their levels as text, beside the badge art
+/// The rank, its progress, the tiles and the four achievements with their levels as text, beside the badge art
 /// when there is room for it; the art is dropped first so the rows never clip. `cell_aspect` is a
 /// cell's height over its width, so the art comes out square.
 pub(crate) fn draw_badges(f: &mut Frame, area: Rect, badges: Option<&Badges>, cell_aspect: f64) {
@@ -1062,7 +1062,7 @@ pub(crate) fn draw_badges(f: &mut Frame, area: Rect, badges: Option<&Badges>, ce
         f.render_widget(Paragraph::new(dim(" Reading your badges…")), inner);
         return;
     };
-    let rows = 4 + 3 * b.achievements.len() as u16;
+    let rows = 7 + 3 * b.achievements.len() as u16;
     // A cell is `cell_aspect` times as tall as wide, so that many columns per row is square; the art
     // is never taller than ART_ROWS, so a bigger terminal doesn't stretch it.
     let art_rows = inner.height.min(ART_ROWS).min((inner.width.saturating_sub(50) as f64 / cell_aspect) as u16);
@@ -1100,10 +1100,39 @@ fn badge_lines(b: &Badges, width: usize) -> Vec<Line<'static>> {
         Line::from(dim(next)),
         Line::from(""),
     ];
+    lines.extend(tile_lines(&b.tiles, bar_width, width, rgb(palette.metal.light)));
     for a in &b.achievements {
         lines.extend(achievement_lines(a, bar_width));
     }
     lines
+}
+
+/// The star being built, one diamond per tile laid, and the points toward the next tile; the bar
+/// shrinks rather than clip the estimate.
+fn tile_lines(t: &crate::badges::Tiles, bar_width: usize, width: usize, color: Color) -> Vec<Line<'static>> {
+    let per_star = crate::badges::TILES_PER_STAR as usize;
+    let laid = (t.in_star as usize).min(per_star);
+    let when = match t.days_to_next {
+        Some(d) if d <= 1.0 => " · within a day".to_string(),
+        Some(d) => format!(" · ~{} days", d.round() as i64),
+        None => String::new(),
+    };
+    let points = if t.points_to_next == 1 { "1 point".to_string() } else { format!("{} points", t.points_to_next) };
+    let note = format!(" {points} to next{when}");
+    let bar_width = bar_width.min(width.saturating_sub(note.chars().count())).max(10);
+    vec![
+        Line::from(vec![
+            Span::styled(format!("{:<16}", "Tiles"), Style::new().bold()),
+            Span::styled("◆".repeat(laid), Style::new().fg(color)),
+            dim("◇".repeat(per_star - laid)),
+            dim(format!("  star {} · {} tiles", t.stars + 1, t.tiles)),
+        ]),
+        Line::from(vec![
+            Span::styled(bar(t.points_into_next as f64 / crate::badges::POINTS_PER_TILE as f64, bar_width), Style::new().fg(color)),
+            dim(note),
+        ]),
+        Line::from(""),
+    ]
 }
 
 fn achievement_lines(a: &BadgeLevel, bar_width: usize) -> Vec<Line<'static>> {
@@ -1165,8 +1194,8 @@ fn draw_share(f: &mut Frame, area: Rect, share: &ShareView, fallback: Option<&Ba
         let post = (area.width * 2 / 5).max(60);
         Layout::horizontal([Constraint::Fill(1), Constraint::Length(post)]).areas(area)
     } else {
-        // The rank and achievements' rows plus the border, leaving the post at least 10 rows.
-        let rows = (6 + 3 * 4).min(area.height.saturating_sub(10));
+        // The rank, tiles and achievements' rows plus the border, leaving the post at least 10 rows.
+        let rows = (9 + 3 * 4).min(area.height.saturating_sub(10));
         Layout::vertical([Constraint::Length(rows), Constraint::Fill(1)]).areas(area)
     };
     draw_badges(f, badges, share.badges().or(fallback), cell_aspect);
@@ -2290,7 +2319,3 @@ mod tests {
         assert!(rows.iter().all(|r| r.width() <= 8));
     }
 }
-
-
-
-

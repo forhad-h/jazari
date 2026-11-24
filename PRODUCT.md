@@ -51,7 +51,7 @@ The user stands behind these four claims publicly:
 - **Install:** `marsad install` / `uninstall` manage hooks, the status line, the skill and the rules files in `~/.claude/settings.json`. Running sessions pick them up after a restart.
 - **Dashboard keys:** sessions list, history, subagents, usage view, agent board (`b`), copy a launch command with the chosen rules (`c`), alerts, sort. Badges and share are one view (`p`): the post beside the badge, with share to LinkedIn, copy text and save image.
 - **Platforms:** macOS, Linux and Windows. Installers ship through GitHub Releases.
-- **Ranks:** seven tiers, Novice to Grandmaster, from all-time tokens (cache reads included). Achievements are bronze, silver and gold for streak, distinct skills, subagents and busiest day.
+- **Ranks:** seven tiers, Novice to Grandmaster, from all-time tokens (cache reads included). Achievements are bronze, silver and gold for streak, distinct skills, subagents and busiest day. Tiles are the short-term reward: one every 1.5 to 6 days of use, paced by tokens, eight to a star, so there is always something close to earn.
 - **Terms:** canonical domain terms live in `CONCEPTS.md`, for example session status, day counter, coordination protocol, agent board, claim.
 
 ## Brand Commitments

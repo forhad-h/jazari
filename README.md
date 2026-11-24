@@ -473,7 +473,7 @@ Over SSH, `c` sends the command through your terminal (OSC 52, which kitty, WezT
 
 ### Badges and sharing
 
-`p` shows your rank and four achievements, each with its level in words and how far it is to the
+`p` shows your rank, your tiles and four achievements, each with its level in words and how far it is to the
 next, beside a drawing of your badge and the post to share (see below). The rank counts every token, cache reads included, so it
 matches the header's all-time figure.
 
@@ -498,8 +498,22 @@ two and Grandmaster in about four. Gold achievements are long-term goals too.
 | Subagents run | 1,000 | 10,000 | 50,000 |
 | Busiest day (tokens) | 2B | 5B | 10B |
 
+Tiles are the short-term reward between those levels. Each day with usage earns points by its
+tokens, every 6 points lay a tile, and 8 tiles complete an eight-pointed star:
+
+| Day's tokens | Points | A tile about every |
+|---|---|---|
+| any | 1 | 6 days |
+| 25M | 2 | 3 days |
+| 100M | 3 | 2 days |
+| 300M | 4 | 1.5 days |
+
+Points carry over and days off cost nothing, so a break never loses progress, and no day brings
+more than one tile. The badge view shows the star being built, the points to the next tile and,
+at the last two weeks' pace, about when it comes.
+
 marsad keeps the best value each one ever reached, so retention pruning or an import never takes a
-badge away. When a rank or level rises, the footer says so once (Esc dismisses it). `marsad badges`
+badge away. When a rank, level, tile or star rises, the footer says so once (Esc dismisses it). `marsad badges`
 prints the same (`--format json` or `csv` for scripts).
 
 In the share view, `s` saves the badges as an image, `Downloads/marsad-badge-YYYY-MM-DD.png`, and

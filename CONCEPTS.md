@@ -47,8 +47,11 @@ The user's step on a craft ladder, Novice to Grandmaster, set by all-time tokens
 ### Achievement
 A bronze, silver or gold level for breadth of use rather than volume: longest streak of days with usage, distinct skills, subagents run, and busiest day. Its value comes from the never-pruned tables, so it reaches past the retention window.
 
+### Tile
+The short-term reward between achievement levels. Each day with usage earns 1 to 4 points by its tokens (any, 25M, 100M, 300M), and every 6 points lay a tile: about every 6 days for light use and every 1.5 to 2 for heavy use. Points never reset. Eight tiles complete a star.
+
 ### Best value
-The highest value a rank or achievement ever reached, stored and never lowered. The shown value is the larger of it and the value computed now, so pruning or an import that lowers the numbers never revokes a level.
+The highest value a rank, achievement or tile count ever reached, stored and never lowered. The shown value is the larger of it and the value computed now, so pruning or an import that lowers the numbers never revokes a level.
 
 ## Coordination
 

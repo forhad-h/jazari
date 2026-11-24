@@ -128,7 +128,7 @@ Sessions started with that command coordinate on `AGENT-BOARD.md` at the root of
 ## Badges and the share card
 
 ```sh
-marsad badges --format json          # rank and the four achievements, with progress to the next level
+marsad badges --format json          # rank, tiles and the four achievements, with progress to the next level
 marsad share --print --no-ai         # the LinkedIn post on stdout, the card PNG written; opens nothing
 marsad share --print --out card.png  # drafts the post's first line with an isolated `claude -p` call; other variants go to stderr
 ```
@@ -139,6 +139,9 @@ reads included), `next`, `next_threshold` and `progress` (0-1 to the next rank);
 bronze, 2 silver, 3 gold), `level_name`, `next_level`, `next_threshold` and `progress`. Values never
 go down (see `badge_best`). Thresholds: ranks at 1B, 10B, 40B, 100B, 200B and 400B tokens; streak
 14/60/180 days, skills 25/75/150, subagents 1000/10000/50000, busiest day 2B/5B/10B tokens.
+`tiles` has `tiles`, `stars` (8 tiles each), `in_star`, `points` (all-time), `points_into_next`,
+`points_to_next` (a tile is 6 points) and `days_to_next` (at the last 14 days' pace; null with no
+recent usage). A day earns 1 point for any usage, 2 at 25M tokens, 3 at 100M and 4 at 300M.
 `marsad badges --png [PATH]` saves the badge view as an image (default Downloads/marsad-badge-YYYY-MM-DD.png).
 `share` without `--print` exits with a hint: sharing to LinkedIn is the dashboard's `p` key, where
 the user reviews the post first.
