@@ -158,7 +158,7 @@ pub fn newer(a: Option<&str>, b: Option<&str>) -> bool {
 }
 
 /// The text between a leading `---` line and the next one.
-fn frontmatter(text: &str) -> Option<&str> {
+pub(crate) fn frontmatter(text: &str) -> Option<&str> {
     let rest = text.strip_prefix("---")?.strip_prefix('\n').or_else(|| text.strip_prefix("---\r\n"))?;
     let end = rest.find("\n---").map(|i| i + 1).or_else(|| rest.starts_with("---").then_some(0))?;
     Some(&rest[..end])
@@ -260,6 +260,17 @@ pub fn find(key: &str) -> Option<Skill> {
     library().into_iter().find(|s| s.key == key)
 }
 
+/// The `SKILL.md` of one library skill, built-in or the user's own, without reading its other files.
+pub fn skill_md_of(key: &str) -> Option<String> {
+    if let Some(b) = BUILTIN.iter().find(|b| b.key == key) {
+        return b.files.iter().find(|(p, _)| *p == SKILL_MD).and_then(|(_, bytes)| String::from_utf8(bytes.to_vec()).ok());
+    }
+    if key.is_empty() || key.starts_with(['-', '.']) || key.contains(['/', '\\']) {
+        return None;
+    }
+    std::fs::read_to_string(skills_dir().join(key).join(SKILL_MD)).ok()
+}
+
 /// The skills as library entries for the picker and `jazari build rules`: the body is the `SKILL.md`.
 pub fn rules(skills: &[Skill]) -> Vec<Rule> {
     skills
@@ -279,19 +290,27 @@ pub fn first_sentence(description: &str) -> String {
     end.map_or(text.clone(), |i| text[..i].to_string())
 }
 
-/// The section of a launch file that makes a session use `chosen` skills.
+/// The section of a launch file that makes a session use `chosen` skills. A skill that lists the
+/// steps it must be loaded before (`jazari-load-before`) names them, because jazari checks them.
 pub fn launch_section(chosen: &[&Rule]) -> String {
     let mut out = String::from(
         "# Skills\n\
          \n\
-         This session must use these skills. Load each one with the Skill tool when you reach a step that its \
-         description names, not earlier (not at the start of a task that has no such step), and follow it from \
-         then on:\n\n",
+         This session must use these skills. Load each one with the Skill tool at the step that its description \
+         names, not earlier, and follow it from then on. jazari checks the steps that are named in brackets after a \
+         skill: if such a step needs a skill that isn't loaded, jazari refuses that step with a note, and you load \
+         the skill then.\n\n",
     );
     for rule in chosen {
         let (_, description) = front(rule.body());
         let description = description.split_whitespace().collect::<Vec<_>>().join(" ");
-        out.push_str(&format!("- **{}**: {}\n", rule.key, if description.is_empty() { rule.summary.as_str() } else { &description }));
+        let moments = crate::skill_check::moments_of(rule.body());
+        let checked = if moments.is_empty() {
+            String::new()
+        } else {
+            format!(" (checked before: {})", moments.iter().map(|m| m.label()).collect::<Vec<_>>().join(", "))
+        };
+        out.push_str(&format!("- **{}**{checked}: {}\n", rule.key, if description.is_empty() { rule.summary.as_str() } else { &description }));
     }
     out.push_str(
         "\nIf one of these skills is not in your list of available skills when you need it, run `jazari build skill sync` \
@@ -828,7 +847,10 @@ mod tests {
         assert!(!ee.own && ee.files.iter().any(|f| f.path == "data/ngsl-forms.csv"));
         assert!(!ee.skill_md().contains("Bengali"), "written for every reader");
         let section = launch_section(&rules(&lib).iter().collect::<Vec<_>>());
-        assert!(section.contains("must use these skills") && section.contains("- **easy-english**: Write technical English"));
+        let checked = "- **easy-english** (checked before: a long final reply, git commit, a PR or issue text, a .md file): Write technical English";
+        assert!(section.contains("must use these skills") && section.contains(checked), "{section}");
+        assert_eq!(crate::skill_check::skills_in_launch_text(&section), ["easy-english"]);
+        assert_eq!(skill_md_of("easy-english").as_deref(), Some(ee.skill_md()));
     }
 
     #[test]

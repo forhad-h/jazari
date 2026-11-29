@@ -607,12 +607,16 @@ pub fn take(session: &str, event: &str) -> Mail {
 /// call would wait until the user types again. Blocking the stop hands it to Claude, and the turn
 /// goes on. The message is taken, so the next stop goes through. Messages go through even when a
 /// stop request was waiting too: the turn has already stopped, and the messages are newer.
-pub fn at_turn_end(session: &str) -> Option<String> {
-    turn_end_output(&take(session, "Stop").notes)
+///
+/// When no message waits, `skill` can block the stop with its own reason: the final reply needs a
+/// launch skill that the session has not loaded. It runs only then, so messages keep priority.
+pub fn at_turn_end(session: &str, skill: impl FnOnce() -> Option<String>) -> Option<String> {
+    turn_end_output(&take(session, "Stop").notes, skill)
 }
 
-fn turn_end_output(messages: &[Note]) -> Option<String> {
-    Some(json!({ "decision": "block", "reason": note(messages)? }).to_string())
+fn turn_end_output(messages: &[Note], skill: impl FnOnce() -> Option<String>) -> Option<String> {
+    let reason = note(messages).or_else(skill)?;
+    Some(json!({ "decision": "block", "reason": reason }).to_string())
 }
 
 /// The context Claude reads for delivered messages. Only a message from a checked holder is called
@@ -830,11 +834,15 @@ mod tests {
 
     #[test]
     fn a_turn_end_goes_on_only_to_hand_over_messages() {
-        assert_eq!(turn_end_output(&[]), None, "with nothing waiting the turn ends");
-        let out: Value = serde_json::from_str(&turn_end_output(&[Note { text: "then push".into(), source: Source::User }]).unwrap()).unwrap();
+        assert_eq!(turn_end_output(&[], || None), None, "with nothing waiting the turn ends");
+        let message = [Note { text: "then push".into(), source: Source::User }];
+        let out: Value = serde_json::from_str(&turn_end_output(&message, || panic!("messages come first")).unwrap()).unwrap();
         assert_eq!(out["decision"], "block");
         let reason = out["reason"].as_str().unwrap();
         assert!(reason.contains("The user sent this session a message") && reason.contains("- then push"), "{reason}");
+        // With no message, a missing skill can block the stop.
+        let out: Value = serde_json::from_str(&turn_end_output(&[], || Some("load the skill".into())).unwrap()).unwrap();
+        assert_eq!((out["decision"].as_str(), out["reason"].as_str()), (Some("block"), Some("load the skill")));
     }
 
     #[test]

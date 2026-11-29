@@ -1237,7 +1237,7 @@ mod tests {
         let text = &session[0].1;
         assert!(text.contains("# Output hygiene") && text.contains("This session must use these skills"));
         assert!(text.find("# Output hygiene").unwrap() < text.find("# Skills").unwrap(), "skills after the prompts");
-        assert!(text.contains("- **easy-english**: Write technical English"));
+        assert!(text.contains("- **easy-english** (checked before: a long final reply, git commit, a PR or issue text, a .md file): Write technical English"));
         assert!(!text.contains("# Easy English"), "the session loads the skill itself; its body isn't merged");
         let team = files_for(data, &chosen, Mode::Team);
         assert_eq!(team.len(), 2);

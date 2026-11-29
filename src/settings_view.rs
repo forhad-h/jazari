@@ -32,6 +32,7 @@ pub struct Snapshot {
     pub block: Option<u32>,
     pub handoff_pick: bool,
     pub handoff_close: bool,
+    pub skill_check: bool,
     pub auto_clean: bool,
     pub focus_auto: bool,
     pub answer_on: bool,
@@ -59,6 +60,7 @@ impl Snapshot {
             block: crate::settings::context_block(),
             handoff_pick: crate::handoff::pick_on(),
             handoff_close: crate::handoff::auto_close(),
+            skill_check: crate::settings::skill_check(),
             auto_clean: crate::clean::auto_enabled(),
             focus_auto: crate::focus::Settings::load().auto,
             answer_on: crate::answer::enabled(),
@@ -86,6 +88,7 @@ pub enum Id {
     Block,
     HandoffPick,
     HandoffClose,
+    SkillCheck,
     AutoClean,
     DiskLimits,
     FocusAuto,
@@ -120,6 +123,7 @@ pub const ROWS: &[Row] = &[
     Row { id: Id::Block, area: "Context and handoff", name: "Context block", help: "Refuses a session's tool calls at this share of the auto-compact point until it hands off. Each press makes it earlier, then off. Turning it off asks for Touch ID or your password." },
     Row { id: Id::HandoffPick, area: "Context and handoff", name: "Handoff picks skills", help: "A small model adds prompts and skills for the next step to a session that starts from a handoff." },
     Row { id: Id::HandoffClose, area: "Context and handoff", name: "Handoff ends old session", help: "A handoff ends the old session after the new one opens. Any change asks for Touch ID or your password, because it decides whether jazari ends sessions." },
+    Row { id: Id::SkillCheck, area: "Skills", name: "Skill timing check", help: "A skill can list the steps that it must be loaded before: a commit, a PR, a .md file or a long final reply. jazari refuses such a step until the session has loaded the skill. Turning it off asks for Touch ID or your password." },
     Row { id: Id::AutoClean, area: "Disk", name: "Auto-clean tier A", help: "Removes caches that rebuild on their own when the disk reaches the warning level. At the critical level jazari removes them either way. Turning it on asks for Touch ID or your password." },
     Row { id: Id::DiskLimits, area: "Disk", name: "Disk limits", help: "The warning and critical levels, the reserve file and the ntfy and webhook addresses. Edit the `disk` key in settings.json." },
     Row { id: Id::FocusAuto, area: "Focus", name: "Ask to close apps", help: "When memory reaches the warning level, jazari asks on Telegram which apps to close (macOS)." },
@@ -148,6 +152,7 @@ pub enum Write {
     Block(Option<u32>),
     HandoffPick(bool),
     HandoffClose(bool),
+    SkillCheck(bool),
     AutoClean(bool),
     FocusAuto(bool),
 }
@@ -189,6 +194,7 @@ pub fn value(id: Id, s: &Snapshot) -> String {
         Id::Block => pct_label(s.block),
         Id::HandoffPick => on_off(s.handoff_pick).into(),
         Id::HandoffClose => on_off(s.handoff_close).into(),
+        Id::SkillCheck => on_off(s.skill_check).into(),
         Id::AutoClean => on_off(s.auto_clean).into(),
         Id::DiskLimits => "settings.json".into(),
         Id::FocusAuto => on_off(s.focus_auto).into(),
@@ -221,6 +227,7 @@ pub fn next(id: Id, s: &Snapshot) -> Option<Write> {
         Id::Block => Write::Block(next_pct(s.block, BLOCK_STEPS)),
         Id::HandoffPick => Write::HandoffPick(!s.handoff_pick),
         Id::HandoffClose => Write::HandoffClose(!s.handoff_close),
+        Id::SkillCheck => Write::SkillCheck(!s.skill_check),
         Id::AutoClean => Write::AutoClean(!s.auto_clean),
         Id::FocusAuto => Write::FocusAuto(!s.focus_auto),
         _ => return None,
@@ -241,7 +248,7 @@ fn later(now: Option<u32>, new: Option<u32>) -> bool {
 /// own.
 pub fn needs_presence(w: Write, s: &Snapshot) -> bool {
     match w {
-        Write::CommandCheck(on) | Write::Osv(on) | Write::DiskGuard(on) | Write::ResourcesGuard(on) => !on,
+        Write::CommandCheck(on) | Write::Osv(on) | Write::DiskGuard(on) | Write::ResourcesGuard(on) | Write::SkillCheck(on) => !on,
         Write::Pause | Write::HandoffClose(_) => true,
         // Auto-clean deletes files on its own, so turning it on is the change that needs the check.
         Write::AutoClean(on) => on,
@@ -258,6 +265,7 @@ pub fn write_command(w: Write) -> String {
         Write::Osv(on) => format!("jazari watch risk --osv {}", on_off(on)),
         Write::DiskGuard(on) => format!("jazari watch disk --guard {}", on_off(on)),
         Write::ResourcesGuard(on) => format!("set \"resources\": {{ \"guard\": {on} }} in {}", crate::settings::path().display()),
+        Write::SkillCheck(on) => format!("set \"skill_check\": {on} in {}", crate::settings::path().display()),
         Write::Pause => "jazari watch pause".into(),
         Write::Resume => "jazari watch resume".into(),
         Write::Warn(p) => format!("jazari watch context --warn {}", p.map_or("off".into(), |p| p.to_string())),
@@ -322,6 +330,7 @@ fn apply(w: Write) -> anyhow::Result<()> {
         Write::Block(p) => crate::settings::set_context_block(p),
         Write::HandoffPick(on) => crate::settings::set(crate::handoff::PICK_SETTING, json!(on)),
         Write::HandoffClose(on) => crate::settings::set(crate::handoff::CLOSE_SETTING, json!(on)),
+        Write::SkillCheck(on) => crate::settings::set_skill_check(on),
         Write::AutoClean(on) => crate::clean::set_auto(on),
         Write::FocusAuto(on) => {
             let mut s = crate::focus::Settings::load();
@@ -435,6 +444,7 @@ fn after(id: Id, w: Write, s: &Snapshot) -> String {
         Write::Block(v) => s.block = v,
         Write::HandoffPick(v) => s.handoff_pick = v,
         Write::HandoffClose(v) => s.handoff_close = v,
+        Write::SkillCheck(v) => s.skill_check = v,
         Write::AutoClean(v) => s.auto_clean = v,
         Write::FocusAuto(v) => s.focus_auto = v,
     }
@@ -659,6 +669,7 @@ mod tests {
         assert!(!needs_presence(Write::Block(Some(80)), &safe()));
         assert!(needs_presence(Write::Block(Some(95)), &safe()));
         assert!(!needs_presence(Write::Osv(true), &safe()));
+        assert!(needs_presence(Write::SkillCheck(false), &safe()) && !needs_presence(Write::SkillCheck(true), &safe()));
         assert!(needs_presence(Write::AutoClean(true), &safe()), "auto-clean deletes files on its own");
         assert!(!needs_presence(Write::AutoClean(false), &safe()));
     }
