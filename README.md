@@ -802,8 +802,10 @@ removes caches, changes settings and updates itself. Every one of those goes thr
 - **A session asks you first.** Before a session runs a jazari command that stops, interrupts or
   ends a session, removes cleanup items with `--run`, changes a guard or setting, pauses jazari,
   updates or installs it, the hook shows Claude Code's permission prompt with the reason. Edits to
-  jazari's data folder by a session ask too. Reading status, `say`, `tell` with a message, a
-  handoff of its own session and `jazari watch clean --tier-a` run without asking.
+  jazari's data folder by a session ask too. Only the commands that the shell runs count. So a
+  here-document body or a commit message that names `~/.jazari` does not ask. Reading status,
+  `say`, `tell` with a message, a handoff of its own session and `jazari watch clean --tier-a` run
+  without asking.
 - **No double fire.** The same interrupt can't hit a session twice within 30 seconds (a second
   Ctrl-C quits Claude Code), nor the same end-session within a minute, even from two dashboards.
 - **Checked at the last moment.** Before an interrupt or end, the process must still be Claude
