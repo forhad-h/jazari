@@ -9,6 +9,7 @@ GitHub release. Keep each bullet to one short line.
 - `jazari build auto-answer <product> off` sends every worker question of a product to you
 - A message you send a session is held by the dashboard or `jazari watch tell` and checked by the hook; inbox file messages are marked as not from you
 - `jazari watch tell` in a terminal waits until the session reads the message (up to 10 minutes)
+- A tell message that times out or is cancelled with Ctrl-C no longer shows as waiting in the dashboard
 
 ## 1.0.9 - 2026-11-29
 
