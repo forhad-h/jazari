@@ -4,7 +4,7 @@
 //!
 //! ```yaml
 //! metadata:
-//!   jazari-load-before: [reply, commit, pr, markdown]
+//!   jazari-load-before: "reply, commit, pr, markdown"
 //! ```
 //!
 //! The guard hook calls [`check`] for each event. It first finds the moment of the event (a commit,
@@ -616,6 +616,7 @@ mod tests {
         assert_eq!(moments_of(EE), [Reply, Commit, Pr, Markdown]);
         assert_eq!(moments_of("---\nname: a\nmetadata:\n  jazari-load-before:\n    - start\n    - commit\n  other: x\n---\n"), [Start, Commit]);
         assert_eq!(moments_of("---\nname: a\nmetadata:\n  jazari-load-before: \"reply, nonsense, pr\"\n---\n"), [Reply, Pr]);
+        assert_eq!(moments_of(include_str!("../assets/skills/easy-english/SKILL.md")), [Reply, Commit, Pr, Markdown], "the shipped Easy English skill");
         assert_eq!(moments_of("---\nname: a\ndescription: d\n---\njazari-load-before: [reply]\n"), [], "only the frontmatter counts");
         assert_eq!(moments_of("no frontmatter"), []);
         let builtin = crate::skills::library_in(Path::new("/nonexistent"));

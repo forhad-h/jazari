@@ -1109,7 +1109,7 @@ The picker lists the prompts under a **Prompts** heading, then the skills under 
 
 ```yaml
 metadata:
-  jazari-load-before: [reply, commit, pr, markdown]
+  jazari-load-before: "reply, commit, pr, markdown"
 ```
 
 | Step | When it happens |
