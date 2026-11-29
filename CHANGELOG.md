@@ -6,6 +6,7 @@ GitHub release. Keep each bullet to one short line.
 ## Unreleased
 
 - Session details show the session's subagents; the separate subagents screen and its `tab` key are gone
+- In the `r` answer box, `e` answers a question with your own text instead of an option
 
 ## 1.0.11 - 2026-11-29
 

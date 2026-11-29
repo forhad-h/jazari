@@ -45,6 +45,29 @@ The hook that answered a question returned this:
 For ExitPlanMode, the hook input `tool_input` has `plan` and `planFilePath`. There were no
 `permission_suggestions`.
 
+### More tests on 2026-11-29
+
+Claude Code 2.1.332 on macOS, with Haiku, in a scratch config folder (`CLAUDE_CONFIG_DIR`). The hook
+waited 8 seconds each time, and in every test the terminal prompt stayed open while it waited.
+
+| Hook output | Prompt | Result |
+|---|---|---|
+| `allow` only | ExitPlanMode | The plan prompt stayed open, the same as on 2026-11-26. |
+| `allow` with `updatedInput` set to the hook's own `tool_input` | ExitPlanMode | The plan was approved: "Approved Claude's plan", "Allowed by PermissionRequest hook". The session left plan mode. Then the next file edit asked for permission. This is the same as the terminal choice "Yes, manually approve edits". |
+| The same, plus `updatedPermissions: [{"type": "setMode", "mode": "acceptEdits", "destination": "session"}]` | ExitPlanMode | The plan was approved, the status line showed "accept edits on", and the next file edit ran without a prompt. |
+| `deny` with a `message` | ExitPlanMode | Claude got the message as an error, stayed in plan mode and changed the plan. This works like "Tell Claude what to change". |
+| `allow` with `updatedInput.answers` set to text that is not an option label | AskUserQuestion | The answer applied as typed: "Pick a fruit → Mango, typed by hand". Claude repeated the exact text. |
+
+The output that approves a plan:
+
+```json
+{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow",
+ "updatedInput":{"plan":"...","planFilePath":"..."}}}}
+```
+
+The hooks reference says the same thing: `AskUserQuestion` and `ExitPlanMode` need `updatedInput`
+together with `allow`.
+
 ## Rules
 
 - Answer prompts only from a `PermissionRequest` hook. Then the terminal prompt stays open, and the
@@ -53,8 +76,10 @@ For ExitPlanMode, the hook input `tool_input` has `plan` and `planFilePath`. The
   that does not respond.
 - After a terminal answer, the hook keeps running until its own wait ends. The hook must notice the
   terminal answer and then stop.
-- Plan approval cannot be answered with a plain `allow`. Leave plan prompts to the terminal until a
-  test finds an output that works.
+- A plan is approved only by `allow` together with `updatedInput`, which repeats the hook's own
+  `tool_input`. A plain `allow` leaves the plan prompt open.
+- An AskUserQuestion answer can be the user's own text. `answers` takes any text, not only an option
+  label.
 
 ## Prevention
 
