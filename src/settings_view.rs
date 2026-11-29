@@ -120,7 +120,7 @@ pub const ROWS: &[Row] = &[
     Row { id: Id::Block, area: "Context and handoff", name: "Context block", help: "Refuses a session's tool calls at this share of the auto-compact point until it hands off. Each press makes it earlier, then off. Turning it off asks for Touch ID or your password." },
     Row { id: Id::HandoffPick, area: "Context and handoff", name: "Handoff picks skills", help: "A small model adds prompts and skills for the next step to a session that starts from a handoff." },
     Row { id: Id::HandoffClose, area: "Context and handoff", name: "Handoff ends old session", help: "A handoff ends the old session after the new one opens. Any change asks for Touch ID or your password, because it decides whether jazari ends sessions." },
-    Row { id: Id::AutoClean, area: "Disk", name: "Auto-clean tier A", help: "Removes caches that rebuild on their own when the disk reaches the warning level. At the critical level jazari removes them either way." },
+    Row { id: Id::AutoClean, area: "Disk", name: "Auto-clean tier A", help: "Removes caches that rebuild on their own when the disk reaches the warning level. At the critical level jazari removes them either way. Turning it on asks for Touch ID or your password." },
     Row { id: Id::DiskLimits, area: "Disk", name: "Disk limits", help: "The warning and critical levels, the reserve file and the ntfy and webhook addresses. Edit the `disk` key in settings.json." },
     Row { id: Id::FocusAuto, area: "Focus", name: "Ask to close apps", help: "When memory reaches the warning level, jazari asks on Telegram which apps to close (macOS)." },
     Row { id: Id::Answer, area: "Answering from the dashboard", name: "Answer prompts here", help: "Lets the `r` key answer a session's permission prompt or question. Only you can change it, from a terminal outside Claude Code." },
@@ -237,14 +237,17 @@ fn later(now: Option<u32>, new: Option<u32>) -> bool {
 }
 
 /// Whether a change needs Touch ID or the password first: it turns a protection off, makes it
-/// looser, pauses jazari, or decides whether jazari ends sessions.
+/// looser, pauses jazari, decides whether jazari ends sessions, or lets jazari delete files on its
+/// own.
 pub fn needs_presence(w: Write, s: &Snapshot) -> bool {
     match w {
         Write::CommandCheck(on) | Write::Osv(on) | Write::DiskGuard(on) | Write::ResourcesGuard(on) => !on,
         Write::Pause | Write::HandoffClose(_) => true,
+        // Auto-clean deletes files on its own, so turning it on is the change that needs the check.
+        Write::AutoClean(on) => on,
         Write::Warn(p) => later(s.warn, p),
         Write::Block(p) => later(s.block, p),
-        Write::Alerts(_) | Write::LaunchMode(_) | Write::Resume | Write::HandoffPick(_) | Write::AutoClean(_) | Write::FocusAuto(_) => false,
+        Write::Alerts(_) | Write::LaunchMode(_) | Write::Resume | Write::HandoffPick(_) | Write::FocusAuto(_) => false,
     }
 }
 
@@ -656,6 +659,8 @@ mod tests {
         assert!(!needs_presence(Write::Block(Some(80)), &safe()));
         assert!(needs_presence(Write::Block(Some(95)), &safe()));
         assert!(!needs_presence(Write::Osv(true), &safe()));
+        assert!(needs_presence(Write::AutoClean(true), &safe()), "auto-clean deletes files on its own");
+        assert!(!needs_presence(Write::AutoClean(false), &safe()));
     }
 
     #[test]

@@ -97,12 +97,14 @@ does. `↑↓` selects a row, `enter` or `space` changes it, and `esc` goes back
 A session can type keys into the dashboard, so the view sorts changes by how safe they are:
 
 - A change that keeps jazari as safe, or makes it safer, is saved at once. Examples: alerts, the
-  launch mode of `c`, auto-clean, turning a guard back on, or an earlier handoff warning.
+  launch mode of `c`, turning auto-clean off, turning a guard back on, or an earlier handoff
+  warning.
 - A change that turns a protection off or makes it looser first asks for Touch ID or your Mac
   password. A session cannot pass this check. The check covers these changes:
   - turning off the command check, OSV lookups, the disk guard or the memory and CPU guard
   - a later handoff warning or context block, or turning one of them off
   - pausing jazari, and any change to whether a handoff ends the old session
+  - turning auto-clean on, because it then deletes caches on its own
 
   On a computer without Touch ID (Linux and Windows), the view shows the command to run in a
   terminal instead.
