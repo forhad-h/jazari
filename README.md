@@ -628,7 +628,24 @@ every skill in the library. The checker's report on changed docs goes to the eva
 - sees only the product's work folder (the clones jazari makes), mounted at `/work`;
 - runs as a normal user, with no Linux capabilities;
 - is limited to 2 CPUs, 2 GB of memory and 512 processes;
-- is restarted before every task and every check run, so nothing a worker starts outlives it.
+- is restarted before every task and every check run, so nothing a worker starts outlives it;
+- reaches the network only through the product's egress proxy (see the next paragraph).
+
+**The network.** Each product has its own internal Docker network (`jazari-net-<name>`), which has no route
+out. Its worker container is only on that network. Its one way out is the product's proxy
+(`jazari-egress-<name>`, a small tinyproxy container). The proxy lets through only these hosts:
+- the Claude API: `api.anthropic.com`
+- the package registries: `registry.npmjs.org`, `pypi.org`, `files.pythonhosted.org`, `crates.io`,
+  `index.crates.io` and `static.crates.io`
+- GitHub: `github.com`, `codeload.github.com` and `objects.githubusercontent.com`
+- the hosts in the product's `company/EGRESS`, one per line. `*.example.com` allows the subdomains of
+  `example.com`.
+
+jazari reads `company/EGRESS` from the default branch, so a worker's branch can't add a host before it is
+reviewed. A change to the file gets the full code review and security review. The proxy tunnels only to port
+443. The container's DNS server is set to an address where nothing answers. So it can't look up outside
+names, or send data out inside DNS queries. Each host that the proxy refuses goes in the audit record as
+`egress.denied`. Telegram asks you once per product and host whether to add it to `company/EGRESS`.
 
 Workers run with permissions bypassed, which applies only inside that container. Only the Claude runs get the
 login token; the checks and git commands don't. A run is stopped after 45 minutes.
@@ -646,9 +663,13 @@ and jazari says so when it builds that image.
 
 **Limits to know.** These are not handled yet; the plan to fix them is in
 `docs/plans/2026-11-26-jazari-hardening-followups.md`:
-- **Open network.** The container can reach the internet. Asking before a deploy, a spend or contacting users
-  is a rule the workers follow, not something the container enforces. A worker that ignores the rule could
-  still use the network on its own.
+- **Allowed hosts that take uploads.** The proxy checks only the host name. Some allowed hosts accept uploads
+  from anyone with a token. Examples are a push or a gist on GitHub, and a new package on npm, PyPI or crates.io. With such a
+  token, a worker can send data out through them. A worker has no such token by default. But a token in a
+  prompt, an issue or a file of the repo opens that way out. Keep tokens out of what the workers read.
+- **The rule to ask first.** The workers must ask you before a deploy, a spend or contact with users. That is
+  still a rule that they follow. But the proxy makes it hard to break. Production APIs, payment providers and
+  mail services are not on the allow list unless you add them to `company/EGRESS`.
 - **The audit record's check stays on your Mac.** Someone with access to your Mac can rewrite the record and its
   saved head together, and `jazari build audit` won't notice. A copy that this machine can't change would fix
   that, and it is planned.

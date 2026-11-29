@@ -6,6 +6,9 @@
 //! one task at a time, and it is restarted before each task and each check run, so nothing a
 //! worker starts outlives it.
 //!
+//! The container is only on the product's internal network, so its one way out is the product's
+//! egress proxy (see [`super::egress`]).
+//!
 //! The image carries jazari's own Linux binary from the release with the supervisor's version, so
 //! that a hook checks each tool call of a worker (see `worker::RISK_HOOK`). A version with no
 //! release (a development build) gets the image without it, and the workers run unchecked.
@@ -50,6 +53,13 @@ pub fn run_args(product: &str, repo: &str, image: &str) -> Vec<String> {
     a.push(format!("{WORK_LABEL}={repo}"));
     a.push("--volume".into());
     a.push(format!("{repo}:{WORK}"));
+    // Docker's own DNS still resolves the proxy's name; outside names go to an address where
+    // nothing answers.
+    a.extend(["--network".to_string(), super::egress::network(product), "--dns".to_string(), "127.0.0.1".to_string()]);
+    for env in super::egress::worker_env(product) {
+        a.push("--env".into());
+        a.push(env);
+    }
     a.push(image.into());
     a
 }
@@ -115,24 +125,29 @@ pub fn reset(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Starts the product's container around `repo` (its work folder) if it isn't running, creating
-/// it the first time. Returns its name.
-pub fn ensure(product: &str, repo: &str) -> anyhow::Result<String> {
+/// Starts the product's proxy with the allow list `hosts`, then the product's container around
+/// `repo` (its work folder) if it isn't running, creating it the first time. Returns its name.
+pub fn ensure(product: &str, repo: &str, hosts: &[String]) -> anyhow::Result<String> {
+    super::egress::ensure(product, hosts)?;
     let name = container(product);
-    let format = format!("{{{{.State.Running}}}}\t{{{{.Config.Image}}}}\t{{{{range .Mounts}}}}{{{{.Destination}}}}{{{{end}}}}\t{{{{index .Config.Labels \"{WORK_LABEL}\"}}}}");
+    let format = format!(
+        "{{{{.State.Running}}}}\t{{{{.Config.Image}}}}\t{{{{range .Mounts}}}}{{{{.Destination}}}}{{{{end}}}}\t{{{{.HostConfig.NetworkMode}}}}\t{{{{index .Config.Labels \"{WORK_LABEL}\"}}}}"
+    );
     let wanted = ensure_image()?;
     let state = docker(&["inspect", "--format", &format, &name])?;
     if state.status.success() {
         let text = String::from_utf8_lossy(&state.stdout).trim().to_string();
-        let mut parts = text.splitn(4, '\t');
-        let (running, image, mount, source) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-        if mount == WORK && source == repo && image == wanted {
+        let mut parts = text.splitn(5, '\t');
+        let mut next = || parts.next().unwrap_or("");
+        let (running, image, mount, net, source) = (next(), next(), next(), next(), next());
+        if mount == WORK && source == repo && image == wanted && net == super::egress::network(product) {
             if running != "true" {
                 anyhow::ensure!(docker(&["start", &name])?.status.success(), "couldn't start the container {name}");
             }
             return Ok(name);
         }
-        // Made by an older jazari (another image or mount): the repo is on the host, so nothing is lost.
+        // Made by an older jazari (another image, mount or network): the repo is on the host, so
+        // nothing is lost.
         anyhow::ensure!(docker(&["rm", "--force", &name])?.status.success(), "couldn't replace the container {name}");
     }
     std::fs::create_dir_all(repo)?;
@@ -153,6 +168,8 @@ mod tests {
         assert!(has("--name", "jazari-shop") && has("--volume", r"C:\Users\me\.jazari\jazari\work\shop:/work") && has("--label", r"jazari.jazari.work=C:\Users\me\.jazari\jazari\work\shop") && has("--cap-drop", "ALL"));
         assert!(has("--memory", "2g") && has("--pids-limit", "512") && has("--security-opt", "no-new-privileges"));
         assert_eq!(a.iter().filter(|x| *x == "--volume").count(), 1);
+        assert!(has("--network", "jazari-net-shop") && has("--dns", "127.0.0.1") && has("--env", "HTTPS_PROXY=http://jazari-egress-shop:8888"));
+        assert!(!a.iter().any(|x| x == "bridge" || x.starts_with("--network=")), "the worker is only on the internal network");
         assert_eq!(a.last().unwrap(), "jazari-worker:3-1.2.3");
         assert!(DOCKERFILE.contains("USER node"));
         assert_eq!(inside("task-7"), "/work/task-7", "container paths are /-joined on every host");
