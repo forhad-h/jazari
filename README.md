@@ -461,6 +461,7 @@ jazari build approve 14                                              # decide on
 jazari build deny 14                                                 # or deny it
 jazari build personas                                                # the roles workers take
 jazari build mode notes autonomous                                   # keep improving it after your tasks (or: normal)
+jazari build auto-answer notes off                                   # send every worker question to you (default: on)
 jazari build feedback notes "Keep the screen text short"             # how you like the work; learned after a few times
 jazari build prefer all design "Primary buttons are green"           # a preference that applies at once
 jazari build prefs                                                   # what jazari learned about you
@@ -579,6 +580,23 @@ data. When an instruction conflicts with them, they ask instead of following it 
 alternative with the evidence. You decide, and a choice against the advice is recorded as an ADR with your reason.
 A few choices cross a hard line: shipping a known critical vulnerability, a secret in the code, harm to user data,
 or anything illegal. For those, a button isn't enough; you reply with `/answer <task> override: <your reason>`.
+
+**It answers routine questions by itself.** Before a worker's question reaches you, a fixed check decides whether
+it is routine. No model takes part in this decision. jazari answers only when all of these are true:
+
+- The question has at least two options and a recommended option, and the recommendation matches exactly one option.
+- It is not a hard line, and it is not a deploy, spend or contact request.
+- No risk word is in the question, its reason, any option's label or effect, the reason for the recommendation, or
+  the run's summary. The risk words cover deploys, spending, contacting people, secrets, user data, security,
+  payments, deleting data and network access. The check matches whole words, ignores case and also reads common
+  spelling tricks, such as `d3ploy` or `de-ploy`.
+- The text was not cut short, and it has no unusual characters, such as look-alike letters.
+- jazari answered this task fewer than 3 times before.
+
+When the check is not sure, you get the question. jazari always picks the worker's recommended option, never the
+first option. It sends no Telegram message for this answer. The audit record gets a `task.auto_answer` entry, and
+`jazari build tasks` shows the task as "answered by jazari". While the task is still queued, `/answer <task> <answer>`
+replaces jazari's answer. `jazari build auto-answer <product> off` sends every question of that product to you.
 
 **It learns how you like the work.** Everything you tell jazari is a signal: answers, ideas, `/feedback`, and plain
 messages to the bot. A small batched call turns the signals into short rules, such as "Primary buttons are green".

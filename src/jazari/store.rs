@@ -88,7 +88,7 @@ CREATE TABLE IF NOT EXISTS kv (
 ";
 
 /// Columns added after the first schema, so older databases gain them.
-const NEW_COLUMNS: [(&str, &str); 10] = [
+const NEW_COLUMNS: [(&str, &str); 12] = [
     ("kind", "TEXT NOT NULL DEFAULT 'work'"),
     ("owner_role", "TEXT"),
     ("round", "INTEGER NOT NULL DEFAULT 0"),
@@ -99,6 +99,8 @@ const NEW_COLUMNS: [(&str, &str); 10] = [
     ("spec", "TEXT NOT NULL DEFAULT ''"),
     ("head", "TEXT"),
     ("hard_line", "INTEGER NOT NULL DEFAULT 0"),
+    ("answered_by", "TEXT"),
+    ("auto_answers", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 /// What a task is: `work` builds; `eval`, `review` and `security` judge a branch before it merges.
@@ -145,6 +147,10 @@ pub struct Task {
     pub spec: String,
     /// For judgments and merges: the exact commit the gates are about.
     pub head: Option<String>,
+    /// `jazari` when jazari answered the task's last question by itself, until the founder replies.
+    pub answered_by: Option<String>,
+    /// How many questions of this task jazari answered by itself.
+    pub auto_answers: i64,
 }
 
 /// A task to queue. `kind` defaults to `work`.
@@ -302,10 +308,12 @@ fn task_from(r: &rusqlite::Row) -> rusqlite::Result<Task> {
         after_task: r.get(16)?,
         spec: r.get(17)?,
         head: r.get(18)?,
+        answered_by: r.get(19)?,
+        auto_answers: r.get(20)?,
     })
 }
 
-const TASK_COLUMNS: &str = "id, product, role, title, brief, priority, status, attempts, summary, branch, kind, parent, owner_role, round, question, approval, after_task, spec, head";
+const TASK_COLUMNS: &str = "id, product, role, title, brief, priority, status, attempts, summary, branch, kind, parent, owner_role, round, question, approval, after_task, spec, head, answered_by, auto_answers";
 
 impl Store {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
@@ -404,10 +412,21 @@ impl Store {
     }
 
     /// The founder's reply to a blocked task: added to its brief, and the task goes back in the
-    /// queue with fresh attempts.
+    /// queue with fresh attempts. A task that jazari answered by itself also takes a reply while
+    /// it is still queued, so the founder can change jazari's answer before the work goes on.
     pub fn reply(&self, id: i64, reply: &str, now: f64) -> anyhow::Result<Task> {
         let t = self.task(id)?.ok_or_else(|| anyhow::anyhow!("no task #{id}"))?;
-        anyhow::ensure!(t.status == "blocked", "task #{id} is {}, not waiting for you", t.status);
+        if t.answered_by.is_some() && t.status == "queued" {
+            let brief = format!("{}\nThe founder changed that answer to: {}", t.brief, reply.trim());
+            self.conn.execute("UPDATE tasks SET brief = ?2, answered_by = NULL, updated = ?3 WHERE id = ?1", params![id, brief.trim(), now])?;
+            return Ok(t);
+        }
+        anyhow::ensure!(
+            t.status == "blocked",
+            "task #{id} is {}, not waiting for you{}",
+            t.status,
+            if t.answered_by.is_some() { " (jazari answered it, and the work has gone on)" } else { "" }
+        );
         let hard: bool = self.conn.query_row("SELECT hard_line FROM tasks WHERE id = ?1", [id], |r| r.get(0))?;
         let question = t.question.as_deref().unwrap_or("");
         // A hard line needs a recommended option; without one it can't be followed, so it is ignored.
@@ -422,10 +441,33 @@ impl Store {
         let asked = t.question.as_deref().or(t.approval.as_deref()).map(|q| format!("You asked: {q}\n")).unwrap_or_default();
         let brief = format!("{}\n\n{asked}The founder replied: {}", t.brief, reply.trim());
         self.conn.execute(
-            "UPDATE tasks SET status = 'queued', brief = ?2, question = NULL, approval = NULL, attempts = 0, updated = ?3 WHERE id = ?1",
+            "UPDATE tasks SET status = 'queued', brief = ?2, question = NULL, approval = NULL, attempts = 0, answered_by = NULL, updated = ?3 WHERE id = ?1",
             params![id, brief.trim(), now],
         )?;
         Ok(t)
+    }
+
+    /// jazari's own answer to a blocked task's question: the worker's recommended option. The
+    /// task goes back in the queue, marked as answered by jazari until the founder replies.
+    pub fn auto_answer(&self, id: i64, label: &str, now: f64) -> anyhow::Result<()> {
+        let t = self.task(id)?.ok_or_else(|| anyhow::anyhow!("no task #{id}"))?;
+        anyhow::ensure!(t.status == "blocked" && t.question.is_some(), "task #{id} has no question waiting");
+        let brief = format!("{}\n\nYou asked: {}\njazari chose your recommended option: {label}", t.brief, t.question.as_deref().unwrap_or(""));
+        self.conn.execute(
+            "UPDATE tasks SET status = 'queued', brief = ?2, question = NULL, approval = NULL, attempts = 0, answered_by = 'jazari', auto_answers = auto_answers + 1, updated = ?3 WHERE id = ?1",
+            params![id, brief.trim(), now],
+        )?;
+        Ok(())
+    }
+
+    /// Whether jazari may answer routine worker questions for a product. On unless turned off.
+    pub fn auto_answers_on(&self, product: &str) -> anyhow::Result<bool> {
+        Ok(self.get(&format!("auto_answers:{product}"))?.as_deref() != Some("off"))
+    }
+
+    pub fn set_auto_answers(&self, product: &str, on: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(self.product(product)?.is_some(), "no product called {product}");
+        self.put(&format!("auto_answers:{product}"), if on { "on" } else { "off" })
     }
 
     pub fn task(&self, id: i64) -> anyhow::Result<Option<Task>> {
@@ -772,6 +814,45 @@ mod tests {
         let t = s.task(id).unwrap().unwrap();
         assert_eq!((t.status.as_str(), t.question, t.attempts), ("queued", None, 0));
         assert_eq!(t.brief, "Send codes.\n\nYou asked: Which SMS provider?\nThe founder replied: Twilio");
+    }
+
+    #[test]
+    fn jazari_answers_with_the_recommendation_and_the_founder_can_change_it() {
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        let id = s.add_task(&NewTask { product: "shop", role: "engineer", title: "Helpers", brief: "Add helpers.", ..Default::default() }, 1.0).unwrap();
+        assert!(s.auto_answer(id, "utils", 2.0).is_err(), "it isn't waiting");
+        let q = "Which name?\n1. utils: short\n2. helpers: long\nRecommended: utils";
+        s.wait_for_founder(id, Some(q), None, 2.0).unwrap();
+        s.auto_answer(id, "utils", 3.0).unwrap();
+        let t = s.task(id).unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.question, t.answered_by.as_deref(), t.auto_answers), ("queued", None, Some("jazari"), 1));
+        assert!(t.brief.ends_with("Recommended: utils\njazari chose your recommended option: utils"), "{}", t.brief);
+        // while it is still queued, the founder's reply replaces jazari's answer
+        s.reply(id, "helpers", 4.0).unwrap();
+        let t = s.task(id).unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.answered_by, t.auto_answers), ("queued", None, 1));
+        assert!(t.brief.ends_with("The founder changed that answer to: helpers"), "{}", t.brief);
+        assert!(s.reply(id, "utils", 5.0).is_err(), "only jazari's answer can be changed while queued");
+        // once the work has gone on, a reply is refused with the reason
+        s.wait_for_founder(id, Some(q), None, 6.0).unwrap();
+        s.auto_answer(id, "utils", 7.0).unwrap();
+        s.set_status(id, "running", None, None, 8.0).unwrap();
+        let err = s.reply(id, "helpers", 9.0).unwrap_err().to_string();
+        assert!(err.contains("jazari answered it"), "{err}");
+        assert_eq!(s.task(id).unwrap().unwrap().auto_answers, 2);
+    }
+
+    #[test]
+    fn auto_answers_are_on_until_a_product_turns_them_off() {
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        assert!(s.auto_answers_on("shop").unwrap());
+        s.set_auto_answers("shop", false).unwrap();
+        assert!(!s.auto_answers_on("shop").unwrap());
+        s.set_auto_answers("shop", true).unwrap();
+        assert!(s.auto_answers_on("shop").unwrap());
+        assert!(s.set_auto_answers("nope", false).is_err());
     }
 
     #[test]
