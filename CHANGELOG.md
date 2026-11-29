@@ -3,17 +3,20 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## 1.0.9 - 2026-11-29
+## Unreleased
 
 - jazari answers a worker's routine question with the worker's recommended option; risky questions still come to you
 - `jazari build auto-answer <product> off` sends every worker question of a product to you
+- A message you send a session is held by the dashboard or `jazari watch tell` and checked by the hook; inbox file messages are marked as not from you
+- `jazari watch tell` in a terminal waits until the session reads the message (up to 10 minutes)
+
+## 1.0.9 - 2026-11-29
+
 - `r` answers a session's permission prompt or question from the dashboard; turn it on with `jazari watch answer --on`
 - Each allow or answer from the dashboard asks for Touch ID or your Mac password first; on Linux the dashboard can only deny
 - The risk check refuses commands that type keys into other programs, or that name the dashboard's answer socket or the message inbox
 - Only the installed jazari updates the hooks in ~/.claude/settings.json; development builds and test runs never touch it
 - A refresh replaces every hook that runs a file named jazari, so stray paths and unknown hook kinds are removed
-- A message you send a session is held by the dashboard or `jazari watch tell` and checked by the hook; inbox file messages are marked as not from you
-- `jazari watch tell` in a terminal waits until the session reads the message (up to 10 minutes)
 
 ## 1.0.8 - 2026-11-26
 
