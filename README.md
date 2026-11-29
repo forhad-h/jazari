@@ -623,7 +623,7 @@ in `company/checks.sh`, which is the cheapest lasting fix. You accept it with on
 `"jazari": {"skills": ["easy-english", "ae-bangla-copy"]}` in `settings.json` picks others, and `["all"]` gives
 every skill in the library. The checker's report on changed docs goes to the evaluator as evidence.
 
-**The container.** The first task builds the worker image (`jazari-worker:2`: Node.js, Python 3, a C toolchain, git, ripgrep and shellcheck; workers install anything else in user space) and creates the product's container
+**The container.** The first task builds the worker image (`jazari-worker:3-<version>`: Node.js, Python 3, a C toolchain, git, ripgrep and shellcheck; workers install anything else in user space) and creates the product's container
 (`jazari-<name>`). The container:
 - sees only the product's work folder (the clones jazari makes), mounted at `/work`;
 - runs as a normal user, with no Linux capabilities;
@@ -632,6 +632,17 @@ every skill in the library. The checker's report on changed docs goes to the eva
 
 Workers run with permissions bypassed, which applies only inside that container. Only the Claude runs get the
 login token; the checks and git commands don't. A run is stopped after 45 minutes.
+
+**The risk check in the container.** jazari's risk check also runs inside the container, before each tool call
+of a worker. Permissions are bypassed there, so the check is what stops a risky command. The image installs
+the Linux jazari of the same version from its GitHub release and checks the file's sha256. The check passes
+to each run through `--settings`, which the worker can't change. It also sets `disableAllHooks` to false, so a
+project file can't turn the hook off. The check ignores the settings inside the container, and the worker
+can't remove the program. Nobody can answer a question during a run. So a call that the check would ask
+about is refused, like a call it blocks. The worker is told to stop with the status "blocked" and to ask you
+what it needs. Each refusal goes in the audit record as `risk.refused`, with the task, the rule and the
+reason. A development build has no release to install. So it gets an image without the check,
+and jazari says so when it builds that image.
 
 **Limits to know.** These are not handled yet; the plan to fix them is in
 `docs/plans/2026-11-26-jazari-hardening-followups.md`:

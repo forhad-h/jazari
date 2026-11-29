@@ -5,11 +5,22 @@
 //! capabilities and fixed CPU, memory and process limits. Workers are `docker exec`'d into it,
 //! one task at a time, and it is restarted before each task and each check run, so nothing a
 //! worker starts outlives it.
+//!
+//! The image carries jazari's own Linux binary from the release with the supervisor's version, so
+//! that a hook checks each tool call of a worker (see `worker::RISK_HOOK`). A version with no
+//! release (a development build) gets the image without it, and the workers run unchecked.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-pub const IMAGE: &str = "jazari-worker:2";
+/// The image with the risk check, for this jazari version. A new version builds a new image, which
+/// reuses every layer but the one that installs jazari.
+pub fn image() -> String {
+    format!("jazari-worker:3-{}", env!("CARGO_PKG_VERSION"))
+}
+
+/// The image without the risk check, for a jazari version that has no release.
+const UNCHECKED_IMAGE: &str = "jazari-worker:3-unchecked";
 /// Where the product's work folder is inside the container.
 pub const WORK: &str = "/work";
 /// The label that records which host folder a container mounts.
@@ -26,7 +37,7 @@ pub fn container(product: &str) -> String {
 }
 
 /// The `docker run` arguments that create a product's container around its work folder.
-pub fn run_args(product: &str, repo: &str) -> Vec<String> {
+pub fn run_args(product: &str, repo: &str, image: &str) -> Vec<String> {
     let mut a: Vec<String> = ["run", "--detach", "--name"].map(String::from).to_vec();
     a.push(container(product));
     a.extend(
@@ -39,7 +50,7 @@ pub fn run_args(product: &str, repo: &str) -> Vec<String> {
     a.push(format!("{WORK_LABEL}={repo}"));
     a.push("--volume".into());
     a.push(format!("{repo}:{WORK}"));
-    a.push(IMAGE.into());
+    a.push(image.into());
     a
 }
 
@@ -47,15 +58,55 @@ fn docker(args: &[&str]) -> anyhow::Result<std::process::Output> {
     Command::new("docker").args(args).stdin(Stdio::null()).output().map_err(|e| anyhow::anyhow!("docker couldn't run ({e}); is Docker Desktop running?"))
 }
 
-fn ensure_image() -> anyhow::Result<()> {
-    if docker(&["image", "inspect", IMAGE])?.status.success() {
-        return Ok(());
+fn exists(image: &str) -> anyhow::Result<bool> {
+    Ok(docker(&["image", "inspect", image])?.status.success())
+}
+
+/// The `docker build` arguments for `image`; the checked image installs jazari `version`.
+fn build_args(image: &str, version: Option<&str>) -> Vec<String> {
+    let mut a: Vec<String> = ["build", "--quiet", "--tag", image].map(String::from).to_vec();
+    if let Some(v) = version {
+        a.push("--build-arg".into());
+        a.push(format!("JAZARI_VERSION={v}"));
     }
-    println!("Building the worker image {IMAGE} (a few minutes, once)…");
-    let mut child = Command::new("docker").args(["build", "--quiet", "--tag", IMAGE, "-"]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn()?;
+    a.push("-".into());
+    a
+}
+
+fn build(image: &str, version: Option<&str>) -> anyhow::Result<bool> {
+    let mut child = Command::new("docker").args(build_args(image, version)).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
     child.stdin.take().expect("stdin is piped").write_all(DOCKERFILE.as_bytes())?;
-    anyhow::ensure!(child.wait()?.success(), "building {IMAGE} failed");
-    Ok(())
+    Ok(child.wait()?.success())
+}
+
+/// The worker image to use, built if needed: the one with the risk check, or, when this version
+/// has no release to install, the one without it. The choice is made once per process.
+fn ensure_image() -> anyhow::Result<String> {
+    static CHOSEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(image) = CHOSEN.get() {
+        return Ok(image.clone());
+    }
+    let image = choose_image()?;
+    Ok(CHOSEN.get_or_init(|| image).clone())
+}
+
+fn choose_image() -> anyhow::Result<String> {
+    let checked = image();
+    if exists(&checked)? {
+        return Ok(checked);
+    }
+    println!("Building the worker image {checked} (a few minutes the first time)…");
+    if build(&checked, Some(env!("CARGO_PKG_VERSION")))? {
+        return Ok(checked);
+    }
+    println!(
+        "jazari {} has no release to install in the worker image, so workers run without the risk check.",
+        env!("CARGO_PKG_VERSION")
+    );
+    if !exists(UNCHECKED_IMAGE)? {
+        anyhow::ensure!(build(UNCHECKED_IMAGE, None)?, "building {UNCHECKED_IMAGE} failed");
+    }
+    Ok(UNCHECKED_IMAGE.to_string())
 }
 
 /// Restarts a container: every process a worker left behind ends.
@@ -69,12 +120,13 @@ pub fn reset(name: &str) -> anyhow::Result<()> {
 pub fn ensure(product: &str, repo: &str) -> anyhow::Result<String> {
     let name = container(product);
     let format = format!("{{{{.State.Running}}}}\t{{{{.Config.Image}}}}\t{{{{range .Mounts}}}}{{{{.Destination}}}}{{{{end}}}}\t{{{{index .Config.Labels \"{WORK_LABEL}\"}}}}");
+    let wanted = ensure_image()?;
     let state = docker(&["inspect", "--format", &format, &name])?;
     if state.status.success() {
         let text = String::from_utf8_lossy(&state.stdout).trim().to_string();
         let mut parts = text.splitn(4, '\t');
         let (running, image, mount, source) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-        if mount == WORK && source == repo && image == IMAGE {
+        if mount == WORK && source == repo && image == wanted {
             if running != "true" {
                 anyhow::ensure!(docker(&["start", &name])?.status.success(), "couldn't start the container {name}");
             }
@@ -84,8 +136,7 @@ pub fn ensure(product: &str, repo: &str) -> anyhow::Result<String> {
         anyhow::ensure!(docker(&["rm", "--force", &name])?.status.success(), "couldn't replace the container {name}");
     }
     std::fs::create_dir_all(repo)?;
-    ensure_image()?;
-    let args = run_args(product, repo);
+    let args = run_args(product, repo, &wanted);
     let out = Command::new("docker").args(&args).stdin(Stdio::null()).output()?;
     anyhow::ensure!(out.status.success(), "couldn't create the container {name}: {}", String::from_utf8_lossy(&out.stderr).trim());
     Ok(name)
@@ -97,13 +148,23 @@ mod tests {
 
     #[test]
     fn the_container_sees_only_the_repo_and_has_limits() {
-        let a = run_args("shop", r"C:\Users\me\.jazari\jazari\work\shop");
+        let a = run_args("shop", r"C:\Users\me\.jazari\jazari\work\shop", "jazari-worker:3-1.2.3");
         let has = |k: &str, v: &str| a.windows(2).any(|w| w[0] == k && w[1] == v);
         assert!(has("--name", "jazari-shop") && has("--volume", r"C:\Users\me\.jazari\jazari\work\shop:/work") && has("--label", r"jazari.jazari.work=C:\Users\me\.jazari\jazari\work\shop") && has("--cap-drop", "ALL"));
         assert!(has("--memory", "2g") && has("--pids-limit", "512") && has("--security-opt", "no-new-privileges"));
         assert_eq!(a.iter().filter(|x| *x == "--volume").count(), 1);
-        assert_eq!(a.last().unwrap(), IMAGE);
+        assert_eq!(a.last().unwrap(), "jazari-worker:3-1.2.3");
         assert!(DOCKERFILE.contains("USER node"));
         assert_eq!(inside("task-7"), "/work/task-7", "container paths are /-joined on every host");
+    }
+
+    #[test]
+    fn the_checked_image_installs_this_jazari_version_and_the_other_installs_none() {
+        assert_eq!(image(), format!("jazari-worker:3-{}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(build_args("jazari-worker:3-1.2.3", Some("1.2.3")), ["build", "--quiet", "--tag", "jazari-worker:3-1.2.3", "--build-arg", "JAZARI_VERSION=1.2.3", "-"]);
+        assert_eq!(build_args(UNCHECKED_IMAGE, None), ["build", "--quiet", "--tag", UNCHECKED_IMAGE, "-"]);
+        // The binary is installed as root, before the image switches to the worker's user.
+        let install = DOCKERFILE.find("install -m 0755").unwrap();
+        assert!(install < DOCKERFILE.find("USER node").unwrap() && DOCKERFILE.contains("sha256sum -c"));
     }
 }

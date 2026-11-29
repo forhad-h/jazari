@@ -949,6 +949,10 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
 }
 
 fn end(d: &Deps, task: &Task, o: &Outcome, branch: &str) -> anyhow::Result<()> {
+    // Each tool call that the risk check refused inside the container.
+    for (rule, reason) in &o.refused {
+        (d.audit)("risk.refused", json!({ "task": task.id, "role": task.role, "rule": rule, "reason": reason }));
+    }
     (d.audit)(
         "task.end",
         json!({ "task": task.id, "kind": task.kind, "outcome": o.kind.key(), "verdict": o.verdict, "score": o.score, "summary": o.summary, "branch": branch, "head": task.head, "session": o.session }),
@@ -1608,6 +1612,18 @@ mod tests {
         let (text, buttons) = w.sent.borrow().last().unwrap().clone();
         assert!(text.starts_with(&format!("🔐 #{a} needs your approval\nIt wants to deploy: Deploy v1 to fly.io")) && buttons == 2, "{text}");
         assert_eq!(w.tick(), Tick::Idle);
+    }
+
+    #[test]
+    fn a_refusal_by_the_risk_check_in_the_container_goes_in_the_audit_record() {
+        let why = format!("{} (download-exec): piping a download into `sh`. Nobody can approve it during this run.", crate::risk::CONTAINER_REFUSAL);
+        let refused = json!({ "type": "user", "message": { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "t1", "is_error": true, "content": why }] } }).to_string();
+        let w = World::new(vec![vec![refused, result_line(json!({"status": "blocked", "summary": "Need to run an installer.", "needs_founder": "May I run the vendor installer?"}))]]);
+        w.add("Install the SDK");
+        w.tick();
+        let audit = w.audit.borrow();
+        let at = |k: &str| audit.iter().position(|x| x == k);
+        assert!(at("risk.refused").is_some_and(|r| at("task.end").is_some_and(|e| r < e)), "{audit:?}");
     }
 
     fn naming_question(effect: &str) -> String {

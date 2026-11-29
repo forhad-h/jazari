@@ -13,6 +13,7 @@ GitHub release. Keep each bullet to one short line.
 - A session's command asks about jazari's data folder only when it writes there, not when a here-document names `~/.jazari`
 - The check for jazari commands in a session asks only about real commands, not about `jazari update` in a heredoc, PR body or quoted text
 - The risk check no longer refuses a commit message or PR body that names `tmux send-keys`
+- jazari's risk check runs before each tool call of a worker in its container; risky calls are refused and logged in the audit record
 
 ## 1.0.9 - 2026-11-29
 
