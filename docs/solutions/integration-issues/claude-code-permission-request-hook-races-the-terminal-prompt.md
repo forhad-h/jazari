@@ -78,6 +78,10 @@ together with `allow`.
   terminal answer and then stop.
 - A plan is approved only by `allow` together with `updatedInput`, which repeats the hook's own
   `tool_input`. A plain `allow` leaves the plan prompt open.
+- `updatedPermissions` with `setMode` sets the mode after the plan, for example `acceptEdits`.
+- A `deny` with a `message` keeps Claude in plan mode, and Claude reads the message as the user's
+  feedback. So a note that turns a plan down is an instruction to Claude. It needs the same
+  presence check as an allow.
 - An AskUserQuestion answer can be the user's own text. `answers` takes any text, not only an option
   label.
 
