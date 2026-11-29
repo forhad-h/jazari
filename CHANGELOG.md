@@ -3,6 +3,10 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- Session details show the session's subagents; the separate subagents screen and its `tab` key are gone
+
 ## 1.0.11 - 2026-11-29
 
 - `jazari watch focus` works when Terminal is the app in front, and offers small apps such as TextEdit and Preview

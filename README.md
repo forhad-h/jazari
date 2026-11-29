@@ -32,7 +32,7 @@ Mechanical Devices* describes machines that work on their own.
 │                                             ││jazari   cpu 0.4% · mem 38 MB · data 12 MB    │
 ╰─────────────────────────────────────────────╯╰──────────────────────────────────────────────╯
  ctx 45% · 552.6k left · 5h 23% ↻7:20pm · 7d 41% ↻Sat 9:00am
- ↑↓ select  enter details  tab subagents  y copy name+id  u usage  t/x message/stop  …  q quit
+ ↑↓ select  enter details  y copy name+id  u usage  t/x message/stop  …  q quit
 ```
 
 ## Install
@@ -70,10 +70,10 @@ jazari watch focus       # free memory: choose apps to close (macOS; see "Free m
 
 Restart running Claude Code sessions after `install` so they pick up the hooks.
 
-Keys: `↑↓`/`jk` select · `enter` session details · `tab` subagents · `y` copy the session name and id · `t` send the session a message · `x` stop it before its next tool call · `X` interrupt it now · `r` answer the session's permission prompt or question (after `jazari watch answer --on`) · `u` usage history · `B` Build view: products, tasks and what jazari's workers ask you (see "Build view") · `D` disk cleanup (`enter` remove, `A` all tier A, `J` ask Claude, `o` auto-clean on/off, `r` rescan) · `p` badges and share to LinkedIn · `P` pin a status window on top of other apps (macOS) · `b` agent board · `c` copy a launch command with your choice of prompts and skills, for a session or an agent team, or only the prompts' file path to paste into a running session; the selected session's project set is ticked, and `s` saves the ticks as that project's set; write your own (`n` new prompt or skill, `e` edit, `d` delete, `v` versions, `u` undo a delete) · `n` write a new prompt from a rough idea · `a` show/hide ended sessions · `m` alerts on/off · `s` cycle sort column (status → project → context → time → tokens) · `S` reverse sort · `q` quit.
+Keys: `↑↓`/`jk` select · `enter` session details (with its subagents) · `y` copy the session name and id · `t` send the session a message · `x` stop it before its next tool call · `X` interrupt it now · `r` answer the session's permission prompt or question (after `jazari watch answer --on`) · `u` usage history · `B` Build view: products, tasks and what jazari's workers ask you (see "Build view") · `D` disk cleanup (`enter` remove, `A` all tier A, `J` ask Claude, `o` auto-clean on/off, `r` rescan) · `p` badges and share to LinkedIn · `P` pin a status window on top of other apps (macOS) · `b` agent board · `c` copy a launch command with your choice of prompts and skills, for a session or an agent team, or only the prompts' file path to paste into a running session; the selected session's project set is ticked, and `s` saves the ticks as that project's set; write your own (`n` new prompt or skill, `e` edit, `d` delete, `v` versions, `u` undo a delete) · `n` write a new prompt from a rough idea · `a` show/hide ended sessions · `m` alerts on/off · `s` cycle sort column (status → project → context → time → tokens) · `S` reverse sort · `q` quit.
 The mouse wheel works like `↑↓` in every list and pane; to select text with the mouse, hold `Shift` (`Option` in macOS Terminal and iTerm2) while you drag.
 After `kill -9`, the dashboard cannot restore the terminal. Then mouse moves appear in the shell as text such as `35;32;21M`. Run `reset` to fix the terminal.
-In session details and subagents: `↑↓` scroll · `g`/`G` top/bottom · `tab` switch between them · `esc` back.
+In session details: `↑↓` scroll · `g`/`G` top/bottom · `esc` back.
 In session details also: `f` filter by event kind · `J`/`K` scroll the selected event's details.
 History lists the newest events first. By default sessions that are working or waiting on you sit on top and the rest keep their place, so rows don't jump around as sessions run.
 
@@ -949,10 +949,22 @@ one kind of event. Prompts, replies and reports are kept up to 4,000 characters 
 
 ### Subagents
 
-`tab` on a session lists the main agent and every subagent it launched, oldest first: agent type,
-task description, the skill that launched it, skills it ran itself, running or done, tokens used,
-and context left before that agent's own auto-compact. Each subagent has its own context window,
-so a subagent's used tokens (summed across all its turns) can be far above its context fill.
+When a session has launched subagents, its details show a **Subagents** pane under the summary.
+The pane lists the main agent first and then every subagent, newest first. For each agent it
+shows:
+
+- the agent type and the task description
+- the skill that launched it, and the skills that it ran itself
+- whether it is running or done
+- the tokens that it used, and the context left before that agent's own auto-compact
+
+Each subagent has its own context window. So the tokens that a subagent used (summed across all
+its turns) can be far higher than its context fill. Sessions without subagents do not show the
+pane.
+
+When you select a subagent in the history, the pane highlights the same subagent and scrolls to
+it. The pane under the history shows that subagent's model, tokens, skills and final report.
+To go through all subagents, press `f` until the filter shows "subagents", then use `↑↓`.
 
 ### Coordinating several sessions
 

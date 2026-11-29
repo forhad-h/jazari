@@ -213,19 +213,6 @@ pub fn draw(f: &mut Frame, app: &App) {
                 ("↑↓", "scroll".into()),
                 ("f", format!("filter: {}", app.history_filter.label())),
                 ("g/G", "top/bottom".into()),
-                ("tab", "subagents".into()),
-                ("y", "copy name+id".into()),
-                ("b", "board".into()),
-                ("esc", "back".into()),
-                ("q", "quit".into()),
-            ]
-        }
-        (View::Agents, Some(s)) => {
-            draw_agents(f, body, app, s);
-            vec![
-                ("↑↓", "scroll".into()),
-                ("g/G", "top/bottom".into()),
-                ("tab", "details".into()),
                 ("y", "copy name+id".into()),
                 ("b", "board".into()),
                 ("esc", "back".into()),
@@ -256,7 +243,6 @@ pub fn draw(f: &mut Frame, app: &App) {
             first.into_iter().chain([
                 ("↑↓", "select".into()),
                 ("enter", "details".into()),
-                ("tab", "subagents".into()),
                 ("y", "copy name+id".into()),
                 ("u", "usage".into()),
                 ("t/x", "message/stop".into()),
@@ -2008,19 +1994,27 @@ fn event_detail(e: &TimelineEntry, s: &Session, app: &App) -> Vec<Line<'static>>
 }
 
 /// Full-screen details of a session: what it is doing, its context, tokens, agents and skills,
-/// then a scrollable history of prompts, replies, skills, subagents and questions with their
+/// its subagents (when it has any), then a scrollable history of prompts, replies, skills, subagents and questions with their
 /// answers, with the selected event in full underneath.
 fn draw_history(f: &mut Frame, area: Rect, app: &App, s: &Session) {
     let all = s.timeline();
     let events = app.history(s);
     let total = s.total_tokens();
     let about = session_lines(s, app.tick, app.project_sets.get(&s.cwd));
-    let [summary, list, detail] = Layout::vertical([
+    let [summary, agents, list, detail] = Layout::vertical([
         Constraint::Length(6 + about.len() as u16),
+        Constraint::Length(subagents_height(s, area.height)),
         Constraint::Min(6),
         Constraint::Percentage(40),
     ])
     .areas(area);
+    let selected_agent = events.get(app.history_scroll.min(events.len().saturating_sub(1))).and_then(|e| match &e.event.kind {
+        EventKind::Agent { tool_use_id, .. } => Some(tool_use_id.as_str()),
+        _ => None,
+    });
+    if agents.height > 0 {
+        draw_subagents(f, agents, s, selected_agent, app.tick, app.compact_window);
+    }
 
     let mut tokens = vec![label("tokens")];
     tokens.extend(usage_spans(&total));
@@ -2162,31 +2156,30 @@ fn context_cells(ctx: Option<ContextInfo>) -> [Cell<'static>; 2] {
     }
 }
 
-/// Full-screen list of a session's subagents: what launched each one, what it ran,
-/// how many tokens it used and how much context it has left.
-fn draw_agents(f: &mut Frame, area: Rect, app: &App, s: &Session) {
-    let agents = s.subagents_by_start();
+/// Rows the Subagents pane takes in session details: none without subagents, otherwise the main
+/// agent and the subagents, up to about a sixth of the screen, plus borders and header.
+fn subagents_height(s: &Session, area_height: u16) -> u16 {
+    if s.subagents.is_empty() {
+        return 0;
+    }
+    let rows = (s.subagents.len() + 1) as u16;
+    rows.min((area_height / 6).max(2)) + 3
+}
+
+/// The main agent and the session's subagents, newest first: what launched each one, what it ran,
+/// how many tokens it used and how much context it has left. The subagent of the selected history
+/// event is highlighted and scrolled into view.
+fn draw_subagents(f: &mut Frame, area: Rect, s: &Session, selected: Option<&str>, tick: u64, compact_window: Option<u64>) {
+    let mut agents = s.subagents_by_start();
     let total = s.total_tokens().total();
     let in_agents: u64 = agents.iter().map(|(a, _)| a.stats.tokens.total()).sum();
     let running = agents.iter().filter(|(a, _)| a.running).count();
-    let [summary, list] = Layout::vertical([Constraint::Length(5), Constraint::Min(3)]).areas(area);
-
     let share = if total > 0 { in_agents as f64 / total as f64 * 100.0 } else { 0.0 };
-    let mut tokens = vec![label("tokens")];
-    tokens.extend(usage_spans(&s.total_tokens()));
-    let mut count = vec![
-        label("agents"),
-        Span::styled(format!("{} launched", agents.len()), Style::new().bold()),
-    ];
+    let mut title = vec![Span::styled(" Subagents ", Style::new().fg(ACCENT)), Span::styled(format!("{} launched", agents.len()), Style::new().bold())];
     if running > 0 {
-        count.push(Span::styled(format!(" · {running} running"), Style::new().fg(Color::Green)));
+        title.push(Span::styled(format!(" · {running} running"), Style::new().fg(Color::Green)));
     }
-    count.extend([dim("   "), Span::raw(fmt_tokens(in_agents)), dim(format!(" tokens ({share:.0}% of session)"))]);
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(FRAME).title_style(TITLE)
-        .title(session_heading(s));
-    f.render_widget(Paragraph::new(vec![context_line(s, app), Line::from(tokens), Line::from(count)]).block(block), summary);
+    title.extend([dim("  "), Span::raw(fmt_tokens(in_agents)), dim(format!(" tokens ({share:.0}% of session) "))]);
 
     // The main agent comes first so each subagent can be compared against it.
     let (main_style, _) = status_style(s.status);
@@ -2198,16 +2191,22 @@ fn draw_agents(f: &mut Frame, area: Rect, app: &App, s: &Session) {
             Cell::from(Span::raw(s.title.clone().or_else(|| s.stats.title.clone()).unwrap_or_default())),
             Cell::from(dim("—")),
             Cell::from(Span::styled(skill_names(&s.stats), Style::new().fg(Color::Magenta))),
-            Cell::from(Span::styled(format!("{} {}", s.status.as_str(), status_glyph(s.status, app.tick)), main_style)),
+            Cell::from(Span::styled(format!("{} {}", s.status.as_str(), status_glyph(s.status, tick)), main_style)),
             right_cell(fmt_tokens(s.stats.tokens.total())),
         ]
         .into_iter()
-        .chain(context_cells(s.context(app.compact_window)))
+        .chain(context_cells(s.context(compact_window)))
         .collect::<Vec<_>>(),
     )];
+    let count = agents.len();
+    agents.reverse();
+    let mut highlight = None;
     for (i, (a, launched_by)) in agents.iter().enumerate() {
+        if selected.is_some() && a.tool_use_id.as_deref() == selected {
+            highlight = Some(rows.len());
+        }
         let status = if a.running {
-            Span::styled(format!("running {}", SPINNER[(app.tick / 2 % 4) as usize]), Style::new().fg(Color::Green))
+            Span::styled(format!("running {}", SPINNER[(tick / 2 % 4) as usize]), Style::new().fg(Color::Green))
         } else {
             dim("done ✓")
         };
@@ -2216,7 +2215,7 @@ fn draw_agents(f: &mut Frame, area: Rect, app: &App, s: &Session) {
             None => dim("—"),
         };
         let cells = [
-            Cell::from(dim(format!("{:>3}", i + 1))),
+            Cell::from(dim(format!("{:>3}", count - i))),
             Cell::from(Span::raw(fmt_local(a.stats.started.as_deref()))),
             Cell::from(Span::styled(a.agent_type.clone(), Style::new().fg(ACCENT))),
             Cell::from(Span::raw(a.description.clone())),
@@ -2225,17 +2224,26 @@ fn draw_agents(f: &mut Frame, area: Rect, app: &App, s: &Session) {
             Cell::from(status),
             right_cell(fmt_tokens(a.stats.tokens.total())),
         ];
-        rows.push(Row::new(cells.into_iter().chain(context_cells(a.context(app.compact_window))).collect::<Vec<_>>()));
+        rows.push(Row::new(cells.into_iter().chain(context_cells(a.context(compact_window))).collect::<Vec<_>>()));
     }
 
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(FRAME).title_style(TITLE)
-        .title(Line::from(" Subagents ").fg(ACCENT))
-        .title(Line::from(dim(" context left = tokens before each agent's auto-compact ")).alignment(Alignment::Right));
+        .title(Line::from(title))
+        .title_bottom(Line::from(dim(" context left = tokens before each agent's auto-compact ")).alignment(Alignment::Right));
     let len = rows.len();
     let table = styled_table(rows, &AGENT_WIDTHS, block).header(Row::new(AGENT_HEADER).style(Style::new().fg(MUTED)));
-    render_scrolled(f, table, list, len, app.history_scroll);
+    let mut state = TableState::default().with_selected(highlight);
+    f.render_stateful_widget(table, area, &mut state);
+    if len > area.height.saturating_sub(3) as usize {
+        let mut sb = ScrollbarState::new(len).position(highlight.unwrap_or(0));
+        f.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight).style(Style::new().fg(MUTED)),
+            area.inner(Margin { vertical: 1, horizontal: 0 }),
+            &mut sb,
+        );
+    }
 }
 
 fn pane_block(title: &'static str, focused: bool) -> Block<'static> {
@@ -2491,6 +2499,33 @@ mod tests {
         assert_eq!(text(&rows), ["  name ", "task ", "text"]);
         assert_eq!(rows[0].spans[1], "name".bold());
         assert!(rows.iter().all(|r| r.width() <= 8));
+    }
+
+    fn screen(w: u16, h: u16, draw: impl FnOnce(&mut Frame)) -> Vec<String> {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        term.draw(draw).unwrap();
+        let buf = term.backend().buffer();
+        (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect()).collect()
+    }
+
+    #[test]
+    fn details_show_the_subagents_and_hide_the_pane_without_them() {
+        let mut s = Session::new("s", 0.0);
+        assert_eq!(subagents_height(&s, 34), 0, "no subagents, no pane");
+        for (id, kind, task, running) in [("a", "Explore", "map the store", false), ("b", "Plan", "plan the cache", true)] {
+            let mut a = crate::model::Subagent { agent_type: kind.into(), description: task.into(), tool_use_id: Some(format!("t-{id}")), running, ..Default::default() };
+            a.stats.started = Some(if id == "a" { "2026-11-29T10:00:00Z" } else { "2026-11-29T10:05:00Z" }.into());
+            s.subagents.insert(id.into(), a);
+        }
+        assert_eq!(subagents_height(&s, 34), 3 + 3, "the main agent and both subagents fit");
+        assert_eq!(subagents_height(&s, 12), 2 + 3, "a short screen keeps two rows");
+
+        let rows = screen(182, 6, |f| draw_subagents(f, f.area(), &s, Some("t-a"), 0, None));
+        let row = |needle: &str| rows.iter().position(|r| r.contains(needle)).unwrap_or_else(|| panic!("{needle} missing"));
+        assert!(rows[0].contains("Subagents") && rows[0].contains("2 launched") && rows[0].contains("1 running"));
+        assert!(row(MAIN_AGENT) < row("plan the cache"), "the main agent comes first");
+        assert!(row("plan the cache") < row("map the store"), "newest subagent next");
+        assert!(rows[row("Plan")].contains("running") && rows[row("Explore")].contains("done"));
     }
 
     #[test]
