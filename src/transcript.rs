@@ -21,8 +21,11 @@ const BUILTIN_COMMANDS: &[&str] = &[
     "rewind", "status", "statusline", "terminal-setup", "theme", "usage", "vim",
 ];
 
-/// Longest prompt, reply or report kept in the timeline, in characters.
+/// Longest prompt or subagent report kept in the timeline, in characters.
 const MAX_TEXT: usize = 4000;
+/// Longest reply kept in the timeline, in characters. The reply that ends a turn is often a
+/// report whose end holds the next steps, so a longer one keeps its start and its end.
+const MAX_REPLY: usize = 12_000;
 
 /// One API call's usage, and where it belongs.
 struct Message {
@@ -48,14 +51,16 @@ pub struct TranscriptReader {
     timeline: Vec<Event>,
     /// Timeline index of the current turn's prompt.
     turn: Option<usize>,
-    /// Timeline index and message id of the latest reply, while nothing has followed it.
-    reply: Option<(usize, String)>,
+    /// Timeline index, message id and full length in characters of the latest reply, while
+    /// nothing has followed it.
+    reply: Option<(usize, String, usize)>,
     /// Agent/AskUserQuestion tool_use id -> timeline indices waiting for its result.
     pending: HashMap<String, Vec<usize>>,
     context_used: Option<u64>,
     context_at: Option<f64>,
     model: Option<String>,
     title: Option<String>,
+    named: Option<String>,
     cwd: Option<String>,
     first_at: Option<String>,
     last_at: Option<String>,
@@ -110,6 +115,7 @@ impl TranscriptReader {
             context_at: None,
             model: None,
             title: None,
+            named: None,
             cwd: None,
             first_at: None,
             last_at: None,
@@ -154,6 +160,10 @@ impl TranscriptReader {
                 if let Some(t) = e["aiTitle"].as_str() {
                     self.title = Some(t.to_string());
                 }
+            }
+            // `/rename`: Claude Code writes it here at once, but hooks carry it only with the next event.
+            Some("custom-title") => {
+                self.named = e["customTitle"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
             }
             Some("system") if e["subtype"] == "turn_duration" => {
                 // Claude Code's own measure of the turn replaces anything estimated for it.
@@ -261,20 +271,24 @@ impl TranscriptReader {
     /// Adds reply text; a reply split over several entries, or replaced by a later message
     /// before anything else happened, stays one event.
     fn add_reply(&mut self, text: &str, msg_id: &str, e: &Value) {
-        if let Some((i, id)) = &self.reply
+        let text = text.trim();
+        let len = text.chars().count();
+        if let Some((i, id, full)) = &mut self.reply
             && let EventKind::Response(prev) = &mut self.timeline[*i].kind {
                 if id == msg_id {
                     if !prev.ends_with(text) {
-                        *prev = clip(&format!("{prev}\n\n{text}"));
+                        // A clipped `prev` still starts and ends like the whole reply.
+                        *full += 2 + len;
+                        *prev = keep_ends(&format!("{prev}\n\n{text}"), *full, MAX_REPLY);
                     }
                 } else {
-                    *prev = clip(text);
-                    self.reply = Some((*i, msg_id.to_string()));
+                    *prev = keep_ends(text, len, MAX_REPLY);
+                    (*id, *full) = (msg_id.to_string(), len);
                 }
                 return;
             }
-        let i = self.push(EventKind::Response(clip(text)), e);
-        self.reply = Some((i, msg_id.to_string()));
+        let i = self.push(EventKind::Response(keep_ends(text, len, MAX_REPLY)), e);
+        self.reply = Some((i, msg_id.to_string(), len));
     }
 
     /// Fills in a subagent's report or a question's answer.
@@ -291,7 +305,7 @@ impl TranscriptReader {
         let declined = block["is_error"] == true;
         for i in indices {
             match &mut self.timeline[i].kind {
-                EventKind::Agent { result, .. } => *result = Some(clip(&text)),
+                EventKind::Agent { result, .. } => *result = Some(clip_report(&text)),
                 EventKind::Question { question, answer } => {
                     let given = e["toolUseResult"]["answers"][question.as_str()].as_str();
                     // Declining a question can come with a note for Claude.
@@ -314,7 +328,7 @@ impl TranscriptReader {
         for &i in indices {
             if let EventKind::Agent { result, .. } = &mut self.timeline[i].kind
                 && !(weak && result.is_some()) {
-                    *result = Some(clip(report));
+                    *result = Some(clip_report(report));
                 }
         }
     }
@@ -462,7 +476,8 @@ impl TranscriptReader {
             context_used: self.context_used,
             context_at: self.context_at,
             model: self.model.clone(),
-            title: self.title.clone(),
+            title: self.named.clone().or_else(|| self.title.clone()),
+            named: self.named.clone(),
             started: self.first_at.clone(),
             busy_secs: self.busy_secs,
             turn_started: self.open_turn.map(|(start, _)| start),
@@ -547,6 +562,44 @@ fn result_text(content: &Value) -> String {
 
 fn clip(text: &str) -> String {
     crate::hook::truncate(text, MAX_TEXT)
+}
+
+/// A subagent's report: like a reply, it often ends with its conclusion.
+fn clip_report(text: &str) -> String {
+    let text = text.trim();
+    keep_ends(text, text.chars().count(), MAX_TEXT)
+}
+
+/// `text` as it is when it fits in `max` characters. Otherwise the first quarter of `max` and
+/// the last three quarters, with a line between them that says how many characters were left
+/// out. `full` is the length of the whole text, which is more than `text` has when `text` was
+/// already clipped this way.
+fn keep_ends(text: &str, full: usize, max: usize) -> String {
+    let chars = text.chars().count();
+    if chars <= max {
+        return text.to_string();
+    }
+    let head = max / 4;
+    let tail = max - head;
+    let start: String = text.chars().take(head).collect();
+    let end: String = text.chars().skip(chars - tail).collect();
+    let left_out = full.saturating_sub(head + tail);
+    // Not trimmed: a later part of the same reply clips the joined text again, and its start
+    // must be exactly `head` characters of the reply.
+    format!("{start}\n\n… {} characters left out …\n\n{end}", group_digits(left_out))
+}
+
+/// `12345` as `12,345`.
+fn group_digits(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Subagent transcripts live at `<transcript without .jsonl>/subagents/agent-<id>.jsonl`.
@@ -676,6 +729,20 @@ mod tests {
         // Stopping another task leaves this one running.
         let other = stop.replace(r#""task_id":"b1""#, r#""task_id":"zz""#);
         assert_eq!(session(&[&fg, &moved, &other, stopped, ended]).status, Status::Active);
+    }
+
+    #[test]
+    fn a_rename_names_the_session_before_any_hook() {
+        use crate::model::Session;
+        let ai = |t: &str| format!(r#"{{"type":"ai-title","aiTitle":"{t}"}}"#);
+        let named = r#"{"type":"custom-title","customTitle":"jazari-lead","sessionId":"s"}"#;
+        assert_eq!(reader_for(&[&ai("Fix the socket")]).stats().title.as_deref(), Some("Fix the socket"));
+        let stats = reader_for(&[&ai("Fix the socket"), named, &ai("Later title")]).stats();
+        assert_eq!((stats.title.as_deref(), stats.named.as_deref()), (Some("jazari-lead"), Some("jazari-lead")), "a later AI title doesn't replace the user's name");
+        let mut s = Session::new("s", 0.0);
+        s.title = Some("old name".into());
+        s.stats = stats;
+        assert_eq!(s.name(), "jazari-lead", "the rename shows before the next hook brings it");
     }
 
     #[test]
@@ -818,6 +885,46 @@ mod tests {
         );
         assert_eq!(t[0].at.as_deref(), Some("2026-10-11T10:00:00Z"));
         assert_eq!(t[0].tokens.output, 10, "the prompt carries its whole turn's tokens");
+    }
+
+    #[test]
+    fn a_long_reply_keeps_its_start_and_its_end() {
+        let short = "a".repeat(MAX_REPLY);
+        assert_eq!(keep_ends(&short, MAX_REPLY, MAX_REPLY), short, "a reply that fits stays whole");
+
+        let long = format!("START{}END", "x".repeat(20_000));
+        let full = long.chars().count();
+        let kept = keep_ends(&long, full, MAX_REPLY);
+        assert!(kept.starts_with("START") && kept.ends_with("END"));
+        assert!(kept.contains(&format!("… {} characters left out …", group_digits(full - MAX_REPLY))));
+        assert!(kept.chars().count() < MAX_REPLY + 50);
+        assert_eq!(group_digits(8_008), "8,008");
+        assert_eq!(group_digits(1_234_567), "1,234,567");
+        assert_eq!(group_digits(999), "999");
+    }
+
+    #[test]
+    fn a_long_reply_in_parts_counts_every_part() {
+        let part = |text: &str| {
+            let block = serde_json::json!({"type": "text", "text": text});
+            serde_json::json!({"type": "assistant", "message": {"id": "m1", "stop_reason": "end_turn", "content": [block]}}).to_string()
+        };
+        let (one, two) = (format!("BEGIN{}", "a".repeat(10_000)), format!("{}FINISH", "b".repeat(10_000)));
+        let r = reader_for(&[&part(&one), &part(&two)]);
+        let t = r.stats().timeline;
+        let [Event { kind: EventKind::Response(text), .. }] = t.as_slice() else { panic!("one reply: {t:?}") };
+        assert!(text.starts_with("BEGIN") && text.ends_with("FINISH"));
+        let full = one.len() + 2 + two.len();
+        assert!(text.contains(&format!("… {} characters left out …", group_digits(full - MAX_REPLY))), "{}", &text[2990..3060]);
+        assert_eq!(text.matches("left out").count(), 1, "the marker is not repeated");
+    }
+
+    #[test]
+    fn a_long_agent_report_keeps_its_conclusion() {
+        let report = format!("Findings{}Next: merge it", "x".repeat(6_000));
+        let kept = clip_report(&report);
+        assert!(kept.starts_with("Findings") && kept.ends_with("Next: merge it"));
+        assert!(kept.contains("characters left out"));
     }
 
     #[test]

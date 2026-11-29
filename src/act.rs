@@ -504,19 +504,42 @@ pub fn hook_check(raw: &Value) -> Option<String> {
     let input = &raw["tool_input"];
     let data = [crate::data_dir()];
     match raw["tool_name"].as_str()? {
-        "Bash" => command_check(input["command"].as_str()?, &data),
+        "Bash" => command_check(input["command"].as_str()?, &data, raw["cwd"].as_str().map(Path::new)),
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
             let path = input["file_path"].as_str().or(input["notebook_path"].as_str())?;
-            data.iter()
-                .any(|d| !d.as_os_str().is_empty() && Path::new(path).starts_with(d))
+            in_data(&resolved(Path::new(path), raw["cwd"].as_str().map(Path::new)), &data)
                 .then(|| format!("[jazari] This edits jazari's own data ({path}), which only jazari writes. jazari asks you first."))
         }
         _ => None,
     }
 }
 
+/// Where `path` really leads: relative to `cwd`, with `.` and `..` removed (as Node, which runs
+/// Claude Code's file tools, removes them), then links resolved in the part that exists. A path
+/// written with `..` or through a linked folder still counts as the folder that it reaches.
+fn resolved(path: &Path, cwd: Option<&Path>) -> PathBuf {
+    let full = match cwd {
+        Some(cwd) if path.is_relative() => cwd.join(path),
+        _ => path.to_path_buf(),
+    };
+    let mut plain = PathBuf::new();
+    for c in full.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                plain.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => plain.push(other),
+        }
+    }
+    plain
+        .ancestors()
+        .find_map(|a| Some(a.canonicalize().ok()?.join(plain.strip_prefix(a).ok()?)))
+        .unwrap_or(plain)
+}
+
 /// The reason to ask about a shell command, if any.
-fn command_check(cmd: &str, data: &[PathBuf]) -> Option<String> {
+fn command_check(cmd: &str, data: &[PathBuf], cwd: Option<&Path>) -> Option<String> {
     // A jazari command counts only where the shell runs it: text in quotes or in a here-document
     // (a PR body, a commit message) only mentions it. When the command can't be read with
     // certainty (an unclosed quote), every word counts, as before.
@@ -540,14 +563,51 @@ fn command_check(cmd: &str, data: &[PathBuf]) -> Option<String> {
             return Some(format!("[jazari] `jazari {sub}` here {what}. jazari asks you before a session does that."));
         }
     }
-    let names_data = |text: &str| text.contains(".jazari") || data.iter().any(|d| !d.as_os_str().is_empty() && text.contains(&*d.to_string_lossy()));
+    let named = |text: &str| text.contains(".jazari") || data.iter().any(|d| !d.as_os_str().is_empty() && text.contains(&*d.to_string_lossy()));
+    let home = dirs::home_dir();
+    let names_data = |text: &str| named(text) || leads_into(text, data, cwd, home.as_deref());
     let writes_data = if sure {
         data_write(&commands, &names_data)
     } else {
         let writes = [">", "rm ", "mv ", "cp ", "tee ", "sed -i", "truncate ", "ln ", "chmod ", "dd "];
-        names_data(cmd) && writes.iter().any(|w| cmd.contains(w))
+        (named(cmd) || cmd.split_whitespace().any(|w| leads_into(w.trim_matches(['"', '\'']), data, cwd, home.as_deref())))
+            && writes.iter().any(|w| cmd.contains(w))
     };
     writes_data.then(|| "[jazari] This command writes to jazari's own data folder, which only jazari writes. jazari asks you first.".to_string())
+}
+
+/// Whether the word `w` of a command is a path that leads into one of the `data` folders, through
+/// `..` or a linked folder that hides the folder's name. The value of `VAR=path` or
+/// `--flag=path` counts, other flags do not. `~/` is the home folder, and a relative path counts
+/// from `cwd`, the folder the command runs in.
+fn leads_into(w: &str, data: &[PathBuf], cwd: Option<&Path>, home: Option<&Path>) -> bool {
+    let value = match w.split_once('=') {
+        Some((_, v)) => v,
+        None if w.starts_with('-') => return false,
+        None => w,
+    };
+    if value.is_empty() || value.contains(['$', '`', '*', '?']) {
+        return false;
+    }
+    let path = match (value.strip_prefix("~/"), home) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => PathBuf::from(value),
+    };
+    // A bare word with no folder in it is a file in `cwd` only when it exists: `rm x` in a linked
+    // folder. Other bare words (`-rf`, `main`) are not paths.
+    if !value.contains('/') && cwd.is_none_or(|c| std::fs::symlink_metadata(c.join(value)).is_err()) {
+        return false;
+    }
+    in_data(&resolved(&path, cwd), data)
+}
+
+/// Whether a resolved path is inside one of the `data` folders, under the folder's name as given
+/// or resolved the same way as `target`. The folder can be missing, and on Windows a resolved path
+/// starts with `\\?\`, so the folder is resolved too rather than only canonicalized.
+fn in_data(target: &Path, data: &[PathBuf]) -> bool {
+    data.iter()
+        .filter(|d| !d.as_os_str().is_empty())
+        .any(|d| target.starts_with(d) || target.starts_with(resolved(d, None)))
 }
 
 /// Programs that change the files named in their arguments.
@@ -964,7 +1024,7 @@ mod tests {
     }
 
     fn asks(cmd: &str) -> bool {
-        command_check(cmd, &[PathBuf::from("/home/me/.jazari")]).is_some()
+        command_check(cmd, &[PathBuf::from("/home/me/.jazari")], None).is_some()
     }
 
     #[test]
@@ -1119,6 +1179,35 @@ jazari watch system --wait >/dev/null 2>&1; cargo test --locked probe_tmp -- --n
         let home = crate::data_dir();
         assert!(hook_check(&edit(&home.join("settings.json").to_string_lossy())).is_some());
         assert!(hook_check(&edit("/tmp/notes.md")).is_none());
+        let elsewhere = home.parent().unwrap().join("x");
+        let sneaky = format!("{}/../{}/settings.json", elsewhere.display(), home.file_name().unwrap().to_string_lossy());
+        assert!(hook_check(&edit(&sneaky)).is_some(), "a path with .. still reaches the data folder: {sneaky}");
         assert!(hook_check(&json!({ "tool_name": "Read", "tool_input": { "file_path": home.join("x").to_string_lossy() } })).is_none());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_path_is_resolved_through_links_and_dots() {
+        let dir = std::env::temp_dir().join(format!("jazari-resolved-{}", std::process::id()));
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::os::unix::fs::symlink(&data, project.join("link")).unwrap();
+        let real = data.canonicalize().unwrap();
+        assert_eq!(resolved(Path::new("link/new.json"), Some(&project)), real.join("new.json"), "a relative path through a link");
+        assert_eq!(resolved(&project.join("./link/sub/../x"), None), real.join("x"), "dots after the link");
+        assert_eq!(resolved(&project.join("a/b/../../link/x"), None), real.join("x"), "dots in folders that don't exist");
+        // Shell commands that write into the data folder through the link, or through `..`.
+        std::fs::write(data.join("settings.json"), b"{}").unwrap();
+        std::fs::write(project.join("notes.txt"), b"").unwrap();
+        let asks_in = |cmd: &str| command_check(cmd, std::slice::from_ref(&data), Some(&project)).is_some();
+        for cmd in ["rm link/settings.json", "echo x > link/new.json", "cd link && rm settings.json", "cp notes.txt ../data/", "OUT=link/x.json; echo hi > $OUT", "rsync -a notes.txt --dest=link/x"] {
+            assert!(asks_in(cmd), "{cmd}");
+        }
+        for cmd in ["rm notes.txt", "cat link/settings.json", "echo hi > out.txt", "git commit -m 'see link/settings.json'"] {
+            assert!(!asks_in(cmd), "{cmd}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

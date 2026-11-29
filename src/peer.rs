@@ -43,15 +43,35 @@ pub fn peer(_: &std::os::unix::net::UnixStream) -> Option<(u32, u32)> {
     None
 }
 
-/// The executable and start time of `pid`.
+/// The executable and start time of `pid`. On macOS, sysinfo gives the path that the process was
+/// started with, which can be relative (`target/debug/jazari` from `cargo run`). A relative path
+/// resolves against the caller's folder, not the process's, so the kernel's absolute path is used
+/// first, and a relative path is never used.
 #[cfg(unix)]
 pub fn identity(pid: u32) -> Option<(std::path::PathBuf, u64)> {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     let mut sys = System::new();
-    let pid = Pid::from_u32(pid);
-    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, ProcessRefreshKind::nothing().with_exe(UpdateKind::Always));
-    let p = sys.process(pid)?;
-    Some((std::fs::canonicalize(p.exe()?).ok()?, p.start_time()))
+    let at = Pid::from_u32(pid);
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[at]), true, ProcessRefreshKind::nothing().with_exe(UpdateKind::Always));
+    let p = sys.process(at)?;
+    let exe = kernel_exe(pid).or_else(|| p.exe().filter(|e| e.is_absolute()).map(std::path::Path::to_path_buf))?;
+    Some((std::fs::canonicalize(exe).ok()?, p.start_time()))
+}
+
+#[cfg(target_os = "macos")]
+fn kernel_exe(pid: u32) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: buf is valid for writes of its length.
+    let n = unsafe { libc::proc_pidpath(pid as libc::c_int, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(buf.get(..usize::try_from(n).ok().filter(|n| *n > 0)?)?));
+    path.is_absolute().then(|| path.to_path_buf())
+}
+
+/// Elsewhere sysinfo reads the kernel's own link (`/proc/<pid>/exe` on Linux), which is absolute.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn kernel_exe(_: u32) -> Option<std::path::PathBuf> {
+    None
 }
 
 /// Whether `pid` runs this same jazari executable, with no Claude Code process among its parents.
@@ -106,6 +126,17 @@ fn bsd_parent(pid: u32) -> Option<u32> {
 
 #[cfg(all(test, unix))]
 mod tests {
+    /// A process started with a relative path is still found by its absolute path, whatever
+    /// folder the caller runs in.
+    #[test]
+    fn a_process_started_with_a_relative_path_has_its_absolute_executable() {
+        let mut child = std::process::Command::new("./sleep").arg("5").current_dir("/bin").spawn().unwrap();
+        let got = super::identity(child.id()).map(|(exe, _)| exe);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(got, std::fs::canonicalize("/bin/sleep").ok());
+    }
+
     /// A process's parent can be owned by another user: a shell in a Terminal tab runs under the
     /// root-owned `login`. Every step of the chain must still resolve, up to the first process.
     #[test]

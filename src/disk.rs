@@ -368,6 +368,10 @@ pub fn hook() -> Option<String> {
     let raw: Value = serde_json::from_str(&input).ok()?;
     let event = raw["hook_event_name"].as_str()?;
     let id = raw["session_id"].as_str().filter(|id| !id.is_empty() && !id.contains(['/', '\\', '.']))?;
+    // At a turn end, only messages from jazari are left to hand over.
+    if event == "Stop" {
+        return crate::channel::at_turn_end(id);
+    }
     let mut verdict = disk_verdict(&raw, event, id);
     let mut refuse = None;
     if !matches!(verdict, Some(Verdict::Halt { .. })) {
@@ -394,7 +398,7 @@ pub fn hook() -> Option<String> {
     }
     // The handoff's prompt is only stored, never run: its text is not checked as commands, so a
     // prompt that mentions a command can't stop an unattended handoff with a question.
-    let handoff = raw["tool_name"] == "Bash" && raw["tool_input"]["command"].as_str().is_some_and(crate::context::is_handoff);
+    let handoff = raw["tool_name"] == "Bash" && raw["tool_input"]["command"].as_str().is_some_and(|c| crate::context::is_handoff(c, raw["cwd"].as_str().map(Path::new)));
     // A jazari command that acts, or an edit to jazari's own files, waits for the user's yes first.
     let ask = if event == "PreToolUse" && !handoff { crate::act::hook_check(&raw) } else { None };
     respond(event, verdict, refuse, |note| match ask {

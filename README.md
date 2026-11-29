@@ -26,13 +26,13 @@ Mechanical Devices* describes machines that work on their own.
 ╰─────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭ Dark mode settings · web ───────────────────╮╭ System ──────────────────────────────────────╮
 │now      › add dark mode to the settings page││cpu      ▰▱▱▱▱▱▱▱▱▱  10%  7.2 of 8 cores idle │
-│id       1fe612e4-0c3b-4d5e-9a7f-2b8c6d1e0f93││memory   ▰▰▰▰▰▱▱▱▱▱  51%  7.8 GiB free        │
-│model    claude-opus-5-5                     ││swap     ▰▰▱▱▱▱▱▱▱▱  20%  0.4 of 2.0 GiB used │
-│                                             ││disk     ▰▰▰▰▰▱▱▱▱▱  55%  110.9 GB free       │
+│reply    Plan ready · 4m ago  o read         ││memory   ▰▰▰▰▰▱▱▱▱▱  51%  7.8 GiB free        │
+│id       1fe612e4-0c3b-4d5e-9a7f-2b8c6d1e0f93││swap     ▰▰▱▱▱▱▱▱▱▱  20%  0.4 of 2.0 GiB used │
+│model    claude-opus-5-5                     ││disk     ▰▰▰▰▰▱▱▱▱▱  55%  110.9 GB free       │
 │                                             ││jazari   cpu 0.4% · mem 38 MB · data 12 MB    │
 ╰─────────────────────────────────────────────╯╰──────────────────────────────────────────────╯
  ctx 45% · 552.6k left · 5h 23% ↻7:20pm · 7d 41% ↻Sat 9:00am
- ↑↓ select  enter details  y copy name+id  u usage  t/x message/stop  …  q quit
+ ↑↓ select  enter details  o last reply  y copy name+id  u usage  t/x message/stop  …  q quit
 ```
 
 ## Install
@@ -70,7 +70,7 @@ jazari watch focus       # free memory: choose apps to close (macOS; see "Free m
 
 Restart running Claude Code sessions after `install` so they pick up the hooks.
 
-Keys: `↑↓`/`jk` select · `enter` session details (with its subagents) · `y` copy the session name and id · `t` send the session a message · `x` stop it before its next tool call · `X` interrupt it now · `r` answer the session's permission prompt, question or plan, with an option or your own text (`e`) (after `jazari watch answer --on`) · `u` usage history · `B` Build view: products, tasks and what jazari's workers ask you (see "Build view") · `,` settings: see every setting and change it (see "Settings view") · `D` disk cleanup (`enter` remove, `A` all tier A, `J` ask Claude, `o` auto-clean on/off, `r` rescan) · `p` badges and share to LinkedIn · `P` pin a status window on top of other apps (macOS) · `b` agent board · `c` copy a launch command with your choice of prompts and skills, for a session or an agent team, or only the prompts' file path to paste into a running session; the selected session's project set is ticked, and `s` saves the ticks as that project's set; write your own (`n` new prompt or skill, `e` edit, `d` delete, `v` versions, `u` undo a delete) · `n` write a new prompt from a rough idea · `a` show/hide ended sessions · `m` alerts on/off · `s` cycle sort column (status → project → context → time → tokens) · `S` reverse sort · `?` all keys of the current view · `q` quit.
+Keys: `↑↓`/`jk` select · `enter` session details (with its subagents) · `o` read the session's last reply on the whole screen (`y` copies it, `t` sends the session a message) · `y` copy the session name in quotes and its id (`"fix login" (1234…)`) · `t` send the session a message (`ctrl+v` in the box pastes an image) · `x` stop it before its next tool call · `X` interrupt it now · `r` answer the session's permission prompt, question or plan, with an option or your own text (`e`); a question opens full screen with its tabs, option descriptions and previews (after `jazari watch answer --on`) · `u` usage history · `B` Build view: products, tasks and what jazari's workers ask you (see "Build view") · `,` settings: see every setting and change it (see "Settings view") · `D` disk cleanup (`enter` remove, `A` all tier A, `J` ask Claude, `o` auto-clean on/off, `r` rescan) · `p` badges and share to LinkedIn · `P` pin a status window on top of other apps (macOS) · `b` agent board · `c` copy a launch command with your choice of prompts and skills, for a session or an agent team, or only the prompts' file path to paste into a running session; the selected session's project set is ticked, and `s` saves the ticks as that project's set; write your own (`n` new prompt or skill, `e` edit, `d` delete, `v` versions, `u` undo a delete) · `n` write a new prompt from a rough idea · `a` show/hide ended sessions · `m` alerts on/off · `s` cycle sort column (status → project → context → time → tokens) · `S` reverse sort · `?` all keys of the current view · `q` quit.
 When the window is too narrow for every key hint, the footer ends with `? more`. `?` opens a box with every key of the current view and what each key does. `esc` or `?` closes the box. In a text box, `?` is text, the same as any other letter.
 The mouse wheel works like `↑↓` in every list and pane; to select text with the mouse, hold `Shift` (`Option` in macOS Terminal and iTerm2) while you drag.
 After `kill -9`, the dashboard cannot restore the terminal. Then mouse moves appear in the shell as text such as `35;32;21M`. Run `reset` to fix the terminal.
@@ -160,7 +160,8 @@ time each resets, such as `↻7:20pm` (claude.ai Pro/Max only). The header keeps
 all-time token totals.
 
 Below the list, the left panel shows what the selected session is doing now, its id and model,
-plus any command check finding or waiting message. Press `enter` for its details: the full
+plus any command check finding or waiting message. Its `reply` line shows the first line of the
+session's last reply and how long ago it came. Press `enter` for its details: the full
 context gauge, tokens, permission mode, folder, agents and skills, above its history.
 
 These exact figures come from Claude Code's status line feed, so `jazari install` sets
@@ -388,10 +389,10 @@ you through jazari.
 
 - **`t`** (or `jazari watch tell <id> "…"`) sends the selected session a message. The guard hook hands it
   to Claude at the session's next tool call or prompt, as a note to act on before going on. If the
-  session is idle, jazari also sends it a wake-up through Claude Code's session socket (macOS and
+  turn ends before another tool call, the hook keeps the turn going and hands the message over then.
+  If the session is idle, jazari also sends it a wake-up through Claude Code's session socket (macOS and
   Linux). The wake-up starts a turn, unless the session holds it, and carries none of the message
-  text. The details pane
-  shows messages still waiting.
+  text. The session's history shows each message as `› message`: waiting, read or dropped.
 
   Your message never goes through a file. The dashboard keeps it in memory until the session's hook
   takes it. `jazari watch tell` in a terminal does the same: the command waits up to 10 minutes, and
@@ -404,8 +405,27 @@ you through jazari.
   in the session's inbox file, because any program of yours can write that file. A program that starts jazari outside every Claude
   Code session still passes the check. So the check is a second layer. Windows has no such socket, so there a message
   waits in the inbox file, and Claude reads it as not confirmed.
+
+  A message can carry up to 5 images, each up to 10 MB. In the message box, `ctrl+v` pastes the
+  image on the clipboard. If the clipboard has no image, `ctrl+v` pastes its text. A pasted path to
+  a PNG, JPEG, GIF or WebP file attaches that image. A file that you drop on the terminal pastes
+  such a path.
+  Each image shows in the box as `[Image #1]`, `[Image #2]`, and `backspace` deletes it as one
+  unit. jazari reads the clipboard with `pngpaste` or `osascript` on macOS, `wl-paste` or `xclip`
+  on Linux, and PowerShell on Windows.
+
+  jazari saves each image under `~/.jazari/attachments/<session id>/`. On macOS and Linux, only
+  your user can open that folder and its files. Claude gets the message with the full path of each
+  image. A line after the message tells Claude to open the images with its Read tool. The
+  session's log shows only the `[Image #1]` chips, so the long paths stay out of it. jazari removes these files 7 days after it saved them,
+  when the dashboard starts.
+
+  An image travels as a file, but the message text does not. So another program of yours can change
+  the image file after you send the message and before Claude reads it. The check on the
+  message does not cover the file.
 - **`x`** (`jazari watch tell <id> --stop`) stops the session before its next tool call. The turn ends
-  cleanly and `claude --resume <id>` continues it. A prompt you send the session first cancels it.
+  cleanly and `claude --resume <id>` continues it. A prompt you send the session first cancels it, and
+  so does the end of the turn.
 - **`X`** (`jazari watch tell <id> --interrupt`) interrupts it now, as Esc does, after checking the process is
   still that session's Claude Code. Both ask for `y` first.
 - **`r`** answers the selected session's permission prompt, question or plan from the dashboard. Turn it on
@@ -416,12 +436,20 @@ you through jazari.
   A prompt then waits for you in the dashboard, and
   the footer shows how many wait. The terminal prompt stays open too, and the first answer wins.
   For a permission prompt, `y` allows, `A` allows and adds the rule that Claude Code suggests, and
-  `n` denies. For a question, `1`-`9` chooses an option (or marks it, then `enter`, for a
-  multi-select question). In a question with one answer, `e` opens a line where you type your own
+  `n` denies. A question (AskUserQuestion) opens a full-screen window that shows what the
+  session's terminal shows. Each question has a tab with its header, and each option shows its
+  description under its name. If the highlighted option has a preview, the preview shows next to
+  the options, or under them in a narrow window. `↑↓` or `jk` moves the cursor, and `enter`
+  chooses the option. `1`-`9` chooses an option by its number. In a multi-select question,
+  `enter`, `space` or a number marks an option, and the last row (**Next** or **Submit**) moves
+  on. `←→` or `tab` moves between questions. A prompt with several questions ends with a
+  **Submit** tab that lists every answer, and `enter` there sends them all. In a question with one
+  answer, the last row **Type something** (or `e`) opens a line where you type your own
   answer, up to 500 characters. `enter` sends it, and `esc` goes back to the options. If the text
-  is the same as an option's name, the box sends that option. Claude gets the text exactly as you
-  typed it. The event log keeps it, with secrets such as tokens removed. `esc` leaves the prompt
-  to the terminal. With no answer before the wait
+  is the same as an option's name, the window sends that option. Claude gets the text exactly as you
+  typed it. The event log keeps it, with secrets such as tokens removed. On a system without
+  Touch ID, the arrow keys still move around a question's window so you can read it, but you
+  answer at the terminal. `esc` leaves the prompt to the terminal. With no answer before the wait
   ends, nothing is decided, and the terminal prompt stays.
 
   For a plan, the box shows the plan file, the first line and the plan text. `y` approves the plan,
@@ -1001,19 +1029,27 @@ emergency level, as it says; it only warns.
 
 `enter` on a session opens its details: what it is doing now, context, tokens, model, permission
 mode, folder, agents by type and skills, above a scrollable timeline of what happened in it,
-oldest first:
+newest first. The newest event is selected when the details open:
 
 | Event | Shows |
 |---|---|
 | prompt | what you typed (including `/commands` and `!` shell commands), and the tokens of the turn it started |
-| reply | Claude's reply that ended the turn |
+| reply | Claude's reply that ended the turn. The session's latest reply is marked `last reply`, because it is usually the session's final report |
 | skill | the skill, whether Claude called it (`tool`) or you typed it (`/cmd`), turns, output and ≈ tokens in its window |
 | agent | the subagent's type and task, running or done, the model it ran on (or the model the launch asked for, until it replies), its tokens, and its final report |
 | question | each AskUserQuestion question and your answer (or the note you left when declining) |
 
 Skills and questions from subagents are included, marked with the subagent's type. The pane
 under the list shows the selected event in full; `J`/`K` scroll it, and `f` filters the list to
-one kind of event. Prompts, replies and reports are kept up to 4,000 characters each.
+one kind of event. Prompts and subagent reports are kept up to 4,000 characters each, and
+replies up to 12,000. A longer reply or report keeps its start and its end, because the end
+usually holds the next steps. A line such as `… 8,000 characters left out …` shows where text
+was cut. A prompt keeps only its start.
+
+`o`, on the session list or in the details, shows the session's last reply on the whole screen.
+`↑↓`/`jk`, `g`/`G` and the mouse wheel scroll it. `y` copies the reply. `t` opens the message
+box for the session, so you can send the next step from there. `esc` goes back. If the session
+has not finished a reply yet, the footer says so.
 
 ### Subagents
 
@@ -1041,7 +1077,7 @@ When several Claude Code sessions work in one repo, jazari's coordination rules 
 `c` opens a picker of prompts: the ones jazari ships, **Coordination** (above) and **Output hygiene** (keeps the request, who asked and how the work was done out of code, commits, PRs and docs), and your own. Add your own as `.md` files in `~/.jazari/prompts/`; the first `# ` heading is its title and the first line of text its summary. Each row is tagged `[built-in]` or `[yours]`. Tick prompts with `space` or their number and press `enter`, then choose what the command starts:
 
 - **Normal session**: one Claude Code session follows the prompts.
-- **Agent team**: the lead of an [agent team](https://code.claude.com/docs/en/agent-teams) follows them and passes them on. A teammate never sees the lead's system prompt, only the project's CLAUDE.md, skills and MCP servers and the spawn prompt the lead writes, so jazari writes a second file for the teammates and tells the lead to start every spawn prompt with "read this file". Coordination stays with the lead: teammates coordinate through the team's task list and messages, and the lead claims files on the board for them.
+- **Agent team**: the lead of an [agent team](https://code.claude.com/docs/en/agent-teams) follows them and passes them on. A teammate never sees the lead's system prompt, only the project's CLAUDE.md, skills and MCP servers and the spawn prompt the lead writes, so jazari writes a second file for the teammates and tells the lead to start every spawn prompt with "read this file". The lead's file also tells it how to lead: split the work, spawn a teammate only when the work needs one, give each teammate its own files or worktree, shut a teammate down when it has no next task, and check each result before merging it. Coordination stays with the lead: teammates coordinate through the team's task list and messages, and the lead claims files on the board for them.
 
 Press `enter` to copy the command. Your choice is remembered, so next time `c`, `enter`, `enter` is enough.
 

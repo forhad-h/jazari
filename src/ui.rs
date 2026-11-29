@@ -1,7 +1,7 @@
 use crate::app::{App, FooterNote, HistoryFilter, View};
 use crate::update::Notice;
 use crate::usage::{Pane, Usage};
-use crate::model::{ContextInfo, DAY_FMT, EventKind, Level, fmt_tokens, MAIN_AGENT, Session, SortKey, Status, TimelineEntry, TokenUsage, Via};
+use crate::model::{ContextInfo, DAY_FMT, EventKind, Level, fmt_tokens, MAIN_AGENT, MessageState, Session, SortKey, Status, TimelineEntry, TokenUsage, Via};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -11,7 +11,7 @@ use crate::share_view::{Mark, Screen, ShareView};
 use ratatui::symbols::Marker;
 use ratatui::widgets::canvas::{Canvas, Line as CanvasLine};
 use ratatui::widgets::{
-    Block, BorderType, Cell, Clear, Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState, Sparkline, Table,
+    Block, BorderType, Cell, Clear, HighlightSpacing, Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState, Sparkline, Table,
     TableState, Wrap,
 };
 
@@ -27,10 +27,19 @@ const FRAME: Style = Style::new().fg(Color::Indexed(240));
 const TITLE: Style = Style::new().fg(Color::Reset);
 
 const HIGHLIGHT: Style = Style::new().bg(Color::Indexed(236)).add_modifier(Modifier::BOLD);
+/// Marks the selected row at the left edge. The row's background alone is too close to many
+/// terminal backgrounds to see, and a brighter one would push [`MUTED`] text below 4.5:1.
+const SELECTED_MARK: &str = "▌";
 
-/// A table with the dashboard's standard spacing and selection highlight.
+/// A table with the dashboard's standard spacing and selection highlight. The mark's column is
+/// always kept, so the columns do not move when the selection appears.
 fn styled_table<'a>(rows: impl IntoIterator<Item = Row<'a>>, widths: &[Constraint], block: Block<'a>) -> Table<'a> {
-    Table::new(rows, widths.to_vec()).column_spacing(1).row_highlight_style(HIGHLIGHT).block(block)
+    Table::new(rows, widths.to_vec())
+        .column_spacing(1)
+        .row_highlight_style(HIGHLIGHT)
+        .highlight_symbol(Span::styled(SELECTED_MARK, Style::new().fg(ACCENT)))
+        .highlight_spacing(HighlightSpacing::Always)
+        .block(block)
 }
 
 fn right_cell(text: impl Into<String>) -> Cell<'static> {
@@ -119,6 +128,12 @@ fn fmt_local(iso: Option<&str>) -> String {
     } else {
         t.format("%b %d %H:%M").to_string()
     }
+}
+
+/// How long ago an ISO-8601 transcript timestamp was, like `5m ago`.
+pub(crate) fn ago(iso: &str) -> Option<String> {
+    let t = chrono::DateTime::parse_from_rfc3339(iso).ok()?;
+    Some(format!("{} ago", fmt_duration(crate::now() - t.timestamp_millis() as f64 / 1000.0)))
 }
 
 fn short_path(p: &str) -> String {
@@ -217,6 +232,7 @@ pub fn draw(f: &mut Frame, app: &App) {
             vec![
                 ("↑↓", "scroll".into()),
                 ("f", format!("filter: {}", app.history_filter.label())),
+                ("o", "last reply".into()),
                 ("g/G", "top/bottom".into()),
                 ("y", "copy name+id".into()),
                 ("b", "board".into()),
@@ -248,6 +264,7 @@ pub fn draw(f: &mut Frame, app: &App) {
             first.into_iter().chain([
                 ("↑↓", "select".into()),
                 ("enter", "details".into()),
+                ("o", "last reply".into()),
                 ("y", "copy name+id".into()),
                 ("u", "usage".into()),
                 ("t/x", "message/stop".into()),
@@ -268,6 +285,13 @@ pub fn draw(f: &mut Frame, app: &App) {
             .filter(|(k, label)| !(build > 0 && *k == "B" && label == "build"))
             .collect()
         }
+    };
+    let keys = match &app.reply {
+        Some(reply) => {
+            crate::reply_view::draw(f, body, reply);
+            reply.keys()
+        }
+        None => keys,
     };
     let picker_digits = app.rules_picker.as_ref().map(|p| format!("space/1-{}", p.library.len().clamp(1, 9))).unwrap_or_default();
     let keys = match (&app.share, &app.prompt_view, &app.rules_picker) {
@@ -316,7 +340,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     let keys = if let Some(v) = &app.answer_view {
         v.keys()
     } else if app.compose.is_some() {
-        vec![("enter", "send".into()), ("esc", "cancel".into())]
+        vec![("enter", "send".into()), ("ctrl+v", "paste image".into()), ("esc", "cancel".into())]
     } else if let Some(c) = &app.control {
         vec![("y", if c.interrupt { "interrupt now" } else { "stop" }.into()), ("any key", "keep it running".into())]
     } else {
@@ -693,7 +717,7 @@ fn draw_clean(f: &mut Frame, area: Rect, v: &crate::clean_view::CleanView, sys: 
 fn draw_list(f: &mut Frame, area: Rect, app: &App, visible: &[&Session]) {
     let selected = app.selected_session();
     // Session info on the left, the machine on the right; the taller side sets the height.
-    let session_rows = selected.map_or(0, |s| 3 + u16::from(s.flag.is_some()) + u16::from(s.said.is_some() || s.waiting > 0 || s.stop_requested));
+    let session_rows = selected.map_or(0, |s| 4 + u16::from(s.flag.is_some()) + u16::from(s.said.is_some() || s.waiting > 0 || s.stop_requested));
     let system_rows = app.system.as_ref().map_or(1, |s| 3 + u16::from(s.disk.is_some()) + u16::from(s.swap_total > 0));
     let [table, bottom] =
         Layout::vertical([Constraint::Min(4), Constraint::Length(2 + session_rows.max(system_rows))]).areas(area);
@@ -753,12 +777,32 @@ fn draw_compose(f: &mut Frame, area: Rect, c: &crate::app::Compose, tick: u64) {
         .border_style(Style::new().fg(ACCENT))
         .title(Line::from(format!(" Message to {} ", c.name)).bold());
     let cursor = if tick % 4 < 2 { "▏" } else { " " };
-    let lines = vec![
-        Line::from(vec![Span::raw(c.text.clone()), Span::styled(cursor, Style::new().fg(ACCENT))]),
-        Line::from(""),
-        Line::from(Span::styled("Claude reads it at the session's next tool call or prompt.", Style::new().fg(MUTED))),
-    ];
+    let mut text = compose_spans(&c.text, &c.images);
+    text.push(Span::styled(cursor, Style::new().fg(ACCENT)));
+    let below = match &c.note {
+        Some(note) => Span::styled(note.clone(), Style::new().fg(Color::Yellow)),
+        None => Span::styled("An idle session is woken now. A busy one reads it at its next tool call or when its turn ends. ctrl+v pastes an image.", Style::new().fg(MUTED)),
+    };
+    let lines = vec![Line::from(text), Line::from(""), Line::from(below)];
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), rect);
+}
+
+/// The message text with each image chip highlighted.
+fn compose_spans(text: &str, images: &[(usize, std::path::PathBuf)]) -> Vec<Span<'static>> {
+    let chips: Vec<String> = images.iter().map(|(id, _)| crate::attach::chip(*id)).collect();
+    let mut spans = Vec::new();
+    let mut rest = text;
+    while let Some((at, chip)) = chips.iter().filter_map(|c| rest.find(c.as_str()).map(|at| (at, c))).min_by_key(|(at, _)| *at) {
+        if at > 0 {
+            spans.push(Span::raw(rest[..at].to_string()));
+        }
+        spans.push(Span::styled(chip.clone(), Style::new().fg(ACCENT).bold()));
+        rest = &rest[at + chip.len()..];
+    }
+    if !rest.is_empty() {
+        spans.push(Span::raw(rest.to_string()));
+    }
+    spans
 }
 
 /// The question before stopping or interrupting a session.
@@ -1055,7 +1099,7 @@ fn draw_prompt_idea(
 }
 
 /// Markdown as styled lines: headings, bullets, code fences and inline code and bold.
-fn markdown_lines(text: &str) -> Vec<Line<'static>> {
+pub(crate) fn markdown_lines(text: &str) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     let mut fenced = false;
     for raw in text.lines() {
@@ -1609,7 +1653,7 @@ fn relation_map(lines: &mut Vec<Line<'static>>, board: &crate::board::Board, sta
 
 /// Splits a line into rows of at most `width` columns, breaking after whitespace where it can and
 /// mid-word only when a word is wider than a row. Whitespace that falls at a break is dropped.
-fn wrap_line(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
+pub(crate) fn wrap_line(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
     let width = width.max(1);
     let base = line.style;
     let mut rows: Vec<Vec<(String, Style, usize)>> = vec![Vec::new()];
@@ -1779,11 +1823,12 @@ fn context_line(s: &Session, app: &App) -> Line<'static> {
 }
 
 fn draw_details(f: &mut Frame, area: Rect, s: &Session) {
-    let now = now_line(s, area.width.saturating_sub(2) as usize);
+    let width = area.width.saturating_sub(2) as usize;
+    let now = now_line(s, width);
     let id = vec![label("id"), Span::styled(s.id.clone(), Style::new().fg(Color::Yellow))];
     let model = s.snapshot.as_ref().and_then(|x| x.model.clone()).or(s.model.clone());
     let model = vec![label("model"), model.map_or_else(|| dim("not known yet"), Span::raw)];
-    let mut lines = vec![now, Line::from(id), Line::from(model)];
+    let mut lines = vec![now, reply_line(s, width), Line::from(id), Line::from(model)];
     lines.extend(flag_line(s));
     lines.extend(channel_line(s));
     let block = Block::bordered()
@@ -1806,6 +1851,18 @@ fn now_line(s: &Session, width: usize) -> Line<'static> {
         })
     };
     Line::from(vec![label("now"), Span::styled(crate::hook::truncate(&now.content, width.saturating_sub(10)), now.style)])
+}
+
+/// The first line of the session's last reply and how long ago it came, cut to `width`, with
+/// the key that shows all of it.
+fn reply_line(s: &Session, width: usize) -> Line<'static> {
+    let Some(e) = s.last_reply() else { return Line::from(vec![label("reply"), dim("no reply yet")]) };
+    let EventKind::Response(text) = &e.kind else { return Line::default() };
+    let first = text.lines().map(|l| l.trim().trim_start_matches('#').trim()).find(|l| !l.is_empty()).unwrap_or_default();
+    let when = e.at.as_deref().and_then(ago).map(|a| format!(" · {a}")).unwrap_or_default();
+    let tail = format!("{when}  o read");
+    let room = width.saturating_sub(9 + tail.chars().count());
+    Line::from(vec![label("reply"), Span::raw(crate::hook::truncate(first, room)), dim(when), Span::raw("  "), "o".bold(), dim(" read")])
 }
 
 /// Model, permission mode and folder, then the agents by type and the skills the session ran.
@@ -1903,20 +1960,22 @@ const EVENT_WIDTHS: [Constraint; 6] = [
     Constraint::Length(3),
     Constraint::Length(12),
     Constraint::Length(16),
-    Constraint::Length(9),
+    Constraint::Length(12),
     Constraint::Fill(1),
     Constraint::Length(8),
 ];
 const EVENT_HEADER: [&str; 6] = ["  #", "TIME", "AGENT", "EVENT", "DETAIL", "TOKENS"];
 
-/// Label and color of an event kind.
-fn event_style(kind: &EventKind) -> (&'static str, Style) {
+/// Label and color of an event kind. `last` marks the session's latest reply, its final report.
+fn event_style(kind: &EventKind, last: bool) -> (&'static str, Style) {
     match kind {
         EventKind::Prompt(_) => ("› prompt", Style::new().fg(Color::Green).bold()),
+        EventKind::Response(_) if last => ("‹ last reply", Style::new().fg(Color::Blue).bold()),
         EventKind::Response(_) => ("‹ reply", Style::new().fg(Color::Blue)),
         EventKind::Skill(_) => ("skill", Style::new().fg(Color::Magenta).bold()),
         EventKind::Agent { .. } => ("agent", Style::new().fg(ACCENT)),
         EventKind::Question { .. } => ("question", Style::new().fg(Color::Yellow)),
+        EventKind::Message { .. } => ("› message", Style::new().fg(ACCENT).bold()),
     }
 }
 
@@ -1932,6 +1991,15 @@ fn agent_state(s: &Session, tool_use_id: &str, result: &Option<String>, tick: u6
         Span::styled(format!("running {}", SPINNER[(tick / 2 % 4) as usize]), Style::new().fg(Color::Green))
     } else {
         dim("done ✓")
+    }
+}
+
+/// Where a message sent from jazari is, in words.
+fn message_state(state: MessageState) -> Span<'static> {
+    match state {
+        MessageState::Waiting => Span::styled("… waiting", Style::new().fg(Color::Yellow).bold()),
+        MessageState::Read => dim("read ✓"),
+        MessageState::Dropped => Span::styled("dropped", Style::new().fg(Color::Red)),
     }
 }
 
@@ -1960,6 +2028,7 @@ fn event_summary(e: &TimelineEntry, s: &Session, tick: u64) -> Line<'static> {
                 None => Span::styled("… waiting", Style::new().fg(Color::Yellow).bold()),
             },
         ]),
+        EventKind::Message { text, state } => Line::from(vec![Span::raw(format!("{}  ", one_line(text))), message_state(*state)]),
     }
 }
 
@@ -2040,6 +2109,11 @@ fn event_detail(e: &TimelineEntry, s: &Session, app: &App) -> Vec<Line<'static>>
                 None => lines.push(Line::from(dim("Waiting for an answer."))),
             }
         }
+        EventKind::Message { text: message, state } => {
+            lines.push(Line::from(vec![label("message"), dim("sent from jazari  "), message_state(*state)]));
+            lines.push(Line::from(""));
+            lines.extend(text(message));
+        }
     }
     lines
 }
@@ -2103,11 +2177,13 @@ fn draw_history(f: &mut Frame, area: Rect, app: &App, s: &Session) {
     }
 
     // Newest first, numbered in the order they happened.
+    let last_reply = s.last_reply();
+    let is_last = |e: &TimelineEntry| last_reply.is_some_and(|r| std::ptr::eq(r, e.event));
     let rows: Vec<Row> = events
         .iter()
         .enumerate()
         .map(|(i, e)| {
-            let (kind, kind_style) = event_style(&e.event.kind);
+            let (kind, kind_style) = event_style(&e.event.kind, is_last(e));
             let agent_style = if e.agent == MAIN_AGENT { Style::new() } else { Style::new().fg(ACCENT) };
             Row::new(vec![
                 Cell::from(dim(format!("{:>3}", events.len() - i))),
@@ -2125,7 +2201,7 @@ fn draw_history(f: &mut Frame, area: Rect, app: &App, s: &Session) {
     render_scrolled(f, table, list, len, scroll);
 
     let e = &events[scroll];
-    let (kind, kind_style) = event_style(&e.event.kind);
+    let (kind, kind_style) = event_style(&e.event.kind, is_last(e));
     let detail_block = detail_block.title(Line::from(vec![
         Span::styled(format!(" {kind} "), kind_style),
         dim(format!("· {} · {} ", e.agent, fmt_local(e.event.at.as_deref()))),
@@ -2239,7 +2315,7 @@ fn draw_subagents(f: &mut Frame, area: Rect, s: &Session, selected: Option<&str>
             Cell::from(dim(format!("{:>3}", 0))),
             Cell::from(Span::raw(fmt_local(s.stats.started.as_deref()))),
             Cell::from(Span::styled(MAIN_AGENT, Style::new().bold())),
-            Cell::from(Span::raw(s.title.clone().or_else(|| s.stats.title.clone()).unwrap_or_default())),
+            Cell::from(Span::raw(s.name())),
             Cell::from(dim("—")),
             Cell::from(Span::styled(skill_names(&s.stats), Style::new().fg(Color::Magenta))),
             Cell::from(Span::styled(format!("{} {}", s.status.as_str(), status_glyph(s.status, tick)), main_style)),

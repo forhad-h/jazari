@@ -46,6 +46,11 @@ const POLL: Duration = Duration::from_millis(500);
 const MAX_DETAIL_CHARS: usize = 6000;
 /// The most text of the one-line summary.
 const MAX_SUMMARY_CHARS: usize = 120;
+/// The most text of an option's description.
+const MAX_DESCRIPTION_CHARS: usize = 400;
+/// The most text of an option's preview. A request is one line of at most 64 KiB on the socket,
+/// and a prompt has up to four questions of up to four options each.
+const MAX_PREVIEW_CHARS: usize = 2000;
 const DENY_MESSAGE: &str = "Denied from jazari by the user.";
 /// What Claude reads when the user turns a plan down without a note.
 const PLAN_DENY_MESSAGE: &str = "The user did not approve the plan from jazari. Keep planning.";
@@ -78,12 +83,22 @@ pub fn socket_path() -> PathBuf {
     data_dir().join("answer").join("dashboard.sock")
 }
 
-/// One question of an AskUserQuestion prompt.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// One question of an AskUserQuestion prompt. `descriptions` and `previews` run alongside
+/// `options`, one entry per option, empty where the option has none. The later fields default, so
+/// a hook and a dashboard of different versions still read each other's requests.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Question {
     pub question: String,
     pub options: Vec<String>,
     pub multi: bool,
+    /// The short tab label, such as "Auth method".
+    #[serde(default)]
+    pub header: String,
+    #[serde(default)]
+    pub descriptions: Vec<String>,
+    /// Text shown beside the options when one is highlighted: code, a layout sketch.
+    #[serde(default)]
+    pub previews: Vec<String>,
 }
 
 /// A prompt that waits for an answer, as the dashboard shows it.
@@ -317,10 +332,15 @@ fn request_for(raw: &Value, now: f64, wait: u64) -> Option<Request> {
             .as_array()?
             .iter()
             .map(|q| {
+                let text = |o: &Value, k: &str, max: usize| cut(&clean(o[k].as_str().unwrap_or("")), max);
+                let options: Vec<&Value> = q["options"].as_array()?.iter().filter(|o| o["label"].is_string()).collect();
                 Some(Question {
                     question: clean(q["question"].as_str()?),
-                    options: q["options"].as_array()?.iter().filter_map(|o| o["label"].as_str().map(clean)).collect(),
+                    options: options.iter().map(|o| clean(o["label"].as_str().unwrap_or(""))).collect(),
                     multi: q["multiSelect"].as_bool().unwrap_or(false),
+                    header: text(q, "header", MAX_SUMMARY_CHARS),
+                    descriptions: options.iter().map(|o| text(o, "description", MAX_DESCRIPTION_CHARS)).collect(),
+                    previews: options.iter().map(|o| text(o, "preview", MAX_PREVIEW_CHARS)).collect(),
                 })
             })
             .collect::<Option<Vec<_>>>()
@@ -1098,6 +1118,30 @@ mod tests {
         let mut multi = q.clone();
         multi.questions[0].multi = true;
         assert!(check(&multi, &typed("Mango")).is_err(), "multi-select takes only its options");
+    }
+
+    #[test]
+    fn a_question_keeps_its_header_descriptions_and_previews() {
+        let raw = json!({ "session_id": "s1", "cwd": "/w/marsad", "tool_name": "AskUserQuestion",
+            "tool_input": { "questions": [{ "question": "Which layout?", "header": "Lay\u{1b}[2Jout", "multiSelect": false,
+                "options": [{ "label": "Grid", "description": "Cards in rows", "preview": "+--+--+\n|a |b |\n+--+--+" },
+                            { "label": "List" },
+                            { "label": "Long", "description": "d".repeat(MAX_DESCRIPTION_CHARS + 5), "preview": "p".repeat(MAX_PREVIEW_CHARS + 5) }] }] } });
+        let r = request_for(&raw, 0.0, 120).unwrap();
+        let q = &r.questions[0];
+        assert_eq!(q.options, ["Grid", "List", "Long"]);
+        assert_eq!(q.header, "Lay[2Jout", "control characters are dropped");
+        assert_eq!(q.descriptions[..2], ["Cards in rows", ""]);
+        assert_eq!(q.previews[..2], ["+--+--+\n|a |b |\n+--+--+", ""]);
+        assert_eq!(q.descriptions[2].chars().count(), MAX_DESCRIPTION_CHARS + 1, "cut, with an ellipsis");
+        assert_eq!(q.previews[2].chars().count(), MAX_PREVIEW_CHARS + 1);
+        // A request from a hook that sends none of these still reads, and the answer keeps its shape.
+        let old = r#"{"session":"s1","project":"marsad","tool":"AskUserQuestion","summary":"Pick","detail":"Pick","questions":[{"question":"Pick","options":["A","B"],"multi":false}],"rule":null,"opened":0.0,"until":120.0}"#;
+        let old: Request = serde_json::from_str(old).unwrap();
+        assert_eq!((old.questions[0].header.as_str(), old.questions[0].descriptions.len(), old.questions[0].previews.len()), ("", 0, 0));
+        let a = Answer::Choose { answers: BTreeMap::from([("Pick".to_string(), "B".to_string())]), typed: BTreeSet::new() };
+        assert!(check(&old, &a).is_ok());
+        assert_eq!(serde_json::to_string(&a).unwrap(), r#"{"answer":"choose","answers":{"Pick":"B"}}"#);
     }
 
     #[test]

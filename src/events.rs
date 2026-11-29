@@ -1,6 +1,6 @@
 //! Turns hook events into per-session state.
 
-use crate::model::{IdleCause, Session, Status, Subagent};
+use crate::model::{Event, EventKind, IdleCause, MessageState, Session, Status, Subagent};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -177,14 +177,20 @@ pub fn apply(sessions: &mut HashMap<String, Session>, ev: &Value) {
         }
         crate::channel::TOLD_EVENT => match s("kind") {
             Some("stop") => session.stop_requested = true,
-            _ => session.waiting += 1,
+            _ => {
+                session.waiting += 1;
+                let text = s("message").unwrap_or("").to_string();
+                session.messages.push(Event { at: Some(iso(ts)), kind: EventKind::Message { text, state: MessageState::Waiting }, tokens: Default::default() });
+            }
         },
         crate::channel::EXPIRED_EVENT => {
             let dropped = ev["messages"].as_u64().unwrap_or(0) as usize;
             session.waiting = session.waiting.saturating_sub(dropped);
+            set_waiting_messages(session, MessageState::Dropped, dropped);
         }
         crate::channel::DELIVERED_EVENT => {
             session.waiting = 0;
+            set_waiting_messages(session, MessageState::Read, usize::MAX);
             if ev["stop"] == true {
                 session.stop_requested = false;
             }
@@ -203,6 +209,24 @@ pub fn apply(sessions: &mut HashMap<String, Session>, ev: &Value) {
     if let Some(halted) = &session.halted {
         session.detail = halted.clone();
         session.set_status(Status::Error, ts);
+    }
+}
+
+/// A log time in the transcript's format, so that messages sort among the transcript's events.
+fn iso(ts: f64) -> String {
+    chrono::DateTime::from_timestamp_millis((ts * 1000.0) as i64)
+        .unwrap_or_default()
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// Moves the oldest `count` waiting messages to `state`.
+fn set_waiting_messages(session: &mut Session, state: MessageState, count: usize) {
+    let waiting = session.messages.iter_mut().filter_map(|e| match &mut e.kind {
+        EventKind::Message { state: s @ MessageState::Waiting, .. } => Some(s),
+        _ => None,
+    });
+    for s in waiting.take(count) {
+        *s = state;
     }
 }
 
@@ -280,7 +304,18 @@ mod tests {
         let expired = json!({"hook_event_name": crate::channel::EXPIRED_EVENT, "messages": 1});
         let s = run(&[told.clone(), told.clone(), expired.clone()]);
         assert_eq!(s.waiting, 1, "only the dropped messages stop waiting");
-        assert_eq!(run(&[expired]).waiting, 0);
+        assert_eq!(run(std::slice::from_ref(&expired)).waiting, 0);
+        let states = |s: &Session| s.messages.iter().map(|e| match &e.kind {
+            EventKind::Message { text, state } => (text.clone(), *state),
+            _ => unreachable!(),
+        }).collect::<Vec<_>>();
+        let second = json!({"hook_event_name": crate::channel::TOLD_EVENT, "kind": "message", "message": "then push"});
+        let s = run(&[told.clone(), second.clone(), expired]);
+        assert_eq!(states(&s), [("hi".into(), MessageState::Dropped), ("then push".into(), MessageState::Waiting)], "the oldest message is dropped first");
+        let s = run(&[told.clone(), json!({"hook_event_name": crate::channel::DELIVERED_EVENT, "messages": 1}), second]);
+        assert_eq!(states(&s), [("hi".into(), MessageState::Read), ("then push".into(), MessageState::Waiting)]);
+        assert_eq!(s.timeline().len(), 2, "the history shows the messages");
+        assert!(s.messages[0].at.as_deref().is_some_and(|at| at.ends_with('Z') && at.contains('T')), "{:?}", s.messages[0].at);
         let said = json!({"hook_event_name": crate::channel::SAID_EVENT, "message": "need the API key", "attention": true});
         let s = run(&[json!({"hook_event_name": "PreToolUse", "tool_name": "Bash"}), said]);
         assert_eq!((s.status, s.said.as_deref(), s.detail.as_str()), (Status::Question, Some("need the API key"), "need the API key"));
