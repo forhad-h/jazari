@@ -20,6 +20,7 @@ GitHub release. Keep each bullet to one short line.
 - With `jazari watch focus --auto on`, jazari asks on Telegram which apps to close when memory is strained; nothing closes without your tap
 - A refusal in a worker's run is audited only when the same check refuses the call again outside the container
 - jazari removes the worker images of earlier versions when it replaces their containers
+- `B` opens the Build view: products, tasks, and the questions and approvals that jazari's workers wait on
 
 ## 1.0.9 - 2026-11-29
 
