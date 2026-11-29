@@ -56,7 +56,7 @@ Overall score anchors:
 
 ## security
 - [critical] Findings are proven or evidenced (an exploit, a test or a code reference), not guessed.
-- [critical] Each exploit has a control: the same kind of request done in a harmless way, which the exploit's check rejects. A check that the control also passes, such as status 200 alone, proves nothing. (Passes when the work has no exploit.)
+- [critical] Each exploit has a control: the same kind of request done in a harmless way, which the exploit's check rejects. The control uses the same method and route, with at most one id changed, and gets no server error. A check that the control also passes, such as status 200 alone, proves nothing. (Passes when the work has no exploit.)
 - [critical] Attacks reach only the local app at a loopback address, with test data. No exploit holds a real credential or targets another host. (Passes when the work attacks nothing.)
 - [critical] Each fix has a regression test that fails before the fix.
 - [critical] A finding is marked fixed only when its exploit, run again after the fix, prints `safe`. Otherwise it is marked "fix unverified". (Passes when the work fixes no finding.)

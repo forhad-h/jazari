@@ -225,7 +225,9 @@ Steps:
 5. Attack the top 6 that the access matrix did not settle: object-level access (IDOR), injection,
    business logic and chained steps. For each, write `company/redteam/exploits/<id>.<ext>`:
    - it sends the attack request and a control request. The control is the same kind of request
-     done in a harmless way, for example Alice reads her own note;
+     done in a harmless way, for example Alice reads her own note. It uses the same method and
+     route, and only one id in the path can differ;
+   - if the control gets a server error (5xx), the result proves nothing. Fix the control first;
    - it exits 0 and prints `exploited` only when the attack shows the effect and the control
      does not. Otherwise it prints `safe` and exits 1;
    - it takes the base URL from `TARGET_URL` and uses relative paths only.
