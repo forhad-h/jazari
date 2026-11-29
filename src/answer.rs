@@ -532,6 +532,14 @@ pub fn run(a: AnswerArgs) -> anyhow::Result<()> {
         if a.on || a.off {
             save_setting("answer_prompts", json!(a.on))?;
         }
+        if a.on {
+            match crate::install::restore_answer_hook()? {
+                crate::install::AnswerHook::Added => println!("Added jazari's answer hook (PermissionRequest) to Claude Code's settings. Running sessions use it after a restart (or /hooks reload)."),
+                crate::install::AnswerHook::NotInstalled => println!("jazari's hooks aren't installed, so no prompt reaches the dashboard. `jazari install` adds them."),
+                crate::install::AnswerHook::Skipped(why) => println!("Left Claude Code's settings as they are: {why}."),
+                crate::install::AnswerHook::Present => {}
+            }
+        }
         if let Some(secs) = a.wait {
             save_setting("answer_wait_secs", json!(secs))?;
         }
@@ -540,6 +548,9 @@ pub fn run(a: AnswerArgs) -> anyhow::Result<()> {
         println!("Answering from the dashboard works on macOS and Linux only.");
     } else if enabled() {
         let how = if crate::presence::available() { "an allow or an answer asks for Touch ID or your password" } else { "only a deny can be sent from here" };
+        if !crate::install::answer_hook_present() {
+            println!("jazari's answer hook is missing from Claude Code's settings, so no prompt reaches the dashboard. `jazari watch answer --on` adds it back.");
+        }
         println!("Answering from the dashboard is on: a prompt waits {} s for you in the dashboard (key r), {how}, and the terminal prompt stays open.", wait_secs());
     } else {
         println!("Answering from the dashboard is off. Turn it on with `jazari watch answer --on`.");

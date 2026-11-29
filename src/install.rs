@@ -434,6 +434,66 @@ pub fn refresh(installed: Option<&Path>) -> anyhow::Result<Refresh> {
     Ok(outcome)
 }
 
+/// The answer hook's record key.
+const ANSWER_KEY: &str = "PermissionRequest answer";
+
+fn has_answer_hook(settings: &Map<String, Value>) -> bool {
+    settings.get("hooks").and_then(|h| h.get("PermissionRequest")).and_then(Value::as_array).is_some_and(|l| l.iter().any(|e| kind_of(e) == Some("answer")))
+}
+
+/// Whether Claude Code's settings have jazari's answer hook, which hands permission prompts and
+/// questions to the dashboard. Only reads the file.
+pub fn answer_hook_present() -> bool {
+    load_at(&settings_path()).is_ok_and(|s| has_answer_hook(&s))
+}
+
+/// What [`restore_answer_hook`] did.
+#[derive(Debug, PartialEq)]
+pub enum AnswerHook {
+    /// The hook was already there.
+    Present,
+    /// The hook was added back.
+    Added,
+    /// jazari's hooks aren't installed at all; `jazari install` adds them.
+    NotInstalled,
+    /// This binary may not touch the user's settings (see `skip_reason`).
+    Skipped(String),
+}
+
+/// Adds the answer hook back when it is missing. The user turns answering on with this, so it is
+/// added even when the record says that the user removed the hook. The record keeps the hook, so
+/// later refreshes keep it too. Every other hook keeps the rule of [`refresh_settings`].
+pub fn restore_answer_hook() -> anyhow::Result<AnswerHook> {
+    let exe = std::env::current_exe()?.canonicalize()?.display().to_string();
+    restore_answer_hook_at(&settings_path(), &record_path(), &exe, crate::home_override().is_some())
+}
+
+fn restore_answer_hook_at(path: &Path, record_at: &Path, exe: &str, scratch_home: bool) -> anyhow::Result<AnswerHook> {
+    let record = load_record(record_at);
+    if let Some(why) = skip_reason(Path::new(exe), record.as_ref().and_then(|r| r.exe.as_deref()), None, scratch_home) {
+        return Ok(AnswerHook::Skipped(why));
+    }
+    let mut settings = load_at(path)?;
+    if ours_by_event(&settings).is_empty() {
+        return Ok(AnswerHook::NotInstalled);
+    }
+    if has_answer_hook(&settings) {
+        return Ok(AnswerHook::Present);
+    }
+    let (_, _, entry) = wanted_hooks(exe)?.into_iter().find(|(_, key, _)| key == ANSWER_KEY).context("this version has no answer hook")?;
+    let hooks = settings.entry("hooks").or_insert_with(|| json!({}));
+    let Value::Object(hooks) = hooks else { bail!("`hooks` in settings.json is not an object") };
+    let list = hooks.entry("PermissionRequest").or_insert_with(|| json!([]));
+    let Value::Array(list) = list else { bail!("hooks.PermissionRequest is not an array") };
+    list.push(entry);
+    save_at(path, settings)?;
+    let mut next = record.unwrap_or_default();
+    next.exe = Some(exe.to_string());
+    next.hooks.insert(ANSWER_KEY.to_string());
+    save_record(record_at, &next)?;
+    Ok(AnswerHook::Added)
+}
+
 /// `jazari install --refresh`: one line saying what changed.
 pub fn refresh_cli(installed: Option<&Path>) -> anyhow::Result<()> {
     match refresh(installed)? {
@@ -869,5 +929,50 @@ mod tests {
         assert_eq!(refresh_at(&path, &record, "/x/jazari", None, false).unwrap(), Refresh::Unchanged);
         assert_eq!(answer(&load_at(&path).unwrap()), Some(before));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn turning_answering_on_adds_back_an_answer_hook_that_the_record_calls_removed() {
+        // Installed with every hook, then the answer hook was taken out of settings.json by hand.
+        let mut v = old_install("/x/jazari");
+        let mut installed = Map::new();
+        add_hooks(&mut installed, "/x/jazari").unwrap();
+        v["hooks"] = installed["hooks"].clone();
+        v["hooks"]["PermissionRequest"].as_array_mut().unwrap().retain(|e| kind_of(e) != Some("answer"));
+        let path = temp_settings("answer-back", &v);
+        let record = path.with_file_name("record.json");
+        let all: Record = wanted_hooks("/x/jazari").unwrap().into_iter().map(|(_, k, _)| k).collect();
+        save_record(&record, &Installed { exe: Some("/x/jazari".into()), hooks: all }).unwrap();
+        // A refresh keeps it out: the record says that the user removed it.
+        assert_eq!(refresh_at(&path, &record, "/x/jazari", None, false).unwrap(), Refresh::Unchanged);
+        assert!(!has_answer_hook(&load_at(&path).unwrap()));
+        // Turning answering on adds it back, and later refreshes keep it.
+        assert_eq!(restore_answer_hook_at(&path, &record, "/x/jazari", false).unwrap(), AnswerHook::Added);
+        let s = load_at(&path).unwrap();
+        assert_eq!(commands(&s, "PermissionRequest"), ["\"/x/jazari\" hook", "\"/x/jazari\" watch answer --hook"]);
+        assert_eq!(commands(&s, "PreToolUse"), ["\"/x/jazari\" hook", "\"/x/jazari\" guard --hook"], "the other hooks are as they were");
+        assert!(load_record(&record).unwrap().hooks.contains(ANSWER_KEY));
+        assert_eq!(refresh_at(&path, &record, "/x/jazari", None, false).unwrap(), Refresh::Unchanged);
+        assert!(has_answer_hook(&load_at(&path).unwrap()));
+        assert_eq!(restore_answer_hook_at(&path, &record, "/x/jazari", false).unwrap(), AnswerHook::Present);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn turning_answering_on_never_installs_jazari_or_writes_from_another_binary() {
+        let path = temp_settings("answer-none", &json!({ "hooks": { "PreToolUse": [{ "hooks": [{ "type": "command", "command": "rtk hook claude" }] }] } }));
+        let record = path.with_file_name("record.json");
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(restore_answer_hook_at(&path, &record, "/x/jazari", false).unwrap(), AnswerHook::NotInstalled);
+        let path2 = temp_settings("answer-other", &old_install("/x/jazari"));
+        let record2 = path2.with_file_name("record.json");
+        save_record(&record2, &Installed { exe: Some("/x/jazari".into()), hooks: Record::new() }).unwrap();
+        let before2 = std::fs::read(&path2).unwrap();
+        assert!(matches!(restore_answer_hook_at(&path2, &record2, "/other/jazari", false).unwrap(), AnswerHook::Skipped(_)));
+        assert!(matches!(restore_answer_hook_at(&path2, &record2, "/x/jazari", true).unwrap(), AnswerHook::Skipped(_)));
+        assert_eq!((std::fs::read(&path).unwrap(), std::fs::read(&path2).unwrap()), (before, before2));
+        assert!(!record.exists());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let _ = std::fs::remove_dir_all(path2.parent().unwrap());
     }
 }

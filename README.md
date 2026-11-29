@@ -384,7 +384,10 @@ you through jazari.
   still that session's Claude Code. Both ask for `y` first.
 - **`r`** answers the selected session's permission prompt, question or plan from the dashboard. Turn it on
   with `jazari watch answer --on` (macOS and Linux; `--wait <secs>` sets how long a prompt waits,
-  120 s by default, and `--off` turns it off). A prompt then waits for you in the dashboard, and
+  120 s by default, and `--off` turns it off). `--on` also adds jazari's PermissionRequest hook back
+  to Claude Code's settings if it is missing. Without that hook, no prompt reaches the dashboard,
+  and `r` says so. Only a prompt that opens after both are on can be answered from the dashboard.
+  A prompt then waits for you in the dashboard, and
   the footer shows how many wait. The terminal prompt stays open too, and the first answer wins.
   For a permission prompt, `y` allows, `A` allows and adds the rule that Claude Code suggests, and
   `n` denies. For a question, `1`-`9` chooses an option (or marks it, then `enter`, for a
