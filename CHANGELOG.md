@@ -3,7 +3,7 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## Unreleased
+## 1.0.10 - 2026-11-29
 
 - jazari answers a worker's routine question with the worker's recommended option; risky questions still come to you
 - `jazari build auto-answer <product> off` sends every worker question of a product to you
