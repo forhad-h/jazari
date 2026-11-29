@@ -3,6 +3,13 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- The red team proves each finding with an exploit that has a harmless control request; no proof means no finding
+- Each red-team run first runs every earlier exploit again, then checks every route as 4 identities
+- The blue team marks a finding fixed only when its exploit, run again, prints `safe`
+- The security rubric and two new judge test cases check for these rules
+
 ## 1.0.16 - 2026-11-29
 
 - A skill can list the steps it must be loaded before: `metadata: jazari-load-before: "reply, commit, pr, markdown"`

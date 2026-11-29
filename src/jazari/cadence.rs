@@ -36,7 +36,7 @@ pub const JOBS: [Job; 7] = [
         key: "red-team",
         role: "red-team",
         title: "Red-team the app",
-        brief: "Attack the product as it runs locally: authentication, access control, input handling and data exposure. Prove each finding with a working exploit against localhost only. Record findings in company/SECURITY-FINDINGS.md, and return a fix task for each proven one.",
+        brief: "Attack the product as it runs locally, at a loopback address only, against a throwaway database. First run every earlier exploit in company/redteam/exploits/. Then check access control for each route as anonymous, a user, a second user and an admin. Then attack the 6 highest-ranked threats: authentication, object-level access, injection and business logic. Prove each finding with an exploit script that has a harmless control request. Record the proven findings and a verdict in company/SECURITY-FINDINGS.md, and return a blue-team fix task for each one.",
         days: [30.0, 7.0, 3.0],
     },
     Job {

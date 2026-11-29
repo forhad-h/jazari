@@ -599,6 +599,22 @@ in `settings.json`.
 - **Design:** UX, UI, accessibility, technical writing.
 - **Quality:** QA, bug hunter, performance, code review.
 - **Security:** AppSec, red team, blue team, supply chain, cryptography, privacy, compliance, incident response.
+
+**Red team and blue team.** A security finding counts only when a script proves it.
+1. The red team starts the product inside its container, at a loopback address, against a throwaway database. It
+   attacks nothing else.
+2. It first runs every earlier exploit in `company/redteam/exploits/` again, so an old hole that comes back is found.
+3. It calls every route as anonymous, a user, a second user and an admin, and then attacks the 6 highest-ranked
+   threats from `company/THREAT-MODEL.md`.
+4. Each exploit sends the attack and a harmless control request. It prints `exploited` only when the attack works
+   and the control does not. Ideas that no exploit proves are listed as tried, never as findings.
+5. Each proven finding goes to `company/SECURITY-FINDINGS.md` with a verdict, a severity and OWASP, CWE and WSTG
+   tags, and becomes a blue-team task.
+6. The blue team writes a regression test that fails first, makes the smallest fix, and runs the exploit again.
+   The finding is fixed only when the exploit prints `safe`. Otherwise the blue team marks it "fix unverified", and
+   the CISO treats it as a release blocker.
+
+This red-team process is strong automated testing, but it does not replace a human penetration test before a high-stakes launch.
 - **Growth:** market, research, growth, communications, support.
 
 Planning roles use the plan's lead model (Opus on Max), building roles use Sonnet, and support uses Haiku. A new idea
