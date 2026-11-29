@@ -83,7 +83,7 @@ pub fn trusted(pid: u32) -> Option<u64> {
 /// the root-owned `login` between Terminal and the user's shell, so the kernel's short BSD info is
 /// asked first: it answers for every process.
 #[cfg(unix)]
-fn parent(sys: &mut sysinfo::System, pid: u32) -> Option<u32> {
+pub(crate) fn parent(sys: &mut sysinfo::System, pid: u32) -> Option<u32> {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate};
     #[cfg(target_os = "macos")]
     if let Some(ppid) = bsd_parent(pid) {

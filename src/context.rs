@@ -128,16 +128,29 @@ fn warning_label(pct: Option<u32>) -> String {
     }
 }
 
+/// The parent of `pid`. On Unix this includes a parent that another user owns, such as a root
+/// `login` or `sudo`, so that the walk goes on past it.
+#[cfg(unix)]
+fn parent_of(sys: &mut sysinfo::System, pid: u32) -> Option<u32> {
+    crate::peer::parent(sys, pid)
+}
+
+#[cfg(not(unix))]
+fn parent_of(sys: &mut sysinfo::System, pid: u32) -> Option<u32> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate};
+    let at = Pid::from_u32(pid);
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[at]), true, ProcessRefreshKind::nothing());
+    sys.process(at)?.parent().map(|p| p.as_u32())
+}
+
 /// This process and its ancestors, nearest first.
 pub(crate) fn ancestors() -> Vec<u32> {
-    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-    let mut sys = System::new();
+    let mut sys = sysinfo::System::new();
     let mut out = vec![std::process::id()];
-    let mut pid = Pid::from_u32(std::process::id());
+    let mut pid = std::process::id();
     for _ in 0..12 {
-        sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, ProcessRefreshKind::nothing());
-        let Some(parent) = sys.process(pid).and_then(|p| p.parent()) else { break };
-        out.push(parent.as_u32());
+        let Some(parent) = parent_of(&mut sys, pid) else { break };
+        out.push(parent);
         pid = parent;
     }
     if let Some(claude) = std::env::var("CLAUDE_PID").ok().and_then(|p| p.parse().ok()) {
