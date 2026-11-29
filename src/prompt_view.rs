@@ -296,6 +296,11 @@ impl PromptView {
         }
     }
 
+    /// Whether a text box has the keys: the idea form or a line under the draft.
+    pub fn typing(&self) -> bool {
+        matches!(self.phase, Phase::Idea | Phase::Line(..))
+    }
+
     /// Footer key hints for the current screen.
     pub fn keys(&self) -> Vec<(&'static str, &'static str)> {
         match &self.phase {
@@ -640,6 +645,7 @@ mod tests {
         let second = draft("Short pull requests and commits", &[]);
         let (env, asked, saved) = fake(vec![Ok(first), Ok(second.clone())], crate::rules::library_in(Path::new("/nonexistent")));
         let mut v = PromptView::new(env);
+        assert!(v.typing(), "the idea box takes letters, so `?` is text");
         assert_eq!(v.on_key(key(KeyCode::Enter)), Outcome::Stay);
         assert_eq!(v.warning.as_deref(), Some("Write the rough idea first."), "an empty idea isn't sent");
         typed(&mut v, "stop over-explaining");
@@ -652,9 +658,11 @@ mod tests {
         assert_eq!(asked.lock().unwrap()[0], Request { idea: "stop over-explaining\nin PRs".into(), ..Request::default() });
         assert_eq!(v.key, "short-pull-requests");
         assert!(v.keys().contains(&("1-9", "answer")));
+        assert!(!v.typing(), "the review screen has keys, not text");
 
         // Answering the question revises the draft with the answer as feedback.
         v.on_key(key(KeyCode::Char('1')));
+        assert!(v.typing());
         typed(&mut v, "yes");
         v.on_key(key(KeyCode::Enter));
         assert!(matches!(v.screen(), Screen::Generating { revising: true, .. }));
