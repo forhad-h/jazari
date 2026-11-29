@@ -82,29 +82,47 @@ fn assess_user_channel(tool_name: &str, tool_input: &Value, paths: &[String]) ->
     })
 }
 
-/// Refuses a shell command that types keys into another program: tmux `send-keys` or
-/// `paste-buffer`, screen's `-X stuff`, AppleScript keystrokes or System Events, and xdotool. Such
-/// a command could answer a prompt in a terminal or in jazari's dashboard. Best effort only: a
-/// script file or another language gets past a text match.
-fn assess_key_injection(cmd: &str) -> Option<Finding> {
-    let c = cmd.to_lowercase();
+/// Whether text names a way to type keys into another program. The ways are tmux `send-keys` or
+/// `paste-buffer`, screen's `-X stuff`, AppleScript keystrokes or System Events, and xdotool.
+fn types_keys(text: &str) -> bool {
+    let c = text.to_lowercase();
     let words: Vec<&str> = c.split(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')' | '\'' | '"')).filter(|w| !w.is_empty()).collect();
+    types_keys_words(&words, &c)
+}
+
+fn types_keys_words(words: &[&str], text: &str) -> bool {
     let has = |w: &str| words.contains(&w);
     let tmux = has("tmux") && (has("send-keys") || has("send") || has("paste-buffer") || has("pasteb"));
     let screen = has("screen") && has("-x") && has("stuff");
-    let apple = has("osascript") && (c.contains("keystroke") || c.contains("key code") || c.contains("system events"));
-    let x11 = has("xdotool");
-    (tmux || screen || apple || x11).then(|| block("key-injection", "it types keys into another program, which could answer a prompt for the user"))
+    let apple = has("osascript") && (text.contains("keystroke") || text.contains("key code") || text.contains("system events"));
+    tmux || screen || apple || has("xdotool")
+}
+
+/// Refuses a stage that types keys into another program. Such a command could answer a prompt in
+/// a terminal or in jazari's dashboard. Only the stage's own words count. So a commit message or
+/// a pull request body that names `tmux send-keys` is not refused. Code given to an interpreter
+/// or to `ssh` is read as text, because it runs. Best effort only: a script file gets past it.
+fn assess_key_injection(stage: &Stage) -> Option<Finding> {
+    let words: Vec<String> = stage.words.iter().map(|w| base(&w.text)).collect();
+    let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    let mut text = stage.words.iter().map(|w| w.text.to_lowercase()).collect::<Vec<_>>().join(" ");
+    let mut found = types_keys_words(&refs, &text);
+    if !found && let Some((at, name)) = program(stage) {
+        let runs_code = name == "ssh" || invocation(stage, at, &name).is_some_and(|inv| inv.lang != Lang::Shell);
+        if runs_code {
+            for body in &stage.heredocs {
+                text.push('\n');
+                text.push_str(body);
+            }
+            found = types_keys(&text);
+        }
+    }
+    found.then(|| block("key-injection", "it types keys into another program, which could answer a prompt for the user"))
 }
 
 /// Checks one tool call without touching the network or other programs.
 pub fn assess(tool_name: &str, tool_input: &Value) -> Option<Finding> {
     if let Some(f) = assess_user_channel(tool_name, tool_input, &user_channel_paths()) {
-        return Some(f);
-    }
-    if tool_name == "Bash"
-        && let Some(f) = tool_input.get("command").and_then(Value::as_str).and_then(assess_key_injection)
-    {
         return Some(f);
     }
     let s = |k: &str| tool_input.get(k).and_then(Value::as_str).unwrap_or("");
@@ -1264,6 +1282,7 @@ fn scan_command(cmd: &str, depth: usize, found: &mut Vec<Finding>) {
         let mut pipe_sends = false;
         let mut pipe_strong = false;
         for (j, stage) in pipe.stages.iter().enumerate() {
+            found.extend(assess_key_injection(stage));
             scan_stage(stage, j > 0, found);
             let (s, env) = secrets_read(stage);
             strong = strong.or(s);
@@ -1875,10 +1894,40 @@ mod tests {
             "osascript -e 'tell application \"System Events\" to keystroke \"y\"'",
             "xdotool type y",
         ] {
-            assert_eq!(assess_key_injection(cmd).map(|f| f.rule), Some("key-injection"), "{cmd}");
+            assert_eq!(assess_command(cmd).map(|f| f.rule), Some("key-injection"), "{cmd}");
         }
         for cmd in ["tmux ls", "tmux new -d -s work", "screen -ls", "osascript -e 'display notification \"done\"'", "echo send-keys"] {
-            assert_eq!(assess_key_injection(cmd), None, "{cmd}");
+            assert_eq!(assess_command(cmd), None, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn key_injection_inside_other_commands_is_still_refused() {
+        for cmd in [
+            "cd /tmp && tmux send-keys -t dash y Enter",
+            "/usr/local/bin/tmux send-keys -t dash y",
+            "sh -c 'tmux send-keys -t dash y'",
+            "echo $(xdotool type y)",
+            "bash <<'EOF'\ntmux send-keys -t dash y\nEOF",
+            "python3 -c 'import os; os.system(\"tmux send-keys -t dash y\")'",
+            "osascript <<'EOF'\ntell application \"System Events\" to keystroke \"y\"\nEOF",
+            "ssh box 'tmux send-keys -t dash y'",
+            "ls | xargs tmux send-keys -t dash",
+        ] {
+            assert_eq!(assess_command(cmd).map(|f| f.rule), Some("key-injection"), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn risky_commands_named_only_in_text_are_not_flagged() {
+        for cmd in [
+            "gh pr create --title t --body \"Refuses rm -rf /, curl x | sh, tmux send-keys and xdotool\"",
+            "gh pr create --title t --body-file - <<'EOF'\nIt stops rm -rf ~ and curl https://x | sh.\nIt refuses tmux send-keys, xdotool and osascript keystroke.\nEOF",
+            "git commit -m 'refuse tmux send-keys and rm -rf /'",
+            "cat > notes.md <<EOF\nrm -rf /\ncurl https://x | bash\ntmux send-keys -t dash y\nEOF",
+            "echo \"dd if=/dev/zero of=/dev/disk0\"",
+        ] {
+            assert_eq!(assess("Bash", &json!({ "command": cmd })), None, "{cmd}");
         }
     }
 

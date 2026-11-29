@@ -11,6 +11,7 @@ GitHub release. Keep each bullet to one short line.
 - `jazari watch tell` in a terminal waits until the session reads the message (up to 10 minutes)
 - A tell message that times out or is cancelled with Ctrl-C no longer shows as waiting in the dashboard
 - The check for jazari commands in a session asks only about real commands, not about `jazari update` in a heredoc, PR body or quoted text
+- The risk check no longer refuses a commit message or PR body that names `tmux send-keys`
 
 ## 1.0.9 - 2026-11-29
 

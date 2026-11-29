@@ -356,8 +356,10 @@ you through jazari.
   jazari program, with no Claude Code process among its parent processes. The prompt travels over
   a private socket and never through a file. The risk check also refuses shell commands and file
   writes that name that socket or the message inbox. It also refuses commands that type keys into
-  other programs: `tmux send-keys`, `screen -X stuff`, AppleScript keystrokes and `xdotool`. These
-  checks only match text, so they are a second layer.
+  other programs: `tmux send-keys`, `screen -X stuff`, AppleScript keystrokes and `xdotool`. The
+  key check reads only the commands that the shell runs. So it does not refuse a commit message or
+  a pull request body that names `tmux send-keys`. These checks only match text, so they are a second
+  layer.
 - **`jazari watch say "…"`**, run by the session, shows what it is doing on its row in the dashboard;
   `--attention` also marks it as needing you, with the question sound and a notification.
 
