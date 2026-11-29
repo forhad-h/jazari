@@ -154,7 +154,22 @@ pub fn ensure(product: &str, repo: &str, hosts: &[String]) -> anyhow::Result<Str
     let args = run_args(product, repo, &wanted);
     let out = Command::new("docker").args(&args).stdin(Stdio::null()).output()?;
     anyhow::ensure!(out.status.success(), "couldn't create the container {name}: {}", String::from_utf8_lossy(&out.stderr).trim());
+    remove_old_images(&wanted);
     Ok(name)
+}
+
+/// The worker image tags in `listed` (one `repository:tag` per line) other than `keep`.
+fn old_images(listed: &str, keep: &str) -> Vec<String> {
+    listed.lines().map(str::trim).filter(|t| t.starts_with("jazari-worker:") && !t.ends_with(":<none>") && *t != keep).map(String::from).collect()
+}
+
+/// Removes the worker images of earlier jazari versions, so that each update doesn't leave a
+/// gigabyte behind. An image that a container still uses stays until that container is replaced.
+fn remove_old_images(keep: &str) {
+    let Ok(out) = docker(&["image", "ls", "--format", "{{.Repository}}:{{.Tag}}", "jazari-worker"]) else { return };
+    for old in old_images(&String::from_utf8_lossy(&out.stdout), keep) {
+        let _ = docker(&["image", "rm", &old]);
+    }
 }
 
 #[cfg(test)]
@@ -173,6 +188,12 @@ mod tests {
         assert_eq!(a.last().unwrap(), "jazari-worker:3-1.2.3");
         assert!(DOCKERFILE.contains("USER node"));
         assert_eq!(inside("task-7"), "/work/task-7", "container paths are /-joined on every host");
+    }
+
+    #[test]
+    fn only_the_worker_images_of_other_versions_are_old() {
+        let listed = "jazari-worker:3-1.0.10\njazari-worker:3-1.0.9\njazari-worker:3-unchecked\njazari-worker:2\njazari-worker:<none>\njazari-egress:1\nnode:22-slim\n";
+        assert_eq!(old_images(listed, "jazari-worker:3-1.0.10"), ["jazari-worker:3-1.0.9", "jazari-worker:3-unchecked", "jazari-worker:2"]);
     }
 
     #[test]

@@ -673,6 +673,8 @@ every skill in the library. The checker's report on changed docs goes to the eva
 - runs as a normal user, with no Linux capabilities;
 - is limited to 2 CPUs, 2 GB of memory and 512 processes;
 - is restarted before every task and every check run, so nothing a worker starts outlives it;
+- uses the image of the running jazari version. jazari removes the images of earlier versions when it
+  replaces their containers;
 - reaches the network only through the product's egress proxy (see the next paragraph).
 
 **The network.** Each product has its own internal Docker network (`jazari-net-<name>`), which has no route
@@ -702,7 +704,9 @@ project file can't turn the hook off. The check ignores the settings inside the 
 can't remove the program. Nobody can answer a question during a run. So a call that the check would ask
 about is refused, like a call it blocks. The worker is told to stop with the status "blocked" and to ask you
 what it needs. Each refusal goes in the audit record as `risk.refused`, with the task, the rule and the
-reason. A development build has no release to install. So it gets an image without the check,
+reason. jazari runs the same check again outside the container, on the call's own input, before it writes
+the entry. So a command that only prints a refusal adds no entry. A development build has no release to
+install. So it gets an image without the check,
 and jazari says so when it builds that image.
 
 **Limits to know.** These are not handled yet; the plan to fix them is in
