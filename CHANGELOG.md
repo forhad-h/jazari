@@ -3,7 +3,7 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## Unreleased
+## 1.0.13 - 2026-11-29
 
 - Messages (`t`) and answers (`r`) from a dashboard in a macOS Terminal window reach the session. Before, they failed
 - If the session can't check the sender, the message arrives marked as not confirmed, and the sender is told
