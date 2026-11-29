@@ -25,7 +25,7 @@ pub const ASK_EVERY_SECS: f64 = 3600.0;
 /// A session that called a browser tool this recently still needs Chrome.
 const BROWSER_USE_SECS: f64 = 600.0;
 /// Apps that use less memory than this are not worth a button.
-const MIN_BYTES: u64 = 30_000_000;
+const MIN_BYTES: u64 = 10_000_000;
 /// At most this many apps are offered, largest first.
 const MAX_APPS: usize = 8;
 /// The prefix of every Claude in Chrome tool.
@@ -134,8 +134,24 @@ pub struct Listed {
     pub front: bool,
 }
 
+/// The start of an app's entry in `lsappinfo list` output: `12) "Name" ASN:…:`, followed by
+/// `(in front)` on the app in front. Returns the rest of the line after the number.
+fn entry_head(line: &str) -> Option<&str> {
+    let (num, rest) = line.trim_start().split_once(") \"")?;
+    (!num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())).then_some(rest)
+}
+
+/// The regular apps in `lsappinfo list` output, or None when no app is marked as the app in
+/// front. jazari decides this before it leaves any app out. So when the app in front is a system
+/// app that is never offered, jazari still knows that every listed app is not in front.
+pub fn listing(text: &str) -> Option<Vec<Listed>> {
+    text.lines().filter_map(entry_head).any(|rest| rest.contains("(in front)")).then(|| parse_lsappinfo(text))
+}
+
 /// The regular apps (those with a Dock icon) in `lsappinfo list` output. Menu bar helpers and
-/// background-only processes are left out, and so is every app inside `/System`.
+/// background-only processes are left out, and so are macOS's own services in `/System/Library`
+/// (Finder, the Dock, loginwindow). Apps in `/System/Applications`, such as TextEdit and
+/// Preview, stay in.
 pub fn parse_lsappinfo(text: &str) -> Vec<Listed> {
     let mut out = Vec::new();
     let mut cur: Option<(Listed, bool)> = None;
@@ -145,18 +161,14 @@ pub fn parse_lsappinfo(text: &str) -> Vec<Listed> {
             && regular
             && a.pid > 0
             && !a.bundle.is_empty()
-            && !a.path.starts_with("/System/")
+            && !a.path.starts_with("/System/Library/")
         {
             out.push(a);
         }
     };
     for line in text.lines() {
         let t = line.trim_start();
-        // A new app starts with `12) "Name" ASN:…:`, followed by `(in front)` on the app in front.
-        if let Some((num, rest)) = t.split_once(") \"")
-            && !num.is_empty()
-            && num.bytes().all(|b| b.is_ascii_digit())
-        {
+        if let Some(rest) = entry_head(t) {
             finish(cur.take(), &mut out);
             let name = rest.split('"').next().unwrap_or("").to_string();
             cur = Some((Listed { name, bundle: String::new(), path: String::new(), pid: 0, front: rest.contains("(in front)") }, false));
@@ -643,11 +655,8 @@ impl Sys for Machine {
 fn real_apps() -> Option<Vec<App>> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     let out = std::process::Command::new("lsappinfo").arg("list").output().ok()?;
-    let listed = parse_lsappinfo(&String::from_utf8_lossy(&out.stdout));
     // Without the app in front, every app might be the one the founder is using.
-    if !listed.iter().any(|l| l.front) {
-        return None;
-    }
+    let listed = listing(&String::from_utf8_lossy(&out.stdout))?;
     let mut sys = System::new();
     let what = ProcessRefreshKind::nothing().with_memory().with_exe(UpdateKind::OnlyIfNotSet).with_cmd(UpdateKind::OnlyIfNotSet);
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, what);
@@ -1071,7 +1080,7 @@ pub mod tests {
             app("Google Meet", "com.example.meet-wrapper", 0.6),
             app("iTerm2", "com.googlecode.iterm2", 0.4),
             app("Docker Desktop", "com.docker.docker", 1.0),
-            app("Notes", "com.apple.Notes", 0.02),
+            app("Notes", "com.apple.Notes", 0.005),
         ]
     }
 
@@ -1144,6 +1153,56 @@ pub mod tests {
     fn the_chrome_extension_helper_is_not_a_session() {
         assert!(!is_session_process("claude", None, "/Users/x/.local/bin/claude --chrome-native-host"));
         assert!(is_session_process("claude", None, "claude --resume"));
+    }
+
+    /// `lsappinfo list` output with Terminal in front, as on a Mac where jazari runs in Terminal.
+    const TERMINAL_IN_FRONT: &str = r#" 1) "Finder" ASN:0x0-0x1001:
+    bundleID="com.apple.finder"
+    bundle path="/System/Library/CoreServices/Finder.app"
+    pid = 621 type="Foreground" flavor=3
+ 8) "Terminal" ASN:0x0-0x10010: (in front)
+    bundleID="com.apple.Terminal"
+    bundle path="/System/Applications/Utilities/Terminal.app"
+    executable path="/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"
+    pid = 700 type="Foreground" flavor=3
+ 9) "TextEdit" ASN:0x0-0x20020:
+    bundleID="com.apple.TextEdit"
+    bundle path="/System/Applications/TextEdit.app"
+    pid = 710 type="Foreground" flavor=3
+10) "Preview" ASN:0x0-0x21021:
+    bundleID="com.apple.Preview"
+    bundle path="/System/Applications/Preview.app"
+    pid = 720 type="Foreground" flavor=3
+"#;
+
+    #[test]
+    fn with_terminal_in_front_textedit_and_preview_are_offered() {
+        let listed = listing(TERMINAL_IN_FRONT).expect("Terminal is marked as the app in front");
+        let names: Vec<&str> = listed.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["Terminal", "TextEdit", "Preview"], "Finder in /System/Library stays out");
+        assert!(listed[0].front);
+        let procs: Vec<Proc> = listed.iter().map(|l| Proc { pid: l.pid, parent: Some(1), exe: None, bytes: 60_000_000, claude: false }).collect();
+        let (items, skipped) = offer(&group(&listed, &procs), &Rules { mic: Some(false), ..Rules::default() });
+        assert_eq!(names_of_items(&items), ["TextEdit", "Preview"]);
+        assert_eq!(skipped.iter().find(|s| s.name == "Terminal").map(|s| s.why), Some("it is the app in front"));
+    }
+
+    #[test]
+    fn a_front_app_that_is_left_out_still_counts_as_known() {
+        // Finder is in front: it is never listed, but every listed app is known to be behind it.
+        let text = TERMINAL_IN_FRONT.replace(" (in front)", "").replace(" 1) \"Finder\" ASN:0x0-0x1001:", " 1) \"Finder\" ASN:0x0-0x1001: (in front)");
+        let listed = listing(&text).expect("the app in front is known");
+        assert!(listed.iter().all(|l| !l.front) && listed.iter().any(|l| l.name == "TextEdit"));
+        // No app marked in front: jazari can't tell, so it lists nothing to close.
+        assert!(listing(&TERMINAL_IN_FRONT.replace(" (in front)", "")).is_none());
+        // "(in front)" in a field, not on an entry's first line, does not count.
+        let in_a_field = TERMINAL_IN_FRONT.replace(" (in front)", "").replace("flavor=3\n 9)", "flavor=3 (in front)\n 9)");
+        assert!(in_a_field.contains("(in front)"));
+        assert!(listing(&in_a_field).is_none());
+    }
+
+    fn names_of_items(items: &[Item]) -> Vec<&str> {
+        items.iter().map(|i| i.name.as_str()).collect()
     }
 
     #[test]
