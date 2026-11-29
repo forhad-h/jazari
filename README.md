@@ -765,7 +765,8 @@ questions that workers ask you. Sessions that you start yourself stay in the ses
 
 - **Needs you:** every blocked task with a question or an approval, oldest first.
 - **Products:** each product's mode, and how many tasks run, wait for you or wait in the queue.
-- **Tasks:** the selected product's tasks, in the same order as `jazari build tasks`.
+- **Tasks:** the selected product's tasks, in the same order as `jazari build tasks`. A task whose
+  question jazari answered by itself shows "answered by jazari", so you can check the answer.
 - **Status line:** whether the supervisor runs, and the 5-hour and 7-day usage.
 
 Keys: `↑↓`/`jk` select · `tab` switch between Needs you, Products and Tasks · `enter` task details ·

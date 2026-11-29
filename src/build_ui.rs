@@ -154,12 +154,14 @@ fn draw_tasks(f: &mut Frame, area: Rect, v: &BuildView) {
         let t = tasks[i];
         let lead = format!(" #{:<4} ", t.id);
         let role = format!(" {:<14} ", cut(&t.role, 14));
-        let used = lead.chars().count() + 8 + role.chars().count();
+        let mark = if t.answered_by.is_some() { " · answered by jazari" } else { "" };
+        let used = lead.chars().count() + 8 + role.chars().count() + mark.chars().count();
         let line = Line::from(vec![
             Span::raw(lead),
             Span::styled(format!("{:<8}", t.status), status_style(&t.status)),
             dim(role),
             Span::raw(cut(&t.title, w.saturating_sub(used + 1))),
+            dim(mark.to_string()),
         ]);
         lines.push(if v.focus == Pane::Tasks && i == v.sel_task { line.style(HIGHLIGHT) } else { line });
     }
@@ -177,6 +179,9 @@ fn draw_details(f: &mut Frame, area: Rect, t: &TaskRow) {
     ];
     if let Some(b) = &t.branch {
         lines.push(Line::from(vec![label("branch"), Span::raw(b.clone())]));
+    }
+    if let Some(who) = &t.answered_by {
+        lines.push(Line::from(vec![label("answered"), Span::raw(format!("by {who}. It picked the worker's recommended option, shown in the brief."))]));
     }
     if let Some(a) = &t.approval {
         lines.push(Line::default());

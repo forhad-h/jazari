@@ -492,6 +492,7 @@ mod tests {
             branch: None,
             question: question.map(str::to_string),
             approval: approval.map(str::to_string),
+            answered_by: None,
         }
     }
 
@@ -661,5 +662,28 @@ mod tests {
             assert!(!code.contains(push), "{push}");
         }
     }
+    #[test]
+    fn a_task_that_jazari_answered_says_so() {
+        let mut sn = snap();
+        let mut t = row(12, "queued", None, None);
+        t.answered_by = Some("jazari".into());
+        sn.tasks.push(t);
+        let (mut v, _, _) = BuildView::for_tests(sn, true);
+        v.on_key(code(KeyCode::Tab));
+        v.on_key(code(KeyCode::Tab));
+        let text = |v: &BuildView| {
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 33)).unwrap();
+            term.draw(|f| crate::build_ui::draw(f, f.area(), v)).unwrap();
+            let buf = term.backend().buffer().clone();
+            buf.content().iter().map(|c| c.symbol()).collect::<String>()
+        };
+        assert!(text(&v).contains("task 12 · answered by jazari"));
+        for _ in 0..3 {
+            v.on_key(code(KeyCode::Down));
+        }
+        v.on_key(code(KeyCode::Enter));
+        assert!(text(&v).contains("by jazari. It picked the worker's recommended option"));
+    }
+
 }
 
