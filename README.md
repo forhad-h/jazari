@@ -321,6 +321,17 @@ you through jazari.
   Linux). The wake-up starts a turn, unless the session holds it, and carries none of the message
   text. The details pane
   shows messages still waiting.
+
+  Your message never goes through a file. The dashboard keeps it in memory until the session's hook
+  takes it. `jazari watch tell` in a terminal does the same: the command waits up to 10 minutes, and
+  Ctrl-C cancels the message. If you quit the dashboard first, the messages that it holds are lost.
+  The hook takes a message over a private socket, and first it checks the process at the other end.
+  That process must run as your user and from the same jazari program, and no Claude Code process can
+  be among its parent processes. Only then does Claude read the message as yours. Messages from other
+  sessions reach Claude marked as not from you. So does anything else in the session's inbox file,
+  because any program of yours can write that file. A program that starts jazari outside every Claude
+  Code session still passes the check. So the check is a second layer. Windows has no such socket, so there a message
+  waits in the inbox file, and Claude reads it as not confirmed.
 - **`x`** (`jazari watch tell <id> --stop`) stops the session before its next tool call. The turn ends
   cleanly and `claude --resume <id>` continues it. A prompt you send the session first cancels it.
 - **`X`** (`jazari watch tell <id> --interrupt`) interrupts it now, as Esc does, after checking the process is
