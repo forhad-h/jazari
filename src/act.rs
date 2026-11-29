@@ -545,11 +545,14 @@ fn is_jazari(w: &str) -> bool {
     Path::new(w).file_stem().is_some_and(|n| n == "jazari") && !w.ends_with('/')
 }
 
-/// Where jazari is the program of a simple command: its first word after `VAR=value`
-/// assignments. After a wrapper such as `sudo` or `env`, whose own flags can take values, any
-/// later word counts.
+/// Shell keywords that can come before the program of a simple command: `then jazari update`.
+const KEYWORDS: [&str; 9] = ["if", "then", "elif", "else", "do", "while", "until", "!", "{"];
+
+/// Where jazari is the program of a simple command: its first word after shell keywords and
+/// `VAR=value` assignments. After a wrapper such as `sudo` or `env`, whose own flags can take
+/// values, any later word counts.
 fn jazari_at(words: &[&str]) -> Option<usize> {
-    let first = words.iter().position(|w| !(w.contains('=') && !w.starts_with('=') && !w.starts_with('-')))?;
+    let first = words.iter().position(|w| !KEYWORDS.contains(w) && !(w.contains('=') && !w.starts_with('=') && !w.starts_with('-')))?;
     let program = Path::new(words[first]).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     if WRAPPERS.contains(&program.as_str()) {
         return words[first + 1..].iter().position(|w| is_jazari(w)).map(|i| first + 1 + i);
@@ -954,6 +957,15 @@ mod tests {
             "bash <<'EOF'\njazari update\nEOF",
             "cat <<EOF | sh\njazari uninstall\nEOF",
             "true || jazari update",
+            "if true; then jazari uninstall; fi",
+            "if jazari update; then :; fi",
+            "if false; then :; elif jazari update; then :; fi",
+            "if false; then :; else jazari update; fi",
+            "for i in 1; do jazari update; done",
+            "while jazari update; do :; done",
+            "until jazari update; do :; done",
+            "! jazari update",
+            "{ jazari update; }",
             // An unclosed quote: every word counts, as before.
             "echo 'jazari update",
         ] {

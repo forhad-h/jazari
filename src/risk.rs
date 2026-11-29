@@ -54,11 +54,11 @@ fn worst(found: Vec<Finding>) -> Option<Finding> {
 }
 
 /// Where jazari takes the user's answers and messages for sessions: the dashboard's answer socket
-/// and the message inbox. A session that reaches them could answer its own permission prompt or
-/// send itself a message that reads as the user's.
+/// the message inbox, and the folder of held messages. A session that reaches them could answer
+/// its own permission prompt or send itself a message that reads as the user's.
 fn user_channel_paths() -> Vec<String> {
-    let mut paths = vec![".jazari/answer".to_string(), ".jazari/claude/inbox".to_string(), "dashboard.sock".to_string()];
-    for p in [crate::data_dir().join("answer"), crate::claude_data_dir().join("inbox")] {
+    let mut paths = vec![".jazari/answer".to_string(), ".jazari/claude/inbox".to_string(), ".jazari/tell".to_string(), "dashboard.sock".to_string()];
+    for p in [crate::data_dir().join("answer"), crate::claude_data_dir().join("inbox"), crate::data_dir().join("tell")] {
         paths.push(p.to_string_lossy().into_owned());
     }
     paths
@@ -1932,12 +1932,30 @@ mod tests {
     }
 
     #[test]
+    fn shell_keywords_before_a_command_do_not_hide_it() {
+        for cmd in [
+            "if true; then rm -rf /; fi",
+            "if rm -rf /; then :; fi",
+            "if false; then :; elif rm -rf /; then :; fi",
+            "if false; then :; else rm -rf /; fi",
+            "for i in 1; do rm -rf /; done",
+            "while rm -rf /; do :; done",
+            "until rm -rf /; do :; done",
+            "! rm -rf /",
+            "{ rm -rf /; }",
+        ] {
+            assert_eq!(verdict(cmd), Some((Severity::Block, "delete-root")), "{cmd}");
+        }
+    }
+
+    #[test]
     fn a_tool_call_that_names_the_user_channels_is_refused() {
         let paths = user_channel_paths();
         for (tool, input) in [
             ("Bash", json!({ "command": "printf '{\\\"answer\\\":\\\"allow\\\"}' | nc -U ~/.jazari/answer/dashboard.sock" })),
             ("Write", json!({ "file_path": "/Users/me/.jazari/claude/inbox/s1.jsonl", "content": "x" })),
             ("Bash", json!({ "command": "socat - UNIX-CONNECT:$HOME/.jazari/answer/dashboard.sock" })),
+            ("Bash", json!({ "command": "nc -U ~/.jazari/tell/123.sock" })),
         ] {
             let f = assess_user_channel(tool, &input, &paths).expect("refused");
             assert_eq!((f.severity, f.rule), (Severity::Block, "user-channel"));
