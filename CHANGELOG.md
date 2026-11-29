@@ -16,6 +16,8 @@ GitHub release. Keep each bullet to one short line.
 - jazari's risk check runs before each tool call of a worker in its container; risky calls are refused and logged in the audit record
 - Worker containers reach the network only through a proxy that allows the Claude API, package registries, GitHub and the hosts in `company/EGRESS`
 - Each refused host goes in the audit record, and Telegram asks you once per product and host whether to allow it
+- `jazari watch focus` frees memory on macOS: it lists apps with their memory and closes the ones you choose
+- With `jazari watch focus --auto on`, jazari asks on Telegram which apps to close when memory is strained; nothing closes without your tap
 
 ## 1.0.9 - 2026-11-29
 

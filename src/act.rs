@@ -97,6 +97,10 @@ pub enum Kind {
     Install,
     /// Starting a session: which prompts and skills it gets.
     Launch,
+    /// Asking an app to quit to free memory, after the founder agreed.
+    QuitApp,
+    /// Opening an app again that jazari closed.
+    OpenApp,
 }
 
 impl Kind {
@@ -111,6 +115,8 @@ impl Kind {
             Kind::Update => "update",
             Kind::Install => "install",
             Kind::Launch => "launch",
+            Kind::QuitApp => "quit-app",
+            Kind::OpenApp => "open-app",
         }
     }
 
@@ -126,6 +132,8 @@ impl Kind {
             Kind::Update => "install",
             Kind::Install => "edit",
             Kind::Launch => "start",
+            Kind::QuitApp => "quit",
+            Kind::OpenApp => "open",
         }
     }
 
