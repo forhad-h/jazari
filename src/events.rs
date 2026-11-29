@@ -179,6 +179,10 @@ pub fn apply(sessions: &mut HashMap<String, Session>, ev: &Value) {
             Some("stop") => session.stop_requested = true,
             _ => session.waiting += 1,
         },
+        crate::channel::EXPIRED_EVENT => {
+            let dropped = ev["messages"].as_u64().unwrap_or(0) as usize;
+            session.waiting = session.waiting.saturating_sub(dropped);
+        }
         crate::channel::DELIVERED_EVENT => {
             session.waiting = 0;
             if ev["stop"] == true {
@@ -271,8 +275,12 @@ mod tests {
         let stop = json!({"hook_event_name": crate::channel::TOLD_EVENT, "kind": "stop"});
         let s = run(&[told.clone(), told.clone(), stop.clone()]);
         assert_eq!((s.waiting, s.stop_requested), (2, true));
-        let s = run(&[told, stop.clone(), json!({"hook_event_name": crate::channel::DELIVERED_EVENT, "messages": 1, "stop": true})]);
+        let s = run(&[told.clone(), stop.clone(), json!({"hook_event_name": crate::channel::DELIVERED_EVENT, "messages": 1, "stop": true})]);
         assert_eq!((s.waiting, s.stop_requested), (0, false));
+        let expired = json!({"hook_event_name": crate::channel::EXPIRED_EVENT, "messages": 1});
+        let s = run(&[told.clone(), told.clone(), expired.clone()]);
+        assert_eq!(s.waiting, 1, "only the dropped messages stop waiting");
+        assert_eq!(run(&[expired]).waiting, 0);
         let said = json!({"hook_event_name": crate::channel::SAID_EVENT, "message": "need the API key", "attention": true});
         let s = run(&[json!({"hook_event_name": "PreToolUse", "tool_name": "Bash"}), said]);
         assert_eq!((s.status, s.said.as_deref(), s.detail.as_str()), (Status::Question, Some("need the API key"), "need the API key"));

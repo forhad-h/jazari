@@ -23,6 +23,8 @@ pub const TOLD_EVENT: &str = "JazariTold";
 pub const DELIVERED_EVENT: &str = "JazariDelivered";
 /// A session posted a status line.
 pub const SAID_EVENT: &str = "JazariSaid";
+/// Held messages were dropped before the session read them.
+pub const EXPIRED_EVENT: &str = "JazariTellExpired";
 
 fn inbox_dir() -> PathBuf {
     crate::claude_data_dir().join("inbox")
@@ -149,6 +151,11 @@ mod held {
     }
 
     #[cfg(not(unix))]
+    pub fn drop_held(_: &str) -> usize {
+        0
+    }
+
+    #[cfg(not(unix))]
     pub fn fetch(_: &str) -> Vec<String> {
         Vec::new()
     }
@@ -209,6 +216,19 @@ mod held {
             STORE.get().and_then(|s| s.as_ref()).map_or(0, |s| lock(s).get(session).map_or(0, Vec::len))
         }
 
+        /// Drops the messages this process holds for `session`, so that no hook can take them
+        /// later, and returns how many there were.
+        pub fn drop_held(session: &str) -> usize {
+            let Some(store) = STORE.get().and_then(|s| s.as_ref()) else { return 0 };
+            drop_in(store, &super::dir(), session)
+        }
+
+        pub(in crate::channel) fn drop_in(store: &Store, dir: &Path, session: &str) -> usize {
+            let n = lock(store).remove(session).map_or(0, |list| list.len());
+            let _ = std::fs::remove_file(hint(dir, session));
+            n
+        }
+
         /// Binds this process's socket in `dir` and serves the hooks that ask for their messages.
         /// Sockets left by processes that have ended are removed first.
         pub(in crate::channel) fn serve(dir: &Path) -> Option<Store> {
@@ -249,16 +269,18 @@ mod held {
             let Ok(req) = serde_json::from_slice::<serde_json::Value>(&line) else { return };
             let Some(session) = req["session"].as_str().filter(|s| super::super::valid_id(s)) else { return };
             let messages = lock(store).remove(session).unwrap_or_default();
+            // The hint goes before the reply, so that a hook never sees a hint for messages that
+            // it has already taken.
+            let _ = std::fs::remove_file(hint(dir, session));
             let mut out = serde_json::json!({ "messages": messages }).to_string().into_bytes();
             out.push(b'\n');
             let mut stream = stream;
             let _ = stream.set_write_timeout(Some(WAIT));
-            if stream.write_all(&out).is_ok() {
-                let _ = std::fs::remove_file(hint(dir, session));
-            } else if !messages.is_empty() {
+            if stream.write_all(&out).is_err() && !messages.is_empty() {
                 let mut held = lock(store);
                 let list = held.entry(session.to_string()).or_default();
                 list.splice(0..0, messages);
+                let _ = std::fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(hint(dir, session));
             }
         }
 
@@ -609,14 +631,62 @@ pub fn run_tell(a: TellArgs) -> anyhow::Result<()> {
         let woke = if woken { ", and sent a wake-up to the idle session" } else { "" };
         println!("Holding the message for {name}{woke}. It is delivered at the session's next tool call or prompt.");
         println!("Waiting up to {} minutes; Ctrl-C cancels it.", HOLD_SECS / 60);
+        cancel::catch();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(HOLD_SECS);
         while held::waiting(&s.id) > 0 {
-            anyhow::ensure!(std::time::Instant::now() < until, "{name} didn't read the message in {} minutes, so it was dropped. Send it again later, or from the dashboard.", HOLD_SECS / 60);
+            let cancelled = cancel::asked();
+            if cancelled || std::time::Instant::now() >= until {
+                log_expired(&s.id, held::drop_held(&s.id));
+                anyhow::ensure!(!cancelled, "Cancelled: {name} didn't get the message.");
+                anyhow::bail!("{name} didn't read the message in {} minutes, so it was dropped. Send it again later, or from the dashboard.", HOLD_SECS / 60);
+            }
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
         println!("Delivered to {name}.");
     }
     Ok(())
+}
+
+/// Notes that `count` held messages were dropped unread, so the dashboard stops showing them as
+/// waiting.
+fn log_expired(session: &str, count: usize) {
+    if count > 0 {
+        log(json!({ "ts": crate::now(), "session_id": session, "hook_event_name": EXPIRED_EVENT, "messages": count }));
+    }
+}
+
+/// Ctrl-C while `jazari watch tell` waits: the wait loop drops the message and logs it, instead
+/// of the process ending with the message still marked as waiting. A second Ctrl-C ends it at once.
+mod cancel {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static ASKED: AtomicBool = AtomicBool::new(false);
+
+    pub fn asked() -> bool {
+        ASKED.load(Ordering::SeqCst)
+    }
+
+    #[cfg(unix)]
+    pub fn catch() {
+        extern "C" fn handle(sig: libc::c_int) {
+            if ASKED.swap(true, Ordering::SeqCst) {
+                // SAFETY: _exit is async-signal-safe.
+                unsafe { libc::_exit(128 + sig) };
+            }
+        }
+        let handler = handle as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        // SAFETY: the action is zeroed, then given a handler that only uses async-signal-safe calls.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = handler;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
+        }
+    }
+
+    /// Other systems hold no messages, so there is nothing to wait for.
+    #[cfg(not(unix))]
+    pub fn catch() {}
 }
 
 /// How long `jazari watch tell`, run in a terminal, holds a message for the session.
@@ -727,6 +797,20 @@ mod tests {
         }
         assert!(held::hold_in(&store, &dir, "s3", "x").unwrap_err().to_string().contains("already waiting"));
         assert!(held::hold_in(&store, &dir, "../s1", "x").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropped_messages_can_no_longer_be_taken() {
+        let dir = tell_dir("drop");
+        let store = held::serve(&dir).unwrap();
+        held::hold_in(&store, &dir, "s1", "a").unwrap();
+        held::hold_in(&store, &dir, "s1", "b").unwrap();
+        assert_eq!(held::drop_in(&store, &dir, "s1"), 2);
+        assert!(!dir.join(format!("s1.{}", std::process::id())).exists());
+        assert!(held::fetch_in(&dir, "s1", &|_| true).is_empty());
+        assert_eq!(held::drop_in(&store, &dir, "s1"), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
