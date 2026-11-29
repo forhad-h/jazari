@@ -294,7 +294,11 @@ pub fn draw(f: &mut Frame, app: &App) {
             } else if picker.versions.is_some() && picker.mode.is_none() {
                 vec![("↑↓", "move".into()), ("enter", "restore".into()), ("esc", "back".into())]
             } else if picker.mode.is_some() {
-                vec![("↑↓", "move".into()), ("1-3", "pick".into()), ("enter", "copy".into()), ("esc", "back".into())]
+                let mut keys = vec![("↑↓", "move".into()), ("1-3", "pick".into()), ("enter", "copy".into()), ("esc", "back".into())];
+                if picker.project.is_some() {
+                    keys.insert(3, ("s", "save for project".into()));
+                }
+                keys
             } else {
                 let mut keys = vec![
                     ("↑↓", "move".into()),
@@ -308,6 +312,9 @@ pub fn draw(f: &mut Frame, app: &App) {
                 ];
                 if picker.restorable.is_some() {
                     keys.insert(7, ("u", "undo delete".into()));
+                }
+                if picker.project.is_some() {
+                    keys.insert(3, ("s", "save for project".into()));
                 }
                 keys
             }
@@ -771,11 +778,12 @@ fn draw_rules_picker(f: &mut Frame, area: Rect, picker: &crate::app::RulesPicker
             (lines, footer, if noun == "skill" { " Skill versions " } else { " Prompt versions " }, 2 + v.cursor * 2)
         }
         (None, None) => {
-            let mut lines = vec![
-                Line::from(dim("Copy the command that starts Claude Code with:")),
+            let mut lines = vec![Line::from(dim("Copy the command that starts Claude Code with:"))];
+            lines.extend(project_note(picker));
+            lines.extend([
                 Line::from(""),
                 Line::from(vec![Span::styled("Prompts", Style::new().bold()), dim(" · rules added to the session's system prompt")]),
-            ];
+            ]);
             // The skills follow the prompts under a heading of their own.
             let first_skill = picker.library.iter().position(|r| r.kind == crate::rules::Kind::Skill);
             // Summaries wrap instead of being cut, so each one can be read in full.
@@ -838,7 +846,8 @@ fn draw_rules_picker(f: &mut Frame, area: Rect, picker: &crate::app::RulesPicker
                 lines.push(row(m == mode, format!("{} ", i + 1), m.title().to_string(), None));
                 lines.push(Line::from(dim(format!("    {}", m.summary()))));
             }
-            let footer = vec![Line::from(""), Line::from(dim("A command applies to new conversations; your choice is remembered."))];
+            let mut footer = vec![Line::from(""), Line::from(dim("A command applies to new conversations; your choice is remembered."))];
+            footer.extend(project_note(picker));
             (lines, footer, " Launch command · 2 of 2 ", 2)
         }
     };
@@ -858,6 +867,16 @@ fn draw_rules_picker(f: &mut Frame, area: Rect, picker: &crate::app::RulesPicker
     let visible = inner.height as usize;
     let scroll = (cursor_line + 2).saturating_sub(visible).min(body_len.saturating_sub(1));
     f.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), inner);
+}
+
+/// Where the picker's ticks come from, and what `s` saves them for.
+fn project_note(picker: &crate::app::RulesPicker) -> Option<Line<'static>> {
+    let p = picker.project.as_ref()?;
+    let name = &p.project.name;
+    Some(match p.saved {
+        Some(_) => hint(&[("", &format!("Ticked: the set saved for {name} · ")), ("s", &format!(" saves the ticks as the set for {name}"))]),
+        None => hint(&[("", &format!("Ticked: your defaults, because {name} has no saved set · ")), ("s", &format!(" saves the ticks as the set for {name}"))]),
+    })
 }
 
 /// `path` with the home directory shown as `~`.
@@ -1753,7 +1772,7 @@ fn now_line(s: &Session, width: usize) -> Line<'static> {
 }
 
 /// Model, permission mode and folder, then the agents by type and the skills the session ran.
-fn session_lines(s: &Session, tick: u64) -> Vec<Line<'static>> {
+fn session_lines(s: &Session, tick: u64, project: Option<&crate::app::ProjectSet>) -> Vec<Line<'static>> {
     let sep = || dim("   ·   ");
     let mut about = vec![label("session")];
     let model = s.snapshot.as_ref().and_then(|x| x.model.clone()).or(s.model.clone());
@@ -1795,6 +1814,10 @@ fn session_lines(s: &Session, tick: u64) -> Vec<Line<'static>> {
             }
         }
         lines.push(Line::from(started));
+    } else if let Some((name, keys)) = project.and_then(|p| Some((&p.name, p.keys.as_ref()?))) {
+        // jazari didn't start this session, so the project's set is only a likely guess.
+        let set = if keys.is_empty() { "only Working with jazari".to_string() } else { keys.join(", ") };
+        lines.push(Line::from(vec![label("started"), Span::raw(set), dim(format!("  (project set of {name}, not confirmed)"))]));
     }
     let mut skills_list: Vec<_> = s.all_skills().into_iter().collect();
     skills_list.sort_by(|a, b| b.1.tokens.total().cmp(&a.1.tokens.total()).then(b.1.calls.cmp(&a.1.calls)));
@@ -1991,7 +2014,7 @@ fn draw_history(f: &mut Frame, area: Rect, app: &App, s: &Session) {
     let all = s.timeline();
     let events = app.history(s);
     let total = s.total_tokens();
-    let about = session_lines(s, app.tick);
+    let about = session_lines(s, app.tick, app.project_sets.get(&s.cwd));
     let [summary, list, detail] = Layout::vertical([
         Constraint::Length(6 + about.len() as u16),
         Constraint::Min(6),

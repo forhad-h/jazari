@@ -3,6 +3,12 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- The `c` picker ticks the project set of the selected session's folder, also for "File path only"
+- `s` in the `c` picker saves the ticked prompts and skills as the project's set
+- Session details show the project's saved set for a session that jazari did not start, marked "not confirmed"
+
 ## 1.0.10 - 2026-11-29
 
 - jazari answers a worker's routine question with the worker's recommended option; risky questions still come to you

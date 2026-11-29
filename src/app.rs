@@ -8,7 +8,7 @@ use ratatui::crossterm::event::{self, DisableBracketedPaste, DisableMouseCapture
 use ratatui::backend::Backend;
 use ratatui::crossterm::execute;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
@@ -153,6 +153,8 @@ pub struct App {
     pub copy_note: Option<CopyNote>,
     /// The `c` picker for which rules the copied command loads, drawn over the current view while open.
     pub rules_picker: Option<RulesPicker>,
+    /// Each session folder's project set, read for the history view's "started" line.
+    pub project_sets: HashMap<String, ProjectSet>,
     /// Writing or revising a prompt from the picker, drawn over it and given its keys while open.
     pub prompt_view: Option<crate::prompt_view::PromptView>,
     pub board: BoardState,
@@ -234,7 +236,45 @@ pub struct RulesPicker {
     pub versions: Option<VersionList>,
     /// The prompt or skill deleted last, which `u` brings back.
     pub restorable: Option<(String, crate::rules::Kind)>,
+    /// The project of the selected session's folder, which `s` saves the ticked set for.
+    pub project: Option<PickerProject>,
 }
+
+/// The project the `c` picker can save a set for, and what is saved for it now.
+pub struct PickerProject {
+    pub project: crate::project::Project,
+    pub saved: Option<crate::project::Saved>,
+}
+
+impl PickerProject {
+    /// The project of `dir` and the keys to tick at the start: its saved set, else `defaults` as
+    /// they are.
+    fn find(data: &Path, dir: &Path, git: crate::project::Git, library: &[crate::rules::Rule], defaults: &[String]) -> (PickerProject, Vec<String>) {
+        let (project, saved, res) = crate::project::set_for(data, dir, git, library, defaults);
+        let keys = if saved.is_some() { res.keys } else { defaults.to_vec() };
+        (PickerProject { project, saved }, keys)
+    }
+
+    /// Saves `keys` as the project's set, keeping its teammates' set.
+    fn save(&mut self, data: &Path, keys: Vec<String>) -> anyhow::Result<()> {
+        let saved = crate::project::Saved { keys, ..self.saved.clone().unwrap_or_default() };
+        crate::project::save_in(data, &self.project, &saved)?;
+        self.saved = Some(saved);
+        Ok(())
+    }
+}
+
+/// A project's saved set, for the "started" line of a session that jazari didn't start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectSet {
+    pub name: String,
+    /// None when the project has no saved set.
+    pub keys: Option<Vec<String>>,
+    read: Instant,
+}
+
+/// How long a project's set is reused before its file and git are read again.
+const PROJECT_SET_FOR: Duration = Duration::from_secs(30);
 
 /// The earlier versions of one of the user's prompts, newest first.
 pub struct VersionList {
@@ -264,6 +304,13 @@ impl RulesPicker {
         self.cursor = select.and_then(|k| library.iter().position(|r| r.key == k)).unwrap_or(self.cursor).min(library.len().saturating_sub(1));
         self.library = library;
     }
+}
+
+/// The project of `dir` and its saved set.
+fn project_set_of(data: &Path, dir: &Path, git: crate::project::Git) -> ProjectSet {
+    let p = crate::project::find(dir, git);
+    let keys = crate::project::load_in(data, &p).map(|s| s.keys.into_iter().filter(|k| k != crate::rules::ALWAYS).collect());
+    ProjectSet { name: p.name, keys, read: Instant::now() }
 }
 
 /// How long a success note stays in the footer. Errors stay until a key, so one isn't missed.
@@ -518,6 +565,7 @@ impl App {
             note_shown: None,
             copy_note: None,
             rules_picker: None,
+            project_sets: HashMap::new(),
             prompt_view: None,
             board: BoardState::default(),
             badges: None,
@@ -616,12 +664,49 @@ impl App {
         }
     }
 
-    /// Opens the `c` picker with the prompts chosen last time ticked.
+    /// Opens the `c` picker with the selected session's project set ticked, or without one the
+    /// prompts chosen last time.
     fn open_rules_picker(&mut self) {
         let library = crate::rules::pickable();
-        let saved = crate::settings::rules();
-        let ticked = library.iter().map(|r| saved.contains(&r.key)).collect();
-        self.rules_picker = Some(RulesPicker { library, ticked, cursor: 0, mode: None, deleting: None, versions: None, restorable: None });
+        let defaults = crate::settings::rules();
+        let dir = self.selected_session().map(|s| PathBuf::from(&s.cwd)).filter(|d| !d.as_os_str().is_empty() && d.is_dir());
+        let (project, keys) = match dir {
+            Some(dir) => {
+                let (p, keys) = PickerProject::find(&crate::data_dir(), &dir, &crate::project::git_common_dir, &library, &defaults);
+                (Some(p), keys)
+            }
+            None => (None, defaults),
+        };
+        let ticked = library.iter().map(|r| keys.contains(&r.key)).collect();
+        self.rules_picker = Some(RulesPicker { library, ticked, cursor: 0, mode: None, deleting: None, versions: None, restorable: None, project });
+    }
+
+    /// `s` in the picker: the ticked prompts and skills become the project's set.
+    fn save_picker_for_project(&mut self) {
+        let Some(picker) = self.rules_picker.as_mut() else { return };
+        let keys: Vec<String> = picker.chosen().iter().map(|r| r.key.clone()).collect();
+        let Some(p) = picker.project.as_mut() else {
+            self.error = Some("no session folder selected, so there is no project to save for ".into());
+            return;
+        };
+        match p.save(&crate::data_dir(), keys) {
+            Ok(()) => {
+                let name = p.project.name.clone();
+                self.project_sets.clear();
+                self.info = Some(format!("saved for {name}: c and jazari claude start with this set there "));
+            }
+            Err(e) => self.error = Some(format!("couldn't save the set for the project: {e:#} ")),
+        }
+    }
+
+    /// Reads the project set of the history view's session again when it is old.
+    fn refresh_project_set(&mut self) {
+        let Some(cwd) = self.selected_session().filter(|s| s.launch_set.is_empty()).map(|s| s.cwd.clone()) else { return };
+        if cwd.is_empty() || self.project_sets.get(&cwd).is_some_and(|p| p.read.elapsed() < PROJECT_SET_FOR) {
+            return;
+        }
+        let set = project_set_of(&crate::data_dir(), Path::new(&cwd), &crate::project::git_common_dir);
+        self.project_sets.insert(cwd, set);
     }
 
     /// Routes a key to the prompt writer; a saved prompt joins the picker's library, ticked.
@@ -728,14 +813,18 @@ impl App {
                 KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => picker.mode = Some(mode.step(1)),
                 KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => picker.mode = Some(mode.step(-1)),
                 KeyCode::Char(d) if Choice::numbered(d).is_some() => picker.mode = Choice::numbered(d),
+                KeyCode::Char('s') => self.save_picker_for_project(),
                 KeyCode::Enter => {
                     let keys: Vec<String> = picker.chosen().iter().map(|r| r.key.clone()).collect();
                     let library = std::mem::take(&mut picker.library);
+                    // A project's own set stays its own: it doesn't become the defaults of every other folder.
+                    let project_set = picker.project.as_ref().is_some_and(|p| p.saved.is_some());
                     self.rules_picker = None;
                     let chosen = crate::rules::known(&library, &keys);
                     if self.copy_launch_command(&chosen, mode) {
                         let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
-                        if let Err(e) = crate::settings::set_rules(&keys).and_then(|()| crate::settings::set_launch_mode(mode)) {
+                        let saved = if project_set { Ok(()) } else { crate::settings::set_rules(&keys) };
+                        if let Err(e) = saved.and_then(|()| crate::settings::set_launch_mode(mode)) {
                             self.error = Some(format!("couldn't save the chosen prompts: {e:#}"));
                         }
                     }
@@ -796,6 +885,7 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => picker.cursor = picker.cursor.saturating_sub(1),
             KeyCode::Char(' ' | 'x') => picker.toggle(picker.cursor),
             KeyCode::Char(d @ '1'..='9') => picker.toggle(d as usize - '1' as usize),
+            KeyCode::Char('s') => self.save_picker_for_project(),
             KeyCode::Enter if picker.chosen().is_empty() => self.error = Some("tick at least one with space ".into()),
             KeyCode::Enter => picker.mode = Some(crate::settings::launch_mode()),
             _ => {}
@@ -1042,6 +1132,9 @@ impl App {
             self.refresh_pin();
             if self.view == View::Board {
                 self.refresh_board();
+            }
+            if self.view == View::History {
+                self.refresh_project_set();
             }
         }
         // Every refresh, so a Stop that leaves a background shell never shows as idle.
@@ -1556,6 +1649,42 @@ mod tests {
         }
         let at = |code: &str| text.find(code).unwrap();
         assert!(at("?1000l") < at("?1049l") && at("?2004l") < at("?1049l"), "the alternate screen is left last");
+    }
+
+    fn rule(key: &str) -> crate::rules::Rule {
+        crate::rules::Rule::new(key.into(), format!("{key} title"), "summary".into(), "body".into(), false, crate::rules::Kind::Prompt)
+    }
+
+    #[test]
+    fn the_picker_ticks_the_project_set_and_s_saves_it() {
+        let root = std::env::temp_dir().join(format!("jazari-app-project-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (data, dir) = (root.join("data"), root.join("shop"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let no_git = |_: &Path| None;
+        let library = vec![rule("coordination"), rule("output-hygiene"), rule("easy-english")];
+        let defaults = vec!["coordination".to_string()];
+
+        // Without a saved set, the defaults are ticked as they are.
+        let (mut p, keys) = PickerProject::find(&data, &dir, &no_git, &library, &defaults);
+        assert_eq!((keys, p.saved.is_none()), (defaults.clone(), true));
+        assert_eq!(project_set_of(&data, &dir, &no_git).keys, None, "nothing to show on the started line");
+
+        // `s` saves the ticks and keeps the teammates' set.
+        crate::project::save_in(&data, &p.project, &crate::project::Saved { teammates: Some(vec!["easy-english".into()]), ..Default::default() }).unwrap();
+        p.saved = crate::project::load_in(&data, &p.project);
+        p.save(&data, vec!["output-hygiene".into(), "easy-english".into()]).unwrap();
+        let saved = crate::project::load_in(&data, &p.project).unwrap();
+        assert_eq!(saved.keys, ["output-hygiene", "easy-english"]);
+        assert_eq!(saved.teammates, Some(vec!["easy-english".to_string()]));
+
+        // The next picker for that folder, in any mode, starts from the project's set.
+        let (p, keys) = PickerProject::find(&data, &dir, &no_git, &library, &defaults);
+        assert!(p.saved.is_some());
+        assert_eq!(keys, ["output-hygiene", "easy-english"]);
+        let set = project_set_of(&data, &dir, &no_git);
+        assert_eq!((set.name.as_str(), set.keys), ("shop", Some(vec!["output-hygiene".to_string(), "easy-english".to_string()])));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn key(s: &str, a: &str) -> (String, String) {
