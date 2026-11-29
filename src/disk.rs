@@ -386,6 +386,11 @@ pub fn hook() -> Option<String> {
         if refuse.is_none() && event == "PreToolUse" {
             refuse = crate::context::block_check(&raw, id);
         }
+        // A browser tool while Chrome is closed because jazari closed it: Chrome starts, and this
+        // one call is refused with a request to wait and try again.
+        if refuse.is_none() && event == "PreToolUse" {
+            refuse = raw["tool_name"].as_str().and_then(crate::focus::reopen_for_tool).map(String::from);
+        }
     }
     // The handoff's prompt is only stored, never run: its text is not checked as commands, so a
     // prompt that mentions a command can't stop an unattended handoff with a question.

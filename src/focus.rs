@@ -614,7 +614,13 @@ impl Sys for Machine {
     }
 
     fn record(&mut self, what: &str, target: &str, outcome: &str, detail: &str) {
-        let a = crate::act::Action::new(crate::act::Kind::Setting, format!("{what}:{target}")).detail(detail);
+        let kind = match what {
+            "quit-app" => crate::act::Kind::QuitApp,
+            "open-app" => crate::act::Kind::OpenApp,
+            _ => crate::act::Kind::Setting,
+        };
+        let target = if kind == crate::act::Kind::Setting { format!("focus-{what}:{target}") } else { target.to_string() };
+        let a = crate::act::Action::new(kind, target).detail(detail);
         crate::act::record(&a, outcome, "");
     }
 
@@ -810,16 +816,30 @@ pub fn reopen_for_tool(tool: &str) -> Option<&'static str> {
         return None;
     }
     let mut list = load_closed();
-    let i = list.iter().position(|c| c.bundle == CHROME)?;
-    if real_apps_running(CHROME) {
-        list.remove(i);
+    let before = list.len();
+    let refusal = reopen_core(tool, &mut list, real_apps_running, open_app);
+    if list.len() != before {
         let _ = save_closed(&list);
+    }
+    if refusal.is_some() {
+        Machine.record("open-app", "Google Chrome", "done", "a session called a browser tool");
+    }
+    refusal
+}
+
+/// The decision behind [`reopen_for_tool`]. Chrome leaves the closed list when it is running
+/// again or when jazari starts it, so only the first browser call is refused.
+fn reopen_core(tool: &str, closed: &mut Vec<Closed>, running: impl Fn(&str) -> bool, open: impl FnOnce(&str) -> anyhow::Result<()>) -> Option<&'static str> {
+    if !tool.starts_with(BROWSER_TOOL) {
         return None;
     }
-    open_app(CHROME).ok()?;
-    let c = list.remove(i);
-    let _ = save_closed(&list);
-    Machine.record("open-app", &c.name, "done", "a session called a browser tool");
+    let i = closed.iter().position(|c| c.bundle == CHROME)?;
+    if running(CHROME) {
+        closed.remove(i);
+        return None;
+    }
+    open(CHROME).ok()?;
+    closed.remove(i);
     Some(CHROME_RETRY)
 }
 
@@ -1297,5 +1317,35 @@ pub mod tests {
         assert_eq!(find_closed(&[Closed { name: "Google Chrome".into(), bundle: CHROME.into(), at: 0.0 }], "google chrome").map(|c| c.bundle.as_str()), Some(CHROME));
         assert!(find_closed(&[], "Slack").is_none(), "--reopen opens only an app that jazari closed");
         assert!(reopen_for_tool("Bash").is_none());
+    }
+
+    #[test]
+    fn a_browser_call_with_chrome_closed_by_jazari_starts_it_and_is_refused_once() {
+        let chrome = || vec![Closed { name: "Google Chrome".into(), bundle: CHROME.into(), at: 0.0 }];
+        let mut list = chrome();
+        let mut opened = Vec::new();
+        assert_eq!(reopen_core("Bash", &mut list, |_| false, |b| {
+            opened.push(b.to_string());
+            Ok(())
+        }), None, "other tools are not affected");
+        assert_eq!(reopen_core("Read", &mut list, |_| false, |_| Ok(())), None);
+        assert_eq!(list.len(), 1);
+        assert_eq!(reopen_core("mcp__claude-in-chrome__navigate", &mut list, |_| false, |b| {
+            opened.push(b.to_string());
+            Ok(())
+        }), Some(CHROME_RETRY));
+        assert_eq!(opened, [CHROME]);
+        assert!(CHROME_RETRY.contains("Wait 15 seconds, then make the same call again"));
+        assert_eq!(reopen_core("mcp__claude-in-chrome__navigate", &mut list, |_| false, |_| panic!("opened twice")), None, "only the first call is refused");
+
+        // Chrome that the founder closed, or that is running again, is left alone.
+        assert_eq!(reopen_core("mcp__claude-in-chrome__find", &mut Vec::new(), |_| false, |_| panic!("not jazari's to open")), None);
+        let mut list = chrome();
+        assert_eq!(reopen_core("mcp__claude-in-chrome__find", &mut list, |_| true, |_| panic!("already running")), None);
+        assert!(list.is_empty());
+        // When Chrome cannot be started, the call goes through and says nothing.
+        let mut list = chrome();
+        assert_eq!(reopen_core("mcp__claude-in-chrome__find", &mut list, |_| false, |_| anyhow::bail!("no open")), None);
+        assert_eq!(list.len(), 1);
     }
 }

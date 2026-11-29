@@ -348,8 +348,10 @@ jazari cannot see that call. So "Close all" leaves them out, and only their own 
 app uses the microphone, jazari does not offer them at all. An app's memory includes its helper
 processes, so the memory of Chrome includes all its helper processes.
 
-A session that needs a closed app again runs `jazari watch focus --reopen "<app>"`.
-jazari opens only apps that it closed. Every question,
+If jazari closed Chrome and a session then calls a Claude in Chrome tool, jazari starts Chrome.
+It refuses that one call and asks the session to wait 15 seconds and try again. A session that
+needs another closed app runs `jazari watch focus --reopen "<app>"`. jazari opens only apps that
+it closed. Every question,
 answer and close is in `jazari watch actions`, and `jazari watch pause` stops the questions.
 
 ### Talking to sessions

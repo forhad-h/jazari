@@ -1046,8 +1046,9 @@ mod tests {
             "bridge.rs: a reply to the founder's own message",
             "bridge.rs: a reply: the pairing the founder started is done",
             "bridge.rs: a reply to the founder's command",
+            "bridge.rs: memory is high, and the founder decides which apps to close",
         ];
-        let sends = ["say(d,", "once(d,", "tell_founder(", "bot.send(", "send_with_buttons(", "(d.notify)("];
+        let sends = ["say(d,", "once(d,", "tell_founder(", "bot.send(", "send_with_buttons(", "(d.notify)(", "send_card("];
         let mut found = Vec::new();
         for (file, text) in [("supervisor.rs", include_str!("supervisor.rs")), ("mod.rs", include_str!("mod.rs")), ("bridge.rs", include_str!("bridge.rs"))] {
             let code = text.split("#[cfg(test)]").next().unwrap();
