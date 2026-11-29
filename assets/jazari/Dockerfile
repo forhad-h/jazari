@@ -4,11 +4,22 @@
 FROM node:22-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      git ca-certificates curl jq ripgrep make build-essential pkg-config sqlite3 shellcheck \
+      git ca-certificates curl xz-utils jq ripgrep make build-essential pkg-config sqlite3 shellcheck \
       python3 python3-venv python3-pip python-is-python3 \
  && rm -rf /var/lib/apt/lists/*
 ARG CLAUDE_CODE_VERSION=2.1.332
 RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION} && npm cache clean --force
+# jazari's risk check, which a PreToolUse hook runs before each tool call of a worker. It comes from
+# the jazari release with the supervisor's own version, checked against the release's sha256 file.
+# Without JAZARI_VERSION (a jazari version with no release), the image has no check.
+ARG JAZARI_VERSION
+RUN if [ -n "$JAZARI_VERSION" ]; then \
+      f="jazari-$(uname -m)-unknown-linux-gnu" \
+      && url="https://github.com/forhad-h/jazari/releases/download/v${JAZARI_VERSION}/$f.tar.xz" \
+      && cd /tmp && curl -fsSLO "$url" && curl -fsSLO "$url.sha256" && sha256sum -c "$f.tar.xz.sha256" \
+      && tar -xJf "$f.tar.xz" && install -m 0755 "$f/jazari" /usr/local/bin/jazari && rm -rf /tmp/jazari-* \
+      && jazari --version; \
+    fi
 USER node
 ENV PATH=/home/node/.local/bin:$PATH \
     PIP_BREAK_SYSTEM_PACKAGES=1 \

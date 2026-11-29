@@ -113,6 +113,8 @@ pub struct Outcome {
     pub input: i64,
     pub output: i64,
     pub cache_read: i64,
+    /// Tool calls that the risk check refused: `(rule, reason)`.
+    pub refused: Vec<(String, String)>,
 }
 
 impl Outcome {
@@ -131,6 +133,7 @@ impl Outcome {
             input: 0,
             output: 0,
             cache_read: 0,
+            refused: Vec::new(),
         }
     }
 }
@@ -165,6 +168,12 @@ pub struct Setup<'a> {
 /// What a read-only judge may use.
 const READ_ONLY_TOOLS: &str = "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*)";
 
+/// The settings every run gets on its command line: jazari's risk check before each tool call. A
+/// worker can't change its command line, and these settings come before the project's own, so a
+/// project file with `disableAllHooks` doesn't turn the check off. An image without jazari (a
+/// version with no release) runs the hook, which then does nothing.
+pub const RISK_HOOK: &str = r#"{"disableAllHooks":false,"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"test -x /usr/local/bin/jazari || exit 0; exec /usr/local/bin/jazari watch risk --container-hook","timeout":30}]}]}}"#;
+
 /// The command run in the container: `claude` under a time limit.
 pub fn args(task: &Task, s: &Setup) -> Vec<String> {
     let mut a: Vec<String> = ["timeout", "--kill-after=30", &RUN_TIMEOUT_SECS.to_string(), "claude", "-p"].map(String::from).to_vec();
@@ -176,7 +185,7 @@ pub fn args(task: &Task, s: &Setup) -> Vec<String> {
     } else {
         a.extend(["--permission-mode", "bypassPermissions"].map(String::from));
     }
-    a.extend(["--append-system-prompt", s.system_prompt, "--json-schema", RESULT_SCHEMA].map(String::from));
+    a.extend(["--append-system-prompt", s.system_prompt, "--json-schema", RESULT_SCHEMA, "--settings", RISK_HOOK].map(String::from));
     a
 }
 
@@ -226,6 +235,28 @@ pub struct Reader {
     limits: Option<Limits>,
     result: Option<Value>,
     session: Option<String>,
+    refused: Vec<(String, String)>,
+}
+
+/// The most refusals a run records.
+const MAX_REFUSED: usize = 20;
+
+/// The risk check's refusal in a tool result: `(rule, reason)`. Only an error result counts, so a
+/// command that prints the same words is not a refusal.
+fn refusal(block: &Value) -> Option<(String, String)> {
+    if block["type"] != "tool_result" || block["is_error"] != true {
+        return None;
+    }
+    let text = match &block["content"] {
+        Value::String(t) => t.clone(),
+        Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join(""),
+        _ => return None,
+    };
+    let at = text.find(crate::risk::CONTAINER_REFUSAL)?;
+    let rest = text[at + crate::risk::CONTAINER_REFUSAL.len()..].strip_prefix(" (")?;
+    let (rule, reason) = rest.split_once("): ")?;
+    let reason = reason.split(". Nobody can approve it").next().unwrap_or(reason);
+    Some((crate::hook::truncate(rule, 40), crate::hook::truncate(reason, 300)))
 }
 
 impl Reader {
@@ -236,6 +267,11 @@ impl Reader {
         }
         if self.session.is_none() {
             self.session = v["session_id"].as_str().map(String::from);
+        }
+        if v["type"] == "user" && self.refused.len() < MAX_REFUSED {
+            let blocks = v["message"]["content"].as_array().map(Vec::as_slice).unwrap_or_default();
+            self.refused.extend(blocks.iter().filter_map(refusal));
+            self.refused.truncate(MAX_REFUSED);
         }
         if v["type"] == "result" {
             self.result = Some(v);
@@ -298,6 +334,7 @@ impl Reader {
         }
         out.limits = self.limits;
         out.session = self.session;
+        out.refused = self.refused;
         out
     }
 }
@@ -379,6 +416,29 @@ pub mod tests {
         let has = |k: &str, v: &str| a.windows(2).any(|w| w[0] == k && w[1] == v);
         assert!(has("--output-format", "stream-json") && has("--max-turns", "30") && has("--permission-mode", "bypassPermissions"));
         assert!(has("--json-schema", RESULT_SCHEMA) && serde_json::from_str::<Value>(RESULT_SCHEMA).is_ok());
+        assert!(has("--settings", RISK_HOOK) && has_j("--settings", RISK_HOOK), "every run, judges too, gets the risk check");
+        let hook: Value = serde_json::from_str(RISK_HOOK).unwrap();
+        assert_eq!(hook["disableAllHooks"], false);
+        assert!(hook["hooks"]["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap().ends_with("jazari watch risk --container-hook"));
+    }
+
+    #[test]
+    fn refusals_by_the_risk_check_are_read_from_the_run() {
+        let why = |rule: &str, reason: &str| format!("{} ({rule}): {reason}. Nobody can approve it during this run. Don't retry it.", crate::risk::CONTAINER_REFUSAL);
+        let result = |content: Value, is_error: bool| json!({ "type": "user", "message": { "role": "user", "content": [
+            { "type": "tool_result", "tool_use_id": "t1", "is_error": is_error, "content": content }
+        ] } }).to_string();
+        let o = read(&[
+            // Claude Code 2.1.332 puts this prefix before a hook's deny reason.
+            result(json!(format!("PreToolUse:Bash hook error: {}", why("download-exec", "piping a download into `sh`"))), true),
+            result(json!([{ "type": "text", "text": why("delete-root", "it deletes /") }]), true),
+            // A command that only prints the words is not a refusal.
+            result(json!(why("fake", "printed by a command")), false),
+        ]);
+        assert_eq!(o.refused, vec![
+            ("download-exec".to_string(), "piping a download into `sh`".to_string()),
+            ("delete-root".to_string(), "it deletes /".to_string()),
+        ]);
     }
 
     #[test]
