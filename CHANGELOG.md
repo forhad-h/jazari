@@ -3,7 +3,7 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## Unreleased
+## 1.0.17 - 2026-11-29
 
 - The red team proves each finding with an exploit that has a harmless control request; no proof means no finding
 - Each red-team run first runs every earlier exploit again, then checks every route as 4 identities
