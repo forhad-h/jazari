@@ -67,8 +67,6 @@ const STALE_SECS: f64 = 12.0 * 3600.0;
 pub enum View {
     List,
     History,
-    /// One session's subagents: launching skill, tokens used, context left.
-    Agents,
     Usage,
     /// The shared AGENT-BOARD.md of the selected session's repo.
     Board,
@@ -1074,11 +1072,7 @@ impl App {
     }
 
     fn scroll(&mut self, delta: isize) {
-        let len = match (self.view, self.selected_session()) {
-            (View::Agents, Some(s)) => s.subagents.len() + 1,
-            (_, Some(s)) => self.history(s).len(),
-            _ => 0,
-        };
+        let len = self.selected_session().map_or(0, |s| self.history(s).len());
         let max = len.saturating_sub(1) as isize;
         self.history_scroll = (self.history_scroll as isize + delta).clamp(0, max) as usize;
         self.detail_scroll = 0;
@@ -1426,8 +1420,8 @@ impl App {
             }
             (View::List, KeyCode::Char('p')) => self.open_share(),
             (View::List, KeyCode::Char('P')) => self.toggle_pin(),
-            (View::List | View::History | View::Agents, KeyCode::Char('y')) => self.copy_session_id(),
-            (View::List | View::History | View::Agents, KeyCode::Char('b')) => self.open_board(),
+            (View::List | View::History, KeyCode::Char('y')) => self.copy_session_id(),
+            (View::List | View::History, KeyCode::Char('b')) => self.open_board(),
             (View::List | View::Board, KeyCode::Char('c')) => self.open_rules_picker(),
             (View::List, KeyCode::Char('n')) => self.prompt_view = Some(crate::prompt_view::PromptView::new(crate::prompt_view::Env::real(crate::rules::Kind::Prompt))),
             (View::Board, KeyCode::Esc | KeyCode::Char('b') | KeyCode::Left | KeyCode::Char('h')) => self.view = View::List,
@@ -1447,15 +1441,13 @@ impl App {
             }
             (View::History, KeyCode::Char('J')) => self.scroll_detail(3),
             (View::History, KeyCode::Char('K')) => self.scroll_detail(-3),
-            (View::List | View::History, KeyCode::Tab) => self.open(View::Agents),
-            (View::Agents, KeyCode::Tab) => self.open(View::History),
-            (View::History | View::Agents, KeyCode::Esc | KeyCode::Enter | KeyCode::Left | KeyCode::Char('h')) => self.view = View::List,
-            (View::History | View::Agents, KeyCode::Down | KeyCode::Char('j')) => self.scroll(1),
-            (View::History | View::Agents, KeyCode::Up | KeyCode::Char('k')) => self.scroll(-1),
-            (View::History | View::Agents, KeyCode::PageDown | KeyCode::Char(' ')) => self.scroll(10),
-            (View::History | View::Agents, KeyCode::PageUp) => self.scroll(-10),
-            (View::History | View::Agents, KeyCode::Home | KeyCode::Char('g')) => self.scroll(isize::MIN / 2),
-            (View::History | View::Agents, KeyCode::End | KeyCode::Char('G')) => self.scroll(isize::MAX / 2),
+            (View::History, KeyCode::Esc | KeyCode::Enter | KeyCode::Left | KeyCode::Char('h')) => self.view = View::List,
+            (View::History, KeyCode::Down | KeyCode::Char('j')) => self.scroll(1),
+            (View::History, KeyCode::Up | KeyCode::Char('k')) => self.scroll(-1),
+            (View::History, KeyCode::PageDown | KeyCode::Char(' ')) => self.scroll(10),
+            (View::History, KeyCode::PageUp) => self.scroll(-10),
+            (View::History, KeyCode::Home | KeyCode::Char('g')) => self.scroll(isize::MIN / 2),
+            (View::History, KeyCode::End | KeyCode::Char('G')) => self.scroll(isize::MAX / 2),
             _ => {}
         }
         Action::None
@@ -1796,7 +1788,7 @@ mod tests {
         assert!(!a.on_drawn(Announcement::shows_in(View::List), start), "recorded once");
         assert!(!a.expired(start + ANNOUNCE_FOR / 2), "it outlives the next key press");
         assert!(a.expired(start + ANNOUNCE_FOR));
-        for view in [View::History, View::Agents, View::Usage, View::Board] {
+        for view in [View::History, View::Usage, View::Board] {
             assert!(!Announcement::shows_in(view));
         }
     }
