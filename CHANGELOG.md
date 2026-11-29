@@ -5,6 +5,7 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- `jazari watch focus` works when Terminal is the app in front, and offers small apps such as TextEdit and Preview
 - The `c` picker ticks the project set of the selected session's folder, also for "File path only"
 - `s` in the `c` picker saves the ticked prompts and skills as the project's set
 - Session details show the project's saved set for a session that jazari did not start, marked "not confirmed"
