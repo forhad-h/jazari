@@ -70,7 +70,7 @@ jazari watch focus       # free memory: choose apps to close (macOS; see "Free m
 
 Restart running Claude Code sessions after `install` so they pick up the hooks.
 
-Keys: `↑↓`/`jk` select · `enter` session details (with its subagents) · `y` copy the session name and id · `t` send the session a message · `x` stop it before its next tool call · `X` interrupt it now · `r` answer the session's permission prompt, question or plan, with an option or your own text (`e`) (after `jazari watch answer --on`) · `u` usage history · `B` Build view: products, tasks and what jazari's workers ask you (see "Build view") · `,` settings: see every setting and change it (see "Settings view") · `D` disk cleanup (`enter` remove, `A` all tier A, `J` ask Claude, `o` auto-clean on/off, `r` rescan) · `p` badges and share to LinkedIn · `P` pin a status window on top of other apps (macOS) · `b` agent board · `c` copy a launch command with your choice of prompts and skills, for a session or an agent team, or only the prompts' file path to paste into a running session; the selected session's project set is ticked, and `s` saves the ticks as that project's set; write your own (`n` new prompt or skill, `e` edit, `d` delete, `v` versions, `u` undo a delete) · `n` write a new prompt from a rough idea · `a` show/hide ended sessions · `m` alerts on/off · `s` cycle sort column (status → project → context → time → tokens) · `S` reverse sort · `?` all keys of the current view · `q` quit.
+Keys: `↑↓`/`jk` select · `enter` session details (with its subagents) · `y` copy the session name and id · `t` send the session a message · `x` stop it before its next tool call · `X` interrupt it now · `r` answer the session's permission prompt, question or plan, with an option or your own text (`e`); a question opens full screen with its tabs, option descriptions and previews (after `jazari watch answer --on`) · `u` usage history · `B` Build view: products, tasks and what jazari's workers ask you (see "Build view") · `,` settings: see every setting and change it (see "Settings view") · `D` disk cleanup (`enter` remove, `A` all tier A, `J` ask Claude, `o` auto-clean on/off, `r` rescan) · `p` badges and share to LinkedIn · `P` pin a status window on top of other apps (macOS) · `b` agent board · `c` copy a launch command with your choice of prompts and skills, for a session or an agent team, or only the prompts' file path to paste into a running session; the selected session's project set is ticked, and `s` saves the ticks as that project's set; write your own (`n` new prompt or skill, `e` edit, `d` delete, `v` versions, `u` undo a delete) · `n` write a new prompt from a rough idea · `a` show/hide ended sessions · `m` alerts on/off · `s` cycle sort column (status → project → context → time → tokens) · `S` reverse sort · `?` all keys of the current view · `q` quit.
 When the window is too narrow for every key hint, the footer ends with `? more`. `?` opens a box with every key of the current view and what each key does. `esc` or `?` closes the box. In a text box, `?` is text, the same as any other letter.
 The mouse wheel works like `↑↓` in every list and pane; to select text with the mouse, hold `Shift` (`Option` in macOS Terminal and iTerm2) while you drag.
 After `kill -9`, the dashboard cannot restore the terminal. Then mouse moves appear in the shell as text such as `35;32;21M`. Run `reset` to fix the terminal.
@@ -416,12 +416,20 @@ you through jazari.
   A prompt then waits for you in the dashboard, and
   the footer shows how many wait. The terminal prompt stays open too, and the first answer wins.
   For a permission prompt, `y` allows, `A` allows and adds the rule that Claude Code suggests, and
-  `n` denies. For a question, `1`-`9` chooses an option (or marks it, then `enter`, for a
-  multi-select question). In a question with one answer, `e` opens a line where you type your own
+  `n` denies. A question (AskUserQuestion) opens a full-screen window that shows what the
+  session's terminal shows. Each question has a tab with its header, and each option shows its
+  description under its name. If the highlighted option has a preview, the preview shows next to
+  the options, or under them in a narrow window. `↑↓` or `jk` moves the cursor, and `enter`
+  chooses the option. `1`-`9` chooses an option by its number. In a multi-select question,
+  `enter`, `space` or a number marks an option, and the last row (**Next** or **Submit**) moves
+  on. `←→` or `tab` moves between questions. A prompt with several questions ends with a
+  **Submit** tab that lists every answer, and `enter` there sends them all. In a question with one
+  answer, the last row **Type something** (or `e`) opens a line where you type your own
   answer, up to 500 characters. `enter` sends it, and `esc` goes back to the options. If the text
-  is the same as an option's name, the box sends that option. Claude gets the text exactly as you
-  typed it. The event log keeps it, with secrets such as tokens removed. `esc` leaves the prompt
-  to the terminal. With no answer before the wait
+  is the same as an option's name, the window sends that option. Claude gets the text exactly as you
+  typed it. The event log keeps it, with secrets such as tokens removed. On a system without
+  Touch ID, the arrow keys still move around a question's window so you can read it, but you
+  answer at the terminal. `esc` leaves the prompt to the terminal. With no answer before the wait
   ends, nothing is decided, and the terminal prompt stays.
 
   For a plan, the box shows the plan file, the first line and the plan text. `y` approves the plan,

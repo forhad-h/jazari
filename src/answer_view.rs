@@ -1,11 +1,16 @@
 //! The dashboard's answer box (`r`): a session's waiting permission prompt or question, answered
 //! with a key. The answer goes to the session's hook through [`crate::answer::server`]; the hook
 //! then asks for Touch ID or the Mac password before an allow or an answer applies.
+//!
+//! A permission prompt or a plan opens a small box. A question (AskUserQuestion) fills the screen
+//! and works like Claude Code's own question prompt: a tab per question, options with their
+//! descriptions, the highlighted option's preview beside them, and a review step before sending.
 
-use crate::answer::{Answer, MAX_TYPED, Request, clean};
+use crate::answer::{Answer, MAX_TYPED, Question, Request, clean};
+use crate::ui::wrap_line;
 use ratatui::Frame;
 use ratatui::crossterm::event::KeyCode;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
@@ -13,6 +18,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The most lines of a command or change that the box shows.
 const DETAIL_LINES: usize = 14;
+/// The narrowest window, inside its border, that shows a preview beside the options; a narrower
+/// one shows it below them.
+const SIDE_PREVIEW_WIDTH: u16 = 120;
 
 pub struct AnswerView {
     pub session: String,
@@ -20,15 +28,18 @@ pub struct AnswerView {
     pub req: Request,
     /// How many prompts of this session wait, this one included.
     pub waiting: usize,
-    /// The question being answered.
+    /// The tab in view: a question, or, after the last of several questions, the review step.
     step: usize,
+    /// The highlighted row of each question: an option, then "Type something" for a single-select
+    /// question or "Next" for a multi-select one.
+    cursor: Vec<usize>,
     chosen: BTreeMap<String, String>,
     /// The questions answered with typed text.
     typed: BTreeSet<String>,
-    /// The text being typed for the current question, while the input line is open (`e`).
+    /// The text being typed for the current question, while the input line is open.
     typing: Option<String>,
-    /// The options marked so far, for a multi-select question.
-    marked: Vec<bool>,
+    /// The options marked so far, for each multi-select question.
+    marked: Vec<Vec<bool>>,
     /// Whether this machine can confirm that the user is present. Without it, only deny is offered.
     can_allow: bool,
 }
@@ -43,26 +54,67 @@ pub enum Key {
 
 impl AnswerView {
     pub fn open(session: &str, name: String, req: Request, waiting: usize, can_allow: bool) -> AnswerView {
-        let marked = req.questions.first().map_or(Vec::new(), |q| vec![false; q.options.len()]);
-        AnswerView { session: session.to_string(), name, req, waiting, step: 0, chosen: BTreeMap::new(), typed: BTreeSet::new(), typing: None, marked, can_allow }
+        let marked = req.questions.iter().map(|q| vec![false; q.options.len()]).collect();
+        let cursor = vec![0; req.questions.len()];
+        AnswerView { session: session.to_string(), name, req, waiting, step: 0, cursor, chosen: BTreeMap::new(), typed: BTreeSet::new(), typing: None, marked, can_allow }
     }
 
     fn is_question(&self) -> bool {
         !self.req.questions.is_empty()
     }
 
-    /// Records the answer to the current question and moves on; the last one sends them all.
+    /// Whether the review step is in view. Only a prompt with several questions has one.
+    fn reviewing(&self) -> bool {
+        self.req.questions.len() > 1 && self.step == self.req.questions.len()
+    }
+
+    /// The last tab: the review step, or the only question.
+    fn last_step(&self) -> usize {
+        if self.req.questions.len() > 1 { self.req.questions.len() } else { 0 }
+    }
+
+    fn answered(&self, i: usize) -> bool {
+        self.chosen.contains_key(&self.req.questions[i].question)
+    }
+
+    fn all_answered(&self) -> bool {
+        (0..self.req.questions.len()).all(|i| self.answered(i))
+    }
+
+    /// Records an option as the answer to the current question and moves on.
     fn choose(&mut self, label: String) -> Key {
-        let q = &self.req.questions[self.step];
-        self.chosen.insert(q.question.clone(), label);
+        let q = self.req.questions[self.step].question.clone();
+        self.typed.remove(&q);
+        self.chosen.insert(q, label);
         self.typing = None;
+        self.next()
+    }
+
+    /// Moves on after an answer: a single question sends at once; with several, the next tab
+    /// opens, and after the last question the review step.
+    fn next(&mut self) -> Key {
+        if self.req.questions.len() == 1 {
+            return self.send();
+        }
         self.step += 1;
-        match self.req.questions.get(self.step) {
-            Some(next) => {
-                self.marked = vec![false; next.options.len()];
-                Key::Stay
-            }
-            None => Key::Send(Answer::Choose { answers: std::mem::take(&mut self.chosen), typed: std::mem::take(&mut self.typed) }),
+        Key::Stay
+    }
+
+    fn send(&mut self) -> Key {
+        Key::Send(Answer::Choose { answers: std::mem::take(&mut self.chosen), typed: std::mem::take(&mut self.typed) })
+    }
+
+    /// Marks or unmarks an option of the current multi-select question. The answer is the marked
+    /// labels in the options' order, joined with ", ".
+    fn toggle(&mut self, i: usize) {
+        let q = &self.req.questions[self.step];
+        let marks = &mut self.marked[self.step];
+        marks[i] = !marks[i];
+        let labels: Vec<&str> = q.options.iter().zip(marks.iter()).filter(|(_, m)| **m).map(|(o, _)| o.as_str()).collect();
+        if labels.is_empty() {
+            self.chosen.remove(&q.question);
+        } else {
+            self.chosen.insert(q.question.clone(), labels.join(", "));
         }
     }
 
@@ -80,8 +132,11 @@ impl AnswerView {
         if let Some(label) = q.options.iter().find(|o| o.eq_ignore_ascii_case(&text)) {
             return self.choose(label.clone());
         }
-        self.typed.insert(q.question.clone());
-        self.choose(text)
+        let q = q.question.clone();
+        self.chosen.insert(q.clone(), text);
+        self.typed.insert(q);
+        self.typing = None;
+        self.next()
     }
 
     /// A key while the input line is open: digits and letters are text here, and Esc goes back to
@@ -128,31 +183,66 @@ impl AnswerView {
                 _ => Key::Stay,
             };
         }
-        if !self.can_allow {
+        self.on_question_key(code)
+    }
+
+    /// A key on a question or the review step. Without a presence check the keys only move around,
+    /// so the user can read every question and preview but answers at the terminal.
+    fn on_question_key(&mut self, code: KeyCode) -> Key {
+        match code {
+            KeyCode::Right | KeyCode::Tab => {
+                self.step = (self.step + 1).min(self.last_step());
+                return Key::Stay;
+            }
+            KeyCode::Left | KeyCode::BackTab => {
+                self.step = self.step.saturating_sub(1);
+                return Key::Stay;
+            }
+            _ => {}
+        }
+        if self.reviewing() {
+            if code == KeyCode::Enter && self.can_allow {
+                match (0..self.req.questions.len()).find(|&i| !self.answered(i)) {
+                    Some(i) => self.step = i,
+                    None => return self.send(),
+                }
+            }
             return Key::Stay;
         }
         let q = self.req.questions[self.step].clone();
+        let rows = q.options.len() + 1;
+        let at = self.cursor[self.step];
         match code {
+            KeyCode::Up | KeyCode::Char('k') => self.cursor[self.step] = at.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => self.cursor[self.step] = (at + 1).min(rows - 1),
+            _ if !self.can_allow => {}
             KeyCode::Char(d @ '1'..='9') => {
                 let i = d as usize - '1' as usize;
-                let Some(label) = q.options.get(i) else { return Key::Stay };
-                if q.multi {
-                    self.marked[i] = !self.marked[i];
-                    Key::Stay
-                } else {
-                    self.choose(label.clone())
+                if i < q.options.len() {
+                    self.cursor[self.step] = i;
+                    if !q.multi {
+                        return self.choose(q.options[i].clone());
+                    }
+                    self.toggle(i);
                 }
             }
-            KeyCode::Char('e') if !q.multi => {
-                self.typing = Some(String::new());
-                Key::Stay
+            KeyCode::Char(' ') if q.multi && at < q.options.len() => self.toggle(at),
+            KeyCode::Enter if at < q.options.len() => {
+                if !q.multi {
+                    return self.choose(q.options[at].clone());
+                }
+                self.toggle(at);
             }
-            KeyCode::Enter if q.multi && self.marked.contains(&true) => {
-                let labels: Vec<&str> = q.options.iter().zip(&self.marked).filter(|(_, m)| **m).map(|(o, _)| o.as_str()).collect();
-                self.choose(labels.join(", "))
+            KeyCode::Enter if q.multi && self.answered(self.step) => return self.next(),
+            // A multi-select question takes only its options, so it has no input line.
+            KeyCode::Enter | KeyCode::Char('e') if !q.multi => {
+                self.cursor[self.step] = rows - 1;
+                let before = self.typed.contains(&q.question).then(|| self.chosen.get(&q.question).cloned()).flatten();
+                self.typing = Some(before.unwrap_or_default());
             }
-            _ => Key::Stay,
+            _ => {}
         }
+        Key::Stay
     }
 
     /// Whether the input line is open, so letters are text.
@@ -189,41 +279,71 @@ impl AnswerView {
             keys.extend([("n", "deny".into()), leave]);
             return keys;
         }
-        if !self.can_allow {
-            return vec![leave];
+        let several = self.req.questions.len() > 1;
+        let mut keys = Vec::new();
+        if self.reviewing() {
+            if self.can_allow {
+                keys.push(("enter", if self.all_answered() { "send the answers" } else { "answer the rest" }.to_string()));
+            }
+            keys.extend([("←", "back to the questions".to_string()), leave]);
+            return keys;
         }
         let q = &self.req.questions[self.step];
-        let mut keys = vec![(if q.options.len() > 1 { "1-9" } else { "1" }, if q.multi { "mark" } else { "choose" }.to_string())];
-        if q.multi {
-            keys.push(("enter", "send the marked".into()));
-        } else {
+        let on_option = self.cursor[self.step] < q.options.len();
+        keys.push(("↑↓", "move".to_string()));
+        if self.can_allow && q.multi {
+            let enter = if on_option { "mark" } else if several { "next" } else { "send the marked" };
+            keys.extend([("enter", enter.to_string()), ("space/1-9", "mark".into())]);
+        } else if self.can_allow {
+            keys.push(("enter", if on_option { "choose" } else { "type an answer" }.to_string()));
+            keys.push((if q.options.len() > 1 { "1-9" } else { "1" }, "choose".into()));
             keys.push(("e", "type an answer".into()));
+        }
+        if several {
+            keys.push(("←→", "questions".into()));
         }
         keys.push(leave);
         keys
     }
 
     pub fn draw(&self, f: &mut Frame, area: Rect, now: f64) {
+        if self.is_question() {
+            self.draw_questions(f, area, now);
+        } else {
+            self.draw_box(f, area, now);
+        }
+    }
+
+    fn title(&self) -> Line<'static> {
+        let of = if self.waiting > 1 { format!(" (1 of {})", self.waiting) } else { String::new() };
+        Line::from(format!(" {} asks{of} ", clean(&self.name))).bold()
+    }
+
+    /// The last lines: what an answer needs, and that the terminal can still answer.
+    fn notes(&self, now: f64) -> Vec<Line<'static>> {
         let muted = Style::new().fg(Color::DarkGray);
         let left = (self.req.until - now).max(0.0) as u64;
+        let first = if self.req.is_plan() && self.can_allow {
+            "Approving, or a note for Claude, then asks for Touch ID or your password. n alone does not."
+        } else if self.can_allow {
+            "An allow or an answer then asks for Touch ID or your password."
+        } else if self.is_question() {
+            "Answering needs Touch ID (macOS); here you can only read the questions."
+        } else {
+            "Allowing or answering needs Touch ID (macOS); here you can only deny."
+        };
+        vec![
+            Line::from(Span::styled(first, muted)),
+            Line::from(Span::styled(format!("The terminal prompt stays open too; the first answer wins. {left} s left."), muted)),
+        ]
+    }
+
+    /// The small centered box of a permission prompt or a plan.
+    fn draw_box(&self, f: &mut Frame, area: Rect, now: f64) {
+        let muted = Style::new().fg(Color::DarkGray);
         let w = area.width.saturating_sub(8).min(110);
         let mut lines = Vec::new();
-        if self.is_question() {
-            let q = &self.req.questions[self.step];
-            if self.req.questions.len() > 1 {
-                lines.push(Line::from(Span::styled(format!("Question {} of {}", self.step + 1, self.req.questions.len()), muted)));
-            }
-            lines.push(Line::from(clean(&q.question).bold()));
-            lines.push(Line::from(""));
-            for (i, o) in q.options.iter().enumerate().take(9) {
-                let mark = if q.multi { if self.marked[i] { "[x] " } else { "[ ] " } } else { "" };
-                lines.push(Line::from(vec![Span::styled(format!(" {} ", i + 1), Style::new().fg(Color::Cyan).bold()), Span::raw(format!("{mark}{}", clean(o)))]));
-            }
-            if let Some(text) = &self.typing {
-                lines.push(Line::from(""));
-                lines.push(input_line(" Your answer: ", text, w));
-            }
-        } else if self.req.is_plan() {
+        if self.req.is_plan() {
             lines.push(Line::from(vec![Span::raw("Approve the "), Span::raw(clean(&self.req.summary)).bold()]));
             lines.push(Line::from(""));
             let plan: Vec<&str> = self.req.detail.lines().collect();
@@ -254,14 +374,7 @@ impl AnswerView {
             }
         }
         lines.push(Line::from(""));
-        if self.req.is_plan() && self.can_allow {
-            lines.push(Line::from(Span::styled("Approving, or a note for Claude, then asks for Touch ID or your password. n alone does not.", muted)));
-        } else if self.can_allow {
-            lines.push(Line::from(Span::styled("An allow or an answer then asks for Touch ID or your password.", muted)));
-        } else {
-            lines.push(Line::from(Span::styled("Allowing or answering needs Touch ID (macOS); here you can only deny.", muted)));
-        }
-        lines.push(Line::from(Span::styled(format!("The terminal prompt stays open too; the first answer wins. {left} s left."), muted)));
+        lines.extend(self.notes(now));
         // Count wrapped rows, so long lines don't push the last lines out of the box.
         let inner = (w as usize).saturating_sub(2).max(1);
         let rows: usize = lines.iter().map(|l| l.width().max(1).div_ceil(inner)).sum();
@@ -269,28 +382,221 @@ impl AnswerView {
         let [_, rect, _] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(w), Constraint::Fill(1)]).areas(area);
         let [_, rect, _] = Layout::vertical([Constraint::Fill(1), Constraint::Length(h), Constraint::Fill(1)]).areas(rect);
         f.render_widget(Clear, rect);
-        let of = if self.waiting > 1 { format!(" (1 of {})", self.waiting) } else { String::new() };
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(Color::Yellow))
-            .title(Line::from(format!(" {} asks{of} ", clean(&self.name))).bold());
+        let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(Color::Yellow)).title(self.title());
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), rect);
     }
+
+    /// The full-screen window of a question prompt.
+    fn draw_questions(&self, f: &mut Frame, area: Rect, now: f64) {
+        let muted = Style::new().fg(Color::DarkGray);
+        f.render_widget(Clear, area);
+        let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(Color::Yellow)).title(self.title());
+        let inner = block.inner(area).inner(Margin { horizontal: 1, vertical: 0 });
+        f.render_widget(block, area);
+        let width = inner.width as usize;
+        let notes: Vec<Line> = self.notes(now).into_iter().flat_map(|l| wrap_line(l, width)).collect();
+        let tabs = if self.req.questions.len() > 1 { 2 } else { 0 };
+        let [top, tab_row, body, notes_rect] =
+            Layout::vertical([Constraint::Length(2), Constraint::Length(tabs), Constraint::Fill(1), Constraint::Length(notes.len() as u16 + 1)]).areas(inner);
+        let id: String = self.req.session.chars().take(8).collect();
+        f.render_widget(Paragraph::new(Line::from(vec![Span::raw(clean(&self.req.project)).bold(), Span::styled(format!(" · session {}", clean(&id)), muted)])), top);
+        if tabs > 0 {
+            f.render_widget(Paragraph::new(self.tabs()), tab_row);
+        }
+        let [_, notes_rect] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(notes_rect);
+        f.render_widget(Paragraph::new(notes), notes_rect);
+        if self.reviewing() {
+            f.render_widget(Paragraph::new(self.review_lines()).wrap(Wrap { trim: false }), body);
+            return;
+        }
+        let q = &self.req.questions[self.step];
+        let mut head: Vec<Line> = clean(&q.question).lines().flat_map(|l| wrap_line(Line::from(l.to_string()).bold(), width)).collect();
+        if q.multi {
+            head.push(Line::from(Span::styled("Choose any that apply.", muted)));
+        }
+        let [head_rect, body] = Layout::vertical([Constraint::Length(head.len() as u16 + 1), Constraint::Fill(1)]).areas(body);
+        f.render_widget(Paragraph::new(head), head_rect);
+        let has_preview = q.previews.iter().any(|p| !p.trim().is_empty());
+        if has_preview && inner.width >= SIDE_PREVIEW_WIDTH {
+            let list_w = (inner.width * 2 / 5).clamp(40, 70);
+            let [list, _, preview] = Layout::horizontal([Constraint::Length(list_w), Constraint::Length(2), Constraint::Fill(1)]).areas(body);
+            self.draw_list(f, list, q);
+            draw_preview(f, preview, q, self.cursor[self.step]);
+        } else if has_preview {
+            // Below the options, when the options leave room for a few lines of it.
+            let rows = self.list_lines(q, width).0.len() as u16;
+            let [list, _, preview] = Layout::vertical([Constraint::Length(rows.min(body.height)), Constraint::Length(1), Constraint::Fill(1)]).areas(body);
+            self.draw_list(f, list, q);
+            if preview.height >= 4 {
+                draw_preview(f, preview, q, self.cursor[self.step]);
+            }
+        } else {
+            self.draw_list(f, body, q);
+        }
+    }
+
+    /// One chip per question, marked when answered, then the review step.
+    fn tabs(&self) -> Line<'static> {
+        let muted = Style::new().fg(Color::DarkGray);
+        let chip = |text: String, current: bool, done: bool| {
+            let style = if current {
+                Style::new().fg(Color::Black).bg(Color::Cyan).bold()
+            } else if done {
+                Style::new().fg(Color::Green)
+            } else {
+                Style::new()
+            };
+            Span::styled(format!(" {} {text} ", if done { "✔" } else { "□" }), style)
+        };
+        let mut spans = vec![Span::styled("← ", muted)];
+        for (i, q) in self.req.questions.iter().enumerate() {
+            let header = clean(&q.header).replace('\n', " ");
+            let label = if header.trim().is_empty() { format!("Question {}", i + 1) } else { header };
+            spans.extend([chip(label, i == self.step, self.answered(i)), Span::raw(" ")]);
+        }
+        spans.extend([chip("Submit".into(), self.reviewing(), self.all_answered()), Span::styled(" →", muted)]);
+        Line::from(spans)
+    }
+
+    /// The options of `q`, each with its description, then the last row; and for each line, the
+    /// row it belongs to.
+    fn list_lines(&self, q: &Question, width: usize) -> (Vec<Line<'static>>, Vec<usize>) {
+        let muted = Style::new().fg(Color::DarkGray);
+        let accent = Style::new().fg(Color::Cyan);
+        let at = self.cursor[self.step];
+        let answer = self.chosen.get(&q.question);
+        let typed = self.typed.contains(&q.question);
+        let (mut lines, mut rows) = (Vec::new(), Vec::new());
+        let pointer = |cur: bool| Span::styled(if cur { "❯ " } else { "  " }, accent);
+        for (i, label) in q.options.iter().enumerate() {
+            let cur = at == i;
+            let mut spans = vec![pointer(cur), Span::styled(format!("{}. ", i + 1), if cur { accent } else { muted })];
+            if q.multi {
+                let mark = if self.marked[self.step][i] { "[✔] " } else { "[ ] " };
+                spans.push(Span::styled(mark, if self.marked[self.step][i] { Style::new().fg(Color::Green) } else { muted }));
+            }
+            spans.push(Span::styled(clean(label).replace('\n', " "), if cur { accent.bold() } else { Style::new() }));
+            if !q.multi && !typed && answer == Some(label) {
+                spans.push(Span::styled(" ✔", Style::new().fg(Color::Green)));
+            }
+            for l in wrap_line(Line::from(spans), width) {
+                lines.push(l);
+                rows.push(i);
+            }
+            let description = q.descriptions.get(i).map(|d| clean(d)).unwrap_or_default();
+            for d in description.lines().filter(|d| !d.trim().is_empty()) {
+                for l in wrap_line(Line::from(Span::styled(d.to_string(), muted)), width.saturating_sub(5)) {
+                    let mut spans = vec![Span::raw("     ")];
+                    spans.extend(l.spans);
+                    lines.push(Line::from(spans));
+                    rows.push(i);
+                }
+            }
+        }
+        let i = q.options.len();
+        let cur = at == i;
+        let last = if q.multi {
+            let label = if self.req.questions.len() > 1 { "Next →" } else { "Submit" };
+            let style = if self.answered(self.step) { if cur { accent.bold() } else { Style::new().bold() } } else { muted };
+            Line::from(vec![pointer(cur), Span::styled(label, style)])
+        } else {
+            let mut spans = vec![pointer(cur), Span::styled(format!("{}. ", i + 1), if cur { accent } else { muted })];
+            match (&self.typing, answer) {
+                (Some(text), _) => {
+                    spans.push(Span::raw(tail(text, width.saturating_sub(8))));
+                    spans.push(Span::styled("▏", accent));
+                }
+                (None, Some(text)) if typed => spans.extend([Span::raw(clean(text)), Span::styled(" ✔", Style::new().fg(Color::Green))]),
+                _ => spans.push(Span::styled("Type something.", if cur { accent.bold() } else { muted })),
+            }
+            Line::from(spans)
+        };
+        for l in wrap_line(last, width) {
+            lines.push(l);
+            rows.push(i);
+        }
+        (lines, rows)
+    }
+
+    /// The options, scrolled so the highlighted one is in view.
+    fn draw_list(&self, f: &mut Frame, area: Rect, q: &Question) {
+        let (lines, rows) = self.list_lines(q, area.width as usize);
+        let at = self.cursor[self.step];
+        let end = rows.iter().rposition(|r| *r == at).map_or(0, |e| e + 1);
+        let skip = end.saturating_sub(area.height as usize);
+        f.render_widget(Paragraph::new(lines.into_iter().skip(skip).collect::<Vec<_>>()), area);
+    }
+
+    /// Every question with its answer, before the answers are sent.
+    fn review_lines(&self) -> Vec<Line<'static>> {
+        let muted = Style::new().fg(Color::DarkGray);
+        let mut lines = vec![Line::from("Review your answers".bold()), Line::from("")];
+        for q in &self.req.questions {
+            lines.push(Line::from(vec![Span::styled("● ", Style::new().fg(Color::Cyan)), Span::raw(clean(&q.question).replace('\n', " "))]));
+            let answer = match self.chosen.get(&q.question) {
+                Some(a) if self.typed.contains(&q.question) => vec![Span::styled(format!("  → {}", clean(a)), Style::new().fg(Color::Green)), Span::styled(" (typed)", muted)],
+                Some(a) => vec![Span::styled(format!("  → {}", clean(a)), Style::new().fg(Color::Green))],
+                None => vec![Span::styled("  → not answered yet", Style::new().fg(Color::Yellow))],
+            };
+            lines.push(Line::from(answer));
+        }
+        lines.push(Line::from(""));
+        lines.push(if !self.can_allow {
+            Line::from(Span::styled("Answer at the terminal.", muted))
+        } else if self.all_answered() {
+            Line::from(vec![Span::raw("Ready to send? "), Span::styled("enter", Style::new().fg(Color::Cyan).bold()), Span::raw(" sends the answers.")])
+        } else {
+            Line::from(Span::styled("Answer every question before sending: enter goes to the first one left.", Style::new().fg(Color::Yellow)))
+        });
+        lines
+    }
+}
+
+/// The highlighted option's preview in a box, line for line, as the session's terminal shows it.
+fn draw_preview(f: &mut Frame, area: Rect, q: &Question, at: usize) {
+    let muted = Style::new().fg(Color::DarkGray);
+    // As tall as the longest preview, so the box keeps its size while the cursor moves.
+    let tallest = q.previews.iter().map(|p| p.lines().count()).max().unwrap_or(0).max(1);
+    let [area, _] = Layout::vertical([Constraint::Max(tallest as u16 + 2), Constraint::Fill(1)]).areas(area);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(muted)
+        .title(Line::from(" Preview ").fg(Color::DarkGray))
+        .padding(ratatui::widgets::Padding::horizontal(1));
+    let room = block.inner(area).height as usize;
+    let text = q.previews.get(at).map(|p| clean(p)).filter(|p| !p.trim().is_empty());
+    let lines: Vec<Line> = match text {
+        Some(text) => {
+            let all: Vec<String> = text.lines().map(|l| l.replace('\t', "    ")).collect();
+            let more = all.len().saturating_sub(room);
+            let shown = if more > 0 { room.saturating_sub(1) } else { all.len() };
+            let mut lines: Vec<Line> = all.into_iter().take(shown).map(Line::from).collect();
+            if more > 0 {
+                lines.push(Line::from(Span::styled(format!("… {} more lines", more + 1), muted)));
+            }
+            lines
+        }
+        None => vec![Line::from(Span::styled("No preview for this option.", muted))],
+    };
+    f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// The end of `text` in at most `room` characters, with "…" in front when cut.
+fn tail(text: &str, room: usize) -> String {
+    let n = text.chars().count();
+    if n > room { format!("…{}", text.chars().skip(n + 1 - room.max(1)).collect::<String>()) } else { text.to_string() }
 }
 
 /// The typed text on one line, with its end in view, so long text doesn't push the rest of the box
 /// out of sight.
 fn input_line(label: &'static str, text: &str, width: u16) -> Line<'static> {
     let room = (width as usize).saturating_sub(label.len() + 4);
-    let n = text.chars().count();
-    let shown = if n > room { format!("…{}", text.chars().skip(n + 1 - room).collect::<String>()) } else { text.to_string() };
-    Line::from(vec![Span::styled(label, Style::new().fg(Color::Cyan).bold()), Span::raw(shown), Span::styled("▏", Style::new().fg(Color::Cyan))])
+    Line::from(vec![Span::styled(label, Style::new().fg(Color::Cyan).bold()), Span::raw(tail(text, room)), Span::styled("▏", Style::new().fg(Color::Cyan))])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::answer::Question;
 
     fn req(questions: Vec<Question>, rule: Option<&str>) -> Request {
         Request {
@@ -307,7 +613,21 @@ mod tests {
     }
 
     fn q(text: &str, options: &[&str], multi: bool) -> Question {
-        Question { question: text.into(), options: options.iter().map(|o| o.to_string()).collect(), multi }
+        Question { question: text.into(), options: options.iter().map(|o| o.to_string()).collect(), multi, ..Question::default() }
+    }
+
+    fn open(questions: Vec<Question>) -> AnswerView {
+        AnswerView::open("s1", "app".into(), req(questions, None), 1, true)
+    }
+
+    fn press(v: &mut AnswerView, keys: &[KeyCode]) {
+        for k in keys {
+            assert_eq!(v.on_key(*k), Key::Stay, "{k:?}");
+        }
+    }
+
+    fn choice(pairs: &[(&str, &str)]) -> Answer {
+        Answer::Choose { answers: pairs.iter().map(|(q, a)| (q.to_string(), a.to_string())).collect(), typed: BTreeSet::new() }
     }
 
     #[test]
@@ -323,22 +643,67 @@ mod tests {
     }
 
     #[test]
-    fn questions_are_answered_one_after_another() {
-        let mut v = AnswerView::open("s1", "app".into(), req(vec![q("Fruit?", &["Apple", "Pear"], false), q("Extras?", &["Nuts", "Honey", "Milk"], true)], None), 1, true);
+    fn questions_are_answered_one_after_another_then_reviewed() {
+        let mut v = open(vec![q("Fruit?", &["Apple", "Pear"], false), q("Extras?", &["Nuts", "Honey", "Milk"], true)]);
         assert_eq!(v.on_key(KeyCode::Char('y')), Key::Stay);
         assert_eq!(v.on_key(KeyCode::Char('3')), Key::Stay, "no third option");
-        assert_eq!(v.on_key(KeyCode::Char('2')), Key::Stay);
-        assert_eq!(v.on_key(KeyCode::Enter), Key::Stay, "nothing marked yet");
-        v.on_key(KeyCode::Char('1'));
-        v.on_key(KeyCode::Char('3'));
-        v.on_key(KeyCode::Char('1'));
-        v.on_key(KeyCode::Char('1'));
-        let Key::Send(Answer::Choose { answers, typed }) = v.on_key(KeyCode::Enter) else { panic!("sends after the last question") };
-        assert_eq!(answers["Fruit?"], "Pear");
-        assert_eq!(answers["Extras?"], "Nuts, Milk");
-        assert!(typed.is_empty());
-        let sent = Answer::Choose { answers, typed };
+        assert_eq!(v.on_key(KeyCode::Char('2')), Key::Stay, "on to the next question");
+        assert_eq!(v.step, 1);
+        // numbers mark on a multi-select question; marking twice unmarks
+        press(&mut v, &[KeyCode::Char('1'), KeyCode::Char('3'), KeyCode::Char('2'), KeyCode::Char('2')]);
+        assert_eq!(v.chosen["Extras?"], "Nuts, Milk");
+        press(&mut v, &[KeyCode::Down, KeyCode::Down, KeyCode::Down]);
+        assert_eq!(v.keys()[1], ("enter", "next".to_string()), "the last row moves on");
+        press(&mut v, &[KeyCode::Enter]);
+        assert!(v.reviewing(), "the review step lists the answers before they go");
+        assert!(v.keys().iter().any(|(k, l)| *k == "enter" && l == "send the answers"));
+        let Key::Send(sent) = v.on_key(KeyCode::Enter) else { panic!("enter on the review sends") };
+        assert_eq!(sent, choice(&[("Fruit?", "Pear"), ("Extras?", "Nuts, Milk")]));
         assert!(crate::answer::check(&v.req, &sent).is_ok());
+    }
+
+    #[test]
+    fn arrows_move_the_cursor_and_enter_chooses_the_highlighted_option() {
+        let mut v = open(vec![q("Fruit?", &["Apple", "Pear", "Plum"], false)]);
+        press(&mut v, &[KeyCode::Up, KeyCode::Down, KeyCode::Char('j'), KeyCode::Char('k'), KeyCode::Down]);
+        assert_eq!(v.cursor[0], 2);
+        press(&mut v, &[KeyCode::Down, KeyCode::Down, KeyCode::Down]);
+        assert_eq!(v.cursor[0], 3, "the cursor stops at \"Type something\"");
+        press(&mut v, &[KeyCode::Up, KeyCode::Up]);
+        assert_eq!(v.on_key(KeyCode::Enter), Key::Send(choice(&[("Fruit?", "Pear")])), "a single question sends at once");
+        let mut v = open(vec![q("Fruit?", &["Apple", "Pear", "Plum"], false)]);
+        v.on_key(KeyCode::Down);
+        assert_eq!(v.on_key(KeyCode::Char('3')), Key::Send(choice(&[("Fruit?", "Plum")])), "a number chooses whatever is highlighted");
+    }
+
+    #[test]
+    fn a_multi_select_question_toggles_with_enter_and_space_and_submits_from_its_last_row() {
+        let mut v = open(vec![q("Extras?", &["Nuts", "Honey", "Milk"], true)]);
+        press(&mut v, &[KeyCode::Char(' '), KeyCode::Down, KeyCode::Enter, KeyCode::Char(' ')]);
+        assert_eq!(v.chosen["Extras?"], "Nuts", "enter marked Honey, space unmarked it");
+        press(&mut v, &[KeyCode::Down, KeyCode::Char('e')]);
+        assert!(!v.typing(), "a multi-select question takes no typed answer");
+        press(&mut v, &[KeyCode::Down, KeyCode::Char(' ')]);
+        assert_eq!(v.keys()[1], ("enter", "send the marked".to_string()));
+        assert_eq!(v.on_key(KeyCode::Enter), Key::Send(choice(&[("Extras?", "Nuts")])));
+        let mut v = open(vec![q("Extras?", &["Nuts", "Honey"], true)]);
+        press(&mut v, &[KeyCode::Down, KeyCode::Down, KeyCode::Enter]);
+        assert!(!v.answered(0), "nothing marked, so nothing is sent");
+    }
+
+    #[test]
+    fn tabs_move_between_questions_and_the_review_sends_only_when_all_are_answered() {
+        let mut v = open(vec![q("Fruit?", &["Apple", "Pear"], false), q("Size?", &["Small", "Big"], false)]);
+        press(&mut v, &[KeyCode::Left, KeyCode::Right, KeyCode::Tab, KeyCode::Right]);
+        assert!(v.reviewing(), "the review is the last tab");
+        assert_eq!(v.keys()[0], ("enter", "answer the rest".to_string()));
+        press(&mut v, &[KeyCode::Enter]);
+        assert_eq!(v.step, 0, "enter goes to the first question left");
+        press(&mut v, &[KeyCode::Char('1'), KeyCode::BackTab, KeyCode::Down, KeyCode::Enter]);
+        assert_eq!((v.step, v.chosen["Fruit?"].as_str()), (1, "Pear"), "a changed answer replaces the old one");
+        press(&mut v, &[KeyCode::Char('2')]);
+        assert!(v.reviewing());
+        assert_eq!(v.on_key(KeyCode::Enter), Key::Send(choice(&[("Fruit?", "Pear"), ("Size?", "Big")])));
     }
 
     fn type_text(v: &mut AnswerView, text: &str) {
@@ -349,29 +714,46 @@ mod tests {
 
     #[test]
     fn e_types_an_answer_in_the_user_s_own_words() {
-        let mut v = AnswerView::open("s1", "app".into(), req(vec![q("Fruit?", &["Apple", "Pear"], false), q("Extras?", &["Nuts", "Honey"], true)], None), 1, true);
+        let mut v = open(vec![q("Fruit?", &["Apple", "Pear"], false), q("Extras?", &["Nuts", "Honey"], true)]);
         assert!(v.keys().iter().any(|(k, _)| *k == "e"));
         assert!(!v.typing());
         v.on_key(KeyCode::Char('e'));
         assert!(v.typing(), "the input line takes letters, so `?` is text");
         assert_eq!(v.keys()[0].0, "enter");
-        // digits, y, n, e and ? are text while the input line is open
-        type_text(&mut v, "Mango? 2 yne");
+        // digits, y, n, e, j, k and ? are text while the input line is open
+        type_text(&mut v, "Mango? 2 ynejk");
         v.on_key(KeyCode::Backspace);
         assert_eq!(v.on_key(KeyCode::Enter), Key::Stay, "on to the next question");
         assert!(!v.keys().iter().any(|(k, _)| *k == "e"), "a multi-select question has no typed answer");
         assert_eq!(v.on_key(KeyCode::Char('e')), Key::Stay);
         v.on_key(KeyCode::Char('2'));
-        let Key::Send(sent) = v.on_key(KeyCode::Enter) else { panic!("sends after the last question") };
+        press(&mut v, &[KeyCode::Down, KeyCode::Down, KeyCode::Enter]);
+        let Key::Send(sent) = v.on_key(KeyCode::Enter) else { panic!("the review sends") };
         let Answer::Choose { answers, typed } = &sent else { panic!("a choice") };
-        assert_eq!((answers["Fruit?"].as_str(), answers["Extras?"].as_str()), ("Mango? 2 yn", "Honey"));
+        assert_eq!((answers["Fruit?"].as_str(), answers["Extras?"].as_str()), ("Mango? 2 ynej", "Honey"));
         assert_eq!(*typed, BTreeSet::from(["Fruit?".to_string()]));
         assert!(crate::answer::check(&v.req, &sent).is_ok());
     }
 
     #[test]
+    fn the_type_something_row_opens_the_input_line_and_keeps_what_was_typed() {
+        let mut v = open(vec![q("Fruit?", &["Apple", "Pear"], false), q("Size?", &["Small", "Big"], false)]);
+        press(&mut v, &[KeyCode::Down, KeyCode::Down]);
+        assert_eq!(v.keys()[1], ("enter", "type an answer".to_string()));
+        press(&mut v, &[KeyCode::Enter]);
+        assert!(v.typing());
+        type_text(&mut v, "Kiwi");
+        press(&mut v, &[KeyCode::Enter, KeyCode::Left, KeyCode::Enter]);
+        assert_eq!(v.typing.as_deref(), Some("Kiwi"), "the typed answer comes back for editing");
+        press(&mut v, &[KeyCode::Esc, KeyCode::Char('1')]);
+        assert!(v.typed.is_empty(), "choosing an option replaces the typed answer");
+        press(&mut v, &[KeyCode::Char('1')]);
+        assert_eq!(v.on_key(KeyCode::Enter), Key::Send(choice(&[("Fruit?", "Apple"), ("Size?", "Small")])));
+    }
+
+    #[test]
     fn typing_an_option_s_label_chooses_that_option() {
-        let mut v = AnswerView::open("s1", "app".into(), req(vec![q("Fruit?", &["Apple", "Pear"], false)], None), 1, true);
+        let mut v = open(vec![q("Fruit?", &["Apple", "Pear"], false)]);
         v.on_key(KeyCode::Char('e'));
         type_text(&mut v, " pear ");
         let Key::Send(Answer::Choose { answers, typed }) = v.on_key(KeyCode::Enter) else { panic!("sends") };
@@ -380,18 +762,44 @@ mod tests {
 
     #[test]
     fn esc_leaves_the_input_line_and_empty_text_is_not_sent() {
-        let mut v = AnswerView::open("s1", "app".into(), req(vec![q("Fruit?", &["Apple", "Pear"], false)], None), 1, true);
+        let mut v = open(vec![q("Fruit?", &["Apple", "Pear"], false)]);
         v.on_key(KeyCode::Char('e'));
         assert_eq!(v.on_key(KeyCode::Enter), Key::Stay, "nothing typed");
         type_text(&mut v, "   ");
         assert_eq!(v.on_key(KeyCode::Enter), Key::Stay, "only spaces");
         assert_eq!(v.on_key(KeyCode::Esc), Key::Stay, "back to the options, the box stays");
-        assert_eq!(v.on_key(KeyCode::Char('1')), Key::Send(Answer::Choose { answers: BTreeMap::from([("Fruit?".into(), "Apple".into())]), typed: BTreeSet::new() }));
-        let mut long = AnswerView::open("s1", "app".into(), req(vec![q("Fruit?", &["Apple", "Pear"], false)], None), 1, true);
+        assert_eq!(v.on_key(KeyCode::Char('1')), Key::Send(choice(&[("Fruit?", "Apple")])));
+        assert_eq!(open(vec![q("Fruit?", &["Apple"], false)]).on_key(KeyCode::Esc), Key::Close, "esc leaves the prompt to the terminal");
+        let mut long = open(vec![q("Fruit?", &["Apple", "Pear"], false)]);
         long.on_key(KeyCode::Char('e'));
         type_text(&mut long, &"a".repeat(MAX_TYPED + 5));
         let Key::Send(Answer::Choose { answers, .. }) = long.on_key(KeyCode::Enter) else { panic!("sends") };
         assert_eq!(answers["Fruit?"].chars().count(), MAX_TYPED, "the input stops at the limit");
+    }
+
+    #[test]
+    fn the_window_shows_headers_descriptions_and_the_highlighted_preview() {
+        let mut fruit = q("Which fruit?", &["Apple", "Pear"], false);
+        fruit.header = "Fruit".into();
+        fruit.descriptions = vec!["Crisp and sweet".into(), "Soft".into()];
+        fruit.previews = vec!["fn apple() {}".into(), String::new()];
+        let mut v = open(vec![fruit, q("Size?", &["Small", "Big"], false)]);
+        let screen = |v: &AnswerView, w: u16, h: u16| {
+            let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            t.draw(|f| v.draw(f, f.area(), 0.0)).unwrap();
+            t.backend().buffer().content().iter().map(|c| c.symbol()).collect::<String>()
+        };
+        for (w, h) in [(182, 37), (110, 33)] {
+            let s = screen(&v, w, h);
+            for part in ["Which fruit?", "Fruit", "Question 2", "Submit", "Crisp and sweet", "Type something.", "fn apple() {}", "first answer wins"] {
+                assert!(s.contains(part), "{part} at {w}x{h}");
+            }
+        }
+        v.on_key(KeyCode::Down);
+        assert!(screen(&v, 182, 37).contains("No preview for this option."));
+        press(&mut v, &[KeyCode::Enter, KeyCode::Char('2')]);
+        let s = screen(&v, 110, 33);
+        assert!(s.contains("Review your answers") && s.contains("→ Pear") && s.contains("→ Big"));
     }
 
     fn plan_req() -> Request {
@@ -447,9 +855,15 @@ mod tests {
         assert_eq!(v.on_key(KeyCode::Char('A')), Key::Stay);
         assert_eq!(v.on_key(KeyCode::Char('n')), Key::Send(Answer::Deny));
         assert!(!v.keys().iter().any(|(k, _)| *k == "y"));
-        let mut v = AnswerView::open("s1", "app".into(), req(vec![q("Fruit?", &["Apple", "Pear"], false)], None), 1, false);
-        assert_eq!(v.on_key(KeyCode::Char('1')), Key::Stay, "an answer is an allow");
-        assert_eq!(v.on_key(KeyCode::Char('e')), Key::Stay, "a typed answer too");
-        assert_eq!(v.keys(), vec![("esc", "leave it to the terminal".to_string())]);
+        // A question can be read, every tab and preview of it, but not answered.
+        let mut v = AnswerView::open("s1", "app".into(), req(vec![q("Fruit?", &["Apple", "Pear"], false), q("Extras?", &["Nuts"], true)], None), 1, false);
+        for k in [KeyCode::Char('1'), KeyCode::Char('e'), KeyCode::Enter, KeyCode::Down, KeyCode::Enter, KeyCode::Right, KeyCode::Char(' '), KeyCode::Right, KeyCode::Enter] {
+            assert_eq!(v.on_key(k), Key::Stay, "{k:?}");
+        }
+        assert!(v.reviewing() && v.chosen.is_empty() && !v.typing());
+        assert_eq!(v.keys(), vec![("←", "back to the questions".to_string()), ("esc", "leave it to the terminal".to_string())]);
+        v.on_key(KeyCode::Left);
+        assert_eq!(v.keys(), vec![("↑↓", "move".to_string()), ("←→", "questions".to_string()), ("esc", "leave it to the terminal".to_string())]);
+        assert_eq!(v.on_key(KeyCode::Esc), Key::Close);
     }
 }

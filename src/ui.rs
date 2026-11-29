@@ -1609,7 +1609,7 @@ fn relation_map(lines: &mut Vec<Line<'static>>, board: &crate::board::Board, sta
 
 /// Splits a line into rows of at most `width` columns, breaking after whitespace where it can and
 /// mid-word only when a word is wider than a row. Whitespace that falls at a break is dropped.
-fn wrap_line(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
+pub(crate) fn wrap_line(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
     let width = width.max(1);
     let base = line.style;
     let mut rows: Vec<Vec<(String, Style, usize)>> = vec![Vec::new()];
