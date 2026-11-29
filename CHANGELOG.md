@@ -22,6 +22,8 @@ GitHub release. Keep each bullet to one short line.
 - A jazari command run with a relative path (`./jazari`) counts from the session's folder, not the hook's folder
 - A `/rename` shows in the dashboard at once, also for an idle session
 - `y` copies the session name in quotes: `"fix login" (1234…)`
+- An agent team's lead is told to lead: spawn teammates as the work needs them and shut them down when done
+- On Windows, an edit of jazari's data is now caught when the data folder does not exist yet
 
 ## 1.0.14 - 2026-11-29
 
