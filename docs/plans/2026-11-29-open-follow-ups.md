@@ -22,6 +22,11 @@ Do not start these items without the founder's explicit choice.
 
 ## Small follow-ups
 
+- **A report for a whole plan:** a task report lists the tasks that it queued, with their report paths.
+  jazari does not yet write a report for a whole plan after all its tasks are finished.
+- **Task reports in the Build view:** a key that opens the selected task's `human.md`. This change needs
+  `src/build_view.rs` and the footer key hints.
+
 - **Paste in the answer box:** the typed line in the `r` answer box (`e`) takes typed keys only.
   Paste needs `src/app.rs` to pass `Event::Paste` to the answer view.
 - **Messages held by the dashboard:** the dashboard can quit while it holds a message from `t`.

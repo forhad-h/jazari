@@ -17,6 +17,7 @@ mod limits;
 mod llm;
 mod personas;
 mod profile;
+mod report;
 mod routine;
 mod sandbox;
 pub mod secrets;
@@ -111,6 +112,26 @@ pub enum JazariCmd {
     },
     /// Check that the audit record is whole.
     Audit,
+    /// Print a task's report: what jazari did and why, for a person (default) or an AI session (--ai).
+    Report {
+        task: i64,
+        /// The full version for AI sessions, with ids, paths and audit record lines.
+        #[arg(long)]
+        ai: bool,
+        /// Print only the report's file path, for citing it.
+        #[arg(long)]
+        path: bool,
+        /// Build the report again from the store, the audit record and git.
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// List the task reports, newest task first.
+    Reports {
+        #[arg(long)]
+        product: Option<String>,
+        #[arg(short = 'n', long, default_value_t = 30)]
+        limit: usize,
+    },
     /// Start a product from an idea: a new git repo, and a task for the Chief of Staff to plan it.
     New {
         name: String,
@@ -371,6 +392,14 @@ pub fn run(cmd: JazariCmd) -> anyhow::Result<()> {
             }
             Err(e) => anyhow::bail!("the audit record was changed: {e}"),
         },
+        JazariCmd::Report { task, ai, path, refresh } => {
+            println!("{}", report::show(&open()?, &supervisor::Git, &dir(), task, ai, path, refresh, crate::now())?.trim_end());
+            Ok(())
+        }
+        JazariCmd::Reports { product, limit } => {
+            println!("{}", report::list(&open()?, &dir(), product.as_deref(), limit)?);
+            Ok(())
+        }
         JazariCmd::New { name, idea, autonomous } => {
             let store = open()?;
             let (repo, id) = create_product(&store, &name, &idea.join(" "))?;
@@ -498,6 +527,7 @@ pub(crate) fn queue_idea(store: &store::Store, product: &str, idea: &str) -> any
 /// become a preference.
 pub(crate) fn answer_task(store: &store::Store, task: i64, answer: &str, typed: bool) -> anyhow::Result<()> {
     let t = store.reply(task, answer, crate::now())?;
+    store.add_reply(task, "answer", &telegram::redact(answer.trim()), typed, crate::now())?;
     if typed && !picks_an_offered_option(t.question.as_deref().unwrap_or(""), answer) {
         store.add_signal(&t.product, "answer", answer, crate::now())?;
     }
@@ -679,6 +709,7 @@ pub(crate) fn decide(store: &store::Store, task: i64, approve: bool) -> anyhow::
     };
     store.reply(task, reply, crate::now())?;
     let verdict = if approve { "Approved" } else { "Denied" };
+    store.add_reply(task, if approve { "approve" } else { "deny" }, &telegram::redact(&what), true, crate::now())?;
     Ok(format!("{verdict}: #{task} {what}"))
 }
 
@@ -834,6 +865,7 @@ fn run_supervisor(once: bool, skip_evals: bool) -> anyhow::Result<()> {
         profile_file: &profile_file,
         notify: &tell_founder,
         audit: &audit,
+        build_dir: Some(&dir),
     };
     println!("jazari supervisor on ({}). Ctrl-C stops it; a task in progress goes back in the queue next start.", profile.plan.label());
     save_audit_head(&audit_path);
@@ -1028,6 +1060,23 @@ mod tests {
         store.wait_for_founder(t, Some(q), None, 0.0).unwrap();
         super::answer_task(&store, t, "Keep reviews, but make the error text shorter", true).unwrap();
         assert_eq!(store.pending_signals(10).unwrap().len(), 1, "what the founder typed is a signal");
+    }
+
+    #[test]
+    fn answers_and_approvals_are_stored_redacted_for_the_audit_record() {
+        let store = super::store::Store::memory();
+        store.add_product("shop", "/r", 0.0).unwrap();
+        let new = || store.add_task(&super::store::NewTask { product: "shop", role: "e", title: "x", ..Default::default() }, 0.0).unwrap();
+        let t = new();
+        store.wait_for_founder(t, Some("Which key?"), None, 0.0).unwrap();
+        super::answer_task(&store, t, "Use GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789", true).unwrap();
+        let a = new();
+        store.wait_for_founder(a, None, Some("deploy: v1 to fly.io"), 0.0).unwrap();
+        super::decide(&store, a, false).unwrap();
+        let replies = store.replies(None).unwrap();
+        assert_eq!(replies.iter().map(|r| (r.task, r.what.as_str())).collect::<Vec<_>>(), [(t, "answer"), (a, "deny")]);
+        assert!(replies[0].text.contains("[redacted]") && !replies[0].text.contains("ghp_"), "{}", replies[0].text);
+        assert_eq!(replies[1].text, "deploy: v1 to fly.io");
     }
 
     #[test]

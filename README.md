@@ -547,6 +547,8 @@ jazari build tasks                                                   # the queue
 jazari build answer 12 "Use Twilio"                                  # answer a task's question
 jazari build approve 14                                              # decide on a deploy, spend or contact
 jazari build deny 14                                                 # or deny it
+jazari build report 12                                               # what jazari did for task 12, and why (--ai: full version)
+jazari build reports                                                 # every task report, newest first
 jazari build personas                                                # the roles workers take
 jazari build mode notes autonomous                                   # keep improving it after your tasks (or: normal)
 jazari build auto-answer notes off                                   # send every worker question to you (default: on)
@@ -799,6 +801,30 @@ carries the hash of the one before it, so `jazari build audit` finds an edited o
   entry. So it finds entries cut from the end, and a record that was written again. From 50 entries on, a
   missing copy is an error too.
 - If the record is already broken when the supervisor starts, it tells you on Telegram.
+- Your answers, approvals and denials go in the record as `task.reply` entries, with secrets redacted. The
+  supervisor writes them at its next step, because it is the only writer of the record.
+
+**Task reports.** When a task is done, fails or waits for you, the supervisor writes a report about it. A retry or a
+pause for a usage limit puts the task back in the queue. That run gets no report of its own, but the next report
+shows it.
+Every fact in a report comes from the task queue, the audit record or git. No model writes any part of it.
+- `human.md` is short: what was asked, what jazari did, the result, what needs your attention, and where to
+  look next.
+- `ai.md` is the full version for Claude sessions. It has front matter with the schema and the jazari version.
+  Then it has the brief and a timeline with the line number of each audit entry. It also has questions and
+  answers, approvals, gates, risk refusals, refused hosts, runs and tokens, the commits and files changed, and
+  related tasks.
+  Text that a worker wrote is quoted in fenced blocks marked `untrusted`.
+- Both versions have secrets redacted. Reports are never sent to Telegram.
+- They are kept in `~/.jazari/build/reports/<product>/task-<id>/` (under `JAZARI_HOME` when it is set).
+
+```sh
+jazari build report 12              # the short version
+jazari build report 12 --ai         # the full version
+jazari build report 12 --ai --path  # only its file path, to cite it
+jazari build report 12 --refresh    # build it again from the current data
+jazari build reports --product shop # list the reports
+```
 
 ### Build view
 
