@@ -198,6 +198,8 @@ pub struct App {
     sampler: crate::system::Sampler,
     /// The always-on-top window while it is open (`P`).
     pub pin: Option<crate::pin::Pin>,
+    /// The selected session's last reply on the whole screen (`o`).
+    pub reply: Option<crate::reply_view::ReplyView>,
 }
 
 /// A message being typed to one session.
@@ -595,6 +597,7 @@ impl App {
             answer_view: None,
             sampler: crate::system::Sampler::default(),
             pin: None,
+            reply: None,
         }
     }
 
@@ -981,6 +984,35 @@ impl App {
         }
     }
 
+    /// Opens the selected session's last reply on the whole screen, or says it has none yet.
+    fn open_reply(&mut self) {
+        let Some(s) = self.selected_session() else { return };
+        match crate::reply_view::ReplyView::open(s) {
+            Some(view) => {
+                self.selected = Some(view.session.clone());
+                self.reply = Some(view);
+            }
+            None => self.info = Some(format!("{} hasn't finished a reply yet ", s.project())),
+        }
+    }
+
+    fn on_reply_key(&mut self, code: KeyCode) {
+        use crate::reply_view::Key;
+        let Some(view) = self.reply.as_mut() else { return };
+        match view.on_key(code) {
+            Key::Stay => {}
+            Key::Close => self.reply = None,
+            // On this thread: the terminal's clipboard is written through stdout.
+            Key::Copy => match crate::clipboard::copy(&view.text) {
+                crate::clipboard::Copied::Native(_) => self.info = Some("copied the reply ".into()),
+                crate::clipboard::Copied::Terminal => self.info = Some("sent the reply to your terminal's clipboard ".into()),
+                crate::clipboard::Copied::Failed => self.error = Some("couldn't reach a clipboard ".into()),
+            },
+            Key::Message if view.ended => self.info = Some(format!("{} has ended, so it can't get a message ", view.name)),
+            Key::Message => self.compose = Some(Compose { session: view.session.clone(), name: view.name.clone(), text: String::new() }),
+        }
+    }
+
     /// The rank and achievements now, with the header's all-time figure as the rank total.
     fn load_badges(&self) -> anyhow::Result<Badges> {
         let conn = crate::store::open_readonly()?;
@@ -1058,10 +1090,7 @@ impl App {
 
     /// The selected session's history events that pass the filter, newest first.
     pub fn history<'a>(&self, s: &'a Session) -> Vec<TimelineEntry<'a>> {
-        let mut list = s.timeline();
-        list.retain(|e| self.history_filter.matches(&e.event.kind));
-        list.reverse();
-        list
+        history_of(s, self.history_filter)
     }
 
     /// Scrolls the detail pane, stopping near the end of the selected event's text.
@@ -1395,6 +1424,14 @@ impl App {
             }
             return Action::None;
         }
+        if self.reply.is_some() {
+            if key.code == KeyCode::Char('q') {
+                return Action::Quit;
+            }
+            (self.error, self.info, self.note_shown) = (None, None, None);
+            self.on_reply_key(key.code);
+            return Action::None;
+        }
         // The Build view gets every key first, so its input box can take `q` and the other letters.
         if self.view == View::Build
             && let Some(build) = self.build.as_mut()
@@ -1431,6 +1468,7 @@ impl App {
                 }
             }
             (View::List, KeyCode::Char('r')) => self.open_answer(),
+            (View::List | View::History, KeyCode::Char('o')) => self.open_reply(),
             (View::List, KeyCode::Char(k @ ('x' | 'X'))) => {
                 if let Some(s) = self.selected_session().filter(|s| s.status != Status::Ended) {
                     self.control = Some(Control { session: s.id.clone(), name: s.project(), interrupt: k == 'X' });
@@ -1505,6 +1543,15 @@ impl App {
         }
         Action::None
     }
+}
+
+/// A session's history events that pass `filter`, newest first, so the details view opens on the
+/// newest one at the top.
+fn history_of(s: &Session, filter: HistoryFilter) -> Vec<TimelineEntry<'_>> {
+    let mut list = s.timeline();
+    list.retain(|e| filter.matches(&e.event.kind));
+    list.reverse();
+    list
 }
 
 /// A key for the `?` key list: whether the list is open after it, or None when the key goes on to
@@ -1897,6 +1944,27 @@ mod tests {
         info = Some("two".into());
         expire_info(&None, &mut info, &mut shown, start + INFO_FOR);
         assert_eq!(info.as_deref(), Some("two"));
+    }
+
+    #[test]
+    fn history_lists_the_newest_event_first() {
+        use crate::model::{Event, TokenUsage};
+        let event = |kind, at: &str| Event { at: Some(at.into()), kind, tokens: TokenUsage::default() };
+        let mut s = Session::new("s1", 0.0);
+        s.stats.timeline = vec![
+            event(EventKind::Prompt("start".into()), "2026-11-29T10:00:00Z"),
+            event(EventKind::Response("first".into()), "2026-11-29T10:01:00Z"),
+            event(EventKind::Prompt("more".into()), "2026-11-29T10:02:00Z"),
+            event(EventKind::Response("report".into()), "2026-11-29T10:03:00Z"),
+            event(EventKind::Skill(0), "2026-11-29T10:04:00Z"),
+        ];
+        // Row 0 is selected when the details open, so it is the newest event.
+        let all = history_of(&s, HistoryFilter::All);
+        assert_eq!(all[0].event.kind, EventKind::Skill(0));
+        assert_eq!(all[4].event.kind, EventKind::Prompt("start".into()));
+        let replies = history_of(&s, HistoryFilter::Replies);
+        assert_eq!(replies[0].event.kind, EventKind::Response("report".into()));
+        assert!(std::ptr::eq(replies[0].event, s.last_reply().unwrap()), "the top reply is the last reply");
     }
 
     #[test]

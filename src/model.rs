@@ -584,6 +584,11 @@ impl Session {
         list
     }
 
+    /// The main agent's latest reply: what it wrote when its last turn ended, usually its report.
+    pub fn last_reply(&self) -> Option<&Event> {
+        self.stats.timeline.iter().rev().find(|e| matches!(e.kind, EventKind::Response(_)))
+    }
+
     /// The subagent an Agent tool call launched.
     pub fn subagent_for(&self, tool_use_id: &str) -> Option<&Subagent> {
         self.subagents.values().find(|a| a.tool_use_id.as_deref() == Some(tool_use_id))

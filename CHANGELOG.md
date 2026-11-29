@@ -7,6 +7,10 @@ GitHub release. Keep each bullet to one short line.
 
 - `r` on a question opens a full-screen window like Claude Code's: tabs, option descriptions and previews
 - In that window, `↑↓` moves, `enter` chooses, `←→` changes the question, and a Submit tab shows every answer before sending
+- `o` shows the selected session's last reply on the whole screen: `y` copies it, `t` sends the next step
+- The session panel under the list shows the first line of the last reply and how long ago it came
+- Session details mark the session's latest reply as `last reply`
+- Replies are kept up to 12,000 characters. A longer reply or report keeps its start and its end
 
 ## 1.0.14 - 2026-11-29
 

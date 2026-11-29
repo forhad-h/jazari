@@ -36,6 +36,7 @@ mod prompt_gen;
 mod pressure;
 mod project;
 mod prompt_view;
+mod reply_view;
 mod report;
 mod risk;
 mod rules;

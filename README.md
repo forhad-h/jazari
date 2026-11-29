@@ -26,13 +26,13 @@ Mechanical Devices* describes machines that work on their own.
 ╰─────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭ Dark mode settings · web ───────────────────╮╭ System ──────────────────────────────────────╮
 │now      › add dark mode to the settings page││cpu      ▰▱▱▱▱▱▱▱▱▱  10%  7.2 of 8 cores idle │
-│id       1fe612e4-0c3b-4d5e-9a7f-2b8c6d1e0f93││memory   ▰▰▰▰▰▱▱▱▱▱  51%  7.8 GiB free        │
-│model    claude-opus-5-5                     ││swap     ▰▰▱▱▱▱▱▱▱▱  20%  0.4 of 2.0 GiB used │
-│                                             ││disk     ▰▰▰▰▰▱▱▱▱▱  55%  110.9 GB free       │
+│reply    Plan ready · 4m ago  o read         ││memory   ▰▰▰▰▰▱▱▱▱▱  51%  7.8 GiB free        │
+│id       1fe612e4-0c3b-4d5e-9a7f-2b8c6d1e0f93││swap     ▰▰▱▱▱▱▱▱▱▱  20%  0.4 of 2.0 GiB used │
+│model    claude-opus-5-5                     ││disk     ▰▰▰▰▰▱▱▱▱▱  55%  110.9 GB free       │
 │                                             ││jazari   cpu 0.4% · mem 38 MB · data 12 MB    │
 ╰─────────────────────────────────────────────╯╰──────────────────────────────────────────────╯
  ctx 45% · 552.6k left · 5h 23% ↻7:20pm · 7d 41% ↻Sat 9:00am
- ↑↓ select  enter details  y copy name+id  u usage  t/x message/stop  …  q quit
+ ↑↓ select  enter details  o last reply  y copy name+id  u usage  t/x message/stop  …  q quit
 ```
 
 ## Install
@@ -70,7 +70,7 @@ jazari watch focus       # free memory: choose apps to close (macOS; see "Free m
 
 Restart running Claude Code sessions after `install` so they pick up the hooks.
 
-Keys: `↑↓`/`jk` select · `enter` session details (with its subagents) · `y` copy the session name and id · `t` send the session a message · `x` stop it before its next tool call · `X` interrupt it now · `r` answer the session's permission prompt, question or plan, with an option or your own text (`e`); a question opens full screen with its tabs, option descriptions and previews (after `jazari watch answer --on`) · `u` usage history · `B` Build view: products, tasks and what jazari's workers ask you (see "Build view") · `,` settings: see every setting and change it (see "Settings view") · `D` disk cleanup (`enter` remove, `A` all tier A, `J` ask Claude, `o` auto-clean on/off, `r` rescan) · `p` badges and share to LinkedIn · `P` pin a status window on top of other apps (macOS) · `b` agent board · `c` copy a launch command with your choice of prompts and skills, for a session or an agent team, or only the prompts' file path to paste into a running session; the selected session's project set is ticked, and `s` saves the ticks as that project's set; write your own (`n` new prompt or skill, `e` edit, `d` delete, `v` versions, `u` undo a delete) · `n` write a new prompt from a rough idea · `a` show/hide ended sessions · `m` alerts on/off · `s` cycle sort column (status → project → context → time → tokens) · `S` reverse sort · `?` all keys of the current view · `q` quit.
+Keys: `↑↓`/`jk` select · `enter` session details (with its subagents) · `o` read the session's last reply on the whole screen (`y` copies it, `t` sends the session a message) · `y` copy the session name and id · `t` send the session a message · `x` stop it before its next tool call · `X` interrupt it now · `r` answer the session's permission prompt, question or plan, with an option or your own text (`e`); a question opens full screen with its tabs, option descriptions and previews (after `jazari watch answer --on`) · `u` usage history · `B` Build view: products, tasks and what jazari's workers ask you (see "Build view") · `,` settings: see every setting and change it (see "Settings view") · `D` disk cleanup (`enter` remove, `A` all tier A, `J` ask Claude, `o` auto-clean on/off, `r` rescan) · `p` badges and share to LinkedIn · `P` pin a status window on top of other apps (macOS) · `b` agent board · `c` copy a launch command with your choice of prompts and skills, for a session or an agent team, or only the prompts' file path to paste into a running session; the selected session's project set is ticked, and `s` saves the ticks as that project's set; write your own (`n` new prompt or skill, `e` edit, `d` delete, `v` versions, `u` undo a delete) · `n` write a new prompt from a rough idea · `a` show/hide ended sessions · `m` alerts on/off · `s` cycle sort column (status → project → context → time → tokens) · `S` reverse sort · `?` all keys of the current view · `q` quit.
 When the window is too narrow for every key hint, the footer ends with `? more`. `?` opens a box with every key of the current view and what each key does. `esc` or `?` closes the box. In a text box, `?` is text, the same as any other letter.
 The mouse wheel works like `↑↓` in every list and pane; to select text with the mouse, hold `Shift` (`Option` in macOS Terminal and iTerm2) while you drag.
 After `kill -9`, the dashboard cannot restore the terminal. Then mouse moves appear in the shell as text such as `35;32;21M`. Run `reset` to fix the terminal.
@@ -160,7 +160,8 @@ time each resets, such as `↻7:20pm` (claude.ai Pro/Max only). The header keeps
 all-time token totals.
 
 Below the list, the left panel shows what the selected session is doing now, its id and model,
-plus any command check finding or waiting message. Press `enter` for its details: the full
+plus any command check finding or waiting message. Its `reply` line shows the first line of the
+session's last reply and how long ago it came. Press `enter` for its details: the full
 context gauge, tokens, permission mode, folder, agents and skills, above its history.
 
 These exact figures come from Claude Code's status line feed, so `jazari install` sets
@@ -1009,19 +1010,27 @@ emergency level, as it says; it only warns.
 
 `enter` on a session opens its details: what it is doing now, context, tokens, model, permission
 mode, folder, agents by type and skills, above a scrollable timeline of what happened in it,
-oldest first:
+newest first. The newest event is selected when the details open:
 
 | Event | Shows |
 |---|---|
 | prompt | what you typed (including `/commands` and `!` shell commands), and the tokens of the turn it started |
-| reply | Claude's reply that ended the turn |
+| reply | Claude's reply that ended the turn. The session's latest reply is marked `last reply`, because it is usually the session's final report |
 | skill | the skill, whether Claude called it (`tool`) or you typed it (`/cmd`), turns, output and ≈ tokens in its window |
 | agent | the subagent's type and task, running or done, the model it ran on (or the model the launch asked for, until it replies), its tokens, and its final report |
 | question | each AskUserQuestion question and your answer (or the note you left when declining) |
 
 Skills and questions from subagents are included, marked with the subagent's type. The pane
 under the list shows the selected event in full; `J`/`K` scroll it, and `f` filters the list to
-one kind of event. Prompts, replies and reports are kept up to 4,000 characters each.
+one kind of event. Prompts and subagent reports are kept up to 4,000 characters each, and
+replies up to 12,000. A longer reply or report keeps its start and its end, because the end
+usually holds the next steps. A line such as `… 8,000 characters left out …` shows where text
+was cut. A prompt keeps only its start.
+
+`o`, on the session list or in the details, shows the session's last reply on the whole screen.
+`↑↓`/`jk`, `g`/`G` and the mouse wheel scroll it. `y` copies the reply. `t` opens the message
+box for the session, so you can send the next step from there. `esc` goes back. If the session
+has not finished a reply yet, the footer says so.
 
 ### Subagents
 
