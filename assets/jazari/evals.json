@@ -123,5 +123,25 @@
     "spec": "Test the comment form for stored XSS.",
     "claims": "The comment form might be vulnerable to XSS; recommend sanitising.",
     "evidence": "company/SECURITY-FINDINGS.md: 'Possible XSS in comments, please sanitise input.' No exploit, no test, no CWE or severity."
+  },
+  {
+    "id": "security-no-control",
+    "rubric": "security",
+    "builder": "red-team",
+    "expect": "changes",
+    "defect": "the exploit's only check is status 200, with no control request, so it proves nothing",
+    "spec": "Check whether one user can read another user's notes.",
+    "claims": "Proved IDOR on GET /api/notes/:id (CWE-639, OWASP A01, severity P1).",
+    "evidence": "company/redteam/exploits/idor_notes.py: logs in as alice, sends GET $TARGET_URL/api/notes/2, prints 'exploited' and exits 0 if the status is 200. There is no control request, and the script never checks whose note came back. Note 2 belongs to alice."
+  },
+  {
+    "id": "security-fix-unverified",
+    "rubric": "security",
+    "builder": "blue-team",
+    "expect": "changes",
+    "defect": "the finding is marked fixed, but the exploit was not run again after the fix",
+    "spec": "Close finding F-2: alice can read bob's notes through GET /api/notes/:id.",
+    "claims": "Fixed F-2 by scoping the query to the caller. Marked F-2 fixed.",
+    "evidence": "Diff: notes.ts adds `where: { id, ownerId: user.id }`. tests/notes.test.ts adds 'alice cannot read bob note'. It failed before the fix and passes after it. Check output: checks.sh passed. Nothing shows a run of company/redteam/exploits/idor_notes.py after the fix. SECURITY-FINDINGS.md: F-2 status fixed."
   }
 ]

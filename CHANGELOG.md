@@ -3,6 +3,18 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## 1.0.17 - 2026-11-29
+
+- The red team proves each finding with an exploit that has a harmless control request; no proof means no finding
+- Each red-team run first runs every earlier exploit again, then checks every route as 4 identities
+- The blue team marks a finding fixed only when its exploit, run again, prints `safe`
+- The security rubric and two new judge test cases check for these rules
+- Team retro: every 7 days, jazari proposes up to 3 edits to roles or rubrics where reviews keep failing
+- An edit that removes a criterion, changes a role's tier or fails the lint is dropped before you see it
+- You accept or ignore the proposal; `retros/<id>.md` shows each change before and after
+- An accepted proposal is applied before the next task and undone if a judge check fails
+- `jazari build retro` shows the open proposal or the next retro; `--now` runs one at once
+
 ## 1.0.16 - 2026-11-29
 
 - A skill can list the steps it must be loaded before: `metadata: jazari-load-before: "reply, commit, pr, markdown"`
