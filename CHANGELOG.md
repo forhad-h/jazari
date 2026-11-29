@@ -3,7 +3,7 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## Unreleased
+## 1.0.15 - 2026-11-29
 
 - `r` on a question opens a full-screen window like Claude Code's: tabs, option descriptions and previews
 - In that window, `↑↓` moves, `enter` chooses, `←→` changes the question, and a Submit tab shows every answer before sending
