@@ -429,7 +429,8 @@ pub mod tests {
             { "type": "tool_result", "tool_use_id": "t1", "is_error": is_error, "content": content }
         ] } }).to_string();
         let o = read(&[
-            result(json!(why("download-exec", "piping a download into `sh`")), true),
+            // Claude Code 2.1.332 puts this prefix before a hook's deny reason.
+            result(json!(format!("PreToolUse:Bash hook error: {}", why("download-exec", "piping a download into `sh`"))), true),
             result(json!([{ "type": "text", "text": why("delete-root", "it deletes /") }]), true),
             // A command that only prints the words is not a refusal.
             result(json!(why("fake", "printed by a command")), false),
