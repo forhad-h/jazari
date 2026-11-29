@@ -65,6 +65,7 @@ jazari uninstall   # removes only jazari's hooks, skill and generated prompt fil
 jazari update      # install the latest version (shows current → latest and what's new) and add the hooks it brings
 jazari watch pause --for 2h   # hold what jazari does on its own; `jazari watch resume` turns it back on
 jazari watch actions     # what jazari did, refused or held, and who asked
+jazari watch focus       # free memory: choose apps to close (macOS; see "Free memory by closing apps")
 ```
 
 Restart running Claude Code sessions after `install` so they pick up the hooks.
@@ -309,6 +310,47 @@ background watcher notifies you once each time the level rises. Change the limit
 ```json
 { "resources": { "memory_strained_pct": 85, "memory_critical_pct": 95, "load_strained_per_core": 2, "load_critical_per_core": 4 } }
 ```
+
+### Free memory by closing apps
+
+On macOS, jazari can close apps that the work does not need, such as a browser or a music app.
+Nothing closes without your answer. Each close is a normal Quit request, the same as ⌘Q. So an
+app with unsaved work asks you to save, and it stays open.
+
+```sh
+jazari watch focus                    # at the terminal: list the apps with their memory, and choose which to close
+jazari watch focus --list             # only list them
+jazari watch focus --telegram         # ask on Telegram instead (a session that runs `jazari watch focus` always asks there)
+jazari watch focus --auto on          # ask on Telegram by itself when memory reaches the strained level (off by default)
+jazari watch focus --keep "Spotify"   # never offer this app; --unkeep takes it off the list
+jazari watch focus --reopen "Google Chrome"   # open an app again that jazari closed
+```
+
+The Telegram question is one message with a button for each app, and "Close all" and "Not now".
+A tap on an app closes only that app. Then the same message changes to show the result. jazari
+sends no other message about it. If you do not answer in 10 minutes, nothing closes. jazari asks at
+most once in 60 minutes. The Telegram bridge must run (`jazari build bridge`), because it sends
+the question and reads your taps.
+
+jazari never offers these apps:
+
+- the app in front, which is the app you are using now
+- call apps, such as zoom.us, Microsoft Teams, FaceTime, Webex and Discord, and every app whose
+  name suggests calls
+- terminals, Finder, Claude, and container apps such as Docker Desktop (closing one stops
+  jazari's workers)
+- an app that runs a Claude Code session, for example in its built-in terminal
+- Chrome, when a session used browser tools in the last 10 minutes
+- apps on your keep list
+
+A browser or Slack can hold a call, for example Google Meet in a browser or a call in Slack.
+jazari cannot see that call. So "Close all" leaves them out, and only their own button closes them. While any
+app uses the microphone, jazari does not offer them at all. An app's memory includes its helper
+processes, so the memory of Chrome includes all its helper processes.
+
+A session that needs a closed app again runs `jazari watch focus --reopen "<app>"`.
+jazari opens only apps that it closed. Every question,
+answer and close is in `jazari watch actions`, and `jazari watch pause` stops the questions.
 
 ### Talking to sessions
 

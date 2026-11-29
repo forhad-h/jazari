@@ -4,6 +4,7 @@
 //! computer.
 
 use super::telegram::{Bot, Transport};
+use crate::focus::{Request, Tap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -132,6 +133,11 @@ pub trait Ops {
     fn prefs(&self) -> anyhow::Result<String>;
     fn mode(&self, product: &str, mode: &str) -> anyhow::Result<String>;
     fn proposal(&self, id: i64, accept: bool) -> anyhow::Result<String>;
+    /// The latest request to close apps, waiting or not.
+    fn focus(&self) -> Option<Request>;
+    fn save_focus(&self, r: &Request);
+    /// Acts on a tap on the request's card; true when the request changed.
+    fn focus_tap(&self, r: &mut Request, code: &str, tap: Tap) -> bool;
 }
 
 /// The reply to one command.
@@ -226,6 +232,20 @@ impl Ops for Machine {
 
     fn proposal(&self, id: i64, accept: bool) -> anyhow::Result<String> {
         super::proposal(&super::open()?, id, accept)
+    }
+
+    fn focus(&self) -> Option<Request> {
+        crate::focus::load_request()
+    }
+
+    fn save_focus(&self, r: &Request) {
+        if let Err(e) = crate::focus::save_request(r) {
+            eprintln!("[jazari] couldn't save the request to close apps: {e}");
+        }
+    }
+
+    fn focus_tap(&self, r: &mut Request, code: &str, tap: Tap) -> bool {
+        r.tap(code, tap, &mut crate::focus::Machine)
     }
 }
 
@@ -365,10 +385,58 @@ pub fn serve_once<T: Transport>(bot: &Bot<T>, chat: i64, offset: Option<i64>, op
         }
         if let Some(cb) = &u.callback {
             bot.answer_button(cb);
+            // A tap on the card that asks to close apps: the card itself shows the result.
+            if let Some((code, tap)) = crate::focus::parse_tap(&u.text) {
+                if let Some(mut r) = ops.focus()
+                    && ops.focus_tap(&mut r, code, tap)
+                {
+                    ops.save_focus(&r);
+                    edit_card(bot, chat, &r);
+                }
+                continue;
+            }
         }
         bot.send(chat, &handle_from(parse(&u.text), ops, u.callback.is_some()))?; // push: a reply to the founder's command
     }
     Ok(next.or(offset))
+}
+
+/// Sends the card of a new request to close apps, and ends a request that got no answer in
+/// 10 minutes. The card is the only message: answers and results are edits of it.
+pub fn focus_round<T: Transport>(bot: &Bot<T>, chat: i64, ops: &dyn Ops, now: f64) -> anyhow::Result<()> {
+    let Some(mut r) = ops.focus() else { return Ok(()) };
+    if r.message.is_none() && r.live(now) {
+        r.message = Some(send_card(bot, chat, &r)?); // push: memory is high, and the founder decides which apps to close
+        ops.save_focus(&r);
+    } else if r.expire(now) {
+        edit_card(bot, chat, &r);
+        ops.save_focus(&r);
+    }
+    Ok(())
+}
+
+/// The card's buttons as Telegram's `reply_markup`.
+fn card_markup(rows: &[Vec<(String, String)>]) -> String {
+    let rows: Vec<Vec<serde_json::Value>> = rows.iter().map(|row| row.iter().map(|(label, data)| serde_json::json!({ "text": label, "callback_data": data })).collect()).collect();
+    serde_json::json!({ "inline_keyboard": rows }).to_string()
+}
+
+/// Sends the card and returns its message id, so later edits can change it.
+fn send_card<T: Transport>(bot: &Bot<T>, chat: i64, r: &Request) -> anyhow::Result<i64> {
+    let (text, rows) = r.card();
+    let params = [("chat_id", chat.to_string()), ("text", super::telegram::redact(&text)), ("reply_markup", card_markup(&rows))];
+    let sent = bot.transport.call("sendMessage", &params, 0)?;
+    sent["message_id"].as_i64().ok_or_else(|| anyhow::anyhow!("Telegram sent no message id"))
+}
+
+/// Shows the request's current state on its card. A failed edit only leaves the old card.
+fn edit_card<T: Transport>(bot: &Bot<T>, chat: i64, r: &Request) {
+    let Some(id) = r.message else { return };
+    let (text, rows) = r.card();
+    let params = [("chat_id", chat.to_string()), ("message_id", id.to_string()), ("text", super::telegram::redact(&text)), ("reply_markup", card_markup(&rows))];
+    if let Err(e) = bot.transport.call("editMessageText", &params, 0) {
+        eprintln!("[jazari] couldn't update the card: {e}");
+    }
 }
 
 fn try_lock(dir: &Path) -> anyhow::Result<std::fs::File> {
@@ -391,6 +459,9 @@ pub fn run<T: Transport>(bot: &Bot<T>, chat: i64, dir: &Path) -> anyhow::Result<
             seen = Some(o);
         });
         offset = seen;
+        if let Err(e) = focus_round(bot, chat, &Machine, crate::now()) {
+            eprintln!("[jazari] {e}");
+        }
         match round {
             Ok(next) => {
                 failures = 0;
@@ -477,6 +548,9 @@ mod tests {
     #[derive(Default)]
     struct FakeOps {
         log: RefCell<Vec<String>>,
+        focus: RefCell<Option<Request>>,
+        /// The machine that a tap on the card acts on.
+        machine: RefCell<Option<crate::focus::tests::Fake>>,
     }
 
     impl Ops for FakeOps {
@@ -528,6 +602,84 @@ mod tests {
         fn proposal(&self, _id: i64, _a: bool) -> anyhow::Result<String> {
             Ok("ok".into())
         }
+        fn focus(&self) -> Option<Request> {
+            self.focus.borrow().clone()
+        }
+        fn save_focus(&self, r: &Request) {
+            *self.focus.borrow_mut() = Some(r.clone());
+        }
+        fn focus_tap(&self, r: &mut Request, code: &str, tap: Tap) -> bool {
+            r.tap(code, tap, self.machine.borrow_mut().as_mut().expect("a fake machine"))
+        }
+    }
+
+    fn tap(id: i64, chat: i64, data: &str) -> serde_json::Value {
+        json!({"update_id": id, "callback_query": {"id": format!("cb{id}"), "from": {"id": chat}, "data": data, "message": {"chat": {"id": chat, "type": "private"}}}})
+    }
+
+    /// The text and button data of a sent or edited card.
+    fn card_of(call: &crate::jazari::telegram::tests::Call) -> (String, Vec<String>) {
+        let get = |k: &str| call.1.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone()).unwrap_or_default();
+        let markup: serde_json::Value = serde_json::from_str(&get("reply_markup")).unwrap();
+        let data = markup["inline_keyboard"].as_array().unwrap().iter().flat_map(|r| r.as_array().unwrap().iter().map(|b| b["callback_data"].as_str().unwrap().to_string())).collect();
+        (get("text"), data)
+    }
+
+    #[test]
+    fn the_close_apps_card_is_sent_once_and_taps_edit_it() {
+        use crate::focus::tests::{Fake as Machine, app};
+        let mut front = app("Xcode", "com.apple.dt.Xcode", 2.0);
+        front.front = true;
+        let mut machine = Machine::new(vec![app("Slack", "com.tinyspeck.slackmacgap", 0.9), app("Spotify", "com.spotify.client", 0.5), app("Preview", "com.apple.Preview", 0.3), front]);
+        let request = crate::focus::build(&mut machine, "7f3a9c21".into(), "memory 91% used, swap 5.2 GiB".into()).unwrap();
+        let ops = FakeOps { focus: RefCell::new(Some(request)), machine: RefCell::new(Some(machine)), ..FakeOps::default() };
+        let fake = Fake::default();
+        fake.replies.borrow_mut().push(json!({"message_id": 55}));
+        let bot = Bot { transport: fake };
+
+        focus_round(&bot, 42, &ops, 1000.0).unwrap();
+        focus_round(&bot, 42, &ops, 1001.0).unwrap();
+        let calls = bot.transport.calls.borrow().clone();
+        assert_eq!(calls.len(), 1, "one card, sent once");
+        assert_eq!(calls[0].0, "sendMessage");
+        let (text, data) = card_of(&calls[0]);
+        assert!(text.contains("Close apps to free about 1.7 GB?") && !text.contains("Xcode"), "{text}");
+        assert_eq!(data, ["fc:7f3a9c21:0", "fc:7f3a9c21:1", "fc:7f3a9c21:2", "fc:7f3a9c21:all", "fc:7f3a9c21:no"]);
+        assert_eq!(ops.focus.borrow().as_ref().unwrap().message, Some(55));
+
+        // A tap from another chat, an old card's code, then Spotify's button twice.
+        bot.transport.calls.borrow_mut().clear();
+        bot.transport.replies.borrow_mut().push(json!([tap(1, 999, "fc:7f3a9c21:1"), tap(2, 42, "fc:00000000:1"), tap(3, 42, "fc:7f3a9c21:1"), tap(4, 42, "fc:7f3a9c21:1")]));
+        serve_once(&bot, 42, None, &ops, &mut |_| {}).unwrap();
+        assert_eq!(ops.machine.borrow().as_ref().unwrap().quits, ["com.spotify.client"], "only Spotify, once");
+        let calls = bot.transport.calls.borrow().clone();
+        assert!(!calls.iter().any(|c| c.0 == "sendMessage"), "a tap sends no new message");
+        let edits: Vec<_> = calls.iter().filter(|c| c.0 == "editMessageText").collect();
+        assert_eq!(edits.len(), 1);
+        assert!(edits[0].1.contains(&("message_id".into(), "55".into())));
+        let (text, data) = card_of(edits[0]);
+        assert!(text.contains("✅ Spotify closed."), "{text}");
+        assert_eq!(data, ["fc:7f3a9c21:0", "fc:7f3a9c21:2", "fc:7f3a9c21:all", "fc:7f3a9c21:no"]);
+
+        // No more answers: after 10 minutes the card loses its buttons and nothing else closes.
+        bot.transport.calls.borrow_mut().clear();
+        focus_round(&bot, 42, &ops, 1000.0 + crate::focus::ANSWER_SECS).unwrap();
+        let calls = bot.transport.calls.borrow().clone();
+        assert_eq!(calls.len(), 1);
+        let (text, data) = card_of(&calls[0]);
+        assert!(text.contains("No answer in 10 minutes") && data.is_empty(), "{text}");
+        assert_eq!(ops.machine.borrow().as_ref().unwrap().quits.len(), 1);
+    }
+
+    #[test]
+    fn a_request_that_expired_before_the_bridge_saw_it_sends_nothing() {
+        let mut machine = crate::focus::tests::Fake::new(vec![crate::focus::tests::app("Spotify", "com.spotify.client", 0.5)]);
+        let request = crate::focus::build(&mut machine, "abc".into(), String::new()).unwrap();
+        let ops = FakeOps { focus: RefCell::new(Some(request)), ..FakeOps::default() };
+        let bot = Bot { transport: Fake::default() };
+        focus_round(&bot, 42, &ops, 1000.0 + crate::focus::ANSWER_SECS).unwrap();
+        assert!(bot.transport.calls.borrow().is_empty(), "with no bridge running in time, nobody is asked and nothing closes");
+        assert_eq!(ops.focus.borrow().as_ref().unwrap().end, Some(crate::focus::End::Expired));
     }
 
     fn msg(id: i64, chat: i64, kind: &str, text: &str) -> serde_json::Value {

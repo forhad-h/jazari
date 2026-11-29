@@ -83,6 +83,8 @@ pub struct Env {
     pub clean: Box<dyn FnMut(Level)>,
     /// Memory and CPU pressure now, with a description for the notification.
     pub pressure: Box<dyn FnMut() -> Option<(crate::pressure::Level, String)>>,
+    /// Called on each check while memory or CPU is strained: may ask the founder to close apps.
+    pub focus: Box<dyn FnMut()>,
     /// The largest items `jazari watch clean` could remove (tiers A and B), largest first.
     pub suggest: Box<dyn FnMut() -> Vec<(String, u64)>>,
     /// Whether this pid is still a process that looks like Claude Code.
@@ -151,6 +153,9 @@ impl Watcher {
         }
         if let Some((level, what)) = (env.pressure)() {
             use crate::pressure::Level as P;
+            if level >= P::Strained {
+                (env.focus)();
+            }
             if level == P::Ok {
                 self.pressure_announced = P::Ok;
             } else if level > self.pressure_announced {
@@ -398,7 +403,7 @@ fn is_jazari(pid: u32) -> bool {
 
 /// Claude Code runs as `claude`, as `node` running Claude Code's script (npm installs), or as a
 /// binary named after its version inside a `claude` folder (native installs).
-fn looks_like_claude(name: &str, exe: Option<&Path>, cmd: &str) -> bool {
+pub(crate) fn looks_like_claude(name: &str, exe: Option<&Path>, cmd: &str) -> bool {
     let name = name.to_lowercase();
     let name = name.trim_end_matches(".exe");
     name.contains("claude")
@@ -490,6 +495,7 @@ impl Env {
                 let load = crate::pressure::Load::read()?;
                 Some((crate::pressure::Limits::load().level(&load), load.describe()))
             }),
+            focus: Box::new(crate::focus::maybe_ask),
             suggest: Box::new(|| {
                 let items = crate::clean::plan(&crate::clean::Env::real());
                 let mut out: Vec<(String, u64)> = items.into_iter().filter(|i| matches!(i.tier, crate::clean::Tier::A | crate::clean::Tier::B)).map(|i| (i.what, i.bytes)).collect();
@@ -554,6 +560,8 @@ mod tests {
         cleans: Vec<Level>,
         interrupts: Vec<u32>,
         halted: Vec<String>,
+        /// Checks that may ask the founder to close apps.
+        focus: usize,
     }
 
     struct Fake {
@@ -585,7 +593,7 @@ mod tests {
             _ => None,
         };
         let (now, disk, sessions, settings) = (f.now.clone(), f.disk.clone(), f.sessions.clone(), f.settings.clone());
-        let (s1, s2, s3, s4, s5) = (f.seen.clone(), f.seen.clone(), f.seen.clone(), f.seen.clone(), f.seen.clone());
+        let (s1, s2, s3, s4, s5, s6) = (f.seen.clone(), f.seen.clone(), f.seen.clone(), f.seen.clone(), f.seen.clone(), f.seen.clone());
         let env = Env {
             now: Box::new(move || now.get()),
             settings: Box::new(move || (Thresholds::default(), settings.borrow().clone())),
@@ -595,6 +603,7 @@ mod tests {
             curl: Box::new(move |args| s2.borrow_mut().curls.push(args.to_vec())),
             clean: Box::new(move |l| s3.borrow_mut().cleans.push(l)),
             pressure: Box::new(move || p.borrow_mut().pop()),
+            focus: Box::new(move || s6.borrow_mut().focus += 1),
             suggest: Box::new(|| vec![("Docker build cache".into(), 30_000_000_000), ("npm cache".into(), 7_200_000_000)]),
             is_claude: Box::new(move |pid, since| since >= 0.0 && names(pid).is_some_and(|n| looks_like_claude(n, None, "node /usr/local/bin/claude"))),
             interrupt: Box::new(move |pid, _| {
@@ -856,6 +865,7 @@ mod tests {
         }
         let alerts = f.seen.borrow().alerts.clone();
         assert_eq!(alerts, ["jazari · machine strained", "jazari · machine critical", "jazari · machine strained"]);
+        assert_eq!(f.seen.borrow().focus, 5, "every strained or critical check may ask to close apps; ok does not");
         std::fs::remove_dir_all(dir).ok();
     }
 }

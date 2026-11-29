@@ -15,6 +15,7 @@ mod clipboard;
 mod context;
 mod disk;
 mod events;
+mod focus;
 mod handoff;
 mod handoff_pick;
 mod hook;
@@ -188,6 +189,8 @@ enum Cmd {
     Say(channel::SayArgs),
     /// Disk, memory, swap and CPU in one reading, with what to be careful about before heavy work.
     System(system::SystemArgs),
+    /// Free memory by closing apps the work does not need, after you agree (on Telegram or here).
+    Focus(focus::FocusArgs),
     /// Ask about or refuse risky tool calls: check a command (--check), turn it on/off, list findings.
     Risk(risk::RiskArgs),
     /// Background disk watcher (started by the SessionStart hook), or with --hook the synchronous
@@ -304,6 +307,7 @@ fn dispatch(cmd: Option<Cmd>) -> anyhow::Result<()> {
         Some(Cmd::Say(args)) => channel::run_say(args),
         Some(Cmd::Clean(args)) => clean::run(args),
         Some(Cmd::Risk(args)) => risk::run(args),
+        Some(Cmd::Focus(args)) => focus::run(args),
         Some(Cmd::Guard { hook }) => {
             if !hook {
                 return watch::run();
