@@ -18,6 +18,8 @@ GitHub release. Keep each bullet to one short line.
 - Each refused host goes in the audit record, and Telegram asks you once per product and host whether to allow it
 - `jazari watch focus` frees memory on macOS: it lists apps with their memory and closes the ones you choose
 - With `jazari watch focus --auto on`, jazari asks on Telegram which apps to close when memory is strained; nothing closes without your tap
+- A refusal in a worker's run is audited only when the same check refuses the call again outside the container
+- jazari removes the worker images of earlier versions when it replaces their containers
 
 ## 1.0.9 - 2026-11-29
 

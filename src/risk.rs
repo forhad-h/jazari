@@ -1788,8 +1788,7 @@ pub fn container_verdict(raw: &Value) -> Option<Value> {
     }
     let tool = raw["tool_name"].as_str()?;
     let cwd = raw["cwd"].as_str().map(PathBuf::from).unwrap_or_default();
-    let cfg = Config { enabled: true, osv: false, scanner: None };
-    let f = check(&cfg, tool, &raw["tool_input"], &cwd, &Env::real())?;
+    let f = container_finding(tool, &raw["tool_input"], &cwd)?;
     Some(json!({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -1801,6 +1800,13 @@ pub fn container_verdict(raw: &Value) -> Option<Value> {
             ),
         },
     }))
+}
+
+/// What the container hook decides for one tool call: the finding when it refuses the call. The
+/// supervisor runs the same check again on the host, so a worker can't fake a refusal.
+pub fn container_finding(tool: &str, input: &Value, cwd: &Path) -> Option<Finding> {
+    let cfg = Config { enabled: true, osv: false, scanner: None };
+    check(&cfg, tool, input, cwd, &Env::real())
 }
 
 /// `jazari watch risk --container-hook`: reads the hook input and prints the verdict. Any failure
