@@ -3,7 +3,7 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## Unreleased
+## 1.0.14 - 2026-11-29
 
 - Each build task gets a report when it is done, fails or waits for you: `jazari build report <task>` (`--ai` for sessions)
 - `jazari build reports` lists the reports; `--path` prints a report's file path for citing it
