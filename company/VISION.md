@@ -11,7 +11,7 @@ product. That needs a safe place to run the work, and a way to trust what the AI
 
 ## Who has it
 
-- Developers who run several Claude Code sessions in parallel. This is the main user.
+- Developers who run several Claude Code sessions in parallel. They are the main user.
 - Developers who watch their usage limits and token spend.
 - Founders who build products with AI roles and want to decide, not type code.
 - Developers who run several agents in one repo and need them not to collide.
@@ -46,7 +46,7 @@ The details are in `README.md`. The design is in `company/DECISIONS/0001-archite
 
 - The developer stops hunting for the session that waits.
 - The developer sees cost and limits without leaving the terminal.
-- Everything stays on the machine, with no account.
+- All data stays on the machine, and there is no account.
 - Claims are checked: status, totals and ranks come from real data, and AI work is verified.
 
 ## The goal for the next five days
@@ -58,16 +58,16 @@ A hard problem, a simple solution.
 - A new developer installs jazari and sees a live session in under two minutes.
 - The README is short. The long reference moves to `docs/`.
 - Every first step has one clear command, and a failed step says how to fix it.
-- Advanced features stay, but they appear only when the user asks for them.
+- Advanced features stay. They show only when the user asks for them.
 
 ## Success measures
 
-1. Time from install command to the first live session on the dashboard: under 2 minutes, for a
-   developer who has never seen jazari. Measured by watching three people.
+1. Time from the install command to the first live session on the dashboard is under 2 minutes.
+   This holds for a developer who has never seen jazari. Watch three people to measure it.
 2. `README.md` is under 150 lines. Every old section is still reachable from it.
 3. `jazari doctor` exists and reports a fix for each failed check.
-4. `jazari build setup` takes a developer from nothing to a first queued task, with no manual
-   token or Docker steps that the README does not show.
+4. `jazari build setup` takes a developer from nothing to a first queued task.
+   It needs no token or Docker step that the README does not show.
 5. No removed feature. Every command in the 1.0.15 README still works.
 6. `company/checks.sh` passes on Linux, macOS and Windows CI.
 
@@ -77,7 +77,7 @@ A hard problem, a simple solution.
 - No hosted service, account or telemetry.
 - No web dashboard. The landing page stays a separate, later task.
 - No change to ranks, badge art or brand rules (see `PRODUCT.md`).
-- No removal of a feature to make things look simple. Hide depth; do not delete it.
+- No removal of a feature to make things look simple. Hide depth. Do not delete it.
 
 ## Risks and assumptions
 
@@ -97,6 +97,6 @@ block the first minute of the watch part.
 - The build part's setup (token, Docker) fails in ways the README does not explain.
 - We cannot run all three operating systems in this plan, so some failures show late.
 
-**Cheapest test.** On day 1, ask three developers who do not know jazari to install it from the new
-README and to say when they see their first session. Write down where each one gets stuck. Fix the
-top three stops first. Repeat on day 5.
+**Cheapest test.** On day 1, ask three developers who do not know jazari to install it from the new README.
+Ask each one to say when they see their first session. Write down where each one gets stuck.
+Fix the top three stops first. Repeat on day 5.
