@@ -602,11 +602,12 @@ fn leads_into(w: &str, data: &[PathBuf], cwd: Option<&Path>, home: Option<&Path>
 }
 
 /// Whether a resolved path is inside one of the `data` folders, under the folder's name as given
-/// or with its links resolved.
+/// or resolved the same way as `target`. The folder can be missing, and on Windows a resolved path
+/// starts with `\\?\`, so the folder is resolved too rather than only canonicalized.
 fn in_data(target: &Path, data: &[PathBuf]) -> bool {
     data.iter()
         .filter(|d| !d.as_os_str().is_empty())
-        .any(|d| target.starts_with(d) || d.canonicalize().is_ok_and(|real| target.starts_with(real)))
+        .any(|d| target.starts_with(d) || target.starts_with(resolved(d, None)))
 }
 
 /// Programs that change the files named in their arguments.
