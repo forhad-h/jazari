@@ -18,6 +18,7 @@ mod llm;
 mod personas;
 mod profile;
 mod report;
+mod retro;
 mod routine;
 mod sandbox;
 pub mod secrets;
@@ -183,6 +184,12 @@ pub enum JazariCmd {
     },
     /// How each role's work fares at each gate: checks, evaluator, reviews, the merge queue.
     Quality,
+    /// The team retro: proposals to change the roles and rubrics where reviews keep failing.
+    Retro {
+        /// Run a retro now instead of waiting until one is due (one Claude call on the lead model).
+        #[arg(long)]
+        now: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -475,6 +482,31 @@ pub fn run(cmd: JazariCmd) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        JazariCmd::Retro { now } => {
+            let store = open()?;
+            let plan = limits::plan();
+            if !now {
+                println!("{}", retro::status(&store, plan, crate::now())?);
+                return Ok(());
+            }
+            anyhow::ensure!(store.get("retro:open")?.is_none_or(|v| v.is_empty()), "{}", retro::status(&store, plan, crate::now())?);
+            let dir = dir();
+            let strong = |system: &str, prompt: &str, schema: &str| {
+                llm::claude(&llm::Ask { system, prompt, schema, model: plan.profile().lead_model, effort: "medium", timeout: std::time::Duration::from_secs(300) })
+            };
+            let roster = retro::current(&dir, "personas.md", personas::ROSTER);
+            let rubrics = retro::current(&dir, "rubrics.md", personas::RUBRICS);
+            match retro::propose(&store, &strong, &roster, &rubrics, crate::now())? {
+                Some(p) => {
+                    let file = dir.join("retros").join(format!("{}.md", p.id));
+                    std::fs::create_dir_all(dir.join("retros"))?;
+                    std::fs::write(&file, retro::markdown(&p))?;
+                    println!("{}\n\nThe full proposal: {}", retro::card(&p).text(), file.display());
+                }
+                None => println!("No change proposed: nothing failed in the last 30 days, or no proposed edit passed the checks."),
+            }
+            Ok(())
+        }
         JazariCmd::Personas { export } => {
             if export {
                 std::fs::create_dir_all(dir())?;
@@ -582,6 +614,9 @@ pub(crate) fn set_mode(store: &store::Store, product: &str, mode: &str) -> anyho
 pub(crate) fn proposal(store: &store::Store, id: i64, accept: bool) -> anyhow::Result<String> {
     let key = format!("proposal:{id}");
     let v: serde_json::Value = store.get(&key)?.and_then(|t| serde_json::from_str(&t).ok()).ok_or_else(|| anyhow::anyhow!("no open proposal #{id}"))?;
+    if v["kind"] == "retro" {
+        return retro::decide(store, id, accept);
+    }
     store.put(&key, "{}")?;
     let (Some(product), Some(criterion)) = (v["product"].as_str(), v["criterion"].as_str()) else { anyhow::bail!("no open proposal #{id}") };
     if !accept {
@@ -829,6 +864,14 @@ fn run_supervisor(once: bool, skip_evals: bool) -> anyhow::Result<()> {
     let small = |system: &str, prompt: &str, schema: &str| {
         llm::claude(&llm::Ask { system, prompt, schema, model: llm::SMALL, effort: "low", timeout: std::time::Duration::from_secs(120) })
     };
+    // The team retro changes how every role works, so it uses the lead model.
+    let strong = |system: &str, prompt: &str, schema: &str| {
+        llm::claude(&llm::Ask { system, prompt, schema, model: limits::plan().profile().lead_model, effort: "medium", timeout: std::time::Duration::from_secs(300) })
+    };
+    let calibrate = || -> anyhow::Result<Option<String>> {
+        let report = evals::check(&store, &personas::all(), false, limits::plan().profile().build_model, &evals::claude_judge)?;
+        Ok(report.blocking().then(|| report.text()))
+    };
     let founder_md = dir.join("FOUNDER.md");
     let profile_file = |text: &str| {
         let _ = std::fs::write(&founder_md, text);
@@ -862,6 +905,8 @@ fn run_supervisor(once: bool, skip_evals: bool) -> anyhow::Result<()> {
         reset: &reset,
         skills: &skills,
         llm: &small,
+        retro_llm: &strong,
+        calibrate: &calibrate,
         profile_file: &profile_file,
         notify: &tell_founder,
         audit: &audit,

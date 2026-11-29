@@ -9,6 +9,11 @@ GitHub release. Keep each bullet to one short line.
 - Each red-team run first runs every earlier exploit again, then checks every route as 4 identities
 - The blue team marks a finding fixed only when its exploit, run again, prints `safe`
 - The security rubric and two new judge test cases check for these rules
+- Team retro: every 7 days, jazari proposes up to 3 edits to roles or rubrics where reviews keep failing
+- An edit that removes a criterion, changes a role's tier or fails the lint is dropped before you see it
+- You accept or ignore the proposal; `retros/<id>.md` shows each change before and after
+- An accepted proposal is applied before the next task and undone if a judge check fails
+- `jazari build retro` shows the open proposal or the next retro; `--now` runs one at once
 
 ## 1.0.16 - 2026-11-29
 
