@@ -1848,7 +1848,7 @@ pub struct RiskArgs {
     container_hook: bool,
 }
 
-fn set_field(key: &str, value: Value) -> anyhow::Result<()> {
+pub(crate) fn set_field(key: &str, value: Value) -> anyhow::Result<()> {
     let mut risk = crate::settings::get("risk").and_then(|v| v.as_object().cloned()).unwrap_or_default();
     risk.insert(key.into(), value);
     crate::settings::set("risk", Value::Object(risk))

@@ -132,6 +132,13 @@ impl Limits {
     }
 }
 
+/// Turns the memory and CPU guard on or off (`resources.guard`).
+pub(crate) fn set_guard(on: bool) -> anyhow::Result<()> {
+    let mut res = crate::settings::get("resources").and_then(|v| v.as_object().cloned()).unwrap_or_default();
+    res.insert("guard".into(), Value::Bool(on));
+    crate::settings::set("resources", Value::Object(res))
+}
+
 /// Programs and subcommands that take a lot of memory or CPU for a while.
 pub fn heavy(cmd: &str) -> bool {
     let words: Vec<&str> = cmd.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')')).filter(|w| !w.is_empty()).collect();

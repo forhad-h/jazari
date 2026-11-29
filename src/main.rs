@@ -40,6 +40,7 @@ mod report;
 mod risk;
 mod rules;
 mod settings;
+mod settings_view;
 mod share;
 mod skills;
 mod share_history;

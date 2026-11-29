@@ -572,6 +572,11 @@ fn write_profile(store: &store::Store) {
     }
 }
 
+/// The name of the Claude plan that jazari's workers plan their usage for (`jazari.plan`).
+pub fn plan_label() -> &'static str {
+    limits::plan().label()
+}
+
 /// Where new products' repos go: `jazari.products_dir`, or `products` in jazari's data folder
 /// (so `JAZARI_HOME` moves it too).
 fn products_dir() -> PathBuf {

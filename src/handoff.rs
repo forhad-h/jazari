@@ -80,9 +80,9 @@ struct Record {
 /// Seconds the old session gets to finish the tool call that ran `jazari build handoff`.
 const CLOSE_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
 
-const CLOSE_SETTING: &str = "handoff_close";
+pub(crate) const CLOSE_SETTING: &str = "handoff_close";
 
-const PICK_SETTING: &str = "handoff_pick";
+pub(crate) const PICK_SETTING: &str = "handoff_pick";
 
 /// Whether a small model adds prompts and skills to a session started from a handoff (on unless
 /// turned off).
