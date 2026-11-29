@@ -7,6 +7,7 @@ GitHub release. Keep each bullet to one short line.
 
 - Messages (`t`) and answers (`r`) from a dashboard in a macOS Terminal window reach the session. Before, they failed
 - If the session can't check the sender, the message arrives marked as not confirmed, and the sender is told
+- `?` shows every key of the current view; a footer too narrow for all its keys ends with `? more`
 
 ## 1.0.12 - 2026-11-29
 

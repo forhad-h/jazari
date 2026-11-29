@@ -149,6 +149,8 @@ pub struct App {
     note_shown: Option<(String, Instant)>,
     /// The launch command to copy by hand when the clipboard couldn't be reached; the next key clears it.
     pub copy_note: Option<CopyNote>,
+    /// The `?` box with every key of the current view, drawn over it while open.
+    pub keys_open: bool,
     /// The `c` picker for which rules the copied command loads, drawn over the current view while open.
     pub rules_picker: Option<RulesPicker>,
     /// Each session folder's project set, read for the history view's "started" line.
@@ -562,6 +564,7 @@ impl App {
             info: None,
             note_shown: None,
             copy_note: None,
+            keys_open: false,
             rules_picker: None,
             project_sets: HashMap::new(),
             prompt_view: None,
@@ -1328,8 +1331,26 @@ impl App {
         }
     }
 
-    /// Handles one key press. The share view gets keys first, so `q` there cancels the share.
+    /// Whether a text box or a waiting question has the keys, so `?` is typed or answers it instead
+    /// of opening the key list.
+    fn typing(&self) -> bool {
+        self.compose.is_some()
+            || self.control.is_some()
+            || self.answer_view.as_ref().is_some_and(|v| v.typing())
+            || self.prompt_view.as_ref().is_some_and(|v| v.typing())
+            || self.share.as_ref().is_some_and(|s| s.editing())
+            || self.rules_picker.as_ref().is_some_and(|p| p.deleting.is_some())
+            || (self.view == View::Clean && self.clean.as_ref().is_some_and(|c| c.confirm.is_some()))
+            || (self.view == View::Build && self.build.as_ref().is_some_and(|b| b.asking()))
+    }
+
+    /// Handles one key press. The key list takes every key while open; after it, the share view
+    /// gets keys first, so `q` there cancels the share.
     fn on_key(&mut self, key: KeyEvent) -> Action {
+        if let Some(open) = keys_list_key(self.keys_open, self.typing(), key.code) {
+            self.keys_open = open;
+            return Action::None;
+        }
         if let Some(share) = self.share.as_mut() {
             match share.on_key(key) {
                 Outcome::Stay => {}
@@ -1461,6 +1482,16 @@ impl App {
         }
         Action::None
     }
+}
+
+/// A key for the `?` key list: whether the list is open after it, or None when the key goes on to
+/// the view. Open, the list takes every key, and Esc, `?` or `q` close it. Closed, `?` opens it,
+/// except while a text box or a waiting question has the keys.
+fn keys_list_key(open: bool, typing: bool, code: KeyCode) -> Option<bool> {
+    if open {
+        return Some(!matches!(code, KeyCode::Esc | KeyCode::Char('?' | 'q')));
+    }
+    (code == KeyCode::Char('?') && !typing).then_some(true)
 }
 
 type Tui = ratatui::Terminal<crate::term::Aligned<ratatui::backend::CrosstermBackend<std::io::Stdout>>>;
@@ -1651,6 +1682,20 @@ mod tests {
         }
         let at = |code: &str| text.find(code).unwrap();
         assert!(at("?1000l") < at("?1049l") && at("?2004l") < at("?1049l"), "the alternate screen is left last");
+    }
+
+    #[test]
+    fn question_mark_opens_the_key_list_except_in_a_text_box() {
+        let q = KeyCode::Char('?');
+        assert_eq!(keys_list_key(false, false, q), Some(true), "? opens the list");
+        assert_eq!(keys_list_key(false, true, q), None, "in a text box, ? is text");
+        assert_eq!(keys_list_key(false, false, KeyCode::Char('j')), None, "other keys go to the view");
+        for close in [KeyCode::Esc, q, KeyCode::Char('q')] {
+            assert_eq!(keys_list_key(true, false, close), Some(false), "{close:?} closes the list");
+        }
+        for kept in [KeyCode::Char('x'), KeyCode::Enter, KeyCode::Down] {
+            assert_eq!(keys_list_key(true, false, kept), Some(true), "{kept:?} does nothing while the list is open");
+        }
     }
 
     fn rule(key: &str) -> crate::rules::Rule {

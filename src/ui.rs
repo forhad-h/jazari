@@ -323,6 +323,13 @@ pub fn draw(f: &mut Frame, app: &App) {
     } else if let Some(c) = &app.control {
         draw_control(f, body, c);
     }
+    // The box lists the very pairs the footer would show, so the two never disagree.
+    let keys = if app.keys_open {
+        draw_keys(f, body, &keys);
+        vec![("esc", "close".to_string())]
+    } else {
+        keys
+    };
     let note = app.footer_note().map(|n| match n {
         FooterNote::Error(e) => (format!("{e} "), Color::Red),
         FooterNote::Info(i) => (i.to_string(), Color::Green),
@@ -345,8 +352,8 @@ pub fn draw(f: &mut Frame, app: &App) {
     f.render_widget(Paragraph::new(key_hints(&keys, footer.width as usize)), footer);
 }
 
-/// The footer's `key label` pairs, in order of importance, cut to `width`. The last pair (quit or
-/// back) always stays, and `…` marks where pairs were left out.
+/// The footer's `key label` pairs, in order of importance, cut to `width`. When they don't all
+/// fit, the last pair (quit or back) still shows, followed by `? more`, which opens the full list.
 fn key_hints(keys: &[(&str, String)], width: usize) -> Line<'static> {
     let pair = |(k, label): &(&str, String)| [k.to_string().bold(), format!(" {label}  ").fg(MUTED)];
     let pair_width = |p: &(&str, String)| p.0.chars().count() + p.1.chars().count() + 3;
@@ -357,7 +364,8 @@ fn key_hints(keys: &[(&str, String)], width: usize) -> Line<'static> {
         return Line::from(spans);
     }
     let Some((last, rest)) = keys.split_last() else { return Line::default() };
-    let mut room = width.saturating_sub(1 + pair_width(last) + 3);
+    let more = ("?", "more".to_string());
+    let mut room = width.saturating_sub(1 + pair_width(last) + pair_width(&more));
     for p in rest {
         let w = pair_width(p);
         if w > room {
@@ -366,9 +374,46 @@ fn key_hints(keys: &[(&str, String)], width: usize) -> Line<'static> {
         room -= w;
         spans.extend(pair(p));
     }
-    spans.push("…  ".fg(MUTED));
     spans.extend(pair(last));
+    spans.extend(pair(&more));
     Line::from(spans)
+}
+
+/// The `?` box: every key of the current view with what it does, in as many columns as the
+/// height needs.
+fn draw_keys(f: &mut Frame, area: Rect, keys: &[(&str, String)]) {
+    if keys.is_empty() || area.height < 3 {
+        return;
+    }
+    let key_w = keys.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(0);
+    let label_w = keys.iter().map(|(_, l)| l.chars().count()).max().unwrap_or(0);
+    let rows = keys.len().min(area.height as usize - 2);
+    let cols = keys.len().div_ceil(rows);
+    let col_w = key_w + 2 + label_w;
+    let w = (cols * col_w + (cols - 1) * 3 + 4).min(area.width as usize) as u16;
+    let [_, rect, _] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(w), Constraint::Fill(1)]).areas(area);
+    let [_, rect, _] = Layout::vertical([Constraint::Fill(1), Constraint::Length(rows as u16 + 2), Constraint::Fill(1)]).areas(rect);
+    f.render_widget(Clear, rect);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(ACCENT))
+        .title(Line::from(" Keys ").bold())
+        .title_bottom(Line::from(" esc close ").fg(MUTED));
+    let lines: Vec<Line> = (0..rows)
+        .map(|r| {
+            let mut spans = vec![Span::raw(" ")];
+            for c in 0..cols {
+                let Some((k, label)) = keys.get(c * rows + r) else { break };
+                if c > 0 {
+                    spans.push(Span::raw("   "));
+                }
+                spans.push(format!("{k:<key_w$}").bold());
+                spans.push(format!("  {label:<label_w$}").fg(MUTED));
+            }
+            Line::from(spans)
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines).block(block), rect);
 }
 
 fn draw_header(f: &mut Frame, area: Rect, app: &App, visible: &[&Session]) {
@@ -2526,6 +2571,45 @@ mod tests {
         assert!(row(MAIN_AGENT) < row("plan the cache"), "the main agent comes first");
         assert!(row("plan the cache") < row("map the store"), "newest subagent next");
         assert!(rows[row("Plan")].contains("running") && rows[row("Explore")].contains("done"));
+    }
+
+    fn list_keys() -> Vec<(&'static str, String)> {
+        [("r", "answer (2 waiting)"), ("↑↓", "select"), ("enter", "details"), ("y", "copy name+id"), ("u", "usage"), ("t/x", "message/stop"), ("D", "disk cleanup"), ("B", "build"), ("p", "share"), ("q", "quit")]
+            .into_iter()
+            .map(|(k, l)| (k, l.to_string()))
+            .collect()
+    }
+
+    fn line_text(l: &Line) -> String {
+        l.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn a_narrow_footer_keeps_the_first_keys_and_ends_with_more() {
+        let keys = list_keys();
+        let full = line_text(&key_hints(&keys, 500));
+        assert!(!full.contains("? more"), "everything fits, so no `? more`");
+        for width in [40, 60, 80] {
+            let line = key_hints(&keys, width);
+            let text = line_text(&line);
+            assert!(line.width() <= width, "{width}: {text:?}");
+            assert!(text.starts_with(" r answer (2 waiting)  "), "the most important key comes first: {text:?}");
+            assert!(text.trim_end().ends_with("q quit  ? more"), "quit stays, then `? more`: {text:?}");
+            assert!(!text.contains("p share"), "{width}: the later keys are left out");
+        }
+    }
+
+    #[test]
+    fn the_key_list_shows_every_key_with_what_it_does() {
+        let keys = list_keys();
+        for (w, h) in [(182, 30), (80, 20), (60, 8)] {
+            let rows = screen(w, h, |f| draw_keys(f, f.area(), &keys));
+            let all = rows.join("|");
+            assert!(all.contains("Keys") && all.contains("esc close"), "{w}x{h}: {all}");
+            for (k, label) in &keys {
+                assert!(rows.iter().any(|r| r.contains(&format!("{k}  ")) && r.contains(label.as_str())), "{w}x{h}: {k} {label} missing");
+            }
+        }
     }
 
     #[test]

@@ -155,6 +155,11 @@ impl AnswerView {
         }
     }
 
+    /// Whether the input line is open, so letters are text.
+    pub fn typing(&self) -> bool {
+        self.typing.is_some()
+    }
+
     /// The footer's key hints.
     pub fn keys(&self) -> Vec<(&'static str, String)> {
         let leave = ("esc", "leave it to the terminal".to_string());
@@ -346,10 +351,12 @@ mod tests {
     fn e_types_an_answer_in_the_user_s_own_words() {
         let mut v = AnswerView::open("s1", "app".into(), req(vec![q("Fruit?", &["Apple", "Pear"], false), q("Extras?", &["Nuts", "Honey"], true)], None), 1, true);
         assert!(v.keys().iter().any(|(k, _)| *k == "e"));
+        assert!(!v.typing());
         v.on_key(KeyCode::Char('e'));
+        assert!(v.typing(), "the input line takes letters, so `?` is text");
         assert_eq!(v.keys()[0].0, "enter");
-        // digits, y, n and e are text while the input line is open
-        type_text(&mut v, "Mango 2 yne");
+        // digits, y, n, e and ? are text while the input line is open
+        type_text(&mut v, "Mango? 2 yne");
         v.on_key(KeyCode::Backspace);
         assert_eq!(v.on_key(KeyCode::Enter), Key::Stay, "on to the next question");
         assert!(!v.keys().iter().any(|(k, _)| *k == "e"), "a multi-select question has no typed answer");
@@ -357,7 +364,7 @@ mod tests {
         v.on_key(KeyCode::Char('2'));
         let Key::Send(sent) = v.on_key(KeyCode::Enter) else { panic!("sends after the last question") };
         let Answer::Choose { answers, typed } = &sent else { panic!("a choice") };
-        assert_eq!((answers["Fruit?"].as_str(), answers["Extras?"].as_str()), ("Mango 2 yn", "Honey"));
+        assert_eq!((answers["Fruit?"].as_str(), answers["Extras?"].as_str()), ("Mango? 2 yn", "Honey"));
         assert_eq!(*typed, BTreeSet::from(["Fruit?".to_string()]));
         assert!(crate::answer::check(&v.req, &sent).is_ok());
     }
