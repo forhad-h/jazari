@@ -3,7 +3,7 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## Unreleased
+## 1.0.11 - 2026-11-29
 
 - `jazari watch focus` works when Terminal is the app in front, and offers small apps such as TextEdit and Preview
 - The `c` picker ticks the project set of the selected session's folder, also for "File path only"
