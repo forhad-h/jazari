@@ -205,6 +205,147 @@ pub struct Compose {
     pub session: String,
     pub name: String,
     pub text: String,
+    /// The images in the message, by number. Each one shows in `text` as its chip.
+    pub images: Vec<(usize, PathBuf)>,
+    next_image: usize,
+    /// Under the text: a clipboard read in progress, or why a paste was refused.
+    pub note: Option<String>,
+    /// The clipboard read that `ctrl+v` started, on a thread.
+    reading: Option<std::sync::mpsc::Receiver<crate::attach::Clip>>,
+    /// Where images are saved.
+    attachments: PathBuf,
+    read_clipboard: std::sync::Arc<crate::attach::ReadFn>,
+}
+
+/// What a key in the message box leads to.
+#[derive(Debug, PartialEq)]
+enum ComposeKey {
+    Stay,
+    Close,
+    Send,
+}
+
+impl Compose {
+    pub fn open(session: String, name: String) -> Self {
+        Compose {
+            session,
+            name,
+            text: String::new(),
+            images: Vec::new(),
+            next_image: 1,
+            note: None,
+            reading: None,
+            attachments: crate::attach::dir(),
+            read_clipboard: std::sync::Arc::new(crate::attach::read_clipboard),
+        }
+    }
+
+    fn on_key(&mut self, key: KeyEvent) -> ComposeKey {
+        if key.code == KeyCode::Char('v') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.paste_clipboard();
+            return ComposeKey::Stay;
+        }
+        self.note = None;
+        match key.code {
+            KeyCode::Esc => {
+                self.discard_images();
+                return ComposeKey::Close;
+            }
+            KeyCode::Backspace => self.backspace(),
+            KeyCode::Char(ch) => self.text.push(ch),
+            KeyCode::Enter if self.text.trim().is_empty() => {}
+            KeyCode::Enter => return ComposeKey::Send,
+            _ => {}
+        }
+        ComposeKey::Stay
+    }
+
+    /// Starts reading the clipboard on a thread; [`Compose::poll`] takes the result.
+    fn paste_clipboard(&mut self) {
+        if self.reading.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let read = self.read_clipboard.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read());
+        });
+        self.reading = Some(rx);
+        self.note = Some("reading the clipboard…".into());
+    }
+
+    /// Takes in a finished clipboard read.
+    pub fn poll(&mut self) {
+        let Some(rx) = &self.reading else { return };
+        let clip = match rx.try_recv() {
+            Ok(clip) => clip,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => crate::attach::Clip::Empty("couldn't read the clipboard"),
+        };
+        self.reading = None;
+        self.note = None;
+        match clip {
+            crate::attach::Clip::Image(bytes) => self.attach(Ok(bytes)),
+            crate::attach::Clip::Text(text) => self.paste(&text),
+            crate::attach::Clip::Empty(why) => self.note = Some(why.into()),
+        }
+    }
+
+    /// Pasted text: a path to an image file attaches that image; other text goes in on one line.
+    pub fn paste(&mut self, text: &str) {
+        match crate::attach::pasted_path(text) {
+            Some(path) => self.attach(crate::attach::read_image(&path)),
+            None => self.text.push_str(&text.replace(['\r', '\n'], " ")),
+        }
+    }
+
+    /// Saves an image and puts its chip at the end of the text, or notes why it can't.
+    fn attach(&mut self, bytes: Result<Vec<u8>, String>) {
+        if self.images.len() >= crate::attach::MAX_IMAGES {
+            self.note = Some(format!("a message takes at most {} images", crate::attach::MAX_IMAGES));
+            return;
+        }
+        let saved = bytes.and_then(|b| crate::attach::save(&self.attachments, &self.session, &b).map_err(|e| format!("{e:#}")));
+        match saved {
+            Ok(path) => {
+                let id = self.next_image;
+                self.next_image += 1;
+                if !self.text.is_empty() && !self.text.ends_with(' ') {
+                    self.text.push(' ');
+                }
+                self.text.push_str(&crate::attach::chip(id));
+                self.text.push(' ');
+                self.images.push((id, path));
+            }
+            Err(why) => self.note = Some(format!("couldn't attach the image: {why}")),
+        }
+    }
+
+    /// Deletes the last character, or the whole chip of an image that ends the text, and with it
+    /// the image.
+    fn backspace(&mut self) {
+        let end = self.text.trim_end_matches(' ');
+        let at = self.images.iter().position(|(id, _)| end.ends_with(&crate::attach::chip(*id)));
+        match at {
+            // The space after a chip goes with it.
+            Some(i) if self.text.len() - end.len() <= 1 => {
+                let (id, path) = self.images.remove(i);
+                let keep = end.len() - crate::attach::chip(id).len();
+                self.text.truncate(keep);
+                let _ = std::fs::remove_file(path);
+            }
+            _ => {
+                self.text.pop();
+            }
+        }
+    }
+
+    /// Removes the saved images of a message that isn't sent.
+    fn discard_images(&mut self) {
+        for (_, path) in self.images.drain(..) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// Stopping or interrupting one session, once confirmed.
@@ -540,6 +681,7 @@ impl App {
         let dir = crate::claude_data_dir();
         // Generated prompt files nobody has copied a command for in a while.
         let _ = crate::rules::prune();
+        crate::attach::sweep_in_background();
         let mut sessions = HashMap::new();
         // Replay the rotated log first so long-running sessions keep their history.
         for ev in JsonlTail::new(dir.join("events.1.jsonl")).read_new() {
@@ -1153,24 +1295,19 @@ impl App {
         }
     }
 
-    fn on_compose_key(&mut self, code: KeyCode) {
+    fn on_compose_key(&mut self, key: KeyEvent) {
         let Some(c) = self.compose.as_mut() else { return };
-        match code {
-            KeyCode::Esc => self.compose = None,
-            KeyCode::Backspace => {
-                c.text.pop();
-            }
-            KeyCode::Char(ch) => c.text.push(ch),
-            KeyCode::Enter if c.text.trim().is_empty() => {}
-            KeyCode::Enter => {
+        match c.on_key(key) {
+            ComposeKey::Stay => {}
+            ComposeKey::Close => self.compose = None,
+            ComposeKey::Send => {
                 let c = self.compose.take().unwrap();
-                match crate::channel::tell_and_wake(&c.session, &c.text) {
+                match crate::channel::tell_and_wake_with(&c.session, &c.text, &c.images) {
                     Ok(true) => self.info = Some(format!("queued for {}, and sent a wake-up to the idle session ", c.name)),
                     Ok(false) => self.info = Some(format!("queued for {}: Claude reads it at the next tool call or prompt ", c.name)),
                     Err(e) => self.error = Some(format!("couldn't queue the message: {e:#} ")),
                 }
             }
-            _ => {}
         }
     }
 
@@ -1243,10 +1380,11 @@ impl App {
         }
     }
 
-    /// Text pasted while composing goes into the message, on one line.
+    /// Text pasted while composing goes into the message, on one line. A pasted path to an image
+    /// file attaches the image.
     pub fn on_compose_paste(&mut self, text: &str) -> bool {
         let Some(c) = self.compose.as_mut() else { return false };
-        c.text.push_str(&text.replace(['\r', '\n'], " "));
+        c.paste(text);
         true
     }
 
@@ -1382,7 +1520,7 @@ impl App {
             return Action::None;
         }
         if self.compose.is_some() {
-            self.on_compose_key(key.code);
+            self.on_compose_key(key);
             return Action::None;
         }
         if self.answer_view.is_some() {
@@ -1427,7 +1565,7 @@ impl App {
             }
             (View::List, KeyCode::Char('t')) => {
                 if let Some(s) = self.selected_session().filter(|s| s.status != Status::Ended) {
-                    self.compose = Some(Compose { session: s.id.clone(), name: s.project(), text: String::new() });
+                    self.compose = Some(Compose::open(s.id.clone(), s.project()));
                 }
             }
             (View::List, KeyCode::Char('r')) => self.open_answer(),
@@ -1686,6 +1824,9 @@ pub fn run() -> anyhow::Result<()> {
             app.tick = app.tick.wrapping_add(1);
             app.poll_answers();
             app.poll_unconfirmed();
+            if let Some(c) = app.compose.as_mut() {
+                c.poll();
+            }
             app.refresh();
         }
     })();
@@ -1705,6 +1846,132 @@ mod tests {
         }
         let at = |code: &str| text.find(code).unwrap();
         assert!(at("?1000l") < at("?1049l") && at("?2004l") < at("?1049l"), "the alternate screen is left last");
+    }
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+
+    /// A message box whose clipboard holds `clip` and whose images go under a fresh temp folder.
+    fn compose_with(name: &str, clip: fn() -> crate::attach::Clip) -> Compose {
+        let root = std::env::temp_dir().join(format!("jazari-compose-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut c = Compose::open("s-1".into(), "shop".into());
+        c.attachments = root;
+        c.read_clipboard = std::sync::Arc::new(clip);
+        c
+    }
+
+    fn press(c: &mut Compose, code: KeyCode) -> ComposeKey {
+        c.on_key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    /// `ctrl+v`, then waits for the clipboard thread.
+    fn ctrl_v(c: &mut Compose) {
+        c.on_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
+        let until = Instant::now() + Duration::from_secs(5);
+        while c.reading.is_some() && Instant::now() < until {
+            c.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn ctrl_v_pastes_a_clipboard_image_as_a_chip_and_a_private_file() {
+        let mut c = compose_with("image", || crate::attach::Clip::Image(PNG.to_vec()));
+        for ch in "see".chars() {
+            press(&mut c, KeyCode::Char(ch));
+        }
+        ctrl_v(&mut c);
+        ctrl_v(&mut c);
+        assert_eq!(c.text, "see [Image #1] [Image #2] ");
+        assert_eq!(c.images.len(), 2);
+        let path = &c.images[0].1;
+        assert!(path.is_absolute() && path.starts_with(std::path::absolute(c.attachments.join("s-1")).unwrap()));
+        assert_eq!(std::fs::read(path).unwrap(), PNG);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(c.attachments.join("s-1")).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        assert_eq!(c.note, None);
+
+        // What Claude gets names each path; what the log shows keeps the chips.
+        let (shown, full) = crate::channel::message_texts_for_tests(&c.text, &c.images);
+        assert_eq!(shown, "see [Image #1] [Image #2]");
+        assert!(full.starts_with(&format!("see [Image #1: {}] [Image #2: {}]\n", c.images[0].1.display(), c.images[1].1.display())), "{full}");
+        assert!(full.contains("Read tool"));
+        let _ = std::fs::remove_dir_all(&c.attachments);
+    }
+
+    #[test]
+    fn ctrl_v_without_an_image_pastes_the_text_or_says_why() {
+        let mut c = compose_with("text", || crate::attach::Clip::Text("hello\nthere".into()));
+        ctrl_v(&mut c);
+        assert_eq!((c.text.as_str(), c.images.len(), c.note.as_deref()), ("hello there", 0, None));
+
+        let mut c = compose_with("empty", || crate::attach::Clip::Empty("the clipboard has no image or text"));
+        ctrl_v(&mut c);
+        assert_eq!((c.text.as_str(), c.note.as_deref()), ("", Some("the clipboard has no image or text")));
+        press(&mut c, KeyCode::Char('a'));
+        assert_eq!(c.note, None, "the next key clears the note");
+    }
+
+    #[test]
+    fn a_pasted_image_path_becomes_an_attachment() {
+        let mut c = compose_with("path", || crate::attach::Clip::Empty("unused"));
+        std::fs::create_dir_all(&c.attachments).unwrap();
+        let shot = c.attachments.join("Screen Shot.png");
+        std::fs::write(&shot, PNG).unwrap();
+        c.paste(&format!("'{}'", shot.display()));
+        assert_eq!(c.text, "[Image #1] ");
+        assert_ne!(c.images[0].1, shot, "a copy under the attachments folder");
+        assert_eq!(std::fs::read(&c.images[0].1).unwrap(), PNG);
+        c.paste("plain words");
+        assert_eq!(c.text, "[Image #1] plain words");
+        let _ = std::fs::remove_dir_all(&c.attachments);
+    }
+
+    #[test]
+    fn backspace_removes_a_chip_and_its_file_as_one() {
+        let mut c = compose_with("chip", || crate::attach::Clip::Image(PNG.to_vec()));
+        press(&mut c, KeyCode::Char('a'));
+        ctrl_v(&mut c);
+        let path = c.images[0].1.clone();
+        assert_eq!(c.text, "a [Image #1] ");
+        press(&mut c, KeyCode::Backspace);
+        assert_eq!((c.text.as_str(), c.images.len(), path.exists()), ("a ", 0, false));
+        press(&mut c, KeyCode::Backspace);
+        assert_eq!(c.text, "a");
+
+        // A new image takes the next number, and Esc removes the files of an unsent message.
+        ctrl_v(&mut c);
+        assert_eq!(c.text, "a [Image #2] ");
+        let path = c.images[0].1.clone();
+        assert_eq!(press(&mut c, KeyCode::Esc), ComposeKey::Close);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&c.attachments);
+    }
+
+    #[test]
+    fn a_message_takes_limited_images() {
+        let mut c = compose_with("limits", || crate::attach::Clip::Image(PNG.to_vec()));
+        for _ in 0..crate::attach::MAX_IMAGES {
+            ctrl_v(&mut c);
+        }
+        ctrl_v(&mut c);
+        assert_eq!(c.images.len(), crate::attach::MAX_IMAGES);
+        assert_eq!(c.note.as_deref(), Some("a message takes at most 5 images"));
+        let _ = std::fs::remove_dir_all(&c.attachments);
+
+        let mut c = compose_with("too-big", || {
+            let mut big = PNG.to_vec();
+            big.resize(crate::attach::MAX_BYTES + 1, 0);
+            crate::attach::Clip::Image(big)
+        });
+        ctrl_v(&mut c);
+        assert!(c.images.is_empty() && c.text.is_empty());
+        assert!(c.note.as_deref().unwrap().contains("the limit is 10 MB"), "{:?}", c.note);
+        assert!(!c.attachments.exists(), "nothing saved");
     }
 
     #[test]

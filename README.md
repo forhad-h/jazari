@@ -70,7 +70,7 @@ jazari watch focus       # free memory: choose apps to close (macOS; see "Free m
 
 Restart running Claude Code sessions after `install` so they pick up the hooks.
 
-Keys: `↑↓`/`jk` select · `enter` session details (with its subagents) · `y` copy the session name and id · `t` send the session a message · `x` stop it before its next tool call · `X` interrupt it now · `r` answer the session's permission prompt, question or plan, with an option or your own text (`e`) (after `jazari watch answer --on`) · `u` usage history · `B` Build view: products, tasks and what jazari's workers ask you (see "Build view") · `,` settings: see every setting and change it (see "Settings view") · `D` disk cleanup (`enter` remove, `A` all tier A, `J` ask Claude, `o` auto-clean on/off, `r` rescan) · `p` badges and share to LinkedIn · `P` pin a status window on top of other apps (macOS) · `b` agent board · `c` copy a launch command with your choice of prompts and skills, for a session or an agent team, or only the prompts' file path to paste into a running session; the selected session's project set is ticked, and `s` saves the ticks as that project's set; write your own (`n` new prompt or skill, `e` edit, `d` delete, `v` versions, `u` undo a delete) · `n` write a new prompt from a rough idea · `a` show/hide ended sessions · `m` alerts on/off · `s` cycle sort column (status → project → context → time → tokens) · `S` reverse sort · `?` all keys of the current view · `q` quit.
+Keys: `↑↓`/`jk` select · `enter` session details (with its subagents) · `y` copy the session name and id · `t` send the session a message (`ctrl+v` in the box pastes an image) · `x` stop it before its next tool call · `X` interrupt it now · `r` answer the session's permission prompt, question or plan, with an option or your own text (`e`) (after `jazari watch answer --on`) · `u` usage history · `B` Build view: products, tasks and what jazari's workers ask you (see "Build view") · `,` settings: see every setting and change it (see "Settings view") · `D` disk cleanup (`enter` remove, `A` all tier A, `J` ask Claude, `o` auto-clean on/off, `r` rescan) · `p` badges and share to LinkedIn · `P` pin a status window on top of other apps (macOS) · `b` agent board · `c` copy a launch command with your choice of prompts and skills, for a session or an agent team, or only the prompts' file path to paste into a running session; the selected session's project set is ticked, and `s` saves the ticks as that project's set; write your own (`n` new prompt or skill, `e` edit, `d` delete, `v` versions, `u` undo a delete) · `n` write a new prompt from a rough idea · `a` show/hide ended sessions · `m` alerts on/off · `s` cycle sort column (status → project → context → time → tokens) · `S` reverse sort · `?` all keys of the current view · `q` quit.
 When the window is too narrow for every key hint, the footer ends with `? more`. `?` opens a box with every key of the current view and what each key does. `esc` or `?` closes the box. In a text box, `?` is text, the same as any other letter.
 The mouse wheel works like `↑↓` in every list and pane; to select text with the mouse, hold `Shift` (`Option` in macOS Terminal and iTerm2) while you drag.
 After `kill -9`, the dashboard cannot restore the terminal. Then mouse moves appear in the shell as text such as `35;32;21M`. Run `reset` to fix the terminal.
@@ -404,6 +404,24 @@ you through jazari.
   in the session's inbox file, because any program of yours can write that file. A program that starts jazari outside every Claude
   Code session still passes the check. So the check is a second layer. Windows has no such socket, so there a message
   waits in the inbox file, and Claude reads it as not confirmed.
+
+  A message can carry up to 5 images, each up to 10 MB. In the message box, `ctrl+v` pastes the
+  image on the clipboard. If the clipboard has no image, `ctrl+v` pastes its text. A pasted path to
+  a PNG, JPEG, GIF or WebP file attaches that image. A file that you drop on the terminal pastes
+  such a path.
+  Each image shows in the box as `[Image #1]`, `[Image #2]`, and `backspace` deletes it as one
+  unit. jazari reads the clipboard with `pngpaste` or `osascript` on macOS, `wl-paste` or `xclip`
+  on Linux, and PowerShell on Windows.
+
+  jazari saves each image under `~/.jazari/attachments/<session id>/`. On macOS and Linux, only
+  your user can open that folder and its files. Claude gets the message with the full path of each
+  image. A line after the message tells Claude to open the images with its Read tool. The
+  session's log shows only the `[Image #1]` chips, so the long paths stay out of it. jazari removes these files 7 days after it saved them,
+  when the dashboard starts.
+
+  An image travels as a file, but the message text does not. So another program of yours can change
+  the image file after you send the message and before Claude reads it. The check on the
+  message does not cover the file.
 - **`x`** (`jazari watch tell <id> --stop`) stops the session before its next tool call. The turn ends
   cleanly and `claude --resume <id>` continues it. A prompt you send the session first cancels it.
 - **`X`** (`jazari watch tell <id> --interrupt`) interrupts it now, as Esc does, after checking the process is
