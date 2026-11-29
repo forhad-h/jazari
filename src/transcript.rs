@@ -68,6 +68,8 @@ pub struct TranscriptReader {
     turn_ended_at: Option<f64>,
     /// Bash tool_use id -> its command, until its result says whether it went to the background.
     bash: HashMap<String, String>,
+    /// TaskStop or KillShell tool_use id -> the background task it stops.
+    stops: HashMap<String, String>,
     /// (task id, unix launch time, command) of background shells not yet reported finished.
     background: Vec<(String, f64, String)>,
 }
@@ -116,6 +118,7 @@ impl TranscriptReader {
             open_turn: None,
             turn_ended_at: None,
             bash: HashMap::new(),
+            stops: HashMap::new(),
             background: Vec::new(),
         }
     }
@@ -231,6 +234,11 @@ impl TranscriptReader {
             Some("Bash") => {
                 let label = crate::hook::truncate(input["command"].as_str().unwrap_or_default().lines().next().unwrap_or(""), 60);
                 self.bash.insert(id.to_string(), label);
+            }
+            Some("TaskStop" | "KillShell") => {
+                if let Some(task) = input["task_id"].as_str().or(input["shell_id"].as_str()) {
+                    self.stops.insert(id.to_string(), task.to_string());
+                }
             }
             Some("AskUserQuestion") => {
                 for q in input["questions"].as_array().into_iter().flatten() {
@@ -358,6 +366,11 @@ impl TranscriptReader {
                         self.background.push((task.to_string(), unix_ts(e).unwrap_or(0.0), label));
                     }
                     for b in blocks.iter().filter(|b| b["type"] == "tool_result") {
+                        // A shell Claude stopped itself gets no task notification.
+                        if let Some(task) = b["tool_use_id"].as_str().and_then(|id| self.stops.remove(id))
+                            && b["is_error"] != true {
+                                self.background.retain(|(t, _, _)| *t != task);
+                            }
                         self.tool_result(b, e);
                     }
                     return;
@@ -629,6 +642,40 @@ mod tests {
         // A background agent is not a shell.
         let agent = r#"{"type":"user","timestamp":"2026-10-11T10:00:01Z","toolUseResult":{"agentId":"a1"},"message":{"content":[{"type":"tool_result","tool_use_id":"t9","content":"Async agent launched successfully. agentId: a1"}]}}"#;
         assert!(reader_for(&[agent]).stats().background.is_empty());
+    }
+
+    #[test]
+    fn a_stopped_background_shell_no_longer_keeps_the_session_active() {
+        use crate::model::{Session, Status};
+        // A command moved to the background on timeout, then stopped by Claude with TaskStop:
+        // Claude Code sends no task notification for it.
+        let fg = BASH.replace(r#","run_in_background":true"#, "");
+        let moved = LAUNCHED.replace(r#"{"backgroundTaskId":"b1"}"#, r#"{"backgroundTaskId":"b1","timedOutAfterMs":120000}"#);
+        let stop = r#"{"type":"assistant","timestamp":"2026-10-11T10:00:10Z","message":{"id":"m2","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t2","name":"TaskStop","input":{"task_id":"b1"}}]}}"#;
+        let stopped = r#"{"type":"user","timestamp":"2026-10-11T10:00:11Z","toolUseResult":{"message":"Successfully stopped task: b1 (cargo build --release)","task_id":"b1","task_type":"local_bash"},"message":{"content":[{"type":"tool_result","tool_use_id":"t2","content":"Successfully stopped task: b1"}]}}"#;
+        let ended = r#"{"type":"system","subtype":"turn_duration","durationMs":20000,"timestamp":"2026-10-11T10:00:20Z"}"#;
+        let at = |iso: &str| unix_ts(&serde_json::json!({"timestamp": iso})).unwrap();
+        let session = |lines: &[&str]| {
+            let mut sessions = HashMap::new();
+            for (event, ts) in [("SessionStart", at("2026-10-11T09:59:00Z")), ("UserPromptSubmit", at("2026-10-11T09:59:59Z")), ("Stop", at("2026-10-11T10:00:20Z"))] {
+                crate::events::apply(&mut sessions, &serde_json::json!({"session_id": "s", "hook_event_name": event, "ts": ts}));
+            }
+            let mut s: Session = sessions.remove("s").unwrap();
+            s.stats = reader_for(lines).stats();
+            s.reconcile(at("2026-10-11T10:05:00Z"));
+            s
+        };
+        assert_eq!(session(&[&fg, &moved, stop, stopped, ended]).status, Status::Idle);
+        // An old KillShell call names the shell the same way.
+        let kill = stop.replace(r#""name":"TaskStop","input":{"task_id":"b1"}"#, r#""name":"KillShell","input":{"shell_id":"b1"}"#);
+        assert_eq!(session(&[&fg, &moved, &kill, stopped, ended]).status, Status::Idle);
+        // A shell still running, or one a failed stop left running, keeps it active.
+        assert_eq!(session(&[&fg, &moved, ended]).status, Status::Active);
+        let failed = stopped.replace(r#""tool_use_id":"t2","#, r#""tool_use_id":"t2","is_error":true,"#);
+        assert_eq!(session(&[&fg, &moved, stop, &failed, ended]).status, Status::Active);
+        // Stopping another task leaves this one running.
+        let other = stop.replace(r#""task_id":"b1""#, r#""task_id":"zz""#);
+        assert_eq!(session(&[&fg, &moved, &other, stopped, ended]).status, Status::Active);
     }
 
     #[test]

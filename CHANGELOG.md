@@ -8,6 +8,7 @@ GitHub release. Keep each bullet to one short line.
 - Session details show the session's subagents; the separate subagents screen and its `tab` key are gone
 - In the `r` answer box, `e` answers a question with your own text instead of an option
 - The `r` answer box approves a plan (`y`, or `A` to accept edits) or sends it back with a note (`n`, `e`)
+- A session shows IDLE after Claude stops one of its background shells; before, it stayed ACTIVE
 
 ## 1.0.11 - 2026-11-29
 
