@@ -3,7 +3,7 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## Unreleased
+## 1.0.12 - 2026-11-29
 
 - Session details show the session's subagents; the separate subagents screen and its `tab` key are gone
 - In the `r` answer box, `e` answers a question with your own text instead of an option
