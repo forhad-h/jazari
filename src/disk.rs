@@ -368,12 +368,17 @@ pub fn hook() -> Option<String> {
     let raw: Value = serde_json::from_str(&input).ok()?;
     let event = raw["hook_event_name"].as_str()?;
     let id = raw["session_id"].as_str().filter(|id| !id.is_empty() && !id.contains(['/', '\\', '.']))?;
-    // At a turn end, only messages from jazari are left to hand over.
+    // At a turn end, only messages from jazari are left to hand over, and then the skill check.
     if event == "Stop" {
-        return crate::channel::at_turn_end(id);
+        return crate::channel::at_turn_end(id, || match crate::skill_check::check(&raw) {
+            Some(crate::skill_check::Outcome::Block(reason)) => Some(reason),
+            _ => None,
+        });
     }
     let mut verdict = disk_verdict(&raw, event, id);
     let mut refuse = None;
+    // A launch skill that this step needs but that the session has not loaded.
+    let mut skill = None;
     if !matches!(verdict, Some(Verdict::Halt { .. })) {
         // Messages and stop requests sent from jazari; a subagent's call leaves them for the main agent.
         let mail = if raw.get("agent_id").is_some_and(|a| !a.is_null()) { Default::default() } else { crate::channel::take(id, event) };
@@ -395,13 +400,20 @@ pub fn hook() -> Option<String> {
         if refuse.is_none() && event == "PreToolUse" {
             refuse = raw["tool_name"].as_str().and_then(crate::focus::reopen_for_tool).map(String::from);
         }
+        if refuse.is_none() {
+            match crate::skill_check::check(&raw) {
+                Some(crate::skill_check::Outcome::Deny(reason)) if event == "PreToolUse" => skill = Some(reason),
+                Some(crate::skill_check::Outcome::Note(note)) => verdict = with_note(verdict, Some(note)),
+                _ => {}
+            }
+        }
     }
     // The handoff's prompt is only stored, never run: its text is not checked as commands, so a
     // prompt that mentions a command can't stop an unattended handoff with a question.
     let handoff = raw["tool_name"] == "Bash" && raw["tool_input"]["command"].as_str().is_some_and(|c| crate::context::is_handoff(c, raw["cwd"].as_str().map(Path::new)));
     // A jazari command that acts, or an edit to jazari's own files, waits for the user's yes first.
     let ask = if event == "PreToolUse" && !handoff { crate::act::hook_check(&raw) } else { None };
-    respond(event, verdict, refuse, |note| match ask {
+    respond(event, verdict, refuse, skill, |note| match ask {
         Some(reason) => Some(crate::act::ask_json(&reason, note)),
         None if handoff => None,
         None => crate::risk::hook(&raw, id, note),
@@ -419,17 +431,22 @@ fn with_note(verdict: Option<Verdict>, note: Option<String>) -> Option<Verdict> 
 }
 
 /// The output for one hook call: a disk halt wins, then a command check finding, then a refusal
-/// of heavy work under pressure (each carrying any note along), then the note.
-fn respond(event: &str, verdict: Option<Verdict>, refuse: Option<String>, risk: impl FnOnce(Option<&str>) -> Option<Value>) -> Option<Value> {
+/// of heavy work under pressure (each carrying any note along), then the note. A refusal for a
+/// missing launch skill comes after the other refusals. It wins over a question to the user,
+/// because the user would otherwise approve a step that runs without its skill.
+fn respond(event: &str, verdict: Option<Verdict>, refuse: Option<String>, skill: Option<String>, risk: impl FnOnce(Option<&str>) -> Option<Value>) -> Option<Value> {
     if event == "PreToolUse" && !matches!(verdict, Some(Verdict::Halt { .. })) {
         let note = match &verdict {
             Some(Verdict::Note(text)) => Some(text.as_str()),
             _ => None,
         };
         if let Some(out) = risk(note) {
-            return Some(out);
+            let ask = out["hookSpecificOutput"]["permissionDecision"] == "ask";
+            if !(ask && refuse.is_none() && skill.is_some()) {
+                return Some(out);
+            }
         }
-        if let Some(reason) = refuse {
+        if let Some(reason) = refuse.or(skill) {
             let mut out = json!({ "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason } });
             if let Some(n) = note {
                 out["hookSpecificOutput"]["additionalContext"] = json!(n);
@@ -793,22 +810,42 @@ mod tests {
     fn a_disk_halt_wins_over_a_command_check_finding() {
         let ask = |_: Option<&str>| Some(json!({ "hookSpecificOutput": { "permissionDecision": "ask" } }));
         let halt = Verdict::Halt { user: "u".into(), claude: "c".into() };
-        let out = respond("PreToolUse", Some(halt), Some("busy".into()), ask).unwrap();
+        let out = respond("PreToolUse", Some(halt), Some("busy".into()), None, ask).unwrap();
         assert_eq!((out["continue"].clone(), out["hookSpecificOutput"]["permissionDecision"].clone()), (json!(false), json!("deny")));
         // Below the halt, the finding is the answer and gets the disk note.
-        let out = respond("PreToolUse", Some(Verdict::Note("disk 91%".into())), Some("busy".into()), |note| Some(json!({ "note": note }))).unwrap();
+        let out = respond("PreToolUse", Some(Verdict::Note("disk 91%".into())), Some("busy".into()), None, |note| Some(json!({ "note": note }))).unwrap();
         assert_eq!(out["note"], "disk 91%");
         // No finding: the disk note; prompts are never checked.
-        let out = respond("PreToolUse", Some(Verdict::Note("n".into())), None, |_| None).unwrap();
+        let out = respond("PreToolUse", Some(Verdict::Note("n".into())), None, None, |_| None).unwrap();
         assert_eq!(out["hookSpecificOutput"]["additionalContext"], "n");
-        assert_eq!(respond("UserPromptSubmit", None, None, ask), None);
-        assert_eq!(respond("PreToolUse", None, None, |_| None), None);
+        assert_eq!(respond("UserPromptSubmit", None, None, None, ask), None);
+        assert_eq!(respond("PreToolUse", None, None, None, |_| None), None);
         // Heavy work under pressure is refused, keeping the note, but the session goes on.
-        let out = respond("PreToolUse", with_note(None, Some("busy machine".into())), Some("wait".into()), |_| None).unwrap();
+        let out = respond("PreToolUse", with_note(None, Some("busy machine".into())), Some("wait".into()), None, |_| None).unwrap();
         let o = &out["hookSpecificOutput"];
         assert_eq!((o["permissionDecision"].clone(), o["permissionDecisionReason"].clone(), o["additionalContext"].clone()), (json!("deny"), json!("wait"), json!("busy machine")));
         assert!(out.get("continue").is_none());
-        assert_eq!(respond("UserPromptSubmit", None, Some("wait".into()), |_| None), None, "prompts are never refused");
+        assert_eq!(respond("UserPromptSubmit", None, Some("wait".into()), None, |_| None), None, "prompts are never refused");
+    }
+
+    #[test]
+    fn a_missing_skill_refuses_after_stronger_refusals_and_before_a_question() {
+        let skill = || Some("load the skill".to_string());
+        let reason = |out: Value| (out["hookSpecificOutput"]["permissionDecision"].clone(), out["hookSpecificOutput"]["permissionDecisionReason"].clone());
+        let deny = |_: Option<&str>| Some(json!({ "hookSpecificOutput": { "permissionDecision": "deny", "permissionDecisionReason": "risky" } }));
+        let ask = |_: Option<&str>| Some(json!({ "hookSpecificOutput": { "permissionDecision": "ask", "permissionDecisionReason": "sure?" } }));
+        // Alone, it refuses the call and keeps the note.
+        let out = respond("PreToolUse", Some(Verdict::Note("n".into())), None, skill(), |_| None).unwrap();
+        assert_eq!(reason(out.clone()), (json!("deny"), json!("load the skill")));
+        assert_eq!(out["hookSpecificOutput"]["additionalContext"], "n");
+        // A disk halt, a risk refusal and a refusal under pressure win.
+        let halt = Verdict::Halt { user: "u".into(), claude: "c".into() };
+        assert_eq!(respond("PreToolUse", Some(halt), None, skill(), |_| None).unwrap()["continue"], json!(false));
+        assert_eq!(reason(respond("PreToolUse", None, None, skill(), deny).unwrap()), (json!("deny"), json!("risky")));
+        assert_eq!(reason(respond("PreToolUse", None, Some("wait".into()), skill(), |_| None).unwrap()), (json!("deny"), json!("wait")));
+        // It wins over a question, so the user is asked after the skill is loaded.
+        assert_eq!(reason(respond("PreToolUse", None, None, skill(), ask).unwrap()), (json!("deny"), json!("load the skill")));
+        assert_eq!(reason(respond("PreToolUse", None, None, None, ask).unwrap()), (json!("ask"), json!("sure?")));
     }
 
     #[test]

@@ -102,6 +102,7 @@ A session can type keys into the dashboard, so the view sorts changes by how saf
 - A change that turns a protection off or makes it looser first asks for Touch ID or your Mac
   password. A session cannot pass this check. The check covers these changes:
   - turning off the command check, OSV lookups, the disk guard or the memory and CPU guard
+  - turning off the skill timing check (see "Skills")
   - a later handoff warning or context block, or turning one of them off
   - pausing jazari, and any change to whether a handoff ends the old session
   - turning auto-clean on, because it then deletes caches on its own
@@ -1104,6 +1105,31 @@ jazari build prompt restore short-prs 2                              # make v2 t
 
 The picker lists the prompts under a **Prompts** heading, then the skills under a **Skills** heading. Each skill shows the first sentence of its description, and the highlighted one shows the whole description, which says when Claude loads it. A ticked skill goes into the launch file as a short section: the session must load each skill with the Skill tool before the first step its description names, and follow it for the whole session. An agent team's teammates' file gets the same section. jazari remembers the ticked skills with the prompts.
 
+**When a skill must be loaded.** A model does not always load a skill at the right time. It can load it too early, or forget it and write a commit message without it. So a skill can list the steps that it must be loaded before, in its `SKILL.md` frontmatter:
+
+```yaml
+metadata:
+  jazari-load-before: "reply, commit, pr, markdown"
+```
+
+| Step | When it happens |
+|---|---|
+| `reply` | the final reply of a turn is long: more than 3 sentences or 400 characters, outside code blocks |
+| `commit` | a Bash call runs `git commit` with a message (`-m`, `-F`, `--message`, `--file`) |
+| `pr` | a Bash call runs `gh pr create`, `edit`, `comment` or `review`, or `gh issue create` or `comment` |
+| `markdown` | Write, Edit or MultiEdit of a `.md` or `.mdx` file |
+| `start` | the session's first prompt |
+
+A command counts only when the shell runs it. A `git commit -m` inside quotes or a here-document is text, so it does not count. The launch file names the listed steps after each skill.
+
+jazari's guard hook checks these steps in a session that was started with the skill. It reads the skills from the session's launch file. Then it reads the session's transcript to find the skills that are loaded. A skill is loaded after a Skill tool call or a typed `/<skill>`, or when Claude Code attaches it again after a compaction. A compaction drops a skill's text, so a skill loaded only before the last compaction counts as not loaded. If a skill for the step is not loaded:
+
+- A commit, a PR text or a Markdown edit is refused. The note tells Claude to load the skill, write the text by it, and run the step again. A refusal by the command check, the disk guard or the memory and CPU guard comes first. The skill refusal comes before a question to you, so you approve the step after the skill is loaded.
+- A long final reply blocks the end of the turn one time. The note tells Claude to load the skill and write the reply again. A message from jazari for the session comes first. The turn end is never blocked two times in a row.
+- At a prompt, Claude gets a note that names each `start` skill that is not loaded yet.
+
+For a teammate of an agent team, jazari uses the teammate's own transcript. It uses the skills in the teammates' file that the spawn prompt names. Other subagents are not checked. When jazari can't read the launch set or the transcript, it checks nothing. A skill without `jazari-load-before` is never checked. Easy English lists `reply`, `commit`, `pr` and `markdown`. The **Skill timing check** row in the Settings view turns the check off.
+
 jazari ships one skill, **Easy English** (`easy-english`): Claude writes technical English that every reader understands on the first read, whatever their first language, in commit messages, pull requests, comments, docs, UI text and long replies. It comes with a checker (`scripts/check.py`, Python 3 with no packages) that finds long sentences, idioms, noun stacks and words outside a B2 word list. Without Python 3 the skill skips the checker and applies its rules by hand.
 
 Claude Code loads skills from `~/.claude/skills/`, so when you copy a command with a skill ticked, jazari makes sure the skill is there:
@@ -1167,7 +1193,8 @@ jazari claude -- --model opus    # everything after `--` goes to claude unchange
 jazari claude -- --resume <id>   # a resumed session keeps its id
 ```
 
-jazari installs the ticked skills where Claude Code loads them, as `c` does. A saved name can be missing
+jazari installs the ticked skills where Claude Code loads them, as `c` does, and checks that the session loads
+each one before the steps that the skill lists (see "When a skill must be loaded" under "Skills"). A saved name can be missing
 from your library. Then jazari leaves it out with one warning line, and Claude Code still starts. jazari sets
 `--session-id` and `--append-system-prompt-file` itself, so it refuses them after `--`. On Windows,
 jazari waits for Claude Code and exits with its exit code.

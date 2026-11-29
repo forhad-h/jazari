@@ -109,8 +109,22 @@ pub fn generator_model() -> String {
     generator_model_at(&path())
 }
 
+fn skill_check_at(path: &Path) -> bool {
+    load_at(path).get("skill_check").and_then(Value::as_bool).unwrap_or(true)
+}
+
+/// Whether the guard hook refuses a step until the launch skill that the step needs is loaded (on
+/// unless turned off).
+pub fn skill_check() -> bool {
+    skill_check_at(&path())
+}
+
+pub fn set_skill_check(on: bool) -> anyhow::Result<()> {
+    save("skill_check", json!(on))
+}
+
 /// Preferences an export carries; anything else in the file stays on this machine.
-const PORTABLE: &[&str] = &["retention_days", "alerts", "context_warning_pct", "context_block_pct", "rules", "launch_mode", "generator_model"];
+const PORTABLE: &[&str] = &["retention_days", "alerts", "context_warning_pct", "context_block_pct", "rules", "launch_mode", "generator_model", "skill_check"];
 
 /// Where versions before 0.4 kept the retention.
 fn legacy_retention_path() -> PathBuf {
@@ -289,6 +303,15 @@ mod tests {
         assert!(!legacy.exists(), "old file removed");
         set_at(&file, "retention_days", json!(0)).unwrap();
         assert_eq!(retention_days_at(&file, &legacy), Some(0), "0 keeps forever");
+        std::fs::remove_dir_all(file.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn the_skill_check_defaults_to_on() {
+        let (file, _) = temp("skill-check");
+        assert!(skill_check_at(&file));
+        set_at(&file, "skill_check", json!(false)).unwrap();
+        assert!(!skill_check_at(&file));
         std::fs::remove_dir_all(file.parent().unwrap()).ok();
     }
 
