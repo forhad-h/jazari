@@ -3,6 +3,12 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- Each build task gets a report when it is done, fails or waits for you: `jazari build report <task>` (`--ai` for sessions)
+- `jazari build reports` lists the reports; `--path` prints a report's file path for citing it
+- Your answers, approvals and denials are now in the audit record as `task.reply`, with secrets redacted
+
 ## 1.0.13 - 2026-11-29
 
 - Messages (`t`) and answers (`r`) from a dashboard in a macOS Terminal window reach the session. Before, they failed

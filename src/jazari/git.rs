@@ -119,6 +119,10 @@ pub fn changed_files(repo: &Path, base: &str, rev: &str) -> Vec<String> {
     run(repo, &["diff", "--name-only", &format!("{base}...{rev}")]).map(|o| o.lines().map(String::from).collect()).unwrap_or_default()
 }
 
+pub fn log(repo: &Path, base: &str, rev: &str) -> Vec<String> {
+    run(repo, &["log", "--format=%h %s", "--no-decorate", &format!("{base}..{rev}")]).map(|o| o.lines().map(String::from).collect()).unwrap_or_default()
+}
+
 /// A file's text at a revision, if it is there.
 pub fn show(repo: &Path, rev: &str, path: &str) -> Option<String> {
     run(repo, &["show", &format!("{rev}:{path}")]).ok()

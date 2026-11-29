@@ -62,6 +62,10 @@ pub trait Repo {
     fn import_bundle(&self, repo: &Path, bundle: &Path, branch: &str) -> anyhow::Result<()>;
     fn commits_ahead(&self, repo: &Path, base: &str, rev: &str) -> usize;
     fn changed_files(&self, repo: &Path, base: &str, rev: &str) -> Vec<String>;
+    /// The commits from `base` to `rev`, one `<sha> <subject>` line each, newest first.
+    fn log(&self, _repo: &Path, _base: &str, _rev: &str) -> Vec<String> {
+        Vec::new()
+    }
     fn secrets(&self, repo: &Path, base: &str, rev: &str) -> Vec<String>;
     fn show(&self, repo: &Path, rev: &str, path: &str) -> Option<String>;
     fn stage(&self, repo: &Path, base: &str, commit: &str, message: &str) -> anyhow::Result<Stage>;
@@ -92,6 +96,9 @@ impl Repo for Git {
     }
     fn changed_files(&self, repo: &Path, base: &str, rev: &str) -> Vec<String> {
         super::git::changed_files(repo, base, rev)
+    }
+    fn log(&self, repo: &Path, base: &str, rev: &str) -> Vec<String> {
+        super::git::log(repo, base, rev)
     }
     fn secrets(&self, repo: &Path, base: &str, rev: &str) -> Vec<String> {
         super::git::secrets(repo, base, rev)
@@ -138,6 +145,8 @@ pub struct Deps<'a> {
     pub profile_file: &'a dyn Fn(&str),
     pub notify: &'a dyn Fn(&str, &[Button]),
     pub audit: &'a dyn Fn(&str, serde_json::Value),
+    /// jazari's build folder, which holds `audit.jsonl` and `reports/`. None: no task reports.
+    pub build_dir: Option<&'a Path>,
 }
 
 /// Starts a product's proxy and container: (product, work folder, allowed hosts) to the container's name.
@@ -530,6 +539,7 @@ fn held(d: &Deps, now: f64) -> anyhow::Result<Vec<String>> {
 }
 
 pub fn tick(d: &Deps) -> anyhow::Result<Tick> {
+    audit_replies(d)?;
     if (d.paused)() {
         return Ok(Tick::Paused);
     }
@@ -984,6 +994,16 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
     end(d, task, o, branch)
 }
 
+/// Copies the founder's replies into the audit record. The CLI, the bridge and the dashboard store
+/// them, and only the supervisor writes the record.
+fn audit_replies(d: &Deps) -> anyhow::Result<()> {
+    let replies = d.store.replies(None)?;
+    for r in &replies {
+        (d.audit)("task.reply", json!({ "task": r.task, "what": r.what, "text": r.text, "typed": r.typed, "at": r.at }));
+    }
+    d.store.replies_audited(&replies.iter().map(|r| r.id).collect::<Vec<_>>())
+}
+
 fn end(d: &Deps, task: &Task, o: &Outcome, branch: &str) -> anyhow::Result<()> {
     // Each tool call that the risk check refused inside the container.
     for (rule, reason) in &o.refused {
@@ -993,6 +1013,15 @@ fn end(d: &Deps, task: &Task, o: &Outcome, branch: &str) -> anyhow::Result<()> {
         "task.end",
         json!({ "task": task.id, "kind": task.kind, "outcome": o.kind.key(), "verdict": o.verdict, "score": o.score, "summary": o.summary, "branch": branch, "head": task.head, "session": o.session }),
     );
+    // A task that waits for the founder or has finished gets its report. A run that goes back in
+    // the queue gets none: the next report shows it as a retry.
+    if let Some(build) = d.build_dir
+        && let Some(t) = d.store.task(task.id)?
+        && super::report::FINAL.contains(&t.status.as_str())
+        && let Err(e) = super::report::write_for(d.store, d.repo, build, &t, (d.now)())
+    {
+        eprintln!("[jazari] couldn't write the report for task #{}: {e}", task.id);
+    }
     Ok(())
 }
 
@@ -1214,6 +1243,8 @@ mod tests {
         /// The hosts the proxy refuses in every run, and the allow lists the containers got.
         refused: RefCell<Vec<String>>,
         allowed: RefCell<Vec<Vec<String>>>,
+        /// Set to write task reports into a scratch folder.
+        build_dir: Option<PathBuf>,
     }
 
     impl World {
@@ -1236,6 +1267,7 @@ mod tests {
                 audit: RefCell::default(),
                 refused: RefCell::default(),
                 allowed: RefCell::default(),
+                build_dir: None,
             }
         }
 
@@ -1273,6 +1305,7 @@ mod tests {
                 profile_file: &profile_file,
                 notify: &notify,
                 audit: &audit,
+                build_dir: self.build_dir.as_deref(),
             };
             tick(&d).unwrap()
         }
@@ -1454,7 +1487,7 @@ mod tests {
             let audit = |_k: &str, _v: serde_json::Value| {};
             let deps = Deps {
                 store: &w.store, runner: &w.runner, repo: &w.repo, profile: Plan::Max5.profile(), now, paused: &paused, work: &work,
-                ensure: &ensure, denied: &denied, reset: &reset, skills: &skills, llm: &failing, profile_file: &profile_file, notify: &notify, audit: &audit,
+                ensure: &ensure, denied: &denied, reset: &reset, skills: &skills, llm: &failing, profile_file: &profile_file, notify: &notify, audit: &audit, build_dir: None,
             };
             tick(&deps).unwrap()
         };
@@ -1768,6 +1801,39 @@ mod tests {
         assert!(w.last().contains("failed 3 times"));
         w.paused.set(true);
         assert_eq!(w.tick(), Tick::Paused);
+    }
+
+    #[test]
+    fn a_task_gets_its_report_when_it_stops_and_a_retry_gets_none() {
+        let build = std::env::temp_dir().join(format!("jazari-supervisor-reports-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&build);
+        let mut w = World::new(vec![vec![], vec![], vec![]]);
+        w.build_dir = Some(build.clone());
+        let id = w.add("Flaky");
+        let human = super::super::report::path(&build, "shop", id, false);
+        for _ in 0..2 {
+            w.tick();
+            assert!(!human.exists(), "a run that goes back in the queue writes no report");
+        }
+        w.tick();
+        assert_eq!(w.store.task(id).unwrap().unwrap().status, "blocked");
+        assert!(human.exists() && super::super::report::path(&build, "shop", id, true).exists(), "both versions are written");
+        assert!(std::fs::read_to_string(&human).unwrap().contains("Stopped. It waits for your answer."));
+        assert_eq!(w.sent.borrow().len(), 1, "only the founder's question is pushed; a report never is");
+        std::fs::remove_dir_all(build).ok();
+    }
+
+    #[test]
+    fn the_founder_s_replies_reach_the_audit_record_at_the_next_tick() {
+        let w = World::new(vec![]);
+        let id = w.add("SMS login");
+        w.store.add_reply(id, "answer", "Twilio", true, 5.0).unwrap();
+        w.paused.set(true);
+        w.tick();
+        w.tick();
+        assert_eq!(w.audit.borrow().iter().filter(|k| *k == "task.reply").count(), 1, "each reply is written once");
+        assert!(w.store.replies(None).unwrap().is_empty());
+        assert_eq!(w.store.replies(Some(id)).unwrap().len(), 1, "the report still reads it");
     }
 
     #[test]

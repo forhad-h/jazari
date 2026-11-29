@@ -81,6 +81,15 @@ CREATE TABLE IF NOT EXISTS lessons (
     at REAL NOT NULL,
     recorded INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS replies (
+    id INTEGER PRIMARY KEY,
+    task INTEGER NOT NULL,
+    what TEXT NOT NULL,
+    text TEXT NOT NULL,
+    typed INTEGER NOT NULL DEFAULT 0,
+    at REAL NOT NULL,
+    audited INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS kv (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -246,6 +255,30 @@ pub struct Run {
     pub cache_read: i64,
     pub used_5h: Option<f64>,
     pub used_7d: Option<f64>,
+}
+
+/// One gate judgment of a task, from the `evals` table.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Judgment {
+    pub stage: String,
+    pub passed: bool,
+    pub score: Option<i64>,
+    pub failed: String,
+    pub at: f64,
+}
+
+/// The founder's reply to a task: `answer`, `approve` or `deny`, with the text already redacted.
+/// The supervisor copies each reply into the audit record as `task.reply`, because it is the only
+/// process that writes the record.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reply {
+    pub id: i64,
+    pub task: i64,
+    pub what: String,
+    pub text: String,
+    /// False when the founder tapped a button.
+    pub typed: bool,
+    pub at: f64,
 }
 
 pub struct Store {
@@ -690,6 +723,48 @@ impl Store {
         let mut st = self.conn.prepare("SELECT id, product, area, lesson FROM lessons WHERE product = ?1 ORDER BY id DESC LIMIT ?2")?;
         let rows = st.query_map(params![product, n as i64], |r| Ok(Lesson { id: r.get(0)?, product: r.get(1)?, area: r.get(2)?, lesson: r.get(3)? }))?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// A task's worker runs, oldest first.
+    pub fn runs_for(&self, task: i64) -> anyhow::Result<Vec<Run>> {
+        let mut st = self.conn.prepare("SELECT task, started, ended, outcome, session, input, output, cache_read, used_5h, used_7d FROM runs WHERE task = ?1 ORDER BY id")?;
+        let rows = st.query_map([task], |r| {
+            Ok(Run { task: r.get(0)?, started: r.get(1)?, ended: r.get(2)?, outcome: r.get(3)?, session: r.get(4)?, input: r.get(5)?, output: r.get(6)?, cache_read: r.get(7)?, used_5h: r.get(8)?, used_7d: r.get(9)? })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// A task's gate judgments, oldest first.
+    pub fn judgments(&self, task: i64) -> anyhow::Result<Vec<Judgment>> {
+        let mut st = self.conn.prepare("SELECT stage, passed, score, failed, at FROM evals WHERE task = ?1 ORDER BY id")?;
+        let rows = st.query_map([task], |r| Ok(Judgment { stage: r.get(0)?, passed: r.get(1)?, score: r.get(2)?, failed: r.get(3)?, at: r.get(4)? }))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The tasks that a task queued (its follow-ups, judgments and fixes).
+    pub fn children(&self, task: i64) -> anyhow::Result<Vec<Task>> {
+        let mut st = self.conn.prepare(&format!("SELECT {TASK_COLUMNS} FROM tasks WHERE parent = ?1 ORDER BY id"))?;
+        let rows = st.query_map([task], task_from)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn add_reply(&self, task: i64, what: &str, text: &str, typed: bool, now: f64) -> anyhow::Result<()> {
+        self.conn.execute("INSERT INTO replies (task, what, text, typed, at) VALUES (?1, ?2, ?3, ?4, ?5)", params![task, what, text, typed, now])?;
+        Ok(())
+    }
+
+    /// A task's replies, oldest first; with `task` None, every reply not yet in the audit record.
+    pub fn replies(&self, task: Option<i64>) -> anyhow::Result<Vec<Reply>> {
+        let mut st = self.conn.prepare("SELECT id, task, what, text, typed, at FROM replies WHERE (?1 IS NULL AND audited = 0) OR task = ?1 ORDER BY id")?;
+        let rows = st.query_map([task], |r| Ok(Reply { id: r.get(0)?, task: r.get(1)?, what: r.get(2)?, text: r.get(3)?, typed: r.get(4)?, at: r.get(5)? }))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn replies_audited(&self, ids: &[i64]) -> anyhow::Result<()> {
+        for id in ids {
+            self.conn.execute("UPDATE replies SET audited = 1 WHERE id = ?1", [id])?;
+        }
+        Ok(())
     }
 
     /// Lessons not yet written into the product's repo.
