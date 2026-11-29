@@ -193,6 +193,9 @@ mod tests {
         let r = find("backend-engineer").rubric();
         assert!(r.contains("## code") && r.contains("Tests prove the behavior") && !r.contains("## security"));
         assert!(find("red-team").rubric().contains("regression test that fails before the fix"));
+        assert!(find("blue-team").rubric().contains("\"fix unverified\"") && find("red-team").rubric().contains("Each exploit has a control"));
+        let red = find("red-team").mandate;
+        assert!(red.contains("loopback") && red.contains("control request") && red.contains("company/redteam/exploits/"));
         assert!(scoring_rules().contains("5: ready to ship") && !scoring_rules().contains("## all"));
         let crlf = custom("no-such-file.md", "# t\r\n\r\n## all\r\n- [critical] Scope\r\n");
         assert_eq!(section_of(&crlf, "all"), "## all\n- [critical] Scope", "Windows line endings parse the same");
