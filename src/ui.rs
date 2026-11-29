@@ -331,7 +331,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     let keys = if let Some(v) = &app.answer_view {
         v.keys()
     } else if app.compose.is_some() {
-        vec![("enter", "send".into()), ("esc", "cancel".into())]
+        vec![("enter", "send".into()), ("ctrl+v", "paste image".into()), ("esc", "cancel".into())]
     } else if let Some(c) = &app.control {
         vec![("y", if c.interrupt { "interrupt now" } else { "stop" }.into()), ("any key", "keep it running".into())]
     } else {
@@ -768,12 +768,32 @@ fn draw_compose(f: &mut Frame, area: Rect, c: &crate::app::Compose, tick: u64) {
         .border_style(Style::new().fg(ACCENT))
         .title(Line::from(format!(" Message to {} ", c.name)).bold());
     let cursor = if tick % 4 < 2 { "▏" } else { " " };
-    let lines = vec![
-        Line::from(vec![Span::raw(c.text.clone()), Span::styled(cursor, Style::new().fg(ACCENT))]),
-        Line::from(""),
-        Line::from(Span::styled("Claude reads it at the session's next tool call or prompt.", Style::new().fg(MUTED))),
-    ];
+    let mut text = compose_spans(&c.text, &c.images);
+    text.push(Span::styled(cursor, Style::new().fg(ACCENT)));
+    let below = match &c.note {
+        Some(note) => Span::styled(note.clone(), Style::new().fg(Color::Yellow)),
+        None => Span::styled("Claude reads it at the session's next tool call or prompt. ctrl+v pastes an image.", Style::new().fg(MUTED)),
+    };
+    let lines = vec![Line::from(text), Line::from(""), Line::from(below)];
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), rect);
+}
+
+/// The message text with each image chip highlighted.
+fn compose_spans(text: &str, images: &[(usize, std::path::PathBuf)]) -> Vec<Span<'static>> {
+    let chips: Vec<String> = images.iter().map(|(id, _)| crate::attach::chip(*id)).collect();
+    let mut spans = Vec::new();
+    let mut rest = text;
+    while let Some((at, chip)) = chips.iter().filter_map(|c| rest.find(c.as_str()).map(|at| (at, c))).min_by_key(|(at, _)| *at) {
+        if at > 0 {
+            spans.push(Span::raw(rest[..at].to_string()));
+        }
+        spans.push(Span::styled(chip.clone(), Style::new().fg(ACCENT).bold()));
+        rest = &rest[at + chip.len()..];
+    }
+    if !rest.is_empty() {
+        spans.push(Span::raw(rest.to_string()));
+    }
+    spans
 }
 
 /// The question before stopping or interrupting a session.

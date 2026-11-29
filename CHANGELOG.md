@@ -11,6 +11,8 @@ GitHub release. Keep each bullet to one short line.
 - The session panel under the list shows the first line of the last reply and how long ago it came
 - Session details mark the session's latest reply as `last reply`
 - Replies are kept up to 12,000 characters. A longer reply or report keeps its start and its end
+- In the `t` message box, `ctrl+v` pastes an image from the clipboard; it shows as `[Image #1]`
+- A pasted path to an image file attaches the image; Claude opens each image with its Read tool
 
 ## 1.0.14 - 2026-11-29
 

@@ -3,6 +3,7 @@ mod alerts;
 mod answer;
 mod answer_view;
 mod app;
+mod attach;
 mod badge_art;
 mod badges;
 mod board;

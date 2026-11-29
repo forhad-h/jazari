@@ -43,14 +43,20 @@ fn log(ev: Value) {
 
 /// The longest message a session is handed, in characters.
 const MAX_MESSAGE_CHARS: usize = 2000;
+/// The longest message a hook takes from a holder: the text plus the paths of its images.
+const MAX_DELIVERED_CHARS: usize = MAX_MESSAGE_CHARS + 1500;
 /// Messages a session can have waiting before more are refused.
 const MAX_WAITING: usize = 20;
 
 /// The message as a session gets it: control characters (terminal escapes among them) dropped,
 /// line breaks kept, cut to [`MAX_MESSAGE_CHARS`].
 fn clean_text(text: &str) -> String {
+    clean_text_to(text, MAX_MESSAGE_CHARS)
+}
+
+fn clean_text_to(text: &str, limit: usize) -> String {
     let text: String = text.trim().chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
-    match text.char_indices().nth(MAX_MESSAGE_CHARS) {
+    match text.char_indices().nth(limit) {
         Some((cut, _)) => format!("{}…", &text[..cut]),
         None => text,
     }
@@ -74,10 +80,11 @@ fn queue_at(dir: &std::path::Path, session: &str, kind: &str, text: &str, from: 
     Ok(())
 }
 
-fn queue(session: &str, kind: &str, text: &str) -> anyhow::Result<()> {
+/// Queues `text`; the log shows `shown`, the message with image chips instead of paths.
+fn queue(session: &str, kind: &str, text: &str, shown: &str) -> anyhow::Result<()> {
     let from = crate::act::origin().session().filter(|me| *me != session);
     queue_at(&inbox_dir(), session, kind, text, from)?;
-    log(json!({ "ts": crate::now(), "session_id": session, "hook_event_name": TOLD_EVENT, "kind": kind, "message": text }));
+    log(json!({ "ts": crate::now(), "session_id": session, "hook_event_name": TOLD_EVENT, "kind": kind, "message": shown }));
     Ok(())
 }
 
@@ -85,15 +92,34 @@ fn queue(session: &str, kind: &str, text: &str) -> anyhow::Result<()> {
 /// Returns whether the session was woken. The message itself goes only through the inbox, so the
 /// hook hands it over with the user's authority; the wake-up carries none of its text.
 pub fn tell_and_wake(session: &str, text: &str) -> anyhow::Result<bool> {
-    tell_with(session, text, &wake::Env::real())
+    tell_with(session, text, &[], &wake::Env::real())
 }
 
-fn tell_with(session: &str, text: &str, env: &wake::Env) -> anyhow::Result<bool> {
-    let text = clean_text(text);
-    anyhow::ensure!(!text.is_empty(), "the message is empty");
-    let a = crate::act::Action::new(crate::act::Kind::Message, session).detail(text.as_str());
-    crate::act::run(&a, || deliver(session, &text))?;
+/// [`tell_and_wake`] for a message with images: `text` shows each image as its chip
+/// (`[Image #1]`), and Claude gets the chips with their file paths (see `attach::for_claude`).
+pub fn tell_and_wake_with(session: &str, text: &str, images: &[(usize, PathBuf)]) -> anyhow::Result<bool> {
+    tell_with(session, text, images, &wake::Env::real())
+}
+
+fn tell_with(session: &str, text: &str, images: &[(usize, PathBuf)], env: &wake::Env) -> anyhow::Result<bool> {
+    let (shown, full) = message_texts(text, images);
+    anyhow::ensure!(!shown.is_empty(), "the message is empty");
+    let a = crate::act::Action::new(crate::act::Kind::Message, session).detail(shown.as_str());
+    crate::act::run(&a, || deliver(session, &full, &shown))?;
     Ok(wake::wake(env, session))
+}
+
+/// The message as the log shows it (cleaned and cut, chips kept) and as Claude gets it (with each
+/// image's path). The text is cut before the paths go in, so a long message never loses them.
+fn message_texts(text: &str, images: &[(usize, PathBuf)]) -> (String, String) {
+    let shown = clean_text(text);
+    let full = crate::attach::for_claude(&shown, images);
+    (shown, full)
+}
+
+#[cfg(test)]
+pub fn message_texts_for_tests(text: &str, images: &[(usize, PathBuf)]) -> (String, String) {
+    message_texts(text, images)
 }
 
 /// Whether this process holds the user's messages itself. A session's own commands use the inbox
@@ -110,12 +136,13 @@ pub fn unconfirmed_deliveries() -> Vec<String> {
 
 /// A message from a session, or on a system without Unix sockets, goes to the inbox file; the
 /// user's own message is held by this process.
-fn deliver(session: &str, text: &str) -> anyhow::Result<()> {
+/// The log and the history show `shown`; Claude gets `text`.
+fn deliver(session: &str, text: &str, shown: &str) -> anyhow::Result<()> {
     if !holds_messages() {
-        return queue(session, "message", text);
+        return queue(session, "message", text, shown);
     }
     held::hold(session, text)?;
-    log(json!({ "ts": crate::now(), "session_id": session, "hook_event_name": TOLD_EVENT, "kind": "message", "message": text }));
+    log(json!({ "ts": crate::now(), "session_id": session, "hook_event_name": TOLD_EVENT, "kind": "message", "message": shown }));
     Ok(())
 }
 
@@ -357,7 +384,7 @@ mod held {
             let mut line = Vec::new();
             std::io::BufReader::new(stream.take(1 << 20)).read_until(b'\n', &mut line).ok()?;
             let v: serde_json::Value = serde_json::from_slice(&line).ok()?;
-            let texts = v["messages"].as_array()?.iter().filter_map(|m| m.as_str()).map(super::super::clean_text).filter(|t| !t.is_empty());
+            let texts = v["messages"].as_array()?.iter().filter_map(|m| m.as_str()).map(|t| super::super::clean_text_to(t, super::super::MAX_DELIVERED_CHARS)).filter(|t| !t.is_empty());
             Some(texts.take(super::super::MAX_WAITING).collect())
         }
     }
@@ -468,7 +495,7 @@ mod wake {
 }
 
 pub fn request_stop(session: &str) -> anyhow::Result<()> {
-    crate::act::run(&crate::act::Action::new(crate::act::Kind::Stop, session), || queue(session, "stop", ""))
+    crate::act::run(&crate::act::Action::new(crate::act::Kind::Stop, session), || queue(session, "stop", "", ""))
 }
 
 /// Sends SIGINT to the session's Claude Code process now. Fails when the pid is unknown or no
