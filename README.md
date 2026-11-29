@@ -70,7 +70,7 @@ jazari watch focus       # free memory: choose apps to close (macOS; see "Free m
 
 Restart running Claude Code sessions after `install` so they pick up the hooks.
 
-Keys: `↑↓`/`jk` select · `enter` session details · `tab` subagents · `y` copy the session name and id · `t` send the session a message · `x` stop it before its next tool call · `X` interrupt it now · `r` answer the session's permission prompt or question (after `jazari watch answer --on`) · `u` usage history · `D` disk cleanup (`enter` remove, `A` all tier A, `J` ask Claude, `o` auto-clean on/off, `r` rescan) · `p` badges and share to LinkedIn · `P` pin a status window on top of other apps (macOS) · `b` agent board · `c` copy a launch command with your choice of prompts and skills, for a session or an agent team, or only the prompts' file path to paste into a running session, and write your own (`n` new prompt or skill, `e` edit, `d` delete, `v` versions, `u` undo a delete) · `n` write a new prompt from a rough idea · `a` show/hide ended sessions · `m` alerts on/off · `s` cycle sort column (status → project → context → time → tokens) · `S` reverse sort · `q` quit.
+Keys: `↑↓`/`jk` select · `enter` session details · `tab` subagents · `y` copy the session name and id · `t` send the session a message · `x` stop it before its next tool call · `X` interrupt it now · `r` answer the session's permission prompt or question (after `jazari watch answer --on`) · `u` usage history · `B` Build view: products, tasks and what jazari's workers ask you (see "Build view") · `D` disk cleanup (`enter` remove, `A` all tier A, `J` ask Claude, `o` auto-clean on/off, `r` rescan) · `p` badges and share to LinkedIn · `P` pin a status window on top of other apps (macOS) · `b` agent board · `c` copy a launch command with your choice of prompts and skills, for a session or an agent team, or only the prompts' file path to paste into a running session, and write your own (`n` new prompt or skill, `e` edit, `d` delete, `v` versions, `u` undo a delete) · `n` write a new prompt from a rough idea · `a` show/hide ended sessions · `m` alerts on/off · `s` cycle sort column (status → project → context → time → tokens) · `S` reverse sort · `q` quit.
 The mouse wheel works like `↑↓` in every list and pane; to select text with the mouse, hold `Shift` (`Option` in macOS Terminal and iTerm2) while you drag.
 After `kill -9`, the dashboard cannot restore the terminal. Then mouse moves appear in the shell as text such as `35;32;21M`. Run `reset` to fix the terminal.
 In session details and subagents: `↑↓` scroll · `g`/`G` top/bottom · `tab` switch between them · `esc` back.
@@ -757,6 +757,28 @@ carries the hash of the one before it, so `jazari build audit` finds an edited o
   entry. So it finds entries cut from the end, and a record that was written again. From 50 entries on, a
   missing copy is an error too.
 - If the record is already broken when the supervisor starts, it tells you on Telegram.
+
+### Build view
+
+`B` in the dashboard opens the Build view. It shows jazari's own work: products, tasks and the
+questions that workers ask you. Sessions that you start yourself stay in the session list.
+
+- **Needs you:** every blocked task with a question or an approval, oldest first.
+- **Products:** each product's mode, and how many tasks run, wait for you or wait in the queue.
+- **Tasks:** the selected product's tasks, in the same order as `jazari build tasks`.
+- **Status line:** whether the supervisor runs, and the 5-hour and 7-day usage.
+
+Keys: `↑↓`/`jk` select · `tab` switch between Needs you, Products and Tasks · `enter` task details ·
+`a` type an answer · `1`–`4` pick an offered option · `y` approve · `d` deny · `i` an idea for the
+product · `t` a task for the `engineer` role · `N` a new product (its name, then its idea) · `m` switch
+the mode between `normal` and `autonomous` · `esc` close the box, the details or the view.
+
+`1`–`4`, `y`, `d` and `m` need a second press of the same key, so one wrong key sends nothing.
+Every write that approves or speaks for you asks for Touch ID or your Mac password first. A deny
+needs no check. On Linux and Windows the Build view can only deny. Use `jazari build ...` in a
+terminal for the rest. The view uses the same code as the `jazari build` commands, and it sends
+nothing to Telegram. When build questions wait, the session list's footer shows their count next
+to `B`.
 
 ### Disk cleanup
 

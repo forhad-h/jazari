@@ -1,6 +1,6 @@
 # A Build view in the dashboard
 
-Status: plan, not built. It needs a review before any code is written.
+Status: built in PR #136.
 
 ## Goal
 
