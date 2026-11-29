@@ -337,6 +337,8 @@ pub mod tests {
             approval: None,
             after_task: None,
             spec: "5 tries per minute per IP.".into(),
+            answered_by: None,
+            auto_answers: 0,
         }
     }
 

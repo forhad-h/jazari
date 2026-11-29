@@ -15,6 +15,7 @@ mod limits;
 mod llm;
 mod personas;
 mod profile;
+mod routine;
 mod sandbox;
 pub mod secrets;
 mod service;
@@ -120,6 +121,13 @@ pub enum JazariCmd {
     /// Set how a product works: `normal` stops when your tasks are done; `autonomous` keeps
     /// improving it (bugs, security, UX, performance, docs, next improvements).
     Mode { product: String, mode: String },
+    /// Let jazari answer a worker's routine question with the worker's recommended option (`on`,
+    /// the default), or send every question to you (`off`).
+    AutoAnswer {
+        product: String,
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
     /// Tell the team something about how you like the work done; jazari learns it after a few times.
     Feedback { product: String, text: Vec<String> },
     /// Set a preference now: a product (or `all`), an area (design, copy, code, product, process,
@@ -290,6 +298,7 @@ pub fn run(cmd: JazariCmd) -> anyhow::Result<()> {
             for t in store.tasks(product.as_deref(), limit)? {
                 let waiting = t.question.as_deref().or(t.approval.as_deref()).map(|q| format!(" — waits for you: {}", crate::hook::truncate(q, 70)));
                 let note = waiting.unwrap_or_else(|| if t.summary.is_empty() { String::new() } else { format!(" — {}", crate::hook::truncate(&t.summary, 70)) });
+                let note = if t.answered_by.is_some() { format!(" — answered by jazari{note}") } else { note };
                 println!("#{:<4} {:<8} {:<10} {:<16} {}{note}", t.id, t.status, t.product, crate::hook::truncate(&t.role, 16), t.title);
             }
             let counts: Vec<String> = store.counts()?.iter().map(|(s, n)| format!("{n} {s}")).collect();
@@ -371,6 +380,11 @@ pub fn run(cmd: JazariCmd) -> anyhow::Result<()> {
         }
         JazariCmd::Mode { product, mode } => {
             println!("{}", set_mode(&open()?, &product, &mode)?);
+            Ok(())
+        }
+        JazariCmd::AutoAnswer { product, state } => {
+            open()?.set_auto_answers(&product, state == "on")?;
+            println!("{}", if state == "on" { format!("jazari answers routine questions for {product} with the worker's recommended option.") } else { format!("Every question for {product} now comes to you.") });
             Ok(())
         }
         JazariCmd::Feedback { product, text } => {

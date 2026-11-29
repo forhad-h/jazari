@@ -26,6 +26,7 @@ use super::card::Card;
 use super::git::{Stage, Staged};
 use super::limits::{self, Decision, Limits, Profile};
 use super::personas::{self, Tier};
+use super::routine;
 use super::store::{NewTask, Run, Store, Task};
 use super::worker::{self, Kind, Outcome, Runner, Setup};
 use serde_json::json;
@@ -893,8 +894,24 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
                     .actions(vec![("✅ Approve".into(), format!("/approve {}", task.id)), ("❌ Deny".into(), format!("/deny {}", task.id))]);
                 say(d, &card); // push: a deploy, spend or contact waits for the founder's approval
             } else {
+                let routine = routine::check(routine::Input {
+                    enabled: s.auto_answers_on(&task.product)?,
+                    ask: o.needs_founder.as_ref(),
+                    approval: false,
+                    summary: &o.summary,
+                    answered: task.auto_answers,
+                });
                 let ask = o.needs_founder.clone().unwrap_or_else(|| worker::Ask { question: o.summary.clone(), ..Default::default() });
                 s.wait_for_founder_on(task.id, Some(&ask.stored()), None, ask.hard_line, now)?;
+                if let routine::Verdict::Answer(label) = &routine {
+                    // No push: the founder sees it on the dashboard and can change it with /answer.
+                    s.auto_answer(task.id, label, now)?;
+                    (d.audit)("task.auto_answer", json!({ "task": task.id, "question": ask.question, "answer": label }));
+                    return end(d, task, o, branch);
+                }
+                if let routine::Verdict::Founder(r) = &routine {
+                    (d.audit)("task.ask_founder", json!({ "task": task.id, "why": r.text() }));
+                }
                 let mut card = Card::new("❓", format!("#{} {}", task.id, task.title), ask.question.clone())
                     .why(ask.why.clone())
                     .choices(ask.options.clone(), ask.recommend.clone())
@@ -928,6 +945,10 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
             }
         }
     }
+    end(d, task, o, branch)
+}
+
+fn end(d: &Deps, task: &Task, o: &Outcome, branch: &str) -> anyhow::Result<()> {
     (d.audit)(
         "task.end",
         json!({ "task": task.id, "kind": task.kind, "outcome": o.kind.key(), "verdict": o.verdict, "score": o.score, "summary": o.summary, "branch": branch, "head": task.head, "session": o.session }),
@@ -1587,6 +1608,57 @@ mod tests {
         let (text, buttons) = w.sent.borrow().last().unwrap().clone();
         assert!(text.starts_with(&format!("🔐 #{a} needs your approval\nIt wants to deploy: Deploy v1 to fly.io")) && buttons == 2, "{text}");
         assert_eq!(w.tick(), Tick::Idle);
+    }
+
+    fn naming_question(effect: &str) -> String {
+        result_line(json!({"status": "blocked", "summary": "Need a name.", "needs_founder": {
+            "question": "Which name for the helper module?", "why": "The spec leaves it open.",
+            "options": [{"label": "utils", "effect": "short, like the other modules"}, {"label": "helpers", "effect": effect}],
+            "recommend": "utils", "recommend_why": "it matches the code"}}))
+    }
+
+    #[test]
+    fn jazari_answers_a_routine_question_without_a_push() {
+        let w = World::new(vec![vec![naming_question("a longer name")]]);
+        let id = w.add("Helpers");
+        let pushed = w.sent.borrow().len();
+        assert_eq!(w.tick(), Tick::Ran { task: id, kind: Kind::Blocked });
+        let t = w.store.task(id).unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.answered_by.as_deref(), t.question), ("queued", Some("jazari"), None));
+        assert!(t.brief.ends_with("jazari chose your recommended option: utils"), "{}", t.brief);
+        assert_eq!(w.sent.borrow().len(), pushed, "an auto-answer is not pushed");
+        assert!(w.audit.borrow().iter().any(|k| k == "task.auto_answer"));
+        assert!(w.audit.borrow().iter().any(|k| k == "task.end"));
+    }
+
+    #[test]
+    fn a_risky_option_or_a_product_with_auto_answers_off_asks_the_founder() {
+        let w = World::new(vec![vec![naming_question("also rotates the API key")], vec![naming_question("a longer name")]]);
+        let risky = w.add("Helpers");
+        w.tick();
+        let t = w.store.task(risky).unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.answered_by), ("blocked", None));
+        assert!(w.last().starts_with(&format!("❓ #{risky} Helpers")), "{}", w.last());
+        assert!(w.audit.borrow().iter().any(|k| k == "task.ask_founder"));
+        w.store.set_auto_answers("shop", false).unwrap();
+        let off = w.add("More helpers");
+        w.tick();
+        assert_eq!(w.store.task(off).unwrap().unwrap().status, "blocked");
+        assert!(w.last().starts_with(&format!("❓ #{off} More helpers")), "{}", w.last());
+    }
+
+    #[test]
+    fn a_task_that_keeps_asking_reaches_the_founder() {
+        let w = World::new((0..=routine::MAX_PER_TASK).map(|_| vec![naming_question("a longer name")]).collect());
+        let id = w.add("Helpers");
+        for n in 1..=routine::MAX_PER_TASK {
+            w.tick();
+            let t = w.store.task(id).unwrap().unwrap();
+            assert_eq!((t.status.as_str(), t.auto_answers), ("queued", n));
+        }
+        w.tick();
+        assert_eq!(w.store.task(id).unwrap().unwrap().status, "blocked");
+        assert!(w.last().starts_with(&format!("❓ #{id} Helpers")), "{}", w.last());
     }
 
     #[test]
