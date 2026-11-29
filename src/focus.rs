@@ -25,7 +25,7 @@ pub const ASK_EVERY_SECS: f64 = 3600.0;
 /// A session that called a browser tool this recently still needs Chrome.
 const BROWSER_USE_SECS: f64 = 600.0;
 /// Apps that use less memory than this are not worth a button.
-const MIN_BYTES: u64 = 100_000_000;
+const MIN_BYTES: u64 = 30_000_000;
 /// At most this many apps are offered, largest first.
 const MAX_APPS: usize = 8;
 /// The prefix of every Claude in Chrome tool.
@@ -51,7 +51,9 @@ const KEEP: &[&str] = &[
     "com.apple.loginwindow",
     "com.apple.ActivityMonitor",
     // Container engines: quitting one stops every container, jazari's own workers too.
-    "com.docker.docker",
+    // Entries that end with a dot match every bundle id that starts with them.
+    "com.docker.",
+    "com.electron.dockerdesktop",
     "dev.kdrag0n.MacVirt",
     "io.podman_desktop.PodmanDesktop",
 ];
@@ -171,6 +173,11 @@ pub fn parse_lsappinfo(text: &str) -> Vec<Listed> {
         }
     }
     finish(cur, &mut out);
+    // An app inside another app's bundle, such as Docker Desktop's window inside Docker.app, is
+    // part of that app: it gets no button of its own, and its memory counts toward the outer app.
+    // Every bundle counts here, menu bar helpers and background apps too.
+    let paths: Vec<String> = text.lines().filter_map(|l| field(l.trim_start(), "bundle path=")).filter(|p| p.ends_with(".app")).map(|p| format!("{p}/")).collect();
+    out.retain(|a| !paths.iter().any(|p| a.path.starts_with(p.as_str())));
     out
 }
 
@@ -1064,7 +1071,7 @@ pub mod tests {
             app("Google Meet", "com.example.meet-wrapper", 0.6),
             app("iTerm2", "com.googlecode.iterm2", 0.4),
             app("Docker Desktop", "com.docker.docker", 1.0),
-            app("Notes", "com.apple.Notes", 0.05),
+            app("Notes", "com.apple.Notes", 0.02),
         ]
     }
 
@@ -1158,6 +1165,14 @@ pub mod tests {
     bundleID=[ NULL ]
     bundle path="/usr/sbin/universalaccessd"
     pid = 619 type="BackgroundOnly" flavor=3
+ 6) "Docker Desktop" ASN:0x0-0x3c03c:
+    bundleID="com.electron.dockerdesktop"
+    bundle path="/Applications/Docker.app/Contents/MacOS/Docker Desktop.app"
+    pid = 950 type="Foreground" flavor=3
+ 7) "Docker" ASN:0x0-0x38038:
+    bundleID="com.docker.docker"
+    bundle path="/Applications/Docker.app"
+    pid = 940 type="UIElement" flavor=3
  5) "Slack" ASN:0x0-0x5005:
     bundleID="com.tinyspeck.slackmacgap"
     bundle path="/Applications/Slack.app"
@@ -1167,7 +1182,7 @@ pub mod tests {
         assert_eq!(apps, vec![
             Listed { name: "Warp".into(), bundle: "dev.warp.Warp-Stable".into(), path: "/Applications/Warp.app".into(), pid: 641, front: true },
             Listed { name: "Slack".into(), bundle: "com.tinyspeck.slackmacgap".into(), path: "/Applications/Slack.app".into(), pid: 900, front: false },
-        ]);
+        ], "the window app inside Docker.app is part of Docker, also when Docker itself is a menu bar app");
     }
 
     fn request(sys: &mut Fake) -> Request {
