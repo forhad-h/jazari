@@ -9,6 +9,7 @@ mod audit;
 mod bridge;
 mod cadence;
 mod card;
+mod egress;
 mod evals;
 mod git;
 mod limits;
@@ -784,7 +785,8 @@ fn run_supervisor(once: bool, skip_evals: bool) -> anyhow::Result<()> {
     let audit_path = dir.join("audit.jsonl");
     let now = crate::now;
     let paused = || crate::act::paused() || supervisor_paused();
-    let ensure = |p: &str, work: &str| sandbox::ensure(p, work);
+    let ensure = |p: &str, work: &str, hosts: &[String]| sandbox::ensure(p, work, hosts);
+    let denied = |p: &str, since: f64| egress::denied(p, since);
     let reset = |name: &str| sandbox::reset(name);
     let skills = |work: &std::path::Path| write_skills(work);
     let small = |system: &str, prompt: &str, schema: &str| {
@@ -819,6 +821,7 @@ fn run_supervisor(once: bool, skip_evals: bool) -> anyhow::Result<()> {
         paused: &paused,
         work: &work,
         ensure: &ensure,
+        denied: &denied,
         reset: &reset,
         skills: &skills,
         llm: &small,

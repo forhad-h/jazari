@@ -123,8 +123,11 @@ pub struct Deps<'a> {
     pub paused: &'a dyn Fn() -> bool,
     /// The product's work folder: the only folder its container mounts.
     pub work: &'a dyn Fn(&str) -> PathBuf,
-    /// Starts the product's container around its work folder and returns its name.
-    pub ensure: &'a dyn Fn(&str, &str) -> anyhow::Result<String>,
+    /// Starts the product's proxy with the allow list, then its container around its work folder,
+    /// and returns the container's name.
+    pub ensure: &'a Ensure<'a>,
+    /// The hosts that the product's proxy refused since a Unix time.
+    pub denied: &'a dyn Fn(&str, f64) -> Vec<String>,
     /// Restarts a container, ending anything a worker left running.
     pub reset: &'a dyn Fn(&str) -> anyhow::Result<()>,
     /// Writes the skills the workers get into the product's work folder (`.skills/`).
@@ -136,6 +139,9 @@ pub struct Deps<'a> {
     pub notify: &'a dyn Fn(&str, &[Button]),
     pub audit: &'a dyn Fn(&str, serde_json::Value),
 }
+
+/// Starts a product's proxy and container: (product, work folder, allowed hosts) to the container's name.
+pub type Ensure<'a> = dyn Fn(&str, &str, &[String]) -> anyhow::Result<String> + 'a;
 
 #[derive(Debug, PartialEq)]
 pub enum Tick {
@@ -180,6 +186,29 @@ fn announce_sleep(d: &Deps, until: f64, reason: &str, key: &str) {
     if d.store.get(&format!("told:sleep:{key}")).ok().flatten().is_none() {
         let _ = d.store.put(&format!("told:sleep:{key}"), "1");
         note(&Card::new("😴", "jazari is paused for usage", format!("It starts again at {}.", clock(until))).why(format!("{}.", capital(reason))));
+    }
+}
+
+// ---------- network ----------
+
+/// The hosts the product's workers can reach: the base hosts and the base branch's
+/// `company/EGRESS`. The base branch, so that a worker's own branch can't add a host before review.
+fn allowed(d: &Deps, repo: &Path, base: &str) -> Vec<String> {
+    super::egress::hosts(d.repo.show(repo, base, super::egress::FILE).as_deref())
+}
+
+/// Records each host the proxy refused during the run, and asks the founder once per product and
+/// host whether to allow it.
+fn refused_hosts(d: &Deps, task: &Task, since: f64) {
+    for host in (d.denied)(&task.product, since) {
+        (d.audit)("egress.denied", json!({ "task": task.id, "product": task.product, "role": task.role, "host": host }));
+        let card = Card::new("🌐", format!("Task #{} tried to reach {host}", task.id), format!("The proxy refused it. To allow it for {}, add `{host}` to `{}`.", task.product, super::egress::FILE))
+            .why("Each allowed host is a way for code and data to leave the container, so only you add one.");
+        let key = format!("egress:{}:{host}", task.product);
+        if d.store.get(&format!("told:{key}")).ok().flatten().is_none() {
+            let _ = d.store.put(&format!("told:{key}"), "1");
+            (d.notify)(&card.text(), &card.buttons()); // push: a worker needs a host that only the founder can allow
+        }
     }
 }
 
@@ -300,6 +329,11 @@ fn gates(d: &Deps, task: &Task, container: &str, repo: &Path, work: &Path, base:
         let what = if first { "adds" } else { "changes" };
         let card = Card::new("🛡", format!("Task #{} {what} the quality checks", task.id), format!("`{CHECKS}` decides what every branch must pass."))
             .why("A change to the checks changes the rules for all later work. So it gets a full code review and security review before it counts.");
+        note(&card);
+    }
+    if files.iter().any(|f| f == super::egress::FILE) {
+        let card = Card::new("🌐", format!("Task #{} changes the allowed hosts", task.id), format!("`{}` decides which hosts the workers can reach.", super::egress::FILE))
+            .why("A new host is a way for code and data to leave the container. So the change gets a full code review and security review before it counts.");
         note(&card);
     }
     let docs_changed: Vec<String> = files.iter().filter(|f| f.ends_with(".md")).cloned().collect();
@@ -426,7 +460,7 @@ fn merge(d: &Deps, task: &Task, branch: &str, head: &str, title: &str) -> anyhow
     match d.repo.stage(&repo, &base, head, &format!("Merge {branch}: {title}"))? {
         Stage::Ready(staged) => {
             let work = (d.work)(&product.name);
-            let container = (d.ensure)(&product.name, &work.to_string_lossy())?;
+            let container = (d.ensure)(&product.name, &work.to_string_lossy(), &allowed(d, &repo, &base))?;
             let script = d.repo.show(&repo, &base, CHECKS).or_else(|| d.repo.show(&repo, &staged.new, CHECKS));
             let (checks, _) = checks_on(d, &container, &work, "merge", |dir| d.repo.clone_at(&repo, dir, &staged.new), script.as_deref(), &[]);
             if !checks.passed && !checks.missing {
@@ -613,7 +647,7 @@ fn run_task(d: &Deps, task: &Task, now: f64) -> anyhow::Result<Tick> {
         return Ok(Tick::Ran { task: task.id, kind: Kind::Done });
     }
     let work = (d.work)(&product.name);
-    let container = (d.ensure)(&product.name, &work.to_string_lossy())?;
+    let container = (d.ensure)(&product.name, &work.to_string_lossy(), &allowed(d, &repo, &base))?;
     let item = format!("task-{}", task.id);
     let clone = work.join(&item);
     d.repo.clone_for_task(&repo, &clone, &branch, &base)?;
@@ -648,7 +682,9 @@ fn run_task(d: &Deps, task: &Task, now: f64) -> anyhow::Result<Tick> {
         max_follow_ups: persona.max_follow_ups(),
         read_only: judge,
     };
+    let started = (d.now)();
     let outcome = worker::run(d.runner, task, &setup);
+    refused_hosts(d, task, started);
     // The worker's commits come back as a bundle the container writes; judges change nothing.
     let mut built = false;
     if !judge && outcome.kind == Kind::Done && !since.is_empty() {
@@ -994,6 +1030,7 @@ mod tests {
         const PUSHES: &[&str] = &[
             "supervisor.rs: helper; each caller gives its reason",
             "supervisor.rs: helper; each caller gives its reason",
+            "supervisor.rs: a worker needs a host that only the founder can allow",
             "supervisor.rs: a product is on hold, and Docker or the repo may need the founder",
             "supervisor.rs: a task keeps failing, and the team needs the founder's guidance",
             "supervisor.rs: a proposal the founder accepts or ignores",
@@ -1173,6 +1210,9 @@ mod tests {
         resets: Cell<u32>,
         sent: RefCell<Vec<(String, usize)>>,
         audit: RefCell<Vec<String>>,
+        /// The hosts the proxy refuses in every run, and the allow lists the containers got.
+        refused: RefCell<Vec<String>>,
+        allowed: RefCell<Vec<Vec<String>>>,
     }
 
     impl World {
@@ -1184,14 +1224,29 @@ mod tests {
             let repo = FakeRepo::default();
             repo.ahead.set(1);
             repo.files.borrow_mut().push("src/login.rs".into());
-            World { store, runner, repo, now: Cell::new(1000.0), paused: Cell::new(false), resets: Cell::new(0), sent: RefCell::default(), audit: RefCell::default() }
+            World {
+                store,
+                runner,
+                repo,
+                now: Cell::new(1000.0),
+                paused: Cell::new(false),
+                resets: Cell::new(0),
+                sent: RefCell::default(),
+                audit: RefCell::default(),
+                refused: RefCell::default(),
+                allowed: RefCell::default(),
+            }
         }
 
         fn tick(&self) -> Tick {
             let now = || self.now.get();
             let paused = || self.paused.get();
             let work = |p: &str| PathBuf::from(format!("/data/jazari/work/{p}"));
-            let ensure = |p: &str, _w: &str| Ok(format!("jazari-{p}"));
+            let ensure = |p: &str, _w: &str, hosts: &[String]| {
+                self.allowed.borrow_mut().push(hosts.to_vec());
+                Ok(format!("jazari-{p}"))
+            };
+            let denied = |_p: &str, _since: f64| self.refused.borrow().clone();
             let reset = |_c: &str| {
                 self.resets.set(self.resets.get() + 1);
                 Ok(())
@@ -1210,6 +1265,7 @@ mod tests {
                 paused: &paused,
                 work: &work,
                 ensure: &ensure,
+                denied: &denied,
                 reset: &reset,
                 skills: &skills,
                 llm: &llm,
@@ -1388,7 +1444,8 @@ mod tests {
         let d = |now: &dyn Fn() -> f64| {
             let paused = || false;
             let work = |p: &str| PathBuf::from(format!("/data/jazari/work/{p}"));
-            let ensure = |p: &str, _w: &str| Ok(format!("jazari-{p}"));
+            let ensure = |p: &str, _w: &str, _h: &[String]| Ok(format!("jazari-{p}"));
+            let denied = |_p: &str, _since: f64| Vec::new();
             let reset = |_c: &str| Ok(());
             let skills = |_w: &Path| Ok(());
             let profile_file = |_t: &str| {};
@@ -1396,7 +1453,7 @@ mod tests {
             let audit = |_k: &str, _v: serde_json::Value| {};
             let deps = Deps {
                 store: &w.store, runner: &w.runner, repo: &w.repo, profile: Plan::Max5.profile(), now, paused: &paused, work: &work,
-                ensure: &ensure, reset: &reset, skills: &skills, llm: &failing, profile_file: &profile_file, notify: &notify, audit: &audit,
+                ensure: &ensure, denied: &denied, reset: &reset, skills: &skills, llm: &failing, profile_file: &profile_file, notify: &notify, audit: &audit,
             };
             tick(&deps).unwrap()
         };
@@ -1624,6 +1681,24 @@ mod tests {
         let audit = w.audit.borrow();
         let at = |k: &str| audit.iter().position(|x| x == k);
         assert!(at("risk.refused").is_some_and(|r| at("task.end").is_some_and(|e| r < e)), "{audit:?}");
+    }
+
+    #[test]
+    fn a_refused_host_is_audited_every_time_and_pushed_once() {
+        let blocked = || vec![result_line(json!({"status": "blocked", "summary": "Can't reach the payments API.", "needs_founder": "May I use api.stripe.com?"}))];
+        let w = World::new(vec![blocked(), blocked()]);
+        w.repo.shown.borrow_mut().insert("main:company/EGRESS".into(), "api.stripe.com\n".into());
+        *w.refused.borrow_mut() = vec!["paste.ee".into()];
+        let first = w.add("Pay");
+        w.tick();
+        assert!(w.allowed.borrow()[0].contains(&"api.stripe.com".to_string()), "the base branch's EGRESS reaches the proxy");
+        let pushes = |w: &World| w.sent.borrow().iter().filter(|(t, _)| t.contains("tried to reach paste.ee")).count();
+        assert_eq!(pushes(&w), 1);
+        assert!(w.sent.borrow().iter().any(|(t, _)| t.starts_with(&format!("🌐 Task #{first} tried to reach paste.ee"))));
+        w.add("Pay again");
+        w.tick();
+        assert_eq!(pushes(&w), 1, "the same host is pushed once per product");
+        assert_eq!(w.audit.borrow().iter().filter(|k| *k == "egress.denied").count(), 2);
     }
 
     fn naming_question(effect: &str) -> String {

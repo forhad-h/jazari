@@ -14,6 +14,8 @@ GitHub release. Keep each bullet to one short line.
 - The check for jazari commands in a session asks only about real commands, not about `jazari update` in a heredoc, PR body or quoted text
 - The risk check no longer refuses a commit message or PR body that names `tmux send-keys`
 - jazari's risk check runs before each tool call of a worker in its container; risky calls are refused and logged in the audit record
+- Worker containers reach the network only through a proxy that allows the Claude API, package registries, GitHub and the hosts in `company/EGRESS`
+- Each refused host goes in the audit record, and Telegram asks you once per product and host whether to allow it
 
 ## 1.0.9 - 2026-11-29
 
