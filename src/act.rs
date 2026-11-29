@@ -665,14 +665,14 @@ fn redirect_targets(words: &[String]) -> Vec<&str> {
 }
 
 /// Words that run the command after them: `sudo jazari update` runs jazari.
-const WRAPPERS: [&str; 9] = ["sudo", "env", "exec", "command", "nohup", "time", "nice", "xargs", "doas"];
+pub(crate) const WRAPPERS: [&str; 9] = ["sudo", "env", "exec", "command", "nohup", "time", "nice", "xargs", "doas"];
 
 fn is_jazari(w: &str) -> bool {
     Path::new(w).file_stem().is_some_and(|n| n == "jazari") && !w.ends_with('/')
 }
 
 /// Shell keywords that can come before the program of a simple command: `then jazari update`.
-const KEYWORDS: [&str; 9] = ["if", "then", "elif", "else", "do", "while", "until", "!", "{"];
+pub(crate) const KEYWORDS: [&str; 9] = ["if", "then", "elif", "else", "do", "while", "until", "!", "{"];
 
 /// Where jazari is the program of a simple command: its first word after shell keywords and
 /// `VAR=value` assignments. After a wrapper such as `sudo` or `env`, whose own flags can take
@@ -701,7 +701,7 @@ fn runs_text(program: &str) -> bool {
 /// that the shell runs are included: `$(…)`, backticks, `bash -c '…'` and `eval`. Here-document
 /// bodies and comments are left out. None when the line can't be read with certainty: an unclosed
 /// quote or substitution, or nesting deeper than a few levels.
-fn simple_commands(cmd: &str, depth: usize) -> Option<Vec<Vec<String>>> {
+pub(crate) fn simple_commands(cmd: &str, depth: usize) -> Option<Vec<Vec<String>>> {
     if depth > 4 {
         return None;
     }

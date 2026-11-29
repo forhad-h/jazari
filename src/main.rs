@@ -44,6 +44,7 @@ mod rules;
 mod settings;
 mod settings_view;
 mod share;
+mod skill_check;
 mod skills;
 mod share_history;
 mod share_view;

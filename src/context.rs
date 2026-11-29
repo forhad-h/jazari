@@ -131,12 +131,12 @@ fn warning_label(pct: Option<u32>) -> String {
 /// The parent of `pid`. On Unix this includes a parent that another user owns, such as a root
 /// `login` or `sudo`, so that the walk goes on past it.
 #[cfg(unix)]
-fn parent_of(sys: &mut sysinfo::System, pid: u32) -> Option<u32> {
+pub(crate) fn parent_of(sys: &mut sysinfo::System, pid: u32) -> Option<u32> {
     crate::peer::parent(sys, pid)
 }
 
 #[cfg(not(unix))]
-fn parent_of(sys: &mut sysinfo::System, pid: u32) -> Option<u32> {
+pub(crate) fn parent_of(sys: &mut sysinfo::System, pid: u32) -> Option<u32> {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate};
     let at = Pid::from_u32(pid);
     sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[at]), true, ProcessRefreshKind::nothing());
