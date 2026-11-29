@@ -585,6 +585,8 @@ jazari build feedback notes "Keep the screen text short"             # how you l
 jazari build prefer all design "Primary buttons are green"           # a preference that applies at once
 jazari build prefs                                                   # what jazari learned about you
 jazari build forget 4                                                # drop rule #4 (it stays in the history)
+jazari build retro                                                   # the team retro: the open proposal, or when the next one runs (--now: run one)
+jazari build accept 3                                                # accept proposal #3 (or: ignore 3)
 ```
 
 **Before the first run:** save a long-lived Claude login token for the workers. Run `claude setup-token`,
@@ -751,6 +753,27 @@ messages to the bot. A small batched call turns the signals into short rules, su
 from what the gates found. The next workers get it, and every 5 lessons a task writes them into the product's
 `company/LEARNINGS/`. When the same review criterion fails 3 times in two weeks, jazari proposes an automatic check
 in `company/checks.sh`, which is the cheapest lasting fix. You accept it with one tap.
+
+**It improves the team itself.** From time to time, jazari holds a team retro. It looks at which review
+criteria failed, and it proposes changes to the roles and the rubrics:
+1. **When:** every 7 days (14 on Pro). A retro needs at least 10 new judgments, and some of them must have
+   failed. When nothing failed, jazari makes no call.
+2. **What:** one call on the plan's lead model reads the failed criteria per role, the scores and the lessons
+   from rework. It proposes at most 3 small edits. An example is a new line for the Backend Engineer: "quote
+   the checks' output in your summary".
+3. **Fixed checks:** jazari drops an edit that weakens the team or doesn't fit. That is an edit that:
+   - removes a criterion or a `[critical]` mark;
+   - changes a heading (a role's tier or rubric) or the scoring rules;
+   - matches no passage, or more than one;
+   - fails the lint of `jazari build evals`.
+4. **You decide:** you get one card with ✅ Accept and Ignore. `~/.jazari/build/retros/<id>.md` shows every
+   change before and after. `jazari build retro` shows the open proposal, and `--now` runs a retro at once.
+5. **Applying:** before its next task, the supervisor backs up the files to `retros/<id>/`. Then it writes the
+   changes and calibrates the judges. If a judge check fails or can't run, jazari puts the backup back.
+   After that, the canary compares the changed roles' live results with their earlier versions.
+
+jazari writes only the file that the changes touch, as your own copy in `~/.jazari/build/`. jazari then uses
+that copy instead of the built-in file. So later jazari updates to that file don't reach it.
 
 **Skills.** Workers get jazari's skills in their Claude folder. The default is Easy English, with its checker.
 `"jazari": {"skills": ["easy-english", "ae-bangla-copy"]}` in `settings.json` picks others, and `["all"]` gives

@@ -267,6 +267,16 @@ pub struct Judgment {
     pub at: f64,
 }
 
+/// One gate judgment of a role's work, for the team retro.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Judged {
+    pub role: String,
+    pub stage: String,
+    pub passed: bool,
+    pub score: Option<i64>,
+    pub failed: String,
+}
+
 /// The founder's reply to a task: `answer`, `approve` or `deny`, with the text already redacted.
 /// The supervisor copies each reply into the audit record as `task.reply`, because it is the only
 /// process that writes the record.
@@ -796,6 +806,13 @@ impl Store {
         let mut out: Vec<_> = counts.into_iter().collect();
         out.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         Ok(out)
+    }
+
+    /// Every gate judgment since a Unix time, in all products, oldest first.
+    pub fn evals_since(&self, since: f64) -> anyhow::Result<Vec<Judged>> {
+        let mut st = self.conn.prepare("SELECT role, stage, passed, score, failed FROM evals WHERE at > ?1 ORDER BY at, id")?;
+        let rows = st.query_map([since], |r| Ok(Judged { role: r.get(0)?, stage: r.get(1)?, passed: r.get(2)?, score: r.get(3)?, failed: r.get(4)? }))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn counts(&self) -> anyhow::Result<Vec<(String, i64)>> {

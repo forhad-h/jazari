@@ -141,6 +141,10 @@ pub struct Deps<'a> {
     pub skills: &'a dyn Fn(&Path) -> anyhow::Result<()>,
     /// A small Claude call on the host (system, prompt, schema), for learning and lessons.
     pub llm: super::profile::Llm<'a>,
+    /// A stronger Claude call on the host (system, prompt, schema), for the team retro.
+    pub retro_llm: super::profile::Llm<'a>,
+    /// Calibrates the judges on the current personas and rubrics: why the check failed, if it did.
+    pub calibrate: &'a dyn Fn() -> anyhow::Result<Option<String>>,
     /// Writes the founder's profile where they can read it.
     pub profile_file: &'a dyn Fn(&str),
     pub notify: &'a dyn Fn(&str, &[Button]),
@@ -554,6 +558,7 @@ pub fn tick(d: &Deps) -> anyhow::Result<Tick> {
         return Ok(Tick::Sleeping { until });
     }
     learn(d, now);
+    retro(d, now);
     // One product that can't be set up doesn't stop the others.
     let mut held = held(d, now)?;
     loop {
@@ -793,8 +798,7 @@ fn lessons_landed(d: &Deps, branch: &str) {
 fn propose_check(d: &Deps, product: &str) -> anyhow::Result<()> {
     let now = (d.now)();
     let Some((criterion, n)) = super::profile::recurring(d.store, product, now)? else { return Ok(()) };
-    let id: i64 = d.store.get("proposal_seq")?.and_then(|v| v.parse().ok()).unwrap_or(0) + 1;
-    d.store.put("proposal_seq", &id.to_string())?;
+    let id = super::retro::next_id(d.store)?;
     d.store.put(&format!("proposal:{id}"), &serde_json::to_string(&json!({ "product": product, "criterion": criterion }))?)?;
     let card = Card::new("🔁", format!("\"{criterion}\" keeps failing"), format!("Reviews of {product} failed it {n} times in two weeks."))
         .why("An automatic check in company/checks.sh would catch it before review. Then the team stops repeating it, and reviews cost less.")
@@ -808,6 +812,41 @@ fn judged(d: &Deps, task: &Task, stage: &str, passed: bool, score: Option<i64>, 
     let owner = owner(task);
     let version = super::evals::version(&personas::find(&owner));
     d.store.add_eval(task.id, &owner, stage, passed, score, failed, (d.now)(), &version)
+}
+
+/// The team retro: applies a proposal the founder accepted, then proposes the next one when it
+/// is due. Both run between tasks, so no worker uses the roles while they change.
+fn retro(d: &Deps, now: f64) {
+    let Some(dir) = d.build_dir else { return };
+    match super::retro::apply_accepted(d.store, dir, d.calibrate) {
+        Ok(Some(super::retro::Applied::Done(id))) => {
+            (d.audit)("retro.applied", json!({ "proposal": id }));
+            note(&Card::new("🔄", format!("Team retro #{id} applied"), "The changed roles and rubrics passed the judges' check.").detail(format!("Backups: retros/{id}/ in jazari's build folder.")));
+        }
+        Ok(Some(super::retro::Applied::Undone(id, why))) => {
+            (d.audit)("retro.undone", json!({ "proposal": id, "why": why }));
+            note(&Card::new("↩️", format!("Team retro #{id} not applied"), format!("The roles and rubrics stay as they were: {why}.")));
+        }
+        Ok(None) => {}
+        Err(e) => (d.audit)("retro.failed", json!({ "why": e.to_string() })),
+    }
+    if !super::retro::due(d.store, d.profile.plan, now).unwrap_or(false) {
+        return;
+    }
+    let roster = super::retro::current(dir, "personas.md", personas::ROSTER);
+    let rubrics = super::retro::current(dir, "rubrics.md", personas::RUBRICS);
+    match super::retro::propose(d.store, d.retro_llm, &roster, &rubrics, now) {
+        Ok(Some(p)) => {
+            let file = dir.join("retros").join(format!("{}.md", p.id));
+            if let Err(e) = std::fs::create_dir_all(dir.join("retros")).and_then(|_| std::fs::write(&file, super::retro::markdown(&p))) {
+                eprintln!("[jazari] couldn't write {}: {e}", file.display());
+            }
+            (d.audit)("retro.proposed", json!({ "proposal": p.id, "edits": p.edits.len() }));
+            say(d, &super::retro::card(&p)); // push: a team retro proposal the founder accepts or ignores
+        }
+        Ok(None) => (d.audit)("retro.nothing", json!({})),
+        Err(e) => (d.audit)("retro.failed", json!({ "why": e.to_string() })),
+    }
 }
 
 /// Moves a role to the lead model when it fails most of its recent evaluations.
@@ -1063,6 +1102,7 @@ mod tests {
             "supervisor.rs: a product is on hold, and Docker or the repo may need the founder",
             "supervisor.rs: a task keeps failing, and the team needs the founder's guidance",
             "supervisor.rs: a proposal the founder accepts or ignores",
+            "supervisor.rs: a team retro proposal the founder accepts or ignores",
             "supervisor.rs: a persona got worse after a change, and the founder should check or undo it",
             "supervisor.rs: a deploy, spend or contact waits for the founder's approval",
             "supervisor.rs: a question only the founder can answer",
@@ -1286,6 +1326,8 @@ mod tests {
             };
             let skills = |_w: &Path| Ok(());
             let llm = |_s: &str, _p: &str, _sc: &str| Ok(json!({"items": [], "lesson": "Write the test first.", "area": "code"}));
+            let retro_llm = |_s: &str, _p: &str, _sc: &str| Ok(json!({"summary": "", "edits": []}));
+            let calibrate = || Ok(None);
             let profile_file = |_t: &str| {};
             let notify = |t: &str, b: &[Button]| self.sent.borrow_mut().push((t.to_string(), b.len()));
             let audit = |k: &str, _v: serde_json::Value| self.audit.borrow_mut().push(k.to_string());
@@ -1302,6 +1344,8 @@ mod tests {
                 reset: &reset,
                 skills: &skills,
                 llm: &llm,
+                retro_llm: &retro_llm,
+                calibrate: &calibrate,
                 profile_file: &profile_file,
                 notify: &notify,
                 audit: &audit,
@@ -1487,7 +1531,7 @@ mod tests {
             let audit = |_k: &str, _v: serde_json::Value| {};
             let deps = Deps {
                 store: &w.store, runner: &w.runner, repo: &w.repo, profile: Plan::Max5.profile(), now, paused: &paused, work: &work,
-                ensure: &ensure, denied: &denied, reset: &reset, skills: &skills, llm: &failing, profile_file: &profile_file, notify: &notify, audit: &audit, build_dir: None,
+                ensure: &ensure, denied: &denied, reset: &reset, skills: &skills, llm: &failing, retro_llm: &failing, calibrate: &|| Ok(None), profile_file: &profile_file, notify: &notify, audit: &audit, build_dir: None,
             };
             tick(&deps).unwrap()
         };
