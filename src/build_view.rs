@@ -656,8 +656,9 @@ mod tests {
 
     #[test]
     fn the_view_never_pushes_to_telegram() {
-        let src = include_str!("build_view.rs");
-        let code = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        // A Windows checkout has CRLF line endings.
+        let src = include_str!("build_view.rs").replace("\r\n", "\n");
+        let code = &src[..src.find("#[cfg(test)]\nmod tests").expect("the test module")];
         for push in ["tell_founder", "say(", "bot.send", "send_with_buttons", "notify"] {
             assert!(!code.contains(push), "{push}");
         }
