@@ -2086,7 +2086,7 @@ fn draw_agents(f: &mut Frame, area: Rect, app: &App, s: &Session) {
             Cell::from(dim(format!("{:>3}", 0))),
             Cell::from(Span::raw(fmt_local(s.stats.started.as_deref()))),
             Cell::from(Span::styled(MAIN_AGENT, Style::new().bold())),
-            Cell::from(Span::raw(s.title.clone().or_else(|| s.stats.title.clone()).unwrap_or_default())),
+            Cell::from(Span::raw(s.display_title().unwrap_or_default())),
             Cell::from(dim("—")),
             Cell::from(Span::styled(skill_names(&s.stats), Style::new().fg(Color::Magenta))),
             Cell::from(Span::styled(format!("{} {}", s.status.as_str(), status_glyph(s.status, app.tick)), main_style)),

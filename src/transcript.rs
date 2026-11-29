@@ -56,6 +56,8 @@ pub struct TranscriptReader {
     context_at: Option<f64>,
     model: Option<String>,
     title: Option<String>,
+    /// The name the user gave the session with `/rename`.
+    custom_title: Option<String>,
     cwd: Option<String>,
     first_at: Option<String>,
     last_at: Option<String>,
@@ -108,6 +110,7 @@ impl TranscriptReader {
             context_at: None,
             model: None,
             title: None,
+            custom_title: None,
             cwd: None,
             first_at: None,
             last_at: None,
@@ -150,6 +153,11 @@ impl TranscriptReader {
             Some("ai-title") => {
                 if let Some(t) = e["aiTitle"].as_str() {
                     self.title = Some(t.to_string());
+                }
+            }
+            Some("custom-title") => {
+                if let Some(t) = e["customTitle"].as_str() {
+                    self.custom_title = Some(t.to_string());
                 }
             }
             Some("system") if e["subtype"] == "turn_duration" => {
@@ -450,6 +458,7 @@ impl TranscriptReader {
             context_at: self.context_at,
             model: self.model.clone(),
             title: self.title.clone(),
+            custom_title: self.custom_title.clone(),
             started: self.first_at.clone(),
             busy_secs: self.busy_secs,
             turn_started: self.open_turn.map(|(start, _)| start),
@@ -598,6 +607,21 @@ mod tests {
 
     fn notification(status: &str) -> String {
         format!("<task-notification>\n<task-id>b1</task-id>\n<tool-use-id>t1</tool-use-id>\n<status>{status}</status>\n<summary>done</summary>\n</task-notification>")
+    }
+
+    #[test]
+    fn a_rename_wins_over_the_generated_title_and_the_hooks_last_title() {
+        let ai = r#"{"type":"ai-title","aiTitle":"Pinned window status order"}"#;
+        let renamed = r#"{"type":"custom-title","customTitle":"marsad"}"#;
+        // Claude Code keeps writing generated titles after a rename.
+        let stats = reader_for(&[ai, renamed, ai]).stats();
+        assert_eq!((stats.title.as_deref(), stats.custom_title.as_deref()), (Some("Pinned window status order"), Some("marsad")));
+        let mut s = crate::model::Session::new("4ff30b0e-aaaa", 0.0);
+        s.title = Some("Pinned window status order".into());
+        s.stats = stats;
+        assert_eq!(s.name(), "marsad", "the rename shows before any hook reports it");
+        s.stats.custom_title = None;
+        assert_eq!(s.name(), "Pinned window status order");
     }
 
     #[test]

@@ -3,6 +3,18 @@
 `marsad update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- A session renamed with `/rename` shows its new name right away, in the dashboard and the `P` window
+
+## 0.18.0 - 2026-11-25
+
+- The `P` window's top line shows the selected session's context and the 5-hour limit, colored as on the dashboard
+
+## 0.17.0 - 2026-11-25
+
+- The `P` window lists each session like the dashboard: name, project, then its status in color
+
 ## 0.16.0 - 2026-11-25
 
 - `e` on one of your prompts opens a box to ask Claude for the change; it takes several lines, a paste or `$EDITOR`

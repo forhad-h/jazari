@@ -165,7 +165,10 @@ pub struct TranscriptStats {
     /// Unix time of the API call `context_used` came from.
     pub context_at: Option<f64>,
     pub model: Option<String>,
+    /// The title Claude Code generated for the session.
     pub title: Option<String>,
+    /// The name the user gave the session with `/rename`.
+    pub custom_title: Option<String>,
     /// ISO-8601 timestamp of the first transcript entry.
     pub started: Option<String>,
     /// Seconds of finished work, idle time between turns excluded.
@@ -521,11 +524,13 @@ impl Session {
 
     /// The session's name: its title from Claude Code, else the start of its id.
     pub fn name(&self) -> String {
-        self.title
-            .clone()
-            .or_else(|| self.stats.title.clone())
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| format!("session {}", self.id.chars().take(8).collect::<String>()))
+        self.display_title().unwrap_or_else(|| format!("session {}", self.id.chars().take(8).collect::<String>()))
+    }
+
+    /// The session's title: the user's own name from `/rename` first, read from the transcript as
+    /// soon as it is written, since the hooks only report a rename with the next event.
+    pub fn display_title(&self) -> Option<String> {
+        [&self.stats.custom_title, &self.title, &self.stats.title].into_iter().flatten().find(|t| !t.trim().is_empty()).cloned()
     }
 
     /// Main agent plus all subagents.
