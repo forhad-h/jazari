@@ -3,9 +3,9 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## Unreleased
+## 1.0.16 - 2026-11-29
 
-- A skill can list the steps it must be loaded before: `metadata: jazari-load-before: [reply, commit, pr, markdown]`
+- A skill can list the steps it must be loaded before: `metadata: jazari-load-before: "reply, commit, pr, markdown"`
 - A session started with such a skill can't commit, write a PR or edit a .md file until the skill is loaded
 - A long final reply without the skill blocks the turn end once, so Claude loads it and writes the reply again
 - Easy English lists these steps; the Settings view has a "Skill timing check" row to turn the check off
