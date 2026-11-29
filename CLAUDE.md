@@ -44,10 +44,17 @@ commit `Cargo.lock`, and give every `cfg`-gated platform path a fallback.
 
 - Conventional commits (`feat:`, `fix:`, `chore(release):`). Commit with explicit paths:
   `git commit -- <files>`.
-- PRs target `main`. Run `gh pr merge` only when asked, as a standalone command, without
-  `--delete-branch`.
-- To release: bump `Cargo.toml`, rename `## Unreleased` to `## X.Y.Z - YYYY-MM-DD`, commit
-  `chore(release): X.Y.Z`, then push tag `vX.Y.Z`. `dist` builds the binaries.
+- Work happens on `develop`. Branch from `develop`, and open every PR against `develop`.
+  `main` only receives releases, so it always matches the latest release.
+- Run `gh pr merge` only when asked, as a standalone command, without `--delete-branch`.
+  A PR into `develop` is squash-merged.
+- To release:
+  1. On a branch from `develop`, bump `Cargo.toml` and `Cargo.lock`, and rename `## Unreleased`
+     to `## X.Y.Z - YYYY-MM-DD`. Commit `chore(release): X.Y.Z` and merge that PR into `develop`.
+  2. Open a PR from `develop` to `main`. Merge it with a merge commit (`gh pr merge --merge`).
+     Then `develop` and `main` keep the same history.
+  3. After CI passes on `main`, push the tag `vX.Y.Z` on that merge commit. `dist` builds the
+     binaries and creates the GitHub release.
 
 ## Output hygiene
 
