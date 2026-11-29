@@ -70,7 +70,7 @@ jazari watch focus       # free memory: choose apps to close (macOS; see "Free m
 
 Restart running Claude Code sessions after `install` so they pick up the hooks.
 
-Keys: `↑↓`/`jk` select · `enter` session details (with its subagents) · `y` copy the session name and id · `t` send the session a message · `x` stop it before its next tool call · `X` interrupt it now · `r` answer the session's permission prompt, question or plan, with an option or your own text (`e`) (after `jazari watch answer --on`) · `u` usage history · `B` Build view: products, tasks and what jazari's workers ask you (see "Build view") · `D` disk cleanup (`enter` remove, `A` all tier A, `J` ask Claude, `o` auto-clean on/off, `r` rescan) · `p` badges and share to LinkedIn · `P` pin a status window on top of other apps (macOS) · `b` agent board · `c` copy a launch command with your choice of prompts and skills, for a session or an agent team, or only the prompts' file path to paste into a running session; the selected session's project set is ticked, and `s` saves the ticks as that project's set; write your own (`n` new prompt or skill, `e` edit, `d` delete, `v` versions, `u` undo a delete) · `n` write a new prompt from a rough idea · `a` show/hide ended sessions · `m` alerts on/off · `s` cycle sort column (status → project → context → time → tokens) · `S` reverse sort · `?` all keys of the current view · `q` quit.
+Keys: `↑↓`/`jk` select · `enter` session details (with its subagents) · `y` copy the session name and id · `t` send the session a message · `x` stop it before its next tool call · `X` interrupt it now · `r` answer the session's permission prompt, question or plan, with an option or your own text (`e`) (after `jazari watch answer --on`) · `u` usage history · `B` Build view: products, tasks and what jazari's workers ask you (see "Build view") · `,` settings: see every setting and change it (see "Settings view") · `D` disk cleanup (`enter` remove, `A` all tier A, `J` ask Claude, `o` auto-clean on/off, `r` rescan) · `p` badges and share to LinkedIn · `P` pin a status window on top of other apps (macOS) · `b` agent board · `c` copy a launch command with your choice of prompts and skills, for a session or an agent team, or only the prompts' file path to paste into a running session; the selected session's project set is ticked, and `s` saves the ticks as that project's set; write your own (`n` new prompt or skill, `e` edit, `d` delete, `v` versions, `u` undo a delete) · `n` write a new prompt from a rough idea · `a` show/hide ended sessions · `m` alerts on/off · `s` cycle sort column (status → project → context → time → tokens) · `S` reverse sort · `?` all keys of the current view · `q` quit.
 When the window is too narrow for every key hint, the footer ends with `? more`. `?` opens a box with every key of the current view and what each key does. `esc` or `?` closes the box. In a text box, `?` is text, the same as any other letter.
 The mouse wheel works like `↑↓` in every list and pane; to select text with the mouse, hold `Shift` (`Option` in macOS Terminal and iTerm2) while you drag.
 After `kill -9`, the dashboard cannot restore the terminal. Then mouse moves appear in the shell as text such as `35;32;21M`. Run `reset` to fix the terminal.
@@ -87,6 +87,30 @@ keep an eye on sessions while reading or browsing without switching back to the 
 doesn't take focus when clicked; drag it anywhere. `P` again or its close button closes it, and it
 closes with the dashboard. macOS only (it runs through `osascript`); on other systems use your
 terminal's own "always on top" setting.
+
+### Settings view
+
+`,` opens the Settings view. It lists jazari's settings in groups, such as Safety, Disk and
+Build. Each row shows the current value, and the selected row shows a line about what the setting
+does. `↑↓` selects a row, `enter` or `space` changes it, and `esc` goes back to the list.
+
+A session can type keys into the dashboard, so the view sorts changes by how safe they are:
+
+- A change that keeps jazari as safe, or makes it safer, is saved at once. Examples: alerts, the
+  launch mode of `c`, auto-clean, turning a guard back on, or an earlier handoff warning.
+- A change that turns a protection off or makes it looser first asks for Touch ID or your Mac
+  password. A session cannot pass this check. The check covers these changes:
+  - turning off the command check, OSV lookups, the disk guard or the memory and CPU guard
+  - a later handoff warning or context block, or turning one of them off
+  - pausing jazari, and any change to whether a handoff ends the old session
+
+  On a computer without Touch ID (Linux and Windows), the view shows the command to run in a
+  terminal instead.
+- Some settings are only shown, with the command that changes them. `jazari watch answer` can be
+  changed only from a terminal outside Claude Code. A shorter history retention deletes history.
+  Models, disk limits and Build settings are free text or belong to the Build view.
+
+Changes go through the same code as the matching command, so `jazari watch actions` lists them.
 
 ### Alerts
 

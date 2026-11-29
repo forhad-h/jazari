@@ -526,11 +526,16 @@ pub struct DiskArgs {
     format: Format,
 }
 
+/// Turns the disk guard on or off (`disk.guard`).
+pub(crate) fn set_guard(on: bool) -> anyhow::Result<()> {
+    let mut disk = crate::settings::get("disk").and_then(|v| v.as_object().cloned()).unwrap_or_default();
+    disk.insert("guard".into(), json!(on));
+    crate::settings::set("disk", Value::Object(disk))
+}
+
 pub fn run(a: DiskArgs) -> anyhow::Result<()> {
     if let Some(guard) = a.guard {
-        let mut disk = crate::settings::get("disk").and_then(|v| v.as_object().cloned()).unwrap_or_default();
-        disk.insert("guard".into(), json!(guard == "on"));
-        crate::settings::set("disk", Value::Object(disk))?;
+        set_guard(guard == "on")?;
         println!("{}", guard_label(guard == "on"));
         return Ok(());
     }

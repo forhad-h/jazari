@@ -605,7 +605,7 @@ impl Settings {
         Self::from_value(crate::settings::get("focus").as_ref())
     }
 
-    fn save(&self) -> anyhow::Result<()> {
+    pub(crate) fn save(&self) -> anyhow::Result<()> {
         crate::settings::set("focus", json!({ "auto": self.auto, "keep": self.keep }))
     }
 }

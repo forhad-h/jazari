@@ -202,6 +202,11 @@ pub fn draw(f: &mut Frame, app: &App) {
             crate::build_ui::draw(f, body, build);
             build.keys().into_iter().map(|(k, label)| (k, label.to_string())).chain([("q", "quit".to_string())]).collect()
         }
+        (View::Settings, _) if app.settings.is_some() => {
+            let settings = app.settings.as_ref().unwrap();
+            crate::settings_view::draw(f, body, settings);
+            settings.keys().into_iter().map(|(k, label)| (k, label.to_string())).chain([("q", "quit".to_string())]).collect()
+        }
         (View::Clean, _) if app.clean.is_some() => {
             let clean = app.clean.as_ref().unwrap();
             draw_clean(f, body, clean, app.system.as_ref(), app.tick);
@@ -248,6 +253,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                 ("t/x", "message/stop".into()),
                 ("D", "disk cleanup".into()),
                 ("B", "build".into()),
+                (",", "settings".into()),
                 ("p", "share".into()),
                 ("P", if app.pin.is_some() { "unpin" } else { "pin on top" }.into()),
                 ("b", "board".into()),

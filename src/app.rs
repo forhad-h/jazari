@@ -74,6 +74,8 @@ pub enum View {
     Clean,
     /// jazari's sandbox work: products, tasks, and what waits for the founder (`B`).
     Build,
+    /// jazari's settings, grouped by area, with their values (`,`).
+    Settings,
 }
 
 /// Which events the history shows; `f` cycles through them.
@@ -189,6 +191,7 @@ pub struct App {
     pub clean: Option<crate::clean_view::CleanView>,
     /// The Build view's state while it is open.
     pub build: Option<crate::build_view::BuildView>,
+    pub settings: Option<crate::settings_view::SettingsView>,
     /// The count of build questions for the List view. Started in `run()` only, so tests never
     /// read jazari's store.
     pub build_watch: Option<crate::build_view::Watch>,
@@ -584,6 +587,7 @@ impl App {
             system: None,
             clean: None,
             build: None,
+            settings: None,
             build_watch: None,
             compose: None,
             control: None,
@@ -1104,6 +1108,10 @@ impl App {
         if let Some(build) = self.build.as_mut() {
             build.tick();
         }
+        if let Some(settings) = self.settings.as_mut() {
+            settings.tick();
+            self.alerts_on = settings.snap.alerts;
+        }
         if let Some(watch) = self.build_watch.as_mut() {
             watch.poll();
         }
@@ -1438,6 +1446,16 @@ impl App {
             }
             (View::Clean, code) => {
                 if !self.clean.as_mut().is_some_and(|c| c.on_key(code)) {
+                    self.view = View::List;
+                }
+            }
+            (View::List, KeyCode::Char(',')) => {
+                self.settings = Some(crate::settings_view::SettingsView::open());
+                self.view = View::Settings;
+            }
+            (View::Settings, code) => {
+                if !self.settings.as_mut().is_some_and(|s| s.on_key(code)) {
+                    self.settings = None;
                     self.view = View::List;
                 }
             }
