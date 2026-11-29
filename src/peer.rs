@@ -59,7 +59,7 @@ pub fn identity(pid: u32) -> Option<(std::path::PathBuf, u64)> {
 /// before the system's first process fails the check.
 #[cfg(unix)]
 pub fn trusted(pid: u32) -> Option<u64> {
-    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    use sysinfo::{Pid, System};
     let mine = std::fs::canonicalize(std::env::current_exe().ok()?).ok()?;
     let (exe, started) = identity(pid)?;
     if exe != mine {
@@ -74,8 +74,73 @@ pub fn trusted(pid: u32) -> Option<u64> {
         if at.as_u32() <= 1 {
             return Some(started);
         }
-        sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[at]), true, ProcessRefreshKind::nothing());
-        at = sys.process(at)?.parent()?;
+        at = Pid::from_u32(parent(&mut sys, at.as_u32())?);
     }
     None
+}
+
+/// The parent of `pid`. On macOS, sysinfo can't read the parent of another user's process, such as
+/// the root-owned `login` between Terminal and the user's shell, so the kernel's short BSD info is
+/// asked first: it answers for every process.
+#[cfg(unix)]
+pub(crate) fn parent(sys: &mut sysinfo::System, pid: u32) -> Option<u32> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate};
+    #[cfg(target_os = "macos")]
+    if let Some(ppid) = bsd_parent(pid) {
+        return Some(ppid);
+    }
+    let at = Pid::from_u32(pid);
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[at]), true, ProcessRefreshKind::nothing());
+    sys.process(at)?.parent().map(|p| p.as_u32())
+}
+
+#[cfg(target_os = "macos")]
+fn bsd_parent(pid: u32) -> Option<u32> {
+    // SAFETY: proc_bsdshortinfo is plain data, valid when zeroed.
+    let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdshortinfo>() as libc::c_int;
+    // SAFETY: info is valid for writes of `size` bytes.
+    let n = unsafe { libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDT_SHORTBSDINFO, 0, (&mut info as *mut libc::proc_bsdshortinfo).cast(), size) };
+    (n == size).then_some(info.pbsi_ppid)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    /// A process's parent can be owned by another user: a shell in a Terminal tab runs under the
+    /// root-owned `login`. Every step of the chain must still resolve, up to the first process.
+    #[test]
+    fn the_parent_chain_reaches_the_first_process() {
+        let mut sys = sysinfo::System::new();
+        let mut at = std::process::id();
+        for _ in 0..64 {
+            if at <= 1 {
+                return;
+            }
+            at = super::parent(&mut sys, at).unwrap_or_else(|| panic!("no parent for pid {at}"));
+        }
+        panic!("the chain didn't end");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_root_owned_process_has_the_parent_that_ps_shows() {
+        assert_eq!(super::bsd_parent(1), Some(0), "launchd's parent is the kernel");
+        // Root-owned processes other than launchd, as `ps` sees them: (pid, parent).
+        let out = std::process::Command::new("ps").args(["-axo", "pid=,ppid=,uid="]).output().unwrap();
+        let root: Vec<(u32, u32)> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| match l.split_whitespace().map(|f| f.parse::<u32>().ok()).collect::<Option<Vec<_>>>()?.as_slice() {
+                [pid, ppid, 0] if *pid > 1 => Some((*pid, *ppid)),
+                _ => None,
+            })
+            .collect();
+        assert!(!root.is_empty());
+        for (pid, ppid) in root.into_iter().take(20) {
+            if let Some(got) = super::bsd_parent(pid) {
+                assert_eq!(got, ppid, "pid {pid}");
+            } else {
+                assert!(unsafe { libc::kill(pid as i32, 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH), "no parent for live root-owned pid {pid}");
+            }
+        }
+    }
 }

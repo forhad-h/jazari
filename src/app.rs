@@ -1163,6 +1163,15 @@ impl App {
         }
     }
 
+    /// Says so when a session took a message from this dashboard but couldn't check that the
+    /// dashboard is the user's, so the message reached it marked as not confirmed.
+    fn poll_unconfirmed(&mut self) {
+        if let Some(id) = crate::channel::unconfirmed_deliveries().pop() {
+            let name = self.sessions.get(&id).map_or_else(|| id.chars().take(8).collect(), |s| s.project());
+            self.error = Some(format!("{name} got the message, but marked as not confirmed: its hook couldn't check this dashboard's process "));
+        }
+    }
+
     /// Takes in new prompts, and closes the answer box when its prompt was answered at the
     /// terminal or timed out.
     fn poll_answers(&mut self) {
@@ -1622,6 +1631,7 @@ pub fn run() -> anyhow::Result<()> {
             }
             app.tick = app.tick.wrapping_add(1);
             app.poll_answers();
+            app.poll_unconfirmed();
             app.refresh();
         }
     })();
