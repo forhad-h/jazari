@@ -13,6 +13,15 @@ GitHub release. Keep each bullet to one short line.
 - Replies are kept up to 12,000 characters. A longer reply or report keeps its start and its end
 - In the `t` message box, `ctrl+v` pastes an image from the clipboard; it shows as `[Image #1]`
 - A pasted path to an image file attaches the image; Claude opens each image with its Read tool
+- A cyan bar marks the selected row in every table, so the selection is easy to see
+- A message (`t`) sent while a session works reaches it when the turn ends, also with no further tool call
+- The session's history shows the messages you sent it from jazari, and whether the session has read them
+- A message from a dashboard started with a relative path (`./jazari`) now reaches the session as yours
+- Disk cleanup no longer removes a folder that is in use when the folder is reached through a link (`/tmp`, a linked folder)
+- An edit or a shell command that writes to jazari's data through `..` or a linked folder now asks you first
+- A jazari command run with a relative path (`./jazari`) counts from the session's folder, not the hook's folder
+- A `/rename` shows in the dashboard at once, also for an idle session
+- `y` copies the session name in quotes: `"fix login" (1234…)`
 
 ## 1.0.14 - 2026-11-29
 

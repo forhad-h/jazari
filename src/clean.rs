@@ -117,7 +117,7 @@ impl Env {
         let running: Vec<crate::model::Session> =
             crate::live::load_sessions(false).into_values().filter(|s| s.status != crate::model::Status::Ended).collect();
         let live_ids = running.iter().map(|s| s.id.clone()).collect();
-        let live: Vec<PathBuf> = running.into_iter().filter(|s| !s.cwd.is_empty()).map(|s| PathBuf::from(s.cwd)).collect();
+        let live: Vec<PathBuf> = running.into_iter().filter(|s| !s.cwd.is_empty()).flat_map(|s| names(Path::new(&s.cwd))).collect();
         let projects = crate::store::open_readonly()
             .and_then(|c| crate::store::project_activity(&c))
             .unwrap_or_default()
@@ -134,7 +134,7 @@ impl Env {
             .values()
             .map(|p| p.name().to_string_lossy().to_lowercase().trim_end_matches(".exe").to_string())
             .collect();
-        let cwds = sys.processes().values().filter_map(|p| p.cwd().map(Path::to_path_buf)).collect();
+        let cwds = sys.processes().values().filter_map(|p| p.cwd()).flat_map(names).collect();
         Env {
             home: dirs::home_dir().unwrap_or_default(),
             temp: std::env::temp_dir(),
@@ -328,15 +328,34 @@ fn find_project_dirs(root: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// A path and, when it differs, the same path with its links resolved. One folder can have two
+/// names (`/tmp` and `/private/tmp` on macOS, or a project reached through a linked folder). A
+/// process's folder comes from the kernel with links resolved, but a session's folder and a project
+/// folder can keep the link. So a folder in use is looked for under both names.
+fn names(p: &Path) -> Vec<PathBuf> {
+    let mut out = vec![p.to_path_buf()];
+    if let Ok(real) = p.canonicalize() && real != p {
+        out.push(real);
+    }
+    out
+}
+
 /// Whether a session is running in or under `root`, or `root` lies inside a session's folder
 /// (other than the home folder itself, where people often start Claude Code).
 fn is_live(root: &Path, env: &Env) -> bool {
-    env.live.iter().any(|l| l.starts_with(root) || (root.starts_with(l) && l != &env.home))
+    let home = names(&env.home);
+    let roots = names(root);
+    env.live.iter().any(|l| roots.iter().any(|r| l.starts_with(r) || (r.starts_with(l) && !home.contains(l))))
+}
+
+/// Whether a session is running in or under `path`.
+fn live_under(path: &Path, env: &Env) -> bool {
+    names(path).iter().any(|p| env.live.iter().any(|l| l.starts_with(p)))
 }
 
 /// Whether a session or any process is working inside `path`.
 fn in_use(path: &Path, env: &Env) -> bool {
-    env.live.iter().chain(&env.cwds).any(|l| l.starts_with(path))
+    names(path).iter().any(|p| env.live.iter().chain(&env.cwds).any(|l| l.starts_with(p)))
 }
 
 /// Whether git says the folder is ignored, meaning it holds nothing committed.
@@ -384,7 +403,7 @@ fn backup_items(roots: &[(PathBuf, f64)], env: &Env) -> Vec<Item> {
             let Some(base) = backup_base(&name) else { continue };
             let original = dir.join(base);
             let path = e.path();
-            if !original.is_dir() || env.live.iter().any(|l| l.starts_with(&path)) {
+            if !original.is_dir() || live_under(&path, env) {
                 continue;
             }
             let bytes = dir_size(&path);
@@ -701,7 +720,7 @@ pub fn check_remove(path: &Path, kind: &DirKind, env: &Env) -> Result<(), String
             if age_days(path) < SCRATCH_DAYS {
                 return Err("it changed this week".into());
             }
-            if env.cwds.iter().chain(&env.live).any(|c| c.starts_with(path)) {
+            if in_use(path, env) {
                 return Err("a process is working in it".into());
             }
         }
@@ -709,7 +728,7 @@ pub fn check_remove(path: &Path, kind: &DirKind, env: &Env) -> Result<(), String
             if !original.is_dir() {
                 return Err("the folder it copies is gone, so it may be the only copy".into());
             }
-            if env.live.iter().any(|l| l.starts_with(path)) {
+            if live_under(path, env) {
                 return Err("a session is running in it".into());
             }
         }
@@ -989,7 +1008,7 @@ fn scratch_items(env: &Env) -> Vec<Item> {
             let path = session.path();
             let name = session.file_name().to_string_lossy().into_owned();
             // A session's folder is named after it, and a long run may leave its top folder unchanged.
-            let running = env.live_ids.contains(&name) || env.cwds.iter().chain(&env.live).any(|c| c.starts_with(&path));
+            let running = env.live_ids.contains(&name) || in_use(&path, env);
             if !is_session_id(&name) || age_days(&path) < SCRATCH_DAYS || running {
                 continue;
             }
@@ -1284,6 +1303,26 @@ mod tests {
                 _ => None,
             }),
         }
+    }
+
+    /// A process's folder comes with links resolved, but a project folder can be reached through a
+    /// linked folder. The folder is in use under either name.
+    #[test]
+    #[cfg(unix)]
+    fn a_folder_in_use_is_found_through_a_linked_folder() {
+        let t = tree("linked");
+        let real = t.0.join("ssd/web/target");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(t.0.join("ssd"), t.0.join("code")).unwrap();
+        let through_link = t.0.join("code/web/target");
+        let mut e = env(&t.0, 0.0, &[]);
+        e.cwds = vec![real.join("debug")];
+        assert!(in_use(&through_link, &e), "a process in the real folder keeps the linked name");
+        e.cwds.clear();
+        e.live = vec![real.clone()];
+        assert!(live_under(&through_link, &e) && is_live(&t.0.join("code/web"), &e), "and so does a session");
+        e.live = vec![t.0.join("code/other")];
+        assert!(!in_use(&through_link, &e) && !is_live(&t.0.join("code/web"), &e), "another folder is not in use");
     }
 
     #[test]

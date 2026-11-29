@@ -60,6 +60,7 @@ pub struct TranscriptReader {
     context_at: Option<f64>,
     model: Option<String>,
     title: Option<String>,
+    named: Option<String>,
     cwd: Option<String>,
     first_at: Option<String>,
     last_at: Option<String>,
@@ -114,6 +115,7 @@ impl TranscriptReader {
             context_at: None,
             model: None,
             title: None,
+            named: None,
             cwd: None,
             first_at: None,
             last_at: None,
@@ -158,6 +160,10 @@ impl TranscriptReader {
                 if let Some(t) = e["aiTitle"].as_str() {
                     self.title = Some(t.to_string());
                 }
+            }
+            // `/rename`: Claude Code writes it here at once, but hooks carry it only with the next event.
+            Some("custom-title") => {
+                self.named = e["customTitle"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
             }
             Some("system") if e["subtype"] == "turn_duration" => {
                 // Claude Code's own measure of the turn replaces anything estimated for it.
@@ -470,7 +476,8 @@ impl TranscriptReader {
             context_used: self.context_used,
             context_at: self.context_at,
             model: self.model.clone(),
-            title: self.title.clone(),
+            title: self.named.clone().or_else(|| self.title.clone()),
+            named: self.named.clone(),
             started: self.first_at.clone(),
             busy_secs: self.busy_secs,
             turn_started: self.open_turn.map(|(start, _)| start),
@@ -722,6 +729,20 @@ mod tests {
         // Stopping another task leaves this one running.
         let other = stop.replace(r#""task_id":"b1""#, r#""task_id":"zz""#);
         assert_eq!(session(&[&fg, &moved, &other, stopped, ended]).status, Status::Active);
+    }
+
+    #[test]
+    fn a_rename_names_the_session_before_any_hook() {
+        use crate::model::Session;
+        let ai = |t: &str| format!(r#"{{"type":"ai-title","aiTitle":"{t}"}}"#);
+        let named = r#"{"type":"custom-title","customTitle":"jazari-lead","sessionId":"s"}"#;
+        assert_eq!(reader_for(&[&ai("Fix the socket")]).stats().title.as_deref(), Some("Fix the socket"));
+        let stats = reader_for(&[&ai("Fix the socket"), named, &ai("Later title")]).stats();
+        assert_eq!((stats.title.as_deref(), stats.named.as_deref()), (Some("jazari-lead"), Some("jazari-lead")), "a later AI title doesn't replace the user's name");
+        let mut s = Session::new("s", 0.0);
+        s.title = Some("old name".into());
+        s.stats = stats;
+        assert_eq!(s.name(), "jazari-lead", "the rename shows before the next hook brings it");
     }
 
     #[test]

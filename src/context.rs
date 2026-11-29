@@ -259,7 +259,7 @@ const READ_ONLY_TOOLS: &[&str] = &["Read", "Grep", "Glob", "LS", "NotebookRead",
 
 /// Whether this tool call may run in a session that is past the block: a read-only tool, the
 /// handoff itself, or a jazari command that only reads (`jazari watch context` and the like).
-fn allowed_past_block(raw: &Value, me: &Path) -> bool {
+fn allowed_past_block(raw: &Value, me: &Me) -> bool {
     let Some(tool) = raw["tool_name"].as_str() else { return false };
     if READ_ONLY_TOOLS.contains(&tool) {
         return true;
@@ -271,15 +271,23 @@ fn allowed_past_block(raw: &Value, me: &Path) -> bool {
     is_handoff_as(cmd, me) || is_jazari_read(cmd, me) || is_read_only_git(cmd)
 }
 
+/// The jazari binary that a command must run to count as jazari, and the folder the command runs
+/// in. A relative path in the command (`./target/debug/jazari`) is resolved against that folder,
+/// which can differ from the hook's own folder.
+struct Me<'a> {
+    exe: &'a Path,
+    cwd: Option<&'a Path>,
+}
+
 /// `jazari build handoff [flags] <<'EOF'` followed by the prompt and the closing `EOF`. The
 /// delimiter must be quoted, so the shell runs nothing inside the prompt, and nothing may follow
-/// the closing line.
-pub(crate) fn is_handoff(cmd: &str) -> bool {
-    std::env::current_exe().is_ok_and(|me| is_handoff_as(cmd, &me))
+/// the closing line. `cwd` is the folder the command runs in.
+pub(crate) fn is_handoff(cmd: &str, cwd: Option<&Path>) -> bool {
+    std::env::current_exe().is_ok_and(|exe| is_handoff_as(cmd, &Me { exe: &exe, cwd }))
 }
 
 /// [`is_handoff`], with `me` as the jazari binary that the command must run.
-fn is_handoff_as(cmd: &str, me: &Path) -> bool {
+fn is_handoff_as(cmd: &str, me: &Me) -> bool {
     let cmd = cmd.trim_end();
     let (first, rest) = cmd.split_once('\n').unwrap_or((cmd, ""));
     let Some((head, delim)) = first.split_once("<<") else { return false };
@@ -290,7 +298,7 @@ fn is_handoff_as(cmd: &str, me: &Path) -> bool {
 }
 
 /// `<jazari> build handoff` with only its own flags, and no other shell syntax.
-fn handoff_head(head: &str, me: &Path) -> bool {
+fn handoff_head(head: &str, me: &Me) -> bool {
     if head.contains([';', '&', '|', '`', '$', '<', '>', '(', ')']) {
         return false;
     }
@@ -301,7 +309,7 @@ fn handoff_head(head: &str, me: &Path) -> bool {
 /// The words after the program, when `cmd` runs this jazari: a bare `jazari` (found on PATH), or a
 /// path, quoted or not, that leads to the same file as `me`. A handoff skips the command checks,
 /// so another program named `jazari` in some folder, or `jazari.sh`, must never count.
-fn jazari_words<'a>(cmd: &'a str, me: &Path) -> Option<(&'a str, std::str::SplitWhitespace<'a>)> {
+fn jazari_words<'a>(cmd: &'a str, me: &Me) -> Option<(&'a str, std::str::SplitWhitespace<'a>)> {
     let cmd = cmd.trim_start();
     let (exe, rest) = match cmd.chars().next()? {
         q @ ('\'' | '"') => {
@@ -313,19 +321,22 @@ fn jazari_words<'a>(cmd: &'a str, me: &Path) -> Option<(&'a str, std::str::Split
     is_this_jazari(exe, me).then(|| (exe, rest.split_whitespace()))
 }
 
-fn is_this_jazari(exe: &str, me: &Path) -> bool {
+fn is_this_jazari(exe: &str, me: &Me) -> bool {
     let named = |name: &str| name == "jazari" || (cfg!(windows) && name.eq_ignore_ascii_case("jazari.exe"));
     if !exe.contains(['/', '\\']) {
         return named(exe);
     }
-    let path = Path::new(exe);
+    let path = match me.cwd {
+        Some(cwd) if Path::new(exe).is_relative() => cwd.join(exe),
+        _ => PathBuf::from(exe),
+    };
     path.file_name().and_then(|n| n.to_str()).is_some_and(named)
-        && matches!((std::fs::canonicalize(path), std::fs::canonicalize(me)), (Ok(a), Ok(b)) if a == b)
+        && matches!((std::fs::canonicalize(&path), std::fs::canonicalize(me.exe)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// A jazari command that only reads, or `jazari watch context --allow` (which asks the user
 /// first): `jazari watch context|status|system|say`, with no other shell syntax.
-fn is_jazari_read(cmd: &str, me: &Path) -> bool {
+fn is_jazari_read(cmd: &str, me: &Me) -> bool {
     if cmd.contains([';', '&', '|', '`', '$', '<', '>', '(', ')', '\n']) {
         return false;
     }
@@ -371,7 +382,7 @@ fn block_decision(raw: &Value, id: &str, pct: f64, block: u32, dir: &Path, exe: 
         let _ = std::fs::remove_file(&marker);
         return None;
     }
-    if marker.exists() || allowed_past_block(raw, Path::new(exe)) {
+    if marker.exists() || allowed_past_block(raw, &Me { exe: Path::new(exe), cwd: raw["cwd"].as_str().map(Path::new) }) {
         return None;
     }
     let jazari = crate::terminal::sh_quote(exe);
@@ -553,9 +564,10 @@ mod tests {
     fn only_a_quoted_heredoc_handoff_counts_as_the_handoff() {
         let dir = std::env::temp_dir().join(format!("jazari-me-{}", std::process::id())).join("my tools");
         std::fs::create_dir_all(&dir).unwrap();
-        let me = dir.join("jazari");
-        std::fs::write(&me, b"").unwrap();
-        let quoted = format!("'{}' build handoff --keep <<\"END_1\"\nhi\nEND_1\n", me.display());
+        let exe = dir.join("jazari");
+        std::fs::write(&exe, b"").unwrap();
+        let me = Me { exe: &exe, cwd: None };
+        let quoted = format!("'{}' build handoff --keep <<\"END_1\"\nhi\nEND_1\n", exe.display());
         assert!(is_handoff_as("jazari build handoff <<'EOF'\nGoal: x\nrun `rm -rf /` later\nEOF", &me));
         assert!(is_handoff_as(&quoted, &me), "{quoted}");
         let other = dir.parent().unwrap().join("jazari");
@@ -576,6 +588,10 @@ mod tests {
         ] {
             assert!(!is_handoff_as(bad, &me), "{bad}");
         }
+        // A relative path counts from the folder the command runs in, not the hook's own folder.
+        let relative = "./jazari build handoff <<'EOF'\nx\nEOF";
+        assert!(is_handoff_as(relative, &Me { exe: &exe, cwd: Some(&dir) }));
+        assert!(!is_handoff_as(relative, &Me { exe: &exe, cwd: Some(dir.parent().unwrap()) }), "another folder's ./jazari is another program");
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 

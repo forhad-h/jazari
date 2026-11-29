@@ -1,7 +1,7 @@
 use crate::app::{App, FooterNote, HistoryFilter, View};
 use crate::update::Notice;
 use crate::usage::{Pane, Usage};
-use crate::model::{ContextInfo, DAY_FMT, EventKind, Level, fmt_tokens, MAIN_AGENT, Session, SortKey, Status, TimelineEntry, TokenUsage, Via};
+use crate::model::{ContextInfo, DAY_FMT, EventKind, Level, fmt_tokens, MAIN_AGENT, MessageState, Session, SortKey, Status, TimelineEntry, TokenUsage, Via};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -11,7 +11,7 @@ use crate::share_view::{Mark, Screen, ShareView};
 use ratatui::symbols::Marker;
 use ratatui::widgets::canvas::{Canvas, Line as CanvasLine};
 use ratatui::widgets::{
-    Block, BorderType, Cell, Clear, Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState, Sparkline, Table,
+    Block, BorderType, Cell, Clear, HighlightSpacing, Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState, Sparkline, Table,
     TableState, Wrap,
 };
 
@@ -27,10 +27,19 @@ const FRAME: Style = Style::new().fg(Color::Indexed(240));
 const TITLE: Style = Style::new().fg(Color::Reset);
 
 const HIGHLIGHT: Style = Style::new().bg(Color::Indexed(236)).add_modifier(Modifier::BOLD);
+/// Marks the selected row at the left edge. The row's background alone is too close to many
+/// terminal backgrounds to see, and a brighter one would push [`MUTED`] text below 4.5:1.
+const SELECTED_MARK: &str = "▌";
 
-/// A table with the dashboard's standard spacing and selection highlight.
+/// A table with the dashboard's standard spacing and selection highlight. The mark's column is
+/// always kept, so the columns do not move when the selection appears.
 fn styled_table<'a>(rows: impl IntoIterator<Item = Row<'a>>, widths: &[Constraint], block: Block<'a>) -> Table<'a> {
-    Table::new(rows, widths.to_vec()).column_spacing(1).row_highlight_style(HIGHLIGHT).block(block)
+    Table::new(rows, widths.to_vec())
+        .column_spacing(1)
+        .row_highlight_style(HIGHLIGHT)
+        .highlight_symbol(Span::styled(SELECTED_MARK, Style::new().fg(ACCENT)))
+        .highlight_spacing(HighlightSpacing::Always)
+        .block(block)
 }
 
 fn right_cell(text: impl Into<String>) -> Cell<'static> {
@@ -772,7 +781,7 @@ fn draw_compose(f: &mut Frame, area: Rect, c: &crate::app::Compose, tick: u64) {
     text.push(Span::styled(cursor, Style::new().fg(ACCENT)));
     let below = match &c.note {
         Some(note) => Span::styled(note.clone(), Style::new().fg(Color::Yellow)),
-        None => Span::styled("Claude reads it at the session's next tool call or prompt. ctrl+v pastes an image.", Style::new().fg(MUTED)),
+        None => Span::styled("An idle session is woken now. A busy one reads it at its next tool call or when its turn ends. ctrl+v pastes an image.", Style::new().fg(MUTED)),
     };
     let lines = vec![Line::from(text), Line::from(""), Line::from(below)];
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), rect);
@@ -1966,6 +1975,7 @@ fn event_style(kind: &EventKind, last: bool) -> (&'static str, Style) {
         EventKind::Skill(_) => ("skill", Style::new().fg(Color::Magenta).bold()),
         EventKind::Agent { .. } => ("agent", Style::new().fg(ACCENT)),
         EventKind::Question { .. } => ("question", Style::new().fg(Color::Yellow)),
+        EventKind::Message { .. } => ("› message", Style::new().fg(ACCENT).bold()),
     }
 }
 
@@ -1981,6 +1991,15 @@ fn agent_state(s: &Session, tool_use_id: &str, result: &Option<String>, tick: u6
         Span::styled(format!("running {}", SPINNER[(tick / 2 % 4) as usize]), Style::new().fg(Color::Green))
     } else {
         dim("done ✓")
+    }
+}
+
+/// Where a message sent from jazari is, in words.
+fn message_state(state: MessageState) -> Span<'static> {
+    match state {
+        MessageState::Waiting => Span::styled("… waiting", Style::new().fg(Color::Yellow).bold()),
+        MessageState::Read => dim("read ✓"),
+        MessageState::Dropped => Span::styled("dropped", Style::new().fg(Color::Red)),
     }
 }
 
@@ -2009,6 +2028,7 @@ fn event_summary(e: &TimelineEntry, s: &Session, tick: u64) -> Line<'static> {
                 None => Span::styled("… waiting", Style::new().fg(Color::Yellow).bold()),
             },
         ]),
+        EventKind::Message { text, state } => Line::from(vec![Span::raw(format!("{}  ", one_line(text))), message_state(*state)]),
     }
 }
 
@@ -2088,6 +2108,11 @@ fn event_detail(e: &TimelineEntry, s: &Session, app: &App) -> Vec<Line<'static>>
                 Some(a) => lines.extend(text(a)),
                 None => lines.push(Line::from(dim("Waiting for an answer."))),
             }
+        }
+        EventKind::Message { text: message, state } => {
+            lines.push(Line::from(vec![label("message"), dim("sent from jazari  "), message_state(*state)]));
+            lines.push(Line::from(""));
+            lines.extend(text(message));
         }
     }
     lines
@@ -2290,7 +2315,7 @@ fn draw_subagents(f: &mut Frame, area: Rect, s: &Session, selected: Option<&str>
             Cell::from(dim(format!("{:>3}", 0))),
             Cell::from(Span::raw(fmt_local(s.stats.started.as_deref()))),
             Cell::from(Span::styled(MAIN_AGENT, Style::new().bold())),
-            Cell::from(Span::raw(s.title.clone().or_else(|| s.stats.title.clone()).unwrap_or_default())),
+            Cell::from(Span::raw(s.name())),
             Cell::from(dim("—")),
             Cell::from(Span::styled(skill_names(&s.stats), Style::new().fg(Color::Magenta))),
             Cell::from(Span::styled(format!("{} {}", s.status.as_str(), status_glyph(s.status, tick)), main_style)),

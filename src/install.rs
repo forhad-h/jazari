@@ -80,7 +80,8 @@ fn add_hooks(settings: &mut Map<String, Value>, exe: &str) -> anyhow::Result<()>
                 "hooks": [{ "type": "command", "command": format!("\"{exe}\"{CONTEXT_HOOK}"), "timeout": 5 }]
             }));
         }
-        if matches!(*event, "UserPromptSubmit" | "PreToolUse") {
+        // At Stop it hands over a message that came in after the turn's last tool call.
+        if matches!(*event, "UserPromptSubmit" | "PreToolUse" | "Stop") {
             list.push(json!({
                 "hooks": [{ "type": "command", "command": format!("\"{exe}\"{GUARD_HOOK}"), "timeout": 5 }]
             }));
@@ -703,7 +704,9 @@ mod tests {
         assert_eq!((permission.len(), answer["command"].as_str(), answer["timeout"].as_u64()), (2, Some("\"/x/jazari\" watch answer --hook"), Some(730)));
         assert!(answer.get("async").is_none(), "the dashboard's answer must reach Claude Code");
         assert_eq!(kind_of(&permission[1]), Some("answer"));
-        assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 1, "other events get only the async hook");
+        let stop: Vec<&str> = s["hooks"]["Stop"].as_array().unwrap().iter().map(|e| e["hooks"][0]["command"].as_str().unwrap()).collect();
+        assert_eq!(stop, ["\"/x/jazari\" hook", "\"/x/jazari\" guard --hook"], "a turn end hands over a message that came late");
+        assert_eq!(s["hooks"]["SubagentStop"].as_array().unwrap().len(), 1, "other events get only the async hook");
         strip(&mut s);
         assert_eq!(s["hooks"]["UserPromptSubmit"], json!([foreign]), "uninstall removes all three");
         assert!(s["hooks"].get("PreToolUse").is_none());
@@ -896,7 +899,7 @@ mod tests {
         assert!(all.iter().all(|c| !c.contains("target/debug") && !c.contains("watch future")), "{all:?}");
         assert_eq!(commands(&s, "PreToolUse"), ["rtk hook claude", "\"/x/jazari\" hook", "\"/x/jazari\" guard --hook"]);
         assert_eq!(commands(&s, "PermissionRequest"), ["\"/x/jazari\" hook", "\"/x/jazari\" watch answer --hook"], "the debug answer hook now runs the installed binary");
-        assert_eq!(commands(&s, "Stop"), ["/usr/local/bin/jazari.sh hook", "my-jazari-notes hook", "\"/x/jazari\" hook"], "files not named jazari are the user's own");
+        assert_eq!(commands(&s, "Stop"), ["/usr/local/bin/jazari.sh hook", "my-jazari-notes hook", "\"/x/jazari\" hook", "\"/x/jazari\" guard --hook"], "files not named jazari are the user's own");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

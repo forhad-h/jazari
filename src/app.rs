@@ -116,7 +116,7 @@ impl HistoryFilter {
     pub fn matches(self, kind: &EventKind) -> bool {
         match self {
             HistoryFilter::All => true,
-            HistoryFilter::Prompts => matches!(kind, EventKind::Prompt(_)),
+            HistoryFilter::Prompts => matches!(kind, EventKind::Prompt(_) | EventKind::Message { .. }),
             HistoryFilter::Replies => matches!(kind, EventKind::Response(_)),
             HistoryFilter::Skills => matches!(kind, EventKind::Skill(_)),
             HistoryFilter::Agents => matches!(kind, EventKind::Agent { .. }),
@@ -1243,6 +1243,7 @@ impl App {
                 EventKind::Prompt(t) | EventKind::Response(t) => t.lines().count(),
                 EventKind::Agent { result, .. } => result.as_deref().map_or(0, |r| r.lines().count()) + 6,
                 EventKind::Question { question, answer } => question.lines().count() + answer.as_deref().map_or(1, |a| a.lines().count()) + 3,
+                EventKind::Message { text, .. } => text.lines().count() + 2,
                 EventKind::Skill(_) => 0,
             })
         });
@@ -1333,7 +1334,7 @@ impl App {
                 let c = self.compose.take().unwrap();
                 match crate::channel::tell_and_wake_with(&c.session, &c.text, &c.images) {
                     Ok(true) => self.info = Some(format!("queued for {}, and sent a wake-up to the idle session ", c.name)),
-                    Ok(false) => self.info = Some(format!("queued for {}: Claude reads it at the next tool call or prompt ", c.name)),
+                    Ok(false) => self.info = Some(format!("queued for {}: Claude reads it at the next tool call or when the turn ends ", c.name)),
                     Err(e) => self.error = Some(format!("couldn't queue the message: {e:#} ")),
                 }
             }

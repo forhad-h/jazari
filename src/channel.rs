@@ -1,7 +1,7 @@
 //! Talking to running sessions, and hearing from them.
 //!
 //! jazari → session: `jazari watch tell` (or `t` in the dashboard) holds a message for the session;
-//! the synchronous guard hook hands it to Claude at the session's next tool call or prompt, as
+//! the synchronous guard hook hands it to Claude at the session's next tool call, prompt or turn end, as
 //! context it reads before going on. A message from the user never goes through a file: the process
 //! that sent it keeps it in memory and serves it on its own socket, and the hook checks that process
 //! before it calls the message the user's (see [`held`]). Messages from other sessions and stop
@@ -69,7 +69,7 @@ fn queue_at(dir: &std::path::Path, session: &str, kind: &str, text: &str, from: 
     std::fs::create_dir_all(dir)?;
     let file = dir.join(format!("{session}.jsonl"));
     let waiting = std::fs::read_to_string(&file).map(|t| t.lines().count()).unwrap_or(0);
-    anyhow::ensure!(waiting < MAX_WAITING, "{waiting} messages are already waiting for that session; it reads them at its next tool call or prompt");
+    anyhow::ensure!(waiting < MAX_WAITING, "{waiting} messages are already waiting for that session; it reads them at its next tool call, prompt or turn end");
     let mut entry = json!({ "ts": crate::now(), "kind": kind, "text": text });
     if let Some(from) = from {
         entry["from"] = json!(from);
@@ -260,7 +260,7 @@ mod held {
             let mut held = lock(store);
             let list = held.entry(session.to_string()).or_default();
             let waiting = list.len();
-            anyhow::ensure!(waiting < super::super::MAX_WAITING, "{waiting} messages are already waiting for that session; it reads them at its next tool call or prompt");
+            anyhow::ensure!(waiting < super::super::MAX_WAITING, "{waiting} messages are already waiting for that session; it reads them at its next tool call, prompt or turn end");
             std::fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(hint(dir, session))?;
             list.push(text.to_string());
             Ok(())
@@ -542,13 +542,13 @@ pub struct Note {
 pub struct Mail {
     pub notes: Vec<Note>,
     pub stop: bool,
-    /// A stop that was still waiting when the user sent a prompt: they are there and chose to go
-    /// on, so it is dropped rather than cutting the new turn short.
+    /// A stop that was still waiting when the user sent a prompt or the turn ended. After a prompt
+    /// the user is there and chose to go on, so the stop does not cut the new turn short.
     pub cancelled_stop: bool,
 }
 
-/// What this event delivers: messages at either event; a stop at a tool call, while a prompt
-/// drops it (the user is there and chose to go on).
+/// What this event delivers: messages at every event; a stop at a tool call. A prompt drops a stop
+/// (the user is there and chose to go on), and so does a turn end (nothing is left to stop).
 fn sort(lines: &str, event: &str) -> Mail {
     let mut mail = Mail::default();
     for line in lines.lines().filter(|l| !l.trim().is_empty()) {
@@ -570,7 +570,7 @@ fn sort(lines: &str, event: &str) -> Mail {
 /// then the inbox file. The inbox is renamed away first, so a message queued meanwhile lands in a
 /// fresh file and is never lost.
 pub fn take(session: &str, event: &str) -> Mail {
-    if !valid_id(session) || !matches!(event, "PreToolUse" | "UserPromptSubmit") {
+    if !valid_id(session) || !matches!(event, "PreToolUse" | "UserPromptSubmit" | "Stop") {
         return Mail::default();
     }
     let held = held::fetch(session);
@@ -601,6 +601,18 @@ pub fn take(session: &str, event: &str) -> Mail {
         }));
     }
     mail
+}
+
+/// What the guard hook prints when a turn ends. A message that came in after the turn's last tool
+/// call would wait until the user types again. Blocking the stop hands it to Claude, and the turn
+/// goes on. The message is taken, so the next stop goes through. Messages go through even when a
+/// stop request was waiting too: the turn has already stopped, and the messages are newer.
+pub fn at_turn_end(session: &str) -> Option<String> {
+    turn_end_output(&take(session, "Stop").notes)
+}
+
+fn turn_end_output(messages: &[Note]) -> Option<String> {
+    Some(json!({ "decision": "block", "reason": note(messages)? }).to_string())
 }
 
 /// The context Claude reads for delivered messages. Only a message from a checked holder is called
@@ -693,12 +705,12 @@ pub fn run_tell(a: TellArgs) -> anyhow::Result<()> {
     } else {
         let woken = tell_and_wake(&s.id, &a.message.join(" "))?;
         if !holds_messages() {
-            println!("Queued for {name}: Claude reads it at the session's next tool call or prompt.");
+            println!("Queued for {name}: Claude reads it at the session's next tool call or when its turn ends.");
             return Ok(());
         }
         // This process holds the message, so it waits until the session's hook takes it.
         let woke = if woken { ", and sent a wake-up to the idle session" } else { "" };
-        println!("Holding the message for {name}{woke}. It is delivered at the session's next tool call or prompt.");
+        println!("Holding the message for {name}{woke}. It is delivered at the session's next tool call or when its turn ends.");
         println!("Waiting up to {} minutes; Ctrl-C cancels it.", HOLD_SECS / 60);
         cancel::catch();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(HOLD_SECS);
@@ -812,6 +824,17 @@ mod tests {
         assert_eq!(mail, Mail { notes: vec![note("use the staging db"), note("then push")], stop: false, cancelled_stop: true });
         let mail = sort(&lines, "PreToolUse");
         assert!(mail.stop && !mail.cancelled_stop);
+        let mail = sort(&lines, "Stop");
+        assert!(!mail.stop && mail.cancelled_stop && mail.notes.len() == 2, "a turn end hands over the messages and drops the stop");
+    }
+
+    #[test]
+    fn a_turn_end_goes_on_only_to_hand_over_messages() {
+        assert_eq!(turn_end_output(&[]), None, "with nothing waiting the turn ends");
+        let out: Value = serde_json::from_str(&turn_end_output(&[Note { text: "then push".into(), source: Source::User }]).unwrap()).unwrap();
+        assert_eq!(out["decision"], "block");
+        let reason = out["reason"].as_str().unwrap();
+        assert!(reason.contains("The user sent this session a message") && reason.contains("- then push"), "{reason}");
     }
 
     #[test]

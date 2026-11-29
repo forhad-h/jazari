@@ -138,6 +138,19 @@ pub enum EventKind {
     Question { question: String, answer: Option<String> },
     /// Claude's reply that ended a turn.
     Response(String),
+    /// A message sent to the session from jazari, and whether the session has read it.
+    Message { text: String, state: MessageState },
+}
+
+/// Where a message sent from jazari is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MessageState {
+    /// It waits for the session's next tool call, prompt or turn end.
+    Waiting,
+    /// A hook handed it to Claude.
+    Read,
+    /// It was dropped before the session read it.
+    Dropped,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -165,7 +178,10 @@ pub struct TranscriptStats {
     /// Unix time of the API call `context_used` came from.
     pub context_at: Option<f64>,
     pub model: Option<String>,
+    /// The name the user gave the session with `/rename`, or else Claude Code's own title.
     pub title: Option<String>,
+    /// The name the user gave the session with `/rename`, if any.
+    pub named: Option<String>,
     /// ISO-8601 timestamp of the first transcript entry.
     pub started: Option<String>,
     /// Seconds of finished work, idle time between turns excluded.
@@ -415,6 +431,9 @@ pub struct Session {
     pub launch_set: Vec<(String, Option<String>)>,
     /// Messages queued with `jazari watch tell` that the session hasn't picked up yet.
     pub waiting: usize,
+    /// Messages sent from jazari, oldest first. They come from jazari's event log, so the history
+    /// shows them; a hook hands them to Claude as context, which the transcript does not show.
+    pub messages: Vec<Event>,
     /// A stop request from jazari waits for the session's next tool call.
     pub stop_requested: bool,
     pub subagents: BTreeMap<String, Subagent>,
@@ -446,6 +465,7 @@ impl Session {
             said: None,
             launch_set: Vec::new(),
             waiting: 0,
+            messages: Vec::new(),
             stop_requested: false,
             subagents: BTreeMap::new(),
             stats: TranscriptStats::default(),
@@ -530,14 +550,17 @@ impl Session {
     }
 
     fn title_text(&self) -> Option<String> {
-        self.title.clone().or_else(|| self.stats.title.clone()).filter(|t| !t.trim().is_empty())
+        // A `/rename` reaches the transcript at once, and the hooks' title only with the next event,
+        // so the transcript's name is never older than the hooks' title.
+        self.stats.named.clone().or_else(|| self.title.clone()).or_else(|| self.stats.title.clone()).filter(|t| !t.trim().is_empty())
     }
 
-    /// The session as `y` copies it: its title and full id, so a pasted reference shows which
-    /// session it names. Just the id when the session has no title yet.
+    /// The session as `y` copies it: its title in quotes and its full id, so a pasted reference
+    /// shows which session it names and where the name ends in a sentence. Just the id when the
+    /// session has no title yet.
     pub fn mention(&self) -> String {
         match self.title_text() {
-            Some(title) => format!("{title} ({})", self.id),
+            Some(title) => format!("\"{title}\" ({})", self.id),
             None => self.id.clone(),
         }
     }
@@ -569,6 +592,7 @@ impl Session {
             .stats
             .timeline
             .iter()
+            .chain(&self.messages)
             .map(|event| TimelineEntry { agent: MAIN_AGENT, stats: &self.stats, event })
             .collect();
         for a in self.subagents.values() {
@@ -816,7 +840,7 @@ mod tests {
         let mut s = Session::new("1234abcd-ef", 0.0);
         assert_eq!(s.mention(), "1234abcd-ef");
         s.title = Some("fix login".into());
-        assert_eq!(s.mention(), "fix login (1234abcd-ef)");
+        assert_eq!(s.mention(), "\"fix login\" (1234abcd-ef)");
     }
 
     #[test]
