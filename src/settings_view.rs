@@ -415,7 +415,7 @@ impl SettingsView {
     }
 
     pub fn keys(&self) -> Vec<(&'static str, &'static str)> {
-        vec![("↑↓", "select"), ("enter", "change"), ("esc", "back")]
+        vec![("↑↓", "select"), ("enter", "change"), ("g/G", "top/bottom"), ("esc", "back")]
     }
 }
 
