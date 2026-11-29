@@ -159,6 +159,7 @@ const SCHEMA: &str = r#"{"type":"object","properties":{"summary":{"type":"string
 /// Runs one retro: reads the evidence, asks for edits, keeps the ones that pass the fixed checks
 /// and stores them as a proposal. None when nothing failed or no edit survived the checks.
 pub fn propose(store: &Store, llm: Llm, roster: &str, rubrics: &str, now: f64) -> anyhow::Result<Option<Proposal>> {
+    let (roster, rubrics) = (&roster.replace("\r\n", "\n"), &rubrics.replace("\r\n", "\n"));
     // Marked first, so a failing call is retried after a few hours, not on every tick.
     store.put("retro:retry_at", &(now + RETRY_SECS).to_string())?;
     let Some((evidence, roles)) = evidence(store, now)? else {
@@ -257,6 +258,8 @@ fn apply_one(text: &str, head: &str, e: &Edit) -> Result<String, String> {
 ///
 /// It must also pass the lint.
 pub fn apply(roster: &str, rubrics: &str, edits: &[Edit]) -> Result<(String, String), String> {
+    // A checkout on Windows gives `\r\n`; the sections are found by their `\n## ` headings.
+    let (roster, rubrics) = (&roster.replace("\r\n", "\n"), &rubrics.replace("\r\n", "\n"));
     let (mut new_roster, mut new_rubrics) = (roster.to_string(), rubrics.to_string());
     for e in edits {
         match e.file.as_str() {
@@ -449,8 +452,9 @@ pub fn status(store: &Store, plan: Plan, now: f64) -> anyhow::Result<String> {
 mod tests {
     use super::*;
 
-    const ROSTER: &str = personas::ROSTER;
-    const RUBRICS: &str = personas::RUBRICS;
+    // The built-in files as jazari reads them: with `\n` line endings, also on Windows.
+    static ROSTER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| personas::ROSTER.replace("\r\n", "\n"));
+    static RUBRICS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| personas::RUBRICS.replace("\r\n", "\n"));
 
     fn edit(file: &str, section: &str, find: &str, replace: &str) -> Edit {
         Edit { file: file.into(), section: section.into(), find: find.into(), replace: replace.into(), why: "Tests prove the behavior failed 4 times.".into() }
@@ -463,12 +467,14 @@ mod tests {
     #[test]
     fn an_edit_changes_only_its_passage_in_its_own_section() {
         let add = edit("personas", "backend-engineer", "- Write unit and integration tests.", "- Write unit and integration tests.\n- Run the checks before you say that the tests pass.");
-        let (roster, rubrics) = apply(ROSTER, RUBRICS, std::slice::from_ref(&add)).unwrap();
-        assert_eq!(rubrics, RUBRICS);
+        let (roster, rubrics) = apply(&ROSTER, &RUBRICS, std::slice::from_ref(&add)).unwrap();
+        assert_eq!(rubrics, *RUBRICS);
         assert!(role_section(&roster, "backend-engineer").unwrap().contains("Run the checks before"));
         assert_eq!(roster.len(), ROSTER.len() + "\n- Run the checks before you say that the tests pass.".len());
         let crit = edit("rubrics", "docs", "- Plain language, for the stated reader.", "- Plain language, for the stated reader.\n- Each command is shown with its output.");
-        let (_, rubrics) = apply(ROSTER, RUBRICS, &[add, crit]).unwrap();
+        let crlf = (ROSTER.replace('\n', "\r\n"), RUBRICS.replace('\n', "\r\n"));
+        assert_eq!(apply(&crlf.0, &crlf.1, std::slice::from_ref(&add)).unwrap().0, roster, "Windows line endings give the same result");
+        let (_, rubrics) = apply(&ROSTER, &RUBRICS, &[add, crit]).unwrap();
         assert!(personas::section_of(&rubrics, "docs").contains("shown with its output"));
     }
 
@@ -486,7 +492,7 @@ mod tests {
             (edit("settings", "x", "a", "b"), "unknown file"),
         ];
         for (e, want) in cases {
-            let err = apply(ROSTER, RUBRICS, std::slice::from_ref(&e)).unwrap_err();
+            let err = apply(&ROSTER, &RUBRICS, std::slice::from_ref(&e)).unwrap_err();
             assert!(err.contains(want), "{want}: {err}");
         }
     }
@@ -510,7 +516,7 @@ mod tests {
                 { "file": "rubrics", "section": "code", "find": "- [critical] Tests prove", "replace": "- Tests prove", "why": "weaker" },
             ] }))
         };
-        let p = propose(&store, &llm, ROSTER, RUBRICS, now).unwrap().unwrap();
+        let p = propose(&store, &llm, &ROSTER, &RUBRICS, now).unwrap().unwrap();
         assert_eq!((p.id, p.edits.len()), (1, 1), "the weakening edit is dropped");
         assert!(!due(&store, Plan::Max5, now + 30.0 * day).unwrap(), "no new retro while one waits for the founder");
         let card = card(&p);
@@ -526,14 +532,14 @@ mod tests {
         assert!(due(&store, Plan::Max5, now + 8.0 * day).unwrap());
         let never = |_: &str, _: &str, _: &str| -> anyhow::Result<serde_json::Value> { panic!("no call when nothing failed") };
         let later = now + 40.0 * day;
-        assert_eq!(propose(&store, &never, ROSTER, RUBRICS, later).unwrap(), None);
+        assert_eq!(propose(&store, &never, &ROSTER, &RUBRICS, later).unwrap(), None);
         // A failed call is tried again after a few hours, not on every tick.
         let broken = |_: &str, _: &str, _: &str| -> anyhow::Result<serde_json::Value> { anyhow::bail!("not logged in") };
         for i in 30..40 {
             fail(&store, i, "backend-engineer", "Scope", later + day);
         }
         let tried = later + 8.0 * day;
-        assert!(propose(&store, &broken, ROSTER, RUBRICS, tried).is_err());
+        assert!(propose(&store, &broken, &ROSTER, &RUBRICS, tried).is_err());
         assert!(!due(&store, Plan::Max5, tried + RETRY_SECS - 60.0).unwrap());
         assert!(due(&store, Plan::Max5, tried + RETRY_SECS).unwrap(), "the judgments still count after a failed call");
     }
@@ -546,7 +552,7 @@ mod tests {
         let dir = tmp.as_path();
         let store = Store::memory();
         let record = |id: i64, edits: Vec<Edit>| {
-            let v = json!({ "kind": "retro", "status": "open", "summary": "", "edits": edits, "roster": evals::fingerprint(ROSTER), "rubrics": evals::fingerprint(RUBRICS) });
+            let v = json!({ "kind": "retro", "status": "open", "summary": "", "edits": edits, "roster": evals::fingerprint(&ROSTER), "rubrics": evals::fingerprint(&RUBRICS) });
             store.put(&format!("proposal:{id}"), &v.to_string()).unwrap();
             store.put("retro:open", &id.to_string()).unwrap();
         };
