@@ -10,6 +10,8 @@ GitHub release. Keep each bullet to one short line.
 - The risk check refuses commands that type keys into other programs, or that name the dashboard's answer socket or the message inbox
 - Only the installed jazari updates the hooks in ~/.claude/settings.json; development builds and test runs never touch it
 - A refresh replaces every hook that runs a file named jazari, so stray paths and unknown hook kinds are removed
+- A message you send a session is held by the dashboard or `jazari watch tell` and checked by the hook; inbox file messages are marked as not from you
+- `jazari watch tell` in a terminal waits until the session reads the message (up to 10 minutes)
 
 ## 1.0.8 - 2026-11-26
 

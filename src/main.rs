@@ -25,6 +25,7 @@ mod launch;
 mod live;
 mod model;
 mod pick_term;
+mod peer;
 mod pin;
 mod portable;
 mod presence;
