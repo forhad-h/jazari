@@ -20,8 +20,9 @@
 //!
 //! Rules: the feature is off unless turned on, and then the hook reads only the setting and prints
 //! nothing; only the user answers; no dashboard, a failed check, a cancelled confirmation, a timeout
-//! or a terminal answer makes the hook exit with no output, so the terminal prompt decides; a plan
-//! approval (ExitPlanMode) is left to the terminal, because a plain `allow` does not approve it.
+//! or a terminal answer makes the hook exit with no output, so the terminal prompt decides. A plan
+//! (ExitPlanMode) is approved with `allow` plus `updatedInput`, because a plain `allow` leaves the
+//! plan prompt open; a note that keeps Claude planning is an instruction, so it is confirmed too.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -46,6 +47,10 @@ const MAX_DETAIL_CHARS: usize = 6000;
 /// The most text of the one-line summary.
 const MAX_SUMMARY_CHARS: usize = 120;
 const DENY_MESSAGE: &str = "Denied from jazari by the user.";
+/// What Claude reads when the user turns a plan down without a note.
+const PLAN_DENY_MESSAGE: &str = "The user did not approve the plan from jazari. Keep planning.";
+/// The tool whose prompt is a plan approval.
+const PLAN_TOOL: &str = "ExitPlanMode";
 
 /// jazari's data folder for this feature. A release build ignores `JAZARI_HOME`, so a project's
 /// settings can't move the socket or the setting away from the user's own folder.
@@ -116,6 +121,11 @@ pub enum Answer {
         #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
         typed: BTreeSet<String>,
     },
+    /// Approve a plan. With `accept_edits`, Claude then edits files without asking, as the
+    /// terminal's "auto-accept edits" does; without it, each edit asks first.
+    ApprovePlan { accept_edits: bool },
+    /// Turn a plan down with the user's note, which Claude reads, and keep planning.
+    KeepPlanning { text: String },
 }
 
 /// The longest typed answer, in characters.
@@ -129,9 +139,25 @@ impl Answer {
                 answers: answers.iter().map(|(q, a)| (q.clone(), if typed.contains(q) { redacted(a) } else { a.clone() })).collect(),
                 typed: typed.clone(),
             },
+            Answer::KeepPlanning { text } => Answer::KeepPlanning { text: redacted(text) },
             a => a.clone(),
         }
     }
+}
+
+impl Request {
+    /// Whether the prompt is a plan approval.
+    pub fn is_plan(&self) -> bool {
+        self.tool == PLAN_TOOL
+    }
+}
+
+/// Checks text the user typed: one line of plain text, 1 to [`MAX_TYPED`] characters.
+fn typed_text(text: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(!text.trim().is_empty(), "the typed text is empty");
+    anyhow::ensure!(text == text.trim() && text == clean(text) && !text.contains(['\n', '\t']), "the typed text must be one line of plain text");
+    anyhow::ensure!(text.chars().count() <= MAX_TYPED, "the typed text is longer than {MAX_TYPED} characters");
+    Ok(())
 }
 
 /// Whether `answer` is a valid answer to `req`: a choice of offered options for a question (or the
@@ -139,7 +165,16 @@ impl Answer {
 /// "always allow" for a permission prompt.
 pub fn check(req: &Request, answer: &Answer) -> anyhow::Result<()> {
     match answer {
-        Answer::Allow | Answer::Deny => anyhow::ensure!(req.questions.is_empty(), "this prompt is a question: choose an option"),
+        Answer::Allow => {
+            anyhow::ensure!(req.questions.is_empty(), "this prompt is a question: choose an option");
+            anyhow::ensure!(!req.is_plan(), "a plan is approved with ApprovePlan: a plain allow leaves it open");
+        }
+        Answer::Deny => anyhow::ensure!(req.questions.is_empty(), "this prompt is a question: choose an option"),
+        Answer::ApprovePlan { .. } => anyhow::ensure!(req.is_plan(), "this prompt is not a plan"),
+        Answer::KeepPlanning { text } => {
+            anyhow::ensure!(req.is_plan(), "this prompt is not a plan");
+            typed_text(text)?;
+        }
         Answer::AlwaysAllow => anyhow::ensure!(req.questions.is_empty() && req.rule.is_some(), "this prompt offers no \"always allow\" rule"),
         Answer::Choose { answers, typed } => {
             anyhow::ensure!(!req.questions.is_empty(), "this prompt is not a question");
@@ -150,9 +185,7 @@ pub fn check(req: &Request, answer: &Answer) -> anyhow::Result<()> {
                 if typed.contains(&q.question) {
                     anyhow::ensure!(!q.multi, "a multi-select question takes only its options");
                     let text = chosen.as_str();
-                    anyhow::ensure!(!text.trim().is_empty(), "the typed answer is empty");
-                    anyhow::ensure!(text == text.trim() && text == clean(text) && !text.contains(['\n', '\t']), "the typed answer must be one line of plain text");
-                    anyhow::ensure!(text.chars().count() <= MAX_TYPED, "the typed answer is longer than {MAX_TYPED} characters");
+                    typed_text(text)?;
                     // An option's own label is sent as that option, so the record says what it is.
                     anyhow::ensure!(!q.options.iter().any(|o| o.eq_ignore_ascii_case(text)), "{text:?} is an option: choose it instead of typing it");
                     continue;
@@ -179,6 +212,10 @@ pub fn reason(req: &Request, answer: &Answer) -> String {
             format!("answer {} in {session}", picked.join("; "))
         }
         Answer::AlwaysAllow => format!("always allow {} in {session}", req.rule.as_deref().unwrap_or("?")),
+        Answer::ApprovePlan { accept_edits } => {
+            format!("approve the {} in {session}{}", req.summary, if *accept_edits { ", then accept its file edits without asking" } else { "" })
+        }
+        Answer::KeepPlanning { text } => format!("tell {session} to keep planning: \"{}\"", cut(text, 160)),
         Answer::Allow | Answer::Deny => format!("allow {} {} in {session}", req.tool, req.summary),
     }
 }
@@ -231,6 +268,12 @@ fn describe(tool: &str, input: &Value) -> (String, String) {
             (format!("editing {} ({} changes)", path(), edits.len()), diff)
         }
         "NotebookEdit" => (format!("editing {}", path()), s("new_source").to_string()),
+        PLAN_TOOL => {
+            let file = std::path::Path::new(s("planFilePath")).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let first = s("plan").lines().map(|l| l.trim_start_matches(['#', ' ', '-', '*'])).find(|l| !l.trim().is_empty()).unwrap_or("");
+            let file = if file.is_empty() { String::new() } else { format!(" {file}") };
+            (format!("plan{file}: {first}"), s("plan").to_string())
+        }
         _ => (input.to_string(), serde_json::to_string_pretty(input).unwrap_or_default()),
     };
     let summary = redacted(&summary).replace(['\n', '\t'], " ");
@@ -268,9 +311,6 @@ fn rule_text(suggestions: &Value) -> Option<String> {
 fn request_for(raw: &Value, now: f64, wait: u64) -> Option<Request> {
     let session = raw["session_id"].as_str().filter(|s| valid_id(s))?;
     let tool = raw["tool_name"].as_str()?;
-    if tool == "ExitPlanMode" {
-        return None;
-    }
     let input = &raw["tool_input"];
     let questions: Vec<Question> = if tool == "AskUserQuestion" {
         input["questions"]
@@ -312,7 +352,17 @@ fn output(raw: &Value, answer: &Answer) -> Value {
     let decision = match answer {
         Answer::Allow => json!({ "behavior": "allow" }),
         Answer::AlwaysAllow => json!({ "behavior": "allow", "updatedPermissions": raw["permission_suggestions"] }),
+        Answer::Deny if raw["tool_name"] == PLAN_TOOL => json!({ "behavior": "deny", "message": PLAN_DENY_MESSAGE }),
         Answer::Deny => json!({ "behavior": "deny", "message": DENY_MESSAGE }),
+        // A plan needs its own input back: a plain allow leaves the plan prompt open.
+        Answer::ApprovePlan { accept_edits } => {
+            let mut d = json!({ "behavior": "allow", "updatedInput": raw["tool_input"] });
+            if *accept_edits {
+                d["updatedPermissions"] = json!([{ "type": "setMode", "mode": "acceptEdits", "destination": "session" }]);
+            }
+            d
+        }
+        Answer::KeepPlanning { text } => json!({ "behavior": "deny", "message": format!("The user wants changes to the plan: {text}") }),
         Answer::Choose { answers, .. } => {
             let mut input = raw["tool_input"].clone();
             input["answers"] = json!(answers);
@@ -926,6 +976,72 @@ mod tests {
         assert_eq!(r.logged.borrow().last().unwrap()["outcome"], "not-confirmed");
     }
 
+    fn plan() -> Value {
+        json!({ "session_id": "s1", "cwd": "/w/marsad", "hook_event_name": "PermissionRequest", "tool_name": "ExitPlanMode", "permission_mode": "plan",
+                "tool_input": { "plan": "# Add hello.txt\n1. Create hello.txt with \"hi\".\n2. Read it back.", "planFilePath": "/h/.claude/plans/plan-hello.md" } })
+    }
+
+    #[test]
+    fn a_plan_shows_its_file_its_first_line_and_its_text() {
+        let r = request_for(&plan(), 0.0, 120).unwrap();
+        assert!(r.is_plan() && r.questions.is_empty() && r.rule.is_none());
+        assert_eq!(r.summary, "plan plan-hello.md: Add hello.txt");
+        assert!(r.detail.starts_with("# Add hello.txt\n1. Create hello.txt"), "{}", r.detail);
+        let mut leak = plan();
+        leak["tool_input"]["plan"] = json!("1. Set GITHUB_TOKEN=ghx1234567890 in CI");
+        let r = request_for(&leak, 0.0, 120).unwrap();
+        assert!(!r.summary.contains("ghx1234567890") && !r.detail.contains("ghx1234567890"), "{} / {}", r.summary, r.detail);
+    }
+
+    #[test]
+    fn approving_a_plan_returns_its_input_and_asks_for_confirmation() {
+        let dir = scratch("plan-ok");
+        let mut r = run(&dir, 120, vec![line(&Answer::ApprovePlan { accept_edits: false })], |_| {});
+        let d = handle(&mut r.env, &plan()).unwrap()["hookSpecificOutput"]["decision"].clone();
+        assert_eq!(d, json!({ "behavior": "allow", "updatedInput": plan()["tool_input"] }), "a plain allow would leave the plan open");
+        assert_eq!(*r.asked.borrow(), ["approve the plan plan-hello.md: Add hello.txt in session marsad (s1)"]);
+        let mut r = run(&dir, 120, vec![line(&Answer::ApprovePlan { accept_edits: true })], |_| {});
+        let d = handle(&mut r.env, &plan()).unwrap()["hookSpecificOutput"]["decision"].clone();
+        assert_eq!(d["updatedInput"], plan()["tool_input"]);
+        assert_eq!(d["updatedPermissions"], json!([{ "type": "setMode", "mode": "acceptEdits", "destination": "session" }]));
+        assert!(r.asked.borrow()[0].ends_with("in session marsad (s1), then accept its file edits without asking"));
+        let mut r = run_with(&dir, 120, vec![line(&Answer::ApprovePlan { accept_edits: false })], |_| {}, false, true);
+        assert_eq!(handle(&mut r.env, &plan()), None, "a cancelled confirmation approves nothing");
+    }
+
+    #[test]
+    fn keep_planning_without_a_note_is_a_deny_and_with_a_note_is_confirmed() {
+        let dir = scratch("plan-no");
+        let mut r = run_with(&dir, 120, vec![line(&Answer::Deny)], |_| {}, false, true);
+        let d = handle(&mut r.env, &plan()).unwrap()["hookSpecificOutput"]["decision"].clone();
+        assert_eq!(d, json!({ "behavior": "deny", "message": PLAN_DENY_MESSAGE }));
+        assert!(r.asked.borrow().is_empty(), "a plain deny needs no confirmation");
+        let note = Answer::KeepPlanning { text: "Add a test step. Key GITHUB_TOKEN=ghx1234567890".into() };
+        let mut r = run(&dir, 120, vec![line(&note)], |_| {});
+        let d = handle(&mut r.env, &plan()).unwrap()["hookSpecificOutput"]["decision"].clone();
+        assert_eq!(d, json!({ "behavior": "deny", "message": "The user wants changes to the plan: Add a test step. Key GITHUB_TOKEN=ghx1234567890" }));
+        assert_eq!(*r.asked.borrow(), ["tell session marsad (s1) to keep planning: \"Add a test step. Key GITHUB_TOKEN=ghx1234567890\""]);
+        assert_eq!(r.logged.borrow().last().unwrap()["answer"]["text"], "Add a test step. Key GITHUB_TOKEN=[redacted]");
+        // a note is an instruction to Claude: without the user's confirmation it is not sent
+        let mut r = run_with(&dir, 120, vec![line(&note)], |_| {}, false, true);
+        assert_eq!(handle(&mut r.env, &plan()), None);
+        assert_eq!(r.logged.borrow().last().unwrap()["outcome"], "not-confirmed");
+    }
+
+    #[test]
+    fn plan_answers_fit_only_plans() {
+        let p = request_for(&plan(), 0.0, 120).unwrap();
+        let b = request_for(&bash("ls"), 0.0, 120).unwrap();
+        let note = |t: &str| Answer::KeepPlanning { text: t.into() };
+        assert!(check(&p, &Answer::ApprovePlan { accept_edits: true }).is_ok() && check(&p, &Answer::Deny).is_ok() && check(&p, &note("Add tests")).is_ok());
+        assert!(check(&p, &Answer::Allow).is_err(), "a plain allow leaves a plan open");
+        assert!(check(&p, &Answer::AlwaysAllow).is_err());
+        assert!(check(&b, &Answer::ApprovePlan { accept_edits: false }).is_err() && check(&b, &note("x")).is_err());
+        for bad in ["", "  ", "two\nlines", " padded", &"a".repeat(MAX_TYPED + 1)] {
+            assert!(check(&p, &note(bad)).is_err(), "{bad:?}");
+        }
+    }
+
     #[test]
     fn a_deny_needs_no_confirmation() {
         let dir = scratch("deny");
@@ -1090,8 +1206,6 @@ mod tests {
         let edit = json!({ "session_id": "s1", "tool_name": "Edit", "tool_input": { "file_path": "/w/a.rs", "old_string": "a\nb", "new_string": "c" } });
         let r = request_for(&edit, 0.0, 120).unwrap();
         assert_eq!((r.summary.as_str(), r.detail.as_str()), ("editing /w/a.rs (2 lines replaced by 1)", "- a\n- b\n+ c"));
-        let plan = json!({ "session_id": "s1", "tool_name": "ExitPlanMode", "tool_input": { "plan": "x" } });
-        assert_eq!(request_for(&plan, 0.0, 120), None);
         let bad_id = json!({ "session_id": "../s1", "tool_name": "Bash", "tool_input": { "command": "ls" } });
         assert_eq!(request_for(&bad_id, 0.0, 120), None);
     }

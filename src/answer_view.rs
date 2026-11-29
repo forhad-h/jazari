@@ -66,12 +66,15 @@ impl AnswerView {
         }
     }
 
-    /// Sends typed text as the answer to the current question. Text that matches an option's label
-    /// is sent as that option.
+    /// Sends typed text: a plan's note, or the answer to the current question. Text that matches
+    /// an option's label is sent as that option.
     fn send_typed(&mut self) -> Key {
         let text = self.typing.as_deref().unwrap_or("").trim().to_string();
         if text.is_empty() {
             return Key::Stay;
+        }
+        if self.req.is_plan() {
+            return Key::Send(Answer::KeepPlanning { text });
         }
         let q = &self.req.questions[self.step];
         if let Some(label) = q.options.iter().find(|o| o.eq_ignore_ascii_case(&text)) {
@@ -103,6 +106,19 @@ impl AnswerView {
         }
         if code == KeyCode::Esc {
             return Key::Close;
+        }
+        if self.req.is_plan() {
+            return match code {
+                KeyCode::Char('y') if self.can_allow => Key::Send(Answer::ApprovePlan { accept_edits: false }),
+                KeyCode::Char('A') if self.can_allow => Key::Send(Answer::ApprovePlan { accept_edits: true }),
+                // A note is an instruction to Claude, so it needs the presence check like an allow.
+                KeyCode::Char('e') if self.can_allow => {
+                    self.typing = Some(String::new());
+                    Key::Stay
+                }
+                KeyCode::Char('n') => Key::Send(Answer::Deny),
+                _ => Key::Stay,
+            };
         }
         if !self.is_question() {
             return match code {
@@ -142,6 +158,21 @@ impl AnswerView {
     /// The footer's key hints.
     pub fn keys(&self) -> Vec<(&'static str, String)> {
         let leave = ("esc", "leave it to the terminal".to_string());
+        if self.typing.is_some() {
+            return if self.req.is_plan() {
+                vec![("enter", "send the note and keep planning".into()), ("esc", "back".into())]
+            } else {
+                vec![("enter", "send the typed answer".into()), ("esc", "back to the options".into())]
+            };
+        }
+        if self.req.is_plan() {
+            let mut keys = Vec::new();
+            if self.can_allow {
+                keys.extend([("y", "approve, ask before each edit".to_string()), ("A", "approve, accept edits".into()), ("e", "keep planning with a note".into())]);
+            }
+            keys.extend([("n", "keep planning".into()), leave]);
+            return keys;
+        }
         if !self.is_question() {
             let mut keys = Vec::new();
             if self.can_allow {
@@ -155,9 +186,6 @@ impl AnswerView {
         }
         if !self.can_allow {
             return vec![leave];
-        }
-        if self.typing.is_some() {
-            return vec![("enter", "send the typed answer".into()), ("esc", "back to the options".into())];
         }
         let q = &self.req.questions[self.step];
         let mut keys = vec![(if q.options.len() > 1 { "1-9" } else { "1" }, if q.multi { "mark" } else { "choose" }.to_string())];
@@ -188,13 +216,21 @@ impl AnswerView {
             }
             if let Some(text) = &self.typing {
                 lines.push(Line::from(""));
-                // One line, with the end of the text in view, so a long answer doesn't push the
-                // rest of the box out of sight.
-                const LABEL: &str = " Your answer: ";
-                let room = (w as usize).saturating_sub(LABEL.len() + 4);
-                let n = text.chars().count();
-                let shown = if n > room { format!("…{}", text.chars().skip(n + 1 - room).collect::<String>()) } else { text.clone() };
-                lines.push(Line::from(vec![Span::styled(LABEL, Style::new().fg(Color::Cyan).bold()), Span::raw(shown), Span::styled("▏", Style::new().fg(Color::Cyan))]));
+                lines.push(input_line(" Your answer: ", text, w));
+            }
+        } else if self.req.is_plan() {
+            lines.push(Line::from(vec![Span::raw("Approve the "), Span::raw(clean(&self.req.summary)).bold()]));
+            lines.push(Line::from(""));
+            let plan: Vec<&str> = self.req.detail.lines().collect();
+            for l in plan.iter().take(DETAIL_LINES) {
+                lines.push(Line::from(clean(l)));
+            }
+            if plan.len() > DETAIL_LINES {
+                lines.push(Line::from(Span::styled(format!("… {} more lines", plan.len() - DETAIL_LINES), muted)));
+            }
+            if let Some(text) = &self.typing {
+                lines.push(Line::from(""));
+                lines.push(input_line(" Your note: ", text, w));
             }
         } else {
             lines.push(Line::from(vec![Span::raw(format!("{}: ", clean(&self.req.tool))), Span::raw(clean(&self.req.summary)).bold()]));
@@ -213,13 +249,18 @@ impl AnswerView {
             }
         }
         lines.push(Line::from(""));
-        if self.can_allow {
+        if self.req.is_plan() && self.can_allow {
+            lines.push(Line::from(Span::styled("Approving, or a note for Claude, then asks for Touch ID or your password. n alone does not.", muted)));
+        } else if self.can_allow {
             lines.push(Line::from(Span::styled("An allow or an answer then asks for Touch ID or your password.", muted)));
         } else {
             lines.push(Line::from(Span::styled("Allowing or answering needs Touch ID (macOS); here you can only deny.", muted)));
         }
         lines.push(Line::from(Span::styled(format!("The terminal prompt stays open too; the first answer wins. {left} s left."), muted)));
-        let h = (lines.len() as u16 + 2).min(area.height);
+        // Count wrapped rows, so long lines don't push the last lines out of the box.
+        let inner = (w as usize).saturating_sub(2).max(1);
+        let rows: usize = lines.iter().map(|l| l.width().max(1).div_ceil(inner)).sum();
+        let h = (rows as u16 + 2).min(area.height);
         let [_, rect, _] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(w), Constraint::Fill(1)]).areas(area);
         let [_, rect, _] = Layout::vertical([Constraint::Fill(1), Constraint::Length(h), Constraint::Fill(1)]).areas(rect);
         f.render_widget(Clear, rect);
@@ -230,6 +271,15 @@ impl AnswerView {
             .title(Line::from(format!(" {} asks{of} ", clean(&self.name))).bold());
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), rect);
     }
+}
+
+/// The typed text on one line, with its end in view, so long text doesn't push the rest of the box
+/// out of sight.
+fn input_line(label: &'static str, text: &str, width: u16) -> Line<'static> {
+    let room = (width as usize).saturating_sub(label.len() + 4);
+    let n = text.chars().count();
+    let shown = if n > room { format!("…{}", text.chars().skip(n + 1 - room).collect::<String>()) } else { text.to_string() };
+    Line::from(vec![Span::styled(label, Style::new().fg(Color::Cyan).bold()), Span::raw(shown), Span::styled("▏", Style::new().fg(Color::Cyan))])
 }
 
 #[cfg(test)]
@@ -335,6 +385,52 @@ mod tests {
         type_text(&mut long, &"a".repeat(MAX_TYPED + 5));
         let Key::Send(Answer::Choose { answers, .. }) = long.on_key(KeyCode::Enter) else { panic!("sends") };
         assert_eq!(answers["Fruit?"].chars().count(), MAX_TYPED, "the input stops at the limit");
+    }
+
+    fn plan_req() -> Request {
+        Request { tool: "ExitPlanMode".into(), summary: "plan plan-hello.md: Add hello.txt".into(), detail: "# Add hello.txt\n1. Create it.\n2. Read it back.".into(), ..req(vec![], None) }
+    }
+
+    #[test]
+    fn a_plan_is_approved_two_ways_or_sent_back() {
+        let mut v = AnswerView::open("s1", "app".into(), plan_req(), 1, true);
+        let keys: Vec<&str> = v.keys().iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys, ["y", "A", "e", "n", "esc"]);
+        assert_eq!(v.on_key(KeyCode::Char('1')), Key::Stay, "a plan has no options");
+        assert_eq!(v.on_key(KeyCode::Char('y')), Key::Send(Answer::ApprovePlan { accept_edits: false }));
+        assert_eq!(v.on_key(KeyCode::Char('A')), Key::Send(Answer::ApprovePlan { accept_edits: true }));
+        assert_eq!(v.on_key(KeyCode::Char('n')), Key::Send(Answer::Deny));
+        for a in [Answer::ApprovePlan { accept_edits: false }, Answer::ApprovePlan { accept_edits: true }, Answer::Deny] {
+            assert!(crate::answer::check(&v.req, &a).is_ok());
+        }
+    }
+
+    #[test]
+    fn e_sends_a_note_that_keeps_claude_planning() {
+        let mut v = AnswerView::open("s1", "app".into(), plan_req(), 1, true);
+        v.on_key(KeyCode::Char('e'));
+        assert_eq!(v.keys()[0], ("enter", "send the note and keep planning".to_string()));
+        assert_eq!(v.on_key(KeyCode::Enter), Key::Stay, "an empty note is not sent");
+        // y, A and n are text while the note is open
+        type_text(&mut v, "Add a test step, yAn ");
+        let Key::Send(sent) = v.on_key(KeyCode::Enter) else { panic!("sends the note") };
+        assert_eq!(sent, Answer::KeepPlanning { text: "Add a test step, yAn".into() });
+        assert!(crate::answer::check(&v.req, &sent).is_ok());
+        let mut v = AnswerView::open("s1", "app".into(), plan_req(), 1, true);
+        v.on_key(KeyCode::Char('e'));
+        assert_eq!(v.on_key(KeyCode::Esc), Key::Stay, "esc leaves the note, not the box");
+        assert_eq!(v.on_key(KeyCode::Char('n')), Key::Send(Answer::Deny));
+    }
+
+    #[test]
+    fn without_a_presence_check_a_plan_can_only_be_sent_back() {
+        let mut v = AnswerView::open("s1", "app".into(), plan_req(), 1, false);
+        for k in ['y', 'A', 'e'] {
+            assert_eq!(v.on_key(KeyCode::Char(k)), Key::Stay, "{k}");
+        }
+        let keys: Vec<&str> = v.keys().iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys, ["n", "esc"]);
+        assert_eq!(v.on_key(KeyCode::Char('n')), Key::Send(Answer::Deny));
     }
 
     #[test]
