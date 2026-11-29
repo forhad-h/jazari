@@ -3,6 +3,13 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- `o` shows the selected session's last reply on the whole screen: `y` copies it, `t` sends the next step
+- The session panel under the list shows the first line of the last reply and how long ago it came
+- Session details mark the session's latest reply as `last reply`
+- Replies are kept up to 12,000 characters. A longer reply or report keeps its start and its end
+
 ## 1.0.14 - 2026-11-29
 
 - Each build task gets a report when it is done, fails or waits for you: `jazari build report <task>` (`--ai` for sessions)
