@@ -25,7 +25,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -109,21 +109,54 @@ pub enum Answer {
     AlwaysAllow,
     Deny,
     /// The chosen option for each question, by question text. A multi-select answer joins its
-    /// labels with ", ".
-    Choose { answers: BTreeMap<String, String> },
+    /// labels with ", ". The questions in `typed` were answered with the user's own text instead
+    /// of an option.
+    Choose {
+        answers: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        typed: BTreeSet<String>,
+    },
 }
 
-/// Whether `answer` is a valid answer to `req`: a choice of offered options for a question, and
-/// allow, deny or an offered "always allow" for a permission prompt.
+/// The longest typed answer, in characters.
+pub const MAX_TYPED: usize = 500;
+
+impl Answer {
+    /// The answer with typed text redacted, for the event log: the user can type a secret.
+    fn for_log(&self) -> Answer {
+        match self {
+            Answer::Choose { answers, typed } => Answer::Choose {
+                answers: answers.iter().map(|(q, a)| (q.clone(), if typed.contains(q) { redacted(a) } else { a.clone() })).collect(),
+                typed: typed.clone(),
+            },
+            a => a.clone(),
+        }
+    }
+}
+
+/// Whether `answer` is a valid answer to `req`: a choice of offered options for a question (or the
+/// user's own text, for a single-select question marked as typed), and allow, deny or an offered
+/// "always allow" for a permission prompt.
 pub fn check(req: &Request, answer: &Answer) -> anyhow::Result<()> {
     match answer {
         Answer::Allow | Answer::Deny => anyhow::ensure!(req.questions.is_empty(), "this prompt is a question: choose an option"),
         Answer::AlwaysAllow => anyhow::ensure!(req.questions.is_empty() && req.rule.is_some(), "this prompt offers no \"always allow\" rule"),
-        Answer::Choose { answers } => {
+        Answer::Choose { answers, typed } => {
             anyhow::ensure!(!req.questions.is_empty(), "this prompt is not a question");
             anyhow::ensure!(answers.len() == req.questions.len(), "answer every question");
+            anyhow::ensure!(typed.iter().all(|t| answers.contains_key(t)), "a typed answer names no question");
             for q in &req.questions {
                 let chosen = answers.get(&q.question).ok_or_else(|| anyhow::anyhow!("no option chosen for {:?}", q.question))?;
+                if typed.contains(&q.question) {
+                    anyhow::ensure!(!q.multi, "a multi-select question takes only its options");
+                    let text = chosen.as_str();
+                    anyhow::ensure!(!text.trim().is_empty(), "the typed answer is empty");
+                    anyhow::ensure!(text == text.trim() && text == clean(text) && !text.contains(['\n', '\t']), "the typed answer must be one line of plain text");
+                    anyhow::ensure!(text.chars().count() <= MAX_TYPED, "the typed answer is longer than {MAX_TYPED} characters");
+                    // An option's own label is sent as that option, so the record says what it is.
+                    anyhow::ensure!(!q.options.iter().any(|o| o.eq_ignore_ascii_case(text)), "{text:?} is an option: choose it instead of typing it");
+                    continue;
+                }
                 let fits = |label: &str| q.options.iter().any(|o| o == label);
                 let ok = if q.multi { chosen.split(", ").all(fits) } else { fits(chosen) };
                 anyhow::ensure!(ok, "{chosen:?} is not an option of {:?}", q.question);
@@ -138,8 +171,11 @@ pub fn check(req: &Request, answer: &Answer) -> anyhow::Result<()> {
 pub fn reason(req: &Request, answer: &Answer) -> String {
     let session = format!("session {} ({})", req.project, req.session.chars().take(8).collect::<String>());
     match answer {
-        Answer::Choose { answers } => {
-            let picked: Vec<String> = answers.iter().map(|(q, a)| format!("\"{}\": {}", cut(q, 80), cut(a, 80))).collect();
+        Answer::Choose { answers, typed } => {
+            let picked: Vec<String> = answers
+                .iter()
+                .map(|(q, a)| if typed.contains(q) { format!("\"{}\": typed \"{}\"", cut(q, 80), cut(a, 80)) } else { format!("\"{}\": {}", cut(q, 80), cut(a, 80)) })
+                .collect();
             format!("answer {} in {session}", picked.join("; "))
         }
         Answer::AlwaysAllow => format!("always allow {} in {session}", req.rule.as_deref().unwrap_or("?")),
@@ -277,7 +313,7 @@ fn output(raw: &Value, answer: &Answer) -> Value {
         Answer::Allow => json!({ "behavior": "allow" }),
         Answer::AlwaysAllow => json!({ "behavior": "allow", "updatedPermissions": raw["permission_suggestions"] }),
         Answer::Deny => json!({ "behavior": "deny", "message": DENY_MESSAGE }),
-        Answer::Choose { answers } => {
+        Answer::Choose { answers, .. } => {
             let mut input = raw["tool_input"].clone();
             input["answers"] = json!(answers);
             json!({ "behavior": "allow", "updatedInput": input })
@@ -389,7 +425,7 @@ fn handle(env: &mut Env, raw: &Value) -> Option<Value> {
         outcome = Outcome::NotConfirmed;
     }
     let answer = match &outcome {
-        Outcome::Dashboard(a) => serde_json::to_value(a).ok(),
+        Outcome::Dashboard(a) => serde_json::to_value(a.for_log()).ok(),
         _ => None,
     };
     (env.log)(json!({
@@ -956,7 +992,7 @@ mod tests {
     #[test]
     fn a_question_is_answered_with_the_original_input_and_the_choice() {
         let dir = scratch("ask");
-        let pear = Answer::Choose { answers: BTreeMap::from([("Pick a fruit".to_string(), "Pear".to_string())]) };
+        let pear = Answer::Choose { answers: BTreeMap::from([("Pick a fruit".to_string(), "Pear".to_string())]), typed: BTreeSet::new() };
         let mut r = run(&dir, 120, vec![line(&pear)], |_| {});
         let out = handle(&mut r.env, &ask()).unwrap();
         let d = &out["hookSpecificOutput"]["decision"];
@@ -966,10 +1002,58 @@ mod tests {
         assert_eq!(*r.asked.borrow(), ["answer \"Pick a fruit\": Pear in session marsad (s1)"]);
     }
 
+    fn typed(text: &str) -> Answer {
+        Answer::Choose { answers: BTreeMap::from([("Pick a fruit".to_string(), text.to_string())]), typed: BTreeSet::from(["Pick a fruit".to_string()]) }
+    }
+
+    #[test]
+    fn a_typed_answer_goes_to_claude_as_written_and_is_redacted_in_the_log() {
+        let dir = scratch("typed");
+        let mango = typed("Mango, GITHUB_TOKEN=ghx1234567890");
+        let mut r = run(&dir, 120, vec![line(&mango)], |_| {});
+        let out = handle(&mut r.env, &ask()).unwrap();
+        let d = &out["hookSpecificOutput"]["decision"];
+        assert_eq!(d["behavior"], "allow");
+        assert_eq!(d["updatedInput"]["answers"]["Pick a fruit"], "Mango, GITHUB_TOKEN=ghx1234567890", "Claude gets the text as typed");
+        assert_eq!(d["updatedInput"]["questions"][0]["header"], "Fruit");
+        assert_eq!(*r.asked.borrow(), ["answer \"Pick a fruit\": typed \"Mango, GITHUB_TOKEN=ghx1234567890\" in session marsad (s1)"]);
+        let logged = r.logged.borrow().last().unwrap().clone();
+        assert_eq!(logged["answer"]["answers"]["Pick a fruit"], "Mango, GITHUB_TOKEN=[redacted]");
+        assert_eq!(logged["answer"]["typed"][0], "Pick a fruit");
+    }
+
+    #[test]
+    fn a_typed_answer_must_be_one_line_of_plain_text() {
+        let q = request_for(&ask(), 0.0, 120).unwrap();
+        assert!(check(&q, &typed("Mango")).is_ok());
+        assert!(check(&q, &typed(&"a".repeat(MAX_TYPED))).is_ok());
+        for bad in ["", "   ", " Mango", "Mango\nand more", "Man\tgo", "Mango\u{1b}[2J", &"a".repeat(MAX_TYPED + 1)] {
+            assert!(check(&q, &typed(bad)).is_err(), "{bad:?}");
+        }
+        let err = check(&q, &typed("pear")).unwrap_err().to_string();
+        assert!(err.contains("is an option"), "an option's label is chosen, not typed: {err}");
+        // without the typed mark, text that is no option is still refused
+        let plain = Answer::Choose { answers: BTreeMap::from([("Pick a fruit".to_string(), "Mango".to_string())]), typed: BTreeSet::new() };
+        assert!(check(&q, &plain).is_err());
+        // a typed mark must name a question of the prompt
+        let stray = Answer::Choose { answers: BTreeMap::from([("Pick a fruit".to_string(), "Pear".to_string())]), typed: BTreeSet::from(["Other?".to_string()]) };
+        assert!(check(&q, &stray).is_err());
+        let mut multi = q.clone();
+        multi.questions[0].multi = true;
+        assert!(check(&multi, &typed("Mango")).is_err(), "multi-select takes only its options");
+    }
+
+    #[test]
+    fn an_answer_without_a_typed_set_still_reads() {
+        let a: Answer = serde_json::from_str(r#"{"answer":"choose","answers":{"Pick a fruit":"Pear"}}"#).unwrap();
+        assert_eq!(a, Answer::Choose { answers: BTreeMap::from([("Pick a fruit".to_string(), "Pear".to_string())]), typed: BTreeSet::new() });
+        assert!(!serde_json::to_string(&a).unwrap().contains("typed"), "an empty set is left out");
+    }
+
     #[test]
     fn answers_must_fit_the_prompt() {
         let q = request_for(&ask(), 0.0, 120).unwrap();
-        let choose = |label: &str| Answer::Choose { answers: BTreeMap::from([("Pick a fruit".to_string(), label.to_string())]) };
+        let choose = |label: &str| Answer::Choose { answers: BTreeMap::from([("Pick a fruit".to_string(), label.to_string())]), typed: BTreeSet::new() };
         assert!(check(&q, &choose("Pear")).is_ok());
         assert!(check(&q, &choose("Plum")).is_err(), "only an offered option");
         assert!(check(&q, &Answer::Allow).is_err(), "a question needs a choice");
