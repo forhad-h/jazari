@@ -371,9 +371,10 @@ you through jazari.
   Ctrl-C cancels the message. If you quit the dashboard first, the messages that it holds are lost.
   The hook takes a message over a private socket, and first it checks the process at the other end.
   That process must run as your user and from the same jazari program, and no Claude Code process can
-  be among its parent processes. Only then does Claude read the message as yours. Messages from other
-  sessions reach Claude marked as not from you. So does anything else in the session's inbox file,
-  because any program of yours can write that file. A program that starts jazari outside every Claude
+  be among its parent processes. Only then does Claude read the message as yours. If the check fails,
+  Claude still gets the message, but marked as not confirmed. The dashboard or the command tells you
+  about it. Messages from other sessions reach Claude marked as not from you. So does anything else
+  in the session's inbox file, because any program of yours can write that file. A program that starts jazari outside every Claude
   Code session still passes the check. So the check is a second layer. Windows has no such socket, so there a message
   waits in the inbox file, and Claude reads it as not confirmed.
 - **`x`** (`jazari watch tell <id> --stop`) stops the session before its next tool call. The turn ends

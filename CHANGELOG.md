@@ -3,6 +3,11 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- A message from a dashboard in a macOS Terminal window reaches the session. Before, it never arrived
+- If the session can't check the sender, the message arrives marked as not confirmed, and the sender is told
+
 ## 1.0.12 - 2026-11-29
 
 - Session details show the session's subagents; the separate subagents screen and its `tab` key are gone
