@@ -12,7 +12,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
-/// Marks sessions whose Claude Code process is gone (crash, closed terminal) as ended.
+pub(crate) mod workers;
+
+/// Marks sessions whose Claude Code process is gone (crash, closed terminal) as ended. A jazari
+/// worker's status comes from its task instead.
 pub fn mark_exited(sessions: &mut HashMap<String, Session>, sys: &mut System) {
     let now = crate::now();
     let mut pids: Vec<Pid> = sessions
@@ -23,7 +26,7 @@ pub fn mark_exited(sessions: &mut HashMap<String, Session>, sys: &mut System) {
     pids.sort();
     pids.dedup();
     sys.refresh_processes_specifics(ProcessesToUpdate::Some(&pids), true, ProcessRefreshKind::nothing());
-    for s in sessions.values_mut().filter(|s| s.status != Status::Ended) {
+    for s in sessions.values_mut().filter(|s| s.status != Status::Ended && s.worker().is_none()) {
         let gone = match s.pid {
             Some(pid) => sys.process(Pid::from_u32(pid)).is_none(),
             None => now - s.last_event > STALE_SECS,
@@ -195,6 +198,13 @@ pub struct App {
     /// The count of build questions for the List view. Started in `run()` only, so tests never
     /// read jazari's store.
     pub build_watch: Option<crate::build_view::Watch>,
+    /// Reads the runs of jazari's workers for the session list. Started in `run()` only, so tests
+    /// never read jazari's data.
+    pub workers: Option<workers::Watch>,
+    /// The worker task whose question or approval the Build view should select once it has loaded.
+    build_select: Option<i64>,
+    /// The result of stopping a worker, from the thread that restarts its container.
+    stop_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     sampler: crate::system::Sampler,
     /// The always-on-top window while it is open (`P`).
     pub pin: Option<crate::pin::Pin>,
@@ -356,6 +366,8 @@ pub struct Control {
     pub name: String,
     /// SIGINT now, rather than a stop before the next tool call.
     pub interrupt: bool,
+    /// A jazari worker, which is stopped by restarting its product's container.
+    pub worker: Option<crate::model::Worker>,
 }
 
 /// Shown above the footer when `c` couldn't put the launch command on a clipboard it can confirm.
@@ -733,6 +745,9 @@ impl App {
             build: None,
             settings: None,
             build_watch: None,
+            workers: None,
+            build_select: None,
+            stop_rx: None,
             compose: None,
             control: None,
             answers: None,
@@ -1126,6 +1141,18 @@ impl App {
         }
     }
 
+    fn open_build(&mut self) {
+        self.build = Some(crate::build_view::BuildView::open());
+        self.view = View::Build;
+    }
+
+    /// Opens the Build view on a worker task's question or approval, where it is answered with
+    /// the same presence check as anywhere else in jazari.
+    fn open_build_at(&mut self, task: i64) {
+        self.open_build();
+        self.build_select = Some(task);
+    }
+
     /// Opens the selected session's last reply on the whole screen, or says it has none yet.
     fn open_reply(&mut self) {
         let Some(s) = self.selected_session() else { return };
@@ -1151,6 +1178,9 @@ impl App {
                 crate::clipboard::Copied::Failed => self.error = Some("couldn't reach a clipboard ".into()),
             },
             Key::Message if view.ended => self.info = Some(format!("{} has ended, so it can't get a message ", view.name)),
+            Key::Message if self.sessions.get(&view.session).is_some_and(|s| s.worker().is_some()) => {
+                self.info = Some("a jazari worker runs headless and takes no messages: answer its questions with r ".into());
+            }
             Key::Message => self.compose = Some(Compose::open(view.session.clone(), view.name.clone())),
         }
     }
@@ -1279,6 +1309,22 @@ impl App {
         }
         if let Some(build) = self.build.as_mut() {
             build.tick();
+            if build.loaded
+                && let Some(task) = self.build_select.take()
+                && let Some(i) = build.snap.needs_you().iter().position(|t| t.id == task)
+            {
+                (build.focus, build.sel_needs, build.details) = (crate::build_view::Pane::Needs, i, true);
+            }
+        }
+        if let Some(found) = self.workers.as_mut().and_then(workers::Watch::poll) {
+            workers::apply(&mut self.sessions, &found, crate::now());
+        }
+        if let Some(Ok(result)) = self.stop_rx.as_ref().map(|rx| rx.try_recv()) {
+            self.stop_rx = None;
+            match result {
+                Ok(text) => self.info = Some(text),
+                Err(e) => self.error = Some(e),
+            }
         }
         if let Some(settings) = self.settings.as_mut() {
             settings.tick();
@@ -1319,7 +1365,8 @@ impl App {
         for s in self.sessions.values_mut() {
             s.reconcile(now);
         }
-        let alerts = self.alerts.observe(self.sessions.values());
+        // A worker's questions reach the founder through jazari's own notices (Telegram, the B count).
+        let alerts = self.alerts.observe(self.sessions.values().filter(|s| s.worker().is_none()));
         if self.alerts_on {
             alerts.fire();
         }
@@ -1419,6 +1466,20 @@ impl App {
     }
 
     fn apply_control(&mut self, c: &Control) {
+        if let Some(w) = c.worker.clone() {
+            // `docker restart` takes a few seconds, so it runs on a thread.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (session, name) = (c.session.clone(), c.name.clone());
+            std::thread::spawn(move || {
+                let result = workers::stop(&workers::logs_dir(), &w, &session, &workers::docker_restart)
+                    .map(|()| format!("stopped {name}: task #{} now waits for your reply in B ", w.task))
+                    .map_err(|e| format!("couldn't stop {name}: {e:#} "));
+                let _ = tx.send(result);
+            });
+            self.stop_rx = Some(rx);
+            self.info = Some(format!("stopping {}… ", c.name));
+            return;
+        }
         if c.interrupt {
             let sent = self.sessions.get(&c.session).map(crate::channel::interrupt);
             match sent {
@@ -1601,22 +1662,32 @@ impl App {
                 self.view = View::Usage;
                 self.usage.reload();
             }
-            (View::List, KeyCode::Char('t')) => {
-                if let Some(s) = self.selected_session().filter(|s| s.status != Status::Ended) {
-                    self.compose = Some(Compose::open(s.id.clone(), s.project()));
+            (View::List, KeyCode::Char('t')) => match self.selected_session().filter(|s| s.status != Status::Ended) {
+                Some(s) if s.worker().is_some() => {
+                    self.info = Some("a jazari worker runs headless and takes no messages: answer its questions with r ".into());
                 }
-            }
-            (View::List, KeyCode::Char('r')) => self.open_answer(),
+                Some(s) => self.compose = Some(Compose::open(s.id.clone(), s.project())),
+                None => {}
+            },
+            (View::List, KeyCode::Char('r')) => match self.selected_session().and_then(|s| Some((s.worker()?.task, s.status.needs_user()))) {
+                Some((task, true)) => self.open_build_at(task),
+                Some((task, false)) => self.info = Some(format!("task #{task} has no question or approval waiting for you ")),
+                None => self.open_answer(),
+            },
             (View::List | View::History, KeyCode::Char('o')) => self.open_reply(),
-            (View::List, KeyCode::Char(k @ ('x' | 'X'))) => {
-                if let Some(s) = self.selected_session().filter(|s| s.status != Status::Ended) {
-                    self.control = Some(Control { session: s.id.clone(), name: s.project(), interrupt: k == 'X' });
+            (View::List, KeyCode::Char(k @ ('x' | 'X'))) => match self.selected_session().filter(|s| s.status != Status::Ended) {
+                // A worker has one way to stop: its container restarts, so `X` does the same as `x`.
+                Some(s) if s.worker().is_some() && s.status != Status::Active => {
+                    self.info = Some(format!("{} isn't running: answer it with r, or deny it in B ", s.name()));
                 }
-            }
-            (View::List, KeyCode::Char('B')) => {
-                self.build = Some(crate::build_view::BuildView::open());
-                self.view = View::Build;
-            }
+                Some(s) => {
+                    let worker = s.worker().cloned();
+                    let name = if worker.is_some() { s.name() } else { s.project() };
+                    self.control = Some(Control { session: s.id.clone(), name, interrupt: k == 'X' && worker.is_none(), worker });
+                }
+                None => {}
+            },
+            (View::List, KeyCode::Char('B')) => self.open_build(),
             (View::List, KeyCode::Char('D')) => {
                 self.clean = Some(crate::clean_view::CleanView::open());
                 self.view = View::Clean;
@@ -1822,6 +1893,7 @@ pub fn run() -> anyhow::Result<()> {
     let mut app = App::new();
     app.answers = crate::answer::server::start();
     app.build_watch = Some(crate::build_view::Watch::start());
+    app.workers = Some(workers::Watch::start());
     app.refresh();
     on_signal::install();
     let mut terminal = init_terminal()?;

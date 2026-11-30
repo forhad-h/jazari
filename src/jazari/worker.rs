@@ -5,8 +5,11 @@
 use super::limits::Limits;
 use super::store::Task;
 use serde_json::Value;
+use crate::app::workers::{log_file, logs_dir, stop_file};
 use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// The shape of a worker's final answer.
 pub const RESULT_SCHEMA: &str = r#"{"type":"object","properties":{"status":{"type":"string","enum":["done","blocked","failed"]},"summary":{"type":"string"},"verdict":{"type":"string","enum":["approve","changes"]},"score":{"type":"integer","minimum":1,"maximum":5},"criteria":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"pass":{"type":"boolean"},"evidence":{"type":"string"}},"required":["name","pass"]}},"follow_ups":{"type":"array","maxItems":8,"items":{"type":"object","properties":{"role":{"type":"string"},"title":{"type":"string"},"brief":{"type":"string"}},"required":["role","title"]}},"needs_founder":{"type":"object","properties":{"question":{"type":"string"},"why":{"type":"string"},"options":{"type":"array","maxItems":4,"items":{"type":"object","properties":{"label":{"type":"string"},"effect":{"type":"string"}},"required":["label","effect"]}},"recommend":{"type":"string"},"recommend_why":{"type":"string"},"hard_line":{"type":"boolean"}},"required":["question"]},"approval_needed":{"type":"object","properties":{"kind":{"type":"string","enum":["deploy","spend","contact"]},"detail":{"type":"string"}},"required":["kind","detail"]}},"required":["status","summary"]}"#;
@@ -219,13 +222,135 @@ impl Runner for Docker {
         cmd.arg(container).args(command);
         // stderr joins stdout for checks (`2>&1` is in their command); a worker's stderr is noise.
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        // Only a Claude run is logged for the dashboard; checks and git are not sessions.
+        let mut log = if with_token { RunLog::open(&logs_dir(), container, workdir, command) } else { None };
         let mut child = cmd.spawn()?;
         if let Some(out) = child.stdout.take() {
             for l in BufReader::new(out).lines().map_while(Result::ok) {
+                if let Some(log) = log.as_mut() {
+                    log.line(&l, &now_iso());
+                }
                 line(&l);
             }
         }
-        Ok(child.wait()?.code().unwrap_or(-1))
+        let code = child.wait()?.code().unwrap_or(-1);
+        if let Some(mut log) = log
+            && log.take_stop()
+        {
+            let stopped = stopped_result();
+            log.line(&stopped, &now_iso());
+            line(&stopped);
+        }
+        Ok(code)
+    }
+}
+
+/// How long a run's log is kept.
+const LOG_KEEP: Duration = Duration::from_secs(30 * 86_400);
+
+/// The time now, as a transcript entry gives it.
+fn now_iso() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// The result a stopped run ends with: blocked, with a question, so the task waits for the
+/// founder instead of being tried again.
+fn stopped_result() -> String {
+    serde_json::json!({"type": "result", "subtype": "success", "is_error": false, "result": "Stopped from the jazari dashboard.",
+        "structured_output": {"status": "blocked", "summary": "Stopped from the jazari dashboard before it finished.",
+            "needs_founder": {"question": "You stopped this run from the dashboard. Reply to run the task again: the worker gets your reply."}}})
+    .to_string()
+}
+
+/// One run's output, saved for the dashboard's session list as JSONL that reads like a Claude Code
+/// transcript: each line gets the time it arrived and the folder it ran in, the prompt comes
+/// first, and the result line is followed by the turn's duration. The host writes the file from
+/// the run's output, so nothing in the container can change it, and the container needs no extra
+/// mount. The file is named once the session id is known, which the first line of a run gives.
+pub struct RunLog {
+    logs: PathBuf,
+    product: String,
+    task: i64,
+    cwd: String,
+    /// Lines that came before the session id.
+    pending: Vec<String>,
+    file: Option<std::fs::File>,
+    session: Option<String>,
+}
+
+impl RunLog {
+    /// The log of a run in `workdir` (`/work/task-<id>`) of the container `jazari-<product>`, or
+    /// None for anything else. A stop request left from an earlier run of the task is removed.
+    pub fn open(logs: &Path, container: &str, workdir: &str, command: &[String]) -> Option<RunLog> {
+        let product = container.strip_prefix("jazari-").filter(|p| super::store::valid_name(p))?;
+        let task: i64 = workdir.rsplit('/').next()?.strip_prefix("task-")?.parse().ok()?;
+        let dir = logs.join(product);
+        std::fs::create_dir_all(&dir).ok()?;
+        prune(&dir, LOG_KEEP);
+        let _ = std::fs::remove_file(stop_file(logs, product, task));
+        let mut log = RunLog { logs: logs.to_path_buf(), product: product.to_string(), task, cwd: workdir.to_string(), pending: Vec::new(), file: None, session: None };
+        // `claude -p <prompt>`: the prompt is the founder's side of the conversation.
+        if let Some(prompt) = command.iter().position(|a| a == "-p").and_then(|i| command.get(i + 1)) {
+            let entry = serde_json::json!({"type": "user", "message": {"role": "user", "content": prompt}});
+            log.pending.push(log.stamp(entry, &now_iso()));
+        }
+        Some(log)
+    }
+
+    fn stamp(&self, mut v: Value, at: &str) -> String {
+        if let Some(o) = v.as_object_mut() {
+            o.insert("timestamp".into(), at.into());
+            o.insert("cwd".into(), self.cwd.clone().into());
+            if let Some(s) = &self.session {
+                o.entry("sessionId").or_insert(s.clone().into());
+            }
+        }
+        v.to_string()
+    }
+
+    /// Adds one line of the run's output, received at `at`. Lines that aren't JSON are left out.
+    pub fn line(&mut self, text: &str, at: &str) {
+        let Ok(v) = serde_json::from_str::<Value>(text) else { return };
+        if self.session.is_none()
+            && let Some(s) = v["session_id"].as_str().filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        {
+            self.session = Some(s.to_string());
+            let path = log_file(&self.logs, &self.product, self.task, s);
+            self.file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok();
+        }
+        let mut out = vec![self.stamp(v.clone(), at)];
+        if v["type"] == "result" {
+            let turn = serde_json::json!({"type": "system", "subtype": "turn_duration", "durationMs": v["duration_ms"].as_f64().unwrap_or(0.0)});
+            out.push(self.stamp(turn, at));
+        }
+        self.pending.extend(out);
+        if let Some(f) = self.file.as_mut() {
+            use std::io::Write;
+            for l in self.pending.drain(..) {
+                let _ = writeln!(f, "{l}");
+            }
+        }
+    }
+
+    /// Whether the dashboard asked this run to stop. The request is used up.
+    pub fn take_stop(&mut self) -> bool {
+        let path = stop_file(&self.logs, &self.product, self.task);
+        let asked = std::fs::read_to_string(&path).is_ok_and(|s| Some(s.trim()) == self.session.as_deref());
+        if asked {
+            let _ = std::fs::remove_file(path);
+        }
+        asked
+    }
+}
+
+/// Removes the run logs in `dir` older than `keep`.
+fn prune(dir: &Path, keep: Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > keep);
+        if old && e.path().extension().is_some_and(|x| x == "jsonl") {
+            let _ = std::fs::remove_file(e.path());
+        }
     }
 }
 
@@ -487,6 +612,49 @@ pub mod tests {
         assert_eq!(o.follow_ups[0], FollowUp { role: "qa".into(), title: "Load test login".into(), brief: "100 rps".into() });
         assert_eq!((o.input, o.output, o.cache_read), (15, 20, 300));
         assert_eq!(o.limits.unwrap().five_hour.unwrap().used_pct, 20.0);
+    }
+
+    #[test]
+    fn a_run_log_reads_as_a_transcript_and_a_stop_ends_the_run_as_a_question() {
+        let logs = std::env::temp_dir().join(format!("jazari-runlog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&logs);
+        let command: Vec<String> = ["claude", "-p", "Task #7: Add rate limiting"].map(String::from).to_vec();
+        assert!(RunLog::open(&logs, "jazari-shop", "/work/.skills", &command).is_none(), "only task runs are logged");
+        assert!(RunLog::open(&logs, "jazari-../x", "/work/task-7", &command).is_none());
+        std::fs::create_dir_all(logs.join("shop")).unwrap();
+        std::fs::write(stop_file(&logs, "shop", 7), "s-old").unwrap();
+        let mut log = RunLog::open(&logs, "jazari-shop", "/work/task-7", &command).unwrap();
+        assert!(!stop_file(&logs, "shop", 7).exists(), "a stop left from an earlier run is removed");
+        let at = "2026-11-30T10:00:00.000Z";
+        log.line("{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-1\"}", at);
+        log.line("not json", at);
+        log.line(&json!({"type": "assistant", "session_id": "s-1", "message": {"id": "m1", "model": "claude-sonnet-5-5", "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "Added it."}], "usage": {"input_tokens": 10, "output_tokens": 5}}}).to_string(), at);
+        log.line(&json!({"type": "result", "subtype": "success", "session_id": "s-1", "duration_ms": 4000}).to_string(), at);
+        let path = logs.join("shop").join("task-7-s-1.jsonl");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let kinds: Vec<&str> = lines.iter().map(|l| l["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["user", "system", "assistant", "result", "system"]);
+        assert_eq!(lines[0]["message"]["content"], "Task #7: Add rate limiting");
+        assert!(lines.iter().all(|l| l["timestamp"].is_string() && l["cwd"] == "/work/task-7"));
+        assert_eq!((lines[4]["subtype"].as_str(), lines[4]["durationMs"].as_f64()), (Some("turn_duration"), Some(4000.0)));
+        let mut reader = crate::transcript::TranscriptReader::new(path);
+        reader.poll();
+        let stats = reader.stats();
+        assert_eq!((stats.tokens.output, stats.model.as_deref()), (5, Some("claude-sonnet-5-5")));
+        assert!(matches!(&stats.timeline[0].kind, crate::model::EventKind::Prompt(p) if p.contains("Task #7")));
+        assert!(stats.turn_ended_at.is_some());
+
+        assert!(!log.take_stop());
+        std::fs::write(stop_file(&logs, "shop", 7), "s-other").unwrap();
+        assert!(!log.take_stop(), "a stop names the run it is for");
+        std::fs::write(stop_file(&logs, "shop", 7), "s-1\n").unwrap();
+        assert!(log.take_stop() && !stop_file(&logs, "shop", 7).exists());
+        let o = read(&[stopped_result()]);
+        assert_eq!(o.kind, Kind::Blocked);
+        assert!(o.needs_founder.unwrap().question.contains("stopped this run"));
+        let _ = std::fs::remove_dir_all(&logs);
     }
 
     #[test]

@@ -10,6 +10,11 @@ GitHub release. Keep each bullet to one short line.
 - That card has no buttons, so the same answer is not sent again; jazari does not answer it by itself
 - A blocked run that names no question (for example only "placeholder") counts as a failed run
 - `jazari build run` shows a spinner with the running task and its time, so you can see that it works
+- The session list shows each run of a `jazari build run` worker, with its task as the name
+- A new TYPE column says who runs a session: `you` or `jazari`, with the worker's role when wide
+- `enter` and `o` show a worker's history, tokens and last reply from its saved run log
+- `r` on a worker opens its question or approval in the Build view; `x` stops a running worker
+- A stopped worker's task waits for your reply instead of running again
 
 ## 1.0.17 - 2026-11-29
 
