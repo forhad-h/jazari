@@ -34,7 +34,7 @@ skills). Use the lines below as written.
 jazari watch say "what this session is doing"            # shown on this session in jazari's dashboard
 jazari watch say --attention "what you need from the user" # also notifies the user
 jazari build notify "short note for the user"      # send it to the user's paired Telegram chat (if set up)
-jazari build tasks | prefs | quality | retro | limits # jazari: the queue, the founder's preferences, gate pass rates, the team retro, usage
+jazari build status | tasks | products | prefs | quality | retro | limits # jazari: its state, the queue, the products, the founder's preferences, gate pass rates, the team retro, usage
 jazari build limits --max-5h 40 --max-7d 30         # the founder's caps on jazari's usage (--max-tokens-5h 2M, "off", --clear); only when the user asks
 jazari build new|idea|feedback|prefer|forget|mode   # jazari: start or steer products (see `jazari build --help`)
 jazari build report <task> --ai                     # what jazari did for a build task and why: the full report

@@ -9,6 +9,7 @@ mod audit;
 mod bridge;
 mod cadence;
 mod card;
+pub mod commands;
 pub mod dashboard;
 mod egress;
 mod evals;
@@ -35,37 +36,24 @@ use telegram::{Bot, Curl};
 
 #[derive(Subcommand)]
 pub enum JazariCmd {
-    /// Save a handoff prompt (stdin or --file) and open a new terminal where a fresh session starts from it.
-    Handoff(crate::handoff::HandoffArgs),
-    /// List the rules a Claude Code session can start with, or print the command that loads a chosen set.
-    Rules(crate::rules::RulesArgs),
-    /// Write, edit, copy or delete your own prompts: `new` drafts one from a rough idea with Claude.
-    #[command(subcommand)]
-    Prompt(crate::prompt_gen::PromptCmd),
-    /// List, write, edit, copy, delete or install skills: `new` writes one from a rough idea with Claude.
-    #[command(subcommand)]
-    Skill(crate::prompt_gen::SkillCmd),
-    /// The prompts and skills saved for this folder's project: show, edit, add, remove, clear, list.
-    Project(crate::project::ProjectArgs),
-    /// Print the `claude` command that starts a session with the coordination rules.
-    Coordination(crate::rules::CoordinationArgs),
-    /// Connect your Telegram bot: pair a chat, send a test message, check or remove the pairing.
-    #[command(subcommand)]
-    Telegram(TelegramCmd),
-    /// Take commands about jazari's own work from the paired Telegram chat (runs until stopped).
-    Bridge,
-    /// Run the bridge or the supervisor in the background on macOS: it starts at login and again
-    /// after a crash. Nothing runs this way until you install it.
-    #[command(subcommand)]
-    Service(ServiceCmd),
-    /// Send a message to the paired Telegram chat (credentials in it are redacted).
-    Notify {
-        /// The message; read from stdin when left out.
-        message: Vec<String>,
+    /// Start a product from an idea: a new git repo, and a task for the Chief of Staff to plan it.
+    New {
+        name: String,
+        /// The idea, in your own words.
+        idea: Vec<String>,
+        /// Keep improving it after your tasks are done (see `mode`).
+        #[arg(long)]
+        autonomous: bool,
     },
+    /// List the products, and show which one is current.
+    Products,
+    /// Choose the current product: the shell and Telegram use it when a command names no product.
+    Use { product: String },
     /// Add or list the products jazari works on (each gets its own container).
     #[command(subcommand)]
     Product(ProductCmd),
+    /// Give an existing product a new idea for the Chief of Staff to plan.
+    Idea { product: String, idea: Vec<String> },
     /// Queue a task for a product's workers.
     Task {
         product: String,
@@ -81,6 +69,18 @@ pub enum JazariCmd {
         #[arg(long, default_value = "")]
         brief: String,
     },
+    /// Answer a blocked task's question; it goes back in the queue with your answer.
+    Answer { task: i64, answer: Vec<String> },
+    /// Approve a task's deploy, spend or contact request.
+    Approve { task: i64 },
+    /// Deny a task's deploy, spend or contact request.
+    Deny { task: i64 },
+    /// Accept a proposal from jazari (an automatic check for a recurring problem).
+    Accept { id: i64 },
+    /// Ignore a proposal from jazari.
+    Ignore { id: i64 },
+    /// Products, tasks, the usage at the last run, and the machine's disk and memory.
+    Status,
     /// List tasks: running and blocked first, then queued, then finished.
     Tasks {
         #[arg(long)]
@@ -88,8 +88,6 @@ pub enum JazariCmd {
         #[arg(short = 'n', long, default_value_t = 30)]
         limit: usize,
     },
-    /// Show or set your Claude plan (pro, max5, max20); it sets how hard jazari works and what it keeps for you.
-    Plan { plan: Option<String> },
     /// The last usage reading, your caps, and whether jazari would start a task now. With options,
     /// sets the caps; "off" removes one cap.
     Limits {
@@ -109,28 +107,6 @@ pub enum JazariCmd {
         #[arg(long, conflicts_with_all = ["max_5h", "max_7d", "max_tokens_5h", "max_tokens_7d"])]
         clear: bool,
     },
-    /// Run the supervisor: take queued tasks one at a time until stopped (--once: at most one task).
-    Run {
-        #[arg(long)]
-        once: bool,
-        /// Start even if the persona checks (`jazari build evals`) block.
-        #[arg(long)]
-        skip_evals: bool,
-    },
-    /// Check the team after a change to personas, rubrics or the evaluator: lint for free, then
-    /// calibrate the judges with known-good and known-bad cases, with effort matched to the change.
-    Evals {
-        /// Check everything at full effort, as if nothing had been checked before.
-        #[arg(long)]
-        all: bool,
-        /// Show what changed and what would run, without running it.
-        #[arg(long)]
-        dry_run: bool,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Check that the audit record is whole.
-    Audit,
     /// Print a task's report: what jazari did and why, for a person (default) or an AI session (--ai).
     Report {
         task: i64,
@@ -151,49 +127,35 @@ pub enum JazariCmd {
         #[arg(short = 'n', long, default_value_t = 30)]
         limit: usize,
     },
-    /// Start a product from an idea: a new git repo, and a task for the Chief of Staff to plan it.
-    New {
-        name: String,
-        /// The idea, in your own words.
-        idea: Vec<String>,
-        /// Keep improving it after your tasks are done (see `mode`).
-        #[arg(long)]
-        autonomous: bool,
-    },
-    /// Set how a product works: `normal` stops when your tasks are done; `autonomous` keeps
-    /// improving it (bugs, security, UX, performance, docs, next improvements).
-    Mode { product: String, mode: String },
-    /// Let jazari answer a worker's routine question with the worker's recommended option (`on`,
-    /// the default), or send every question to you (`off`).
-    AutoAnswer {
-        product: String,
-        #[arg(value_parser = ["on", "off"])]
-        state: String,
-    },
     /// Tell the team something about how you like the work done; jazari learns it after a few times.
     Feedback { product: String, text: Vec<String> },
     /// Set a preference now: a product (or `all`), an area (design, copy, code, product, process,
     /// communication) and the rule.
     Prefer { product: String, area: String, rule: Vec<String> },
-    /// Drop a preference (it stays in the history).
-    Forget { id: i64 },
     /// List what jazari has learned about how you like the work done.
     Prefs {
         #[arg(long)]
         product: Option<String>,
     },
-    /// Accept a proposal from jazari (an automatic check for a recurring problem).
-    Accept { id: i64 },
-    /// Ignore a proposal from jazari.
-    Ignore { id: i64 },
-    /// Give an existing product a new idea for the Chief of Staff to plan.
-    Idea { product: String, idea: Vec<String> },
-    /// Answer a blocked task's question; it goes back in the queue with your answer.
-    Answer { task: i64, answer: Vec<String> },
-    /// Approve a task's deploy, spend or contact request.
-    Approve { task: i64 },
-    /// Deny a task's deploy, spend or contact request.
-    Deny { task: i64 },
+    /// Drop a preference (it stays in the history).
+    Forget { id: i64 },
+    /// Set how a product works: `normal` stops when your tasks are done; `autonomous` keeps
+    /// improving it (bugs, security, UX, performance, docs, next improvements).
+    Mode { product: String, mode: String },
+    /// Let jazari answer a worker's routine question with the worker's recommended option (`on`,
+    /// the default), or send every question to you (`off`).
+    #[command(alias = "autoanswer")]
+    AutoAnswer {
+        product: String,
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
+    /// Show or set your Claude plan (pro, max5, max20); it sets how hard jazari works and what it keeps for you.
+    Plan { plan: Option<String> },
+    /// Start no new task for a while (30m, 2h, 1d) or until `resume`; a running task finishes.
+    Pause { duration: Option<String> },
+    /// Start tasks again after `pause`.
+    Resume,
     /// List the roles workers can take, with their model tier and rubric.
     Personas {
         /// Copy the built-in personas.md and rubrics.md to ~/.jazari/build/ to edit; jazari uses those copies.
@@ -208,6 +170,62 @@ pub enum JazariCmd {
         #[arg(long)]
         now: bool,
     },
+    /// Check the team after a change to personas, rubrics or the evaluator: lint for free, then
+    /// calibrate the judges with known-good and known-bad cases, with effort matched to the change.
+    Evals {
+        /// Check everything at full effort, as if nothing had been checked before.
+        #[arg(long)]
+        all: bool,
+        /// Show what changed and what would run, without running it.
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check that the audit record is whole.
+    Audit,
+    /// Connect your Telegram bot: pair a chat, send a test message, check or remove the pairing.
+    #[command(subcommand)]
+    Telegram(TelegramCmd),
+    /// Take commands about jazari's own work from the paired Telegram chat (runs until stopped).
+    Bridge,
+    /// Run the bridge or the supervisor in the background on macOS: it starts at login and again
+    /// after a crash. Nothing runs this way until you install it.
+    #[command(subcommand)]
+    Service(ServiceCmd),
+    /// Send a message to the paired Telegram chat (credentials in it are redacted).
+    Notify {
+        /// The message; read from stdin when left out.
+        message: Vec<String>,
+    },
+    /// Run the supervisor: take queued tasks one at a time until stopped (--once: at most one task).
+    Run {
+        #[arg(long)]
+        once: bool,
+        /// Start even if the persona checks (`jazari build evals`) block.
+        #[arg(long)]
+        skip_evals: bool,
+    },
+    /// Save a handoff prompt (stdin or --file) and open a new terminal where a fresh session starts from it.
+    #[command(hide = true)]
+    Handoff(crate::handoff::HandoffArgs),
+    /// List the rules a Claude Code session can start with, or print the command that loads a chosen set.
+    #[command(hide = true)]
+    Rules(crate::rules::RulesArgs),
+    /// Write, edit, copy or delete your own prompts: `new` drafts one from a rough idea with Claude.
+    #[command(hide = true)]
+    #[command(subcommand)]
+    Prompt(crate::prompt_gen::PromptCmd),
+    /// List, write, edit, copy, delete or install skills: `new` writes one from a rough idea with Claude.
+    #[command(hide = true)]
+    #[command(subcommand)]
+    Skill(crate::prompt_gen::SkillCmd),
+    /// The prompts and skills saved for this folder's project: show, edit, add, remove, clear, list.
+    #[command(hide = true)]
+    Project(crate::project::ProjectArgs),
+    /// Print the `claude` command that starts a session with the coordination rules.
+    #[command(hide = true)]
+    Coordination(crate::rules::CoordinationArgs),
 }
 
 #[derive(Subcommand)]
@@ -321,12 +339,14 @@ pub fn run(cmd: JazariCmd) -> anyhow::Result<()> {
             bot()?.send(chat()?, text.trim())
         }
         JazariCmd::Product(ProductCmd::Add { name, repo }) => {
-            let repo = std::fs::canonicalize(&repo).map_err(|e| anyhow::anyhow!("{}: {e}", repo.display()))?;
-            anyhow::ensure!(repo.join(".git").exists(), "{} isn't a git repo", repo.display());
-            open()?.add_product(&name, &repo.to_string_lossy(), crate::now())?;
-            println!("Added {name} ({}). Its container is created at its first task.", repo.display());
+            println!("{}", add_product(&open()?, &name, &repo)?);
             Ok(())
         }
+        JazariCmd::Products => run_command(commands::Command::Products),
+        JazariCmd::Use { product } => run_command(commands::Command::Use(product)),
+        JazariCmd::Status => run_command(commands::Command::Status),
+        JazariCmd::Pause { duration } => run_command(commands::Command::Pause(duration)),
+        JazariCmd::Resume => run_command(commands::Command::Resume),
         JazariCmd::Product(ProductCmd::List) => {
             for p in open()?.products()? {
                 println!("{:<20} {}", p.name, p.repo);
@@ -334,10 +354,7 @@ pub fn run(cmd: JazariCmd) -> anyhow::Result<()> {
             Ok(())
         }
         JazariCmd::Task { product, title, role, priority, brief } => {
-            let title = title.join(" ");
-            let role = personas::resolve(&role);
-            let task = store::NewTask { product: &product, role: &role, title: &title, brief: &brief, priority, ..Default::default() };
-            let id = open()?.add_task(&task, crate::now())?;
+            let id = queue_task(&open()?, &product, &title.join(" "), &role, priority, &brief)?;
             println!("Queued task #{id} for {product}.");
             Ok(())
         }
@@ -353,20 +370,8 @@ pub fn run(cmd: JazariCmd) -> anyhow::Result<()> {
             println!("{}", if counts.is_empty() { "No tasks yet.".to_string() } else { counts.join(" · ") });
             Ok(())
         }
-        JazariCmd::Plan { plan: None } => {
-            let p = limits::plan();
-            let prof = p.profile();
-            println!("Plan: {} — keeps {:.0}% of the 5-hour and {:.0}% of the 7-day window for you, up to {} turns per task.", p.label(), prof.reserve_5h, prof.reserve_7d, prof.max_turns);
-            let caps = limits::caps();
-            if !caps.is_empty() {
-                println!("Caps: {} (`jazari build limits`). A percent cap replaces the reserve for its window.", caps.describe());
-            }
-            Ok(())
-        }
-        JazariCmd::Plan { plan: Some(p) } => {
-            let plan = limits::Plan::parse(&p).ok_or_else(|| anyhow::anyhow!("expected pro, max5 or max20"))?;
-            limits::set_plan(plan)?;
-            println!("Plan set to {}.", plan.label());
+        JazariCmd::Plan { plan: p } => {
+            println!("{}", plan(p.as_deref())?);
             Ok(())
         }
         JazariCmd::Limits { clear: true, .. } => {
@@ -448,8 +453,7 @@ pub fn run(cmd: JazariCmd) -> anyhow::Result<()> {
             Ok(())
         }
         JazariCmd::AutoAnswer { product, state } => {
-            open()?.set_auto_answers(&product, state == "on")?;
-            println!("{}", if state == "on" { format!("jazari answers routine questions for {product} with the worker's recommended option.") } else { format!("Every question for {product} now comes to you.") });
+            println!("{}", set_auto_answers(&open()?, &product, state == "on")?);
             Ok(())
         }
         JazariCmd::Feedback { product, text } => {
@@ -495,18 +499,7 @@ pub fn run(cmd: JazariCmd) -> anyhow::Result<()> {
             Ok(())
         }
         JazariCmd::Quality => {
-            let store = open()?;
-            let rows = store.quality()?;
-            if rows.is_empty() {
-                println!("No judgments yet.");
-            }
-            println!("{:<26} {:<9} {:>6} {:>7} {:>6}", "ROLE", "GATE", "TIMES", "PASSED", "SCORE");
-            for (role, stage, n, passed, score) in rows {
-                let pct = if n > 0 { passed * 100 / n } else { 0 };
-                let score = score.map(|s| format!("{s:.1}")).unwrap_or_else(|| "-".into());
-                let up = if stage == "eval" && store.get(&format!("upgrade:{role}"))?.is_some() { "  ↑ moved to the lead model" } else { "" };
-                println!("{role:<26} {stage:<9} {n:>6} {pct:>6}% {score:>6}{up}");
-            }
+            println!("{}", quality_text(&open()?)?);
             Ok(())
         }
         JazariCmd::Retro { now } => {
@@ -546,12 +539,85 @@ pub fn run(cmd: JazariCmd) -> anyhow::Result<()> {
                 println!("jazari now uses these copies. `jazari build evals` checks your changes, with effort matched to their size.");
                 return Ok(());
             }
-            for p in personas::all() {
-                println!("{:<26} {:<6} {:<9} {}", p.key, format!("{:?}", p.tier).to_lowercase(), p.rubric, p.title);
-            }
+            println!("{}", personas_text());
             Ok(())
         }
     }
+}
+
+/// Runs a shared command as `jazari build <command>` and prints its reply.
+fn run_command(cmd: commands::Command) -> anyhow::Result<()> {
+    println!("{}", commands::execute(cmd, commands::Surface::Terminal, &commands::Machine, false));
+    Ok(())
+}
+
+/// The roles workers can take, one per line.
+fn personas_text() -> String {
+    personas::all().iter().map(|p| format!("{:<26} {:<6} {:<9} {}", p.key, format!("{:?}", p.tier).to_lowercase(), p.rubric, p.title)).collect::<Vec<_>>().join("\n")
+}
+
+/// How each role's work fares at each gate.
+fn quality_text(store: &store::Store) -> anyhow::Result<String> {
+    let rows = store.quality()?;
+    let mut out = Vec::new();
+    if rows.is_empty() {
+        out.push("No judgments yet.".to_string());
+    }
+    out.push(format!("{:<26} {:<9} {:>6} {:>7} {:>6}", "ROLE", "GATE", "TIMES", "PASSED", "SCORE"));
+    for (role, stage, n, passed, score) in rows {
+        let pct = if n > 0 { passed * 100 / n } else { 0 };
+        let score = score.map(|s| format!("{s:.1}")).unwrap_or_else(|| "-".into());
+        let up = if stage == "eval" && store.get(&format!("upgrade:{role}"))?.is_some() { "  ↑ moved to the lead model" } else { "" };
+        out.push(format!("{role:<26} {stage:<9} {n:>6} {pct:>6}% {score:>6}{up}"));
+    }
+    Ok(out.join("\n"))
+}
+
+/// Shows the Claude plan and the caps, or sets the plan.
+fn plan(set: Option<&str>) -> anyhow::Result<String> {
+    if let Some(p) = set {
+        let plan = limits::Plan::parse(p).ok_or_else(|| anyhow::anyhow!("expected pro, max5 or max20"))?;
+        limits::set_plan(plan)?;
+        return Ok(format!("Plan set to {}.", plan.label()));
+    }
+    let p = limits::plan();
+    let prof = p.profile();
+    let mut out = format!("Plan: {} — keeps {:.0}% of the 5-hour and {:.0}% of the 7-day window for you, up to {} turns per task.", p.label(), prof.reserve_5h, prof.reserve_7d, prof.max_turns);
+    let caps = limits::caps();
+    if !caps.is_empty() {
+        out.push_str(&format!("\nCaps: {} (`jazari build limits`). A percent cap replaces the reserve for its window.", caps.describe()));
+    }
+    Ok(out)
+}
+
+fn set_auto_answers(store: &store::Store, product: &str, on: bool) -> anyhow::Result<String> {
+    store.set_auto_answers(product, on)?;
+    Ok(if on { format!("jazari answers routine questions for {product} with the worker's recommended option.") } else { format!("Every question for {product} now comes to you.") })
+}
+
+/// Queues one task for a role.
+fn queue_task(store: &store::Store, product: &str, title: &str, role: &str, priority: i64, brief: &str) -> anyhow::Result<i64> {
+    anyhow::ensure!(!title.trim().is_empty(), "say what the task is");
+    anyhow::ensure!(store.product(product)?.is_some(), "no product called {product}");
+    let role = personas::resolve(role);
+    store.add_task(&store::NewTask { product, role: &role, title: title.trim(), brief, priority, ..Default::default() }, crate::now())
+}
+
+/// `~/code/shop` → the folder in the home folder.
+fn expand_home(path: &str) -> PathBuf {
+    match path.strip_prefix("~/") {
+        Some(rest) => std::env::var_os("HOME").map(|h| PathBuf::from(h).join(rest)).unwrap_or_else(|| PathBuf::from(path)),
+        None => PathBuf::from(path),
+    }
+}
+
+/// Adds a git repo as a product and makes it the current product.
+fn add_product(store: &store::Store, name: &str, repo: &std::path::Path) -> anyhow::Result<String> {
+    let repo = std::fs::canonicalize(repo).map_err(|e| anyhow::anyhow!("{}: {e}", repo.display()))?;
+    anyhow::ensure!(repo.join(".git").exists(), "{} isn't a git repo", repo.display());
+    store.add_product(name, &repo.to_string_lossy(), crate::now())?;
+    store.put(commands::CURRENT, name)?;
+    Ok(format!("Added {name} ({}). Its container is created at its first task.", repo.display()))
 }
 
 /// What the Chief of Staff is asked to do with a new idea.
@@ -610,7 +676,6 @@ pub(crate) fn feedback(store: &store::Store, product: &str, text: &str) -> anyho
     anyhow::ensure!(!text.trim().is_empty(), "say what you'd like");
     anyhow::ensure!(product == "all" || store.product(product)?.is_some(), "no product called {product}");
     store.add_signal(if product == "all" { "*" } else { product }, "feedback", text, crate::now())?;
-    store.put("last_product", product)?;
     Ok("Noted. jazari learns it as a preference once you have said it a few times. To make it a rule now, use /prefer.".into())
 }
 
@@ -757,6 +822,7 @@ pub(crate) fn create_product(store: &store::Store, name: &str, idea: &str) -> an
     git(&["commit", "-q", "-m", "chore: start the product"])?;
     let repo = std::fs::canonicalize(&repo)?;
     store.add_product(name, &repo.to_string_lossy(), crate::now())?;
+    store.put(commands::CURRENT, name)?;
     Ok((repo.clone(), queue_idea(store, name, idea)?))
 }
 
@@ -776,8 +842,11 @@ pub(crate) fn decide(store: &store::Store, task: i64, approve: bool) -> anyhow::
 }
 
 /// The tasks running, waiting for the founder, and queued next, for Telegram.
-pub(crate) fn task_summary(store: &store::Store) -> anyhow::Result<String> {
-    let tasks = store.tasks(None, 200)?;
+pub(crate) fn task_summary(store: &store::Store, product: Option<&str>) -> anyhow::Result<String> {
+    if let Some(p) = product {
+        anyhow::ensure!(store.product(p)?.is_some(), "no product called {p}. /products lists them");
+    }
+    let tasks = store.tasks(product, 200)?;
     let mut out = Vec::new();
     let line = |t: &store::Task| format!("#{} {} · {} · {}", t.id, t.product, t.role, crate::hook::truncate(&t.title, 70));
     let running: Vec<_> = tasks.iter().filter(|t| t.status == "running").map(line).collect();

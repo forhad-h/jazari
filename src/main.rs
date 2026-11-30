@@ -72,6 +72,22 @@ struct Cli {
     top: Option<Top>,
 }
 
+/// The groups and the first steps after the list of `jazari build --help`.
+const BUILD_HELP: &str = "Commands by group:
+  Start:        new, products, use, product add, idea, task
+  Decide:       answer, approve, deny, accept, ignore
+  Follow:       status, tasks, limits, report, reports
+  Preferences:  feedback, prefer, prefs, forget
+  Settings:     mode, auto-answer, plan, pause, resume
+  Team:         personas, quality, retro, evals, audit
+  Setup:        telegram, bridge, service, notify, run
+  Your own Claude Code sessions: handoff, rules, prompt, skill, project, coordination
+
+First time:
+  1. jazari build telegram pair         (optional: talk to jazari from your phone)
+  2. jazari build new notes \"A private notes app\"
+  3. jazari build run                   (starts the work)";
+
 #[derive(Subcommand)]
 enum Top {
     /// Watch and protect: the dashboard (alone), sessions, usage, disk, memory and risky commands.
@@ -79,8 +95,8 @@ enum Top {
         #[command(subcommand)]
         cmd: Option<Cmd>,
     },
-    /// Build: products and tasks, Telegram, handoff, prompts and skills.
-    #[command(subcommand)]
+    /// Build products with a team of AI roles on your Claude subscription.
+    #[command(subcommand, after_help = BUILD_HELP)]
     Build(jazari::JazariCmd),
     /// Start Claude Code here with the project's prompts and skills, or your defaults.
     Claude(launch::ClaudeArgs),

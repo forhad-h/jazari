@@ -3,6 +3,7 @@
 //! hand are neither controlled from Telegram nor reported to it: they need the founder at the
 //! computer.
 
+use super::commands::{self, Machine, Surface};
 use super::telegram::{Bot, Transport};
 use crate::focus::{Request, Tap};
 use std::io::Write;
@@ -15,124 +16,9 @@ const PAIR_SECS: f64 = 600.0;
 /// Wrong codes, one per chat, accepted before pairing gives up.
 const PAIR_TRIES: u32 = 5;
 
-#[derive(Debug, PartialEq)]
-pub enum Command {
-    Help,
-    Status,
-    Pause(Option<String>),
-    Resume,
-    /// `/tell` or `/stop`: they would reach a session the founder started, which Telegram may not.
-    HostOnly,
-    Idea { product: String, text: String },
-    New { name: String, idea: String },
-    Tasks,
-    Answer { task: i64, text: String },
-    Decide { task: i64, approve: bool },
-    Feedback { product: Option<String>, text: String },
-    Prefer { product: String, area: String, rule: String },
-    Forget(i64),
-    Prefs,
-    Mode { product: String, mode: String },
-    Proposal { id: i64, accept: bool },
-    Unknown(String),
-}
-
-/// `/idea@MyBot shop add search` → `Idea { product: "shop", text: "add search" }`.
-pub fn parse(text: &str) -> Command {
-    let text = text.trim();
-    // A plain message, not a command, is feedback on the product the founder last talked about.
-    if !text.starts_with('/') {
-        return if text.is_empty() { Command::Unknown("Send /help for the commands.".into()) } else { Command::Feedback { product: None, text: text.into() } };
-    }
-    let (head, rest) = text.split_once(char::is_whitespace).map_or((text, ""), |(h, r)| (h, r.trim()));
-    let name = head.trim_start_matches('/').split('@').next().unwrap_or("").to_ascii_lowercase();
-    let arg = |s: &str| Some(s.to_string()).filter(|s| !s.is_empty());
-    match name.as_str() {
-        "start" | "help" => Command::Help,
-        "status" => Command::Status,
-        "pause" => Command::Pause(arg(rest)),
-        "resume" => Command::Resume,
-        "tell" | "stop" => Command::HostOnly,
-        "idea" => match rest.split_once(char::is_whitespace) {
-            Some((p, t)) if !t.trim().is_empty() => Command::Idea { product: p.into(), text: t.trim().into() },
-            _ => Command::Unknown("usage: /idea <product> <the idea>".into()),
-        },
-        "new" => match rest.split_once(char::is_whitespace) {
-            Some((n, t)) if !t.trim().is_empty() => Command::New { name: n.into(), idea: t.trim().into() },
-            _ => Command::Unknown("usage: /new <name> <the idea>".into()),
-        },
-        "tasks" => Command::Tasks,
-        "answer" => match rest.split_once(char::is_whitespace).and_then(|(id, t)| Some((id.trim_start_matches('#').parse().ok()?, t.trim()))) {
-            Some((task, t)) if !t.is_empty() => Command::Answer { task, text: t.into() },
-            _ => Command::Unknown("usage: /answer <task> <your answer>".into()),
-        },
-        "approve" | "deny" => match rest.trim_start_matches('#').parse() {
-            Ok(task) => Command::Decide { task, approve: name == "approve" },
-            Err(_) => Command::Unknown(format!("usage: /{name} <task>")),
-        },
-        "feedback" => match rest.split_once(char::is_whitespace) {
-            Some((p, t)) if !t.trim().is_empty() => Command::Feedback { product: Some(p.into()), text: t.trim().into() },
-            _ => Command::Unknown("usage: /feedback <product|all> <what you'd like>".into()),
-        },
-        "prefer" => {
-            let mut parts = rest.splitn(3, char::is_whitespace);
-            match (parts.next(), parts.next(), parts.next().map(str::trim)) {
-                (Some(p), Some(a), Some(r)) if !r.is_empty() => Command::Prefer { product: p.into(), area: a.to_ascii_lowercase(), rule: r.into() },
-                _ => Command::Unknown("usage: /prefer <product|all> <design|copy|code|product|process|communication> <rule>".into()),
-            }
-        }
-        "forget" => match rest.trim_start_matches('#').parse() {
-            Ok(id) => Command::Forget(id),
-            Err(_) => Command::Unknown("usage: /forget <preference id>".into()),
-        },
-        "prefs" => Command::Prefs,
-        "mode" => match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
-            [p, m] => Command::Mode { product: p.to_string(), mode: m.to_ascii_lowercase() },
-            _ => Command::Unknown("usage: /mode <product> normal|autonomous".into()),
-        },
-        "accept" | "ignore" => match rest.trim_start_matches('#').parse() {
-            Ok(id) => Command::Proposal { id, accept: name == "accept" },
-            Err(_) => Command::Unknown(format!("usage: /{name} <proposal>")),
-        },
-        _ => Command::Unknown(format!("I don't know {head:?}.")),
-    }
-}
-
-pub const HELP: &str = "jazari commands:
-/new <name> <idea> – start a product from an idea
-/idea <product> <idea> – give a product a new idea
-/tasks – what the team is doing and what waits for you
-/answer <task> <answer> – answer a task's question
-/approve <task>, /deny <task> – decide on a deploy, spend or contact
-/mode <product> normal|autonomous – stop after your tasks, or keep improving
-/feedback <product|all> <text> – how you like the work (a plain message works too)
-/prefer <product|all> <area> <rule> – set a preference now
-/prefs, /forget <id> – see or drop what jazari learned about you
-/status – products, tasks, usage and the machine's disk and memory
-/pause [30m|2h|1d] – pause product work
-/resume – turn product work back on
-Sessions you started yourself can only be controlled at your computer, from the jazari dashboard.";
-
-/// The reply to `/tell` and `/stop`.
-pub const HOST_ONLY: &str = "Sessions you started yourself can only be controlled at your computer, from the jazari dashboard.";
-
-/// What the bridge does to the machine, so tests run without one.
-pub trait Ops {
-    fn status(&self) -> String;
-    fn pause(&self, duration: Option<&str>) -> anyhow::Result<String>;
-    fn resume(&self) -> anyhow::Result<String>;
-    fn idea(&self, product: &str, text: &str) -> anyhow::Result<String>;
-    fn new_product(&self, name: &str, idea: &str) -> anyhow::Result<String>;
-    fn tasks(&self) -> anyhow::Result<String>;
-    /// `tapped`: the answer came from a button, so its words are an option a worker wrote.
-    fn answer(&self, task: i64, text: &str, tapped: bool) -> anyhow::Result<String>;
-    fn decide(&self, task: i64, approve: bool) -> anyhow::Result<String>;
-    fn feedback(&self, product: Option<&str>, text: &str) -> anyhow::Result<String>;
-    fn prefer(&self, product: &str, area: &str, rule: &str) -> anyhow::Result<String>;
-    fn forget(&self, id: i64) -> anyhow::Result<String>;
-    fn prefs(&self) -> anyhow::Result<String>;
-    fn mode(&self, product: &str, mode: &str) -> anyhow::Result<String>;
-    fn proposal(&self, id: i64, accept: bool) -> anyhow::Result<String>;
+/// What the bridge does to the machine, so tests run without one: the shared build commands, and
+/// the card that asks to close apps.
+pub trait Ops: commands::Ops {
     /// The latest request to close apps, waiting or not.
     fn focus(&self) -> Option<Request>;
     fn save_focus(&self, r: &Request);
@@ -140,100 +26,13 @@ pub trait Ops {
     fn focus_tap(&self, r: &mut Request, code: &str, tap: Tap) -> bool;
 }
 
-/// The reply to one command.
-/// Handles a command; `tapped` says it came from a button rather than from the founder's typing.
-pub fn handle_from(cmd: Command, ops: &dyn Ops, tapped: bool) -> String {
-    let done = |r: anyhow::Result<String>| r.unwrap_or_else(|e| format!("Couldn't: {e}"));
-    match cmd {
-        Command::Help => HELP.into(),
-        Command::Status => ops.status(),
-        Command::Pause(d) => done(ops.pause(d.as_deref())),
-        Command::Resume => done(ops.resume()),
-        Command::HostOnly => HOST_ONLY.into(),
-        Command::Idea { product, text } => done(ops.idea(&product, &text)),
-        Command::New { name, idea } => done(ops.new_product(&name, &idea)),
-        Command::Tasks => done(ops.tasks()),
-        Command::Answer { task, text } => done(ops.answer(task, &text, tapped)),
-        Command::Decide { task, approve } => done(ops.decide(task, approve)),
-        Command::Feedback { product, text } => done(ops.feedback(product.as_deref(), &text)),
-        Command::Prefer { product, area, rule } => done(ops.prefer(&product, &area, &rule)),
-        Command::Forget(id) => done(ops.forget(id)),
-        Command::Prefs => done(ops.prefs()),
-        Command::Mode { product, mode } => done(ops.mode(&product, &mode)),
-        Command::Proposal { id, accept } => done(ops.proposal(id, accept)),
-        Command::Unknown(why) => format!("{why}\n\n{HELP}"),
-    }
+/// The reply to one message from the paired chat; `tapped` says it came from a button rather
+/// than from the founder's typing.
+pub fn handle_from(text: &str, ops: &dyn Ops, tapped: bool) -> String {
+    commands::execute(commands::parse(text, &ops.context()), Surface::Telegram, ops, tapped)
 }
 
-/// The real machine: jazari's products and tasks, its pause, and the machine's health.
-pub struct Machine;
-
 impl Ops for Machine {
-    fn status(&self) -> String {
-        super::open().and_then(|s| super::sandbox_status(&s)).unwrap_or_else(|e| format!("Couldn't: {e}"))
-    }
-
-    fn pause(&self, duration: Option<&str>) -> anyhow::Result<String> {
-        let label = crate::act::pause_in(&super::dir(), "jazari.paused", duration)?;
-        Ok(format!("Paused product work{label}: the supervisor starts no new task. A task that is running finishes."))
-    }
-
-    fn resume(&self) -> anyhow::Result<String> {
-        Ok(if crate::act::resume_in(&super::dir(), "jazari.paused")? { "Product work is back on." } else { "Product work wasn't paused." }.into())
-    }
-
-    fn idea(&self, product: &str, text: &str) -> anyhow::Result<String> {
-        let id = super::queue_idea(&super::open()?, product, text)?;
-        Ok(format!("Idea queued as task #{id}: the Chief of Staff turns it into a plan and the first tasks."))
-    }
-
-    fn new_product(&self, name: &str, idea: &str) -> anyhow::Result<String> {
-        let (repo, id) = super::create_product(&super::open()?, name, idea)?;
-        Ok(format!("Created {name} in {}. Task #{id}: the Chief of Staff turns the idea into a plan. Run `jazari build run` if the supervisor isn't running.", repo.display()))
-    }
-
-    fn tasks(&self) -> anyhow::Result<String> {
-        super::task_summary(&super::open()?)
-    }
-
-    fn answer(&self, task: i64, text: &str, tapped: bool) -> anyhow::Result<String> {
-        super::answer_task(&super::open()?, task, text, !tapped)?;
-        Ok(format!("Thanks. Task #{task} is back in the queue with your answer."))
-    }
-
-    fn decide(&self, task: i64, approve: bool) -> anyhow::Result<String> {
-        super::decide(&super::open()?, task, approve)
-    }
-
-    fn feedback(&self, product: Option<&str>, text: &str) -> anyhow::Result<String> {
-        let store = super::open()?;
-        let product = match product {
-            Some(p) => p.to_string(),
-            None => store.get("last_product")?.or_else(|| store.products().ok().filter(|p| p.len() == 1).map(|p| p[0].name.clone())).unwrap_or_else(|| "all".into()),
-        };
-        super::feedback(&store, &product, text)
-    }
-
-    fn prefer(&self, product: &str, area: &str, rule: &str) -> anyhow::Result<String> {
-        super::prefer(&super::open()?, product, area, rule)
-    }
-
-    fn forget(&self, id: i64) -> anyhow::Result<String> {
-        super::forget(&super::open()?, id)
-    }
-
-    fn prefs(&self) -> anyhow::Result<String> {
-        super::profile::summary(&super::open()?, None)
-    }
-
-    fn mode(&self, product: &str, mode: &str) -> anyhow::Result<String> {
-        super::set_mode(&super::open()?, product, mode)
-    }
-
-    fn proposal(&self, id: i64, accept: bool) -> anyhow::Result<String> {
-        super::proposal(&super::open()?, id, accept)
-    }
-
     fn focus(&self) -> Option<Request> {
         crate::focus::load_request()
     }
@@ -396,7 +195,7 @@ pub fn serve_once<T: Transport>(bot: &Bot<T>, chat: i64, offset: Option<i64>, op
                 continue;
             }
         }
-        bot.send(chat, &handle_from(parse(&u.text), ops, u.callback.is_some()))?; // push: a reply to the founder's command
+        bot.send(chat, &handle_from(&u.text, ops, u.callback.is_some()))?; // push: a reply to the founder's command
     }
     Ok(next.or(offset))
 }
@@ -449,6 +248,10 @@ fn try_lock(dir: &Path) -> anyhow::Result<std::fs::File> {
 pub fn run<T: Transport>(bot: &Bot<T>, chat: i64, dir: &Path) -> anyhow::Result<()> {
     let _lock = try_lock(dir)?;
     crate::act::set_origin(crate::act::Origin::Telegram);
+    // The menu that Telegram shows when the founder types "/". A failure only loses the menu.
+    if let Err(e) = bot.set_commands(&commands::telegram_menu()) {
+        eprintln!("[jazari] couldn't set the Telegram command menu: {e}");
+    }
     let mut offset = load_offset(dir);
     println!("Listening for commands from the paired chat. Ctrl-C stops the bridge.");
     let mut failures = 0u32;
@@ -487,27 +290,35 @@ mod tests {
     use serde_json::json;
     use std::cell::RefCell;
 
+    use crate::jazari::commands::tests::FakeOps;
+    use crate::jazari::commands::{Command, HOST_ONLY};
+
     /// What a Telegram command may reach. Only jazari's own work: the founder's rule is that sessions
     /// they started by hand are controlled only at the computer.
     #[derive(Debug, PartialEq, Clone, Copy)]
-    enum Scope {
+    enum Reach {
         /// jazari's products, tasks, preferences and supervisor.
         Sandbox,
         /// Only reads: help, or a reply that says what Telegram can't do.
         Reply,
     }
 
-    /// The scope of each command. The match has no catch-all, so a new command must say what it
-    /// reaches, and there is no scope for the founder's own sessions.
-    fn scope(cmd: &Command) -> Scope {
+    /// What each command reaches from Telegram. The match has no catch-all, so a new command must
+    /// say what it reaches, and there is no value for the founder's own sessions.
+    fn reach(cmd: &Command) -> Reach {
         match cmd {
-            Command::Help | Command::HostOnly | Command::Unknown(_) => Scope::Reply,
+            Command::Help(_) | Command::HostOnly | Command::Unknown(_) | Command::Quit => Reach::Reply,
+            // Refused in Telegram: they run only at the computer.
+            Command::Add { .. } | Command::Report(_) | Command::Reports(_) | Command::Team => Reach::Reply,
             Command::Status
+            | Command::Products
+            | Command::Use(_)
             | Command::Pause(_)
             | Command::Resume
             | Command::Idea { .. }
             | Command::New { .. }
-            | Command::Tasks
+            | Command::Task { .. }
+            | Command::Tasks(_)
             | Command::Answer { .. }
             | Command::Decide { .. }
             | Command::Feedback { .. }
@@ -515,93 +326,15 @@ mod tests {
             | Command::Forget(_)
             | Command::Prefs
             | Command::Mode { .. }
-            | Command::Proposal { .. } => Scope::Sandbox,
+            | Command::AutoAnswer { .. }
+            | Command::Limits
+            | Command::Plan(_)
+            | Command::Proposal { .. }
+            | Command::Plain(_) => Reach::Sandbox,
         }
-    }
-
-
-    #[test]
-    fn commands_parse_with_bot_names_and_arguments() {
-        assert_eq!(parse("/start"), Command::Help);
-        assert_eq!(parse("/Status@ForhadJazariBot"), Command::Status);
-        assert_eq!(parse("/pause 2h"), Command::Pause(Some("2h".into())));
-        assert_eq!(parse("/pause"), Command::Pause(None));
-        assert_eq!(parse("/tell 1fe6ab run the tests\nthen push"), Command::HostOnly);
-        assert_eq!(parse("/stop 1fe6ab now"), Command::HostOnly);
-        assert_eq!(parse("/stop"), Command::HostOnly);
-        assert_eq!(parse("rm -rf /"), Command::Feedback { product: None, text: "rm -rf /".into() }, "plain text is feedback, never a command");
-        assert_eq!(parse("make the buttons green"), Command::Feedback { product: None, text: "make the buttons green".into() });
-        assert_eq!(parse("/feedback shop shorter sentences"), Command::Feedback { product: Some("shop".into()), text: "shorter sentences".into() });
-        assert_eq!(parse("/prefer all Copy Keep UI sentences short"), Command::Prefer { product: "all".into(), area: "copy".into(), rule: "Keep UI sentences short".into() });
-        assert_eq!(parse("/forget #4"), Command::Forget(4));
-        assert_eq!(parse("/mode shop Autonomous"), Command::Mode { product: "shop".into(), mode: "autonomous".into() });
-        assert_eq!(parse("/accept 2"), Command::Proposal { id: 2, accept: true });
-        assert!(matches!(parse("/mode shop"), Command::Unknown(_)) && matches!(parse("/frobnicate"), Command::Unknown(_)));
-        assert_eq!(parse("/new notes-app A private notes app"), Command::New { name: "notes-app".into(), idea: "A private notes app".into() });
-        assert_eq!(parse("/idea shop Add gift cards"), Command::Idea { product: "shop".into(), text: "Add gift cards".into() });
-        assert_eq!(parse("/answer #12 Use Twilio"), Command::Answer { task: 12, text: "Use Twilio".into() });
-        assert!(matches!(parse("/answer 12"), Command::Unknown(_)) && matches!(parse("/approve x"), Command::Unknown(_)));
-        assert_eq!(parse("/deny 7"), Command::Decide { task: 7, approve: false });
-        assert_eq!(parse("/tasks"), Command::Tasks);
-    }
-
-    #[derive(Default)]
-    struct FakeOps {
-        log: RefCell<Vec<String>>,
-        focus: RefCell<Option<Request>>,
-        /// The machine that a tap on the card acts on.
-        machine: RefCell<Option<crate::focus::tests::Fake>>,
     }
 
     impl Ops for FakeOps {
-        fn status(&self) -> String {
-            "2 live sessions".into()
-        }
-        fn pause(&self, d: Option<&str>) -> anyhow::Result<String> {
-            self.log.borrow_mut().push(format!("pause {d:?}"));
-            Ok("paused".into())
-        }
-        fn resume(&self) -> anyhow::Result<String> {
-            anyhow::bail!("nothing to resume")
-        }
-        fn idea(&self, p: &str, t: &str) -> anyhow::Result<String> {
-            self.log.borrow_mut().push(format!("idea {p} {t}"));
-            Ok("queued".into())
-        }
-        fn new_product(&self, n: &str, i: &str) -> anyhow::Result<String> {
-            self.log.borrow_mut().push(format!("new {n} {i}"));
-            Ok("created".into())
-        }
-        fn tasks(&self) -> anyhow::Result<String> {
-            Ok("no tasks".into())
-        }
-        fn answer(&self, t: i64, a: &str, tapped: bool) -> anyhow::Result<String> {
-            self.log.borrow_mut().push(format!("answer {t} {a} tapped={tapped}"));
-            Ok("thanks".into())
-        }
-        fn decide(&self, t: i64, yes: bool) -> anyhow::Result<String> {
-            self.log.borrow_mut().push(format!("decide {t} {yes}"));
-            Ok("decided".into())
-        }
-        fn feedback(&self, p: Option<&str>, t: &str) -> anyhow::Result<String> {
-            self.log.borrow_mut().push(format!("feedback {p:?} {t}"));
-            Ok("noted".into())
-        }
-        fn prefer(&self, _p: &str, _a: &str, _r: &str) -> anyhow::Result<String> {
-            Ok("set".into())
-        }
-        fn forget(&self, _id: i64) -> anyhow::Result<String> {
-            Ok("forgot".into())
-        }
-        fn prefs(&self) -> anyhow::Result<String> {
-            Ok("none".into())
-        }
-        fn mode(&self, _p: &str, _m: &str) -> anyhow::Result<String> {
-            Ok("mode".into())
-        }
-        fn proposal(&self, _id: i64, _a: bool) -> anyhow::Result<String> {
-            Ok("ok".into())
-        }
         fn focus(&self) -> Option<Request> {
             self.focus.borrow().clone()
         }
@@ -803,45 +536,44 @@ mod tests {
 
     #[test]
     fn no_telegram_command_reaches_a_session_the_founder_started() {
-        // Every command word the bridge knows, and what it may reach.
-        let table = [
-            ("/help", Scope::Reply),
-            ("/start", Scope::Reply),
-            ("/tell abcd1234 run the tests", Scope::Reply),
-            ("/stop abcd1234", Scope::Reply),
-            ("/status", Scope::Sandbox),
-            ("/pause 2h", Scope::Sandbox),
-            ("/resume", Scope::Sandbox),
-            ("/new notes A notes app", Scope::Sandbox),
-            ("/idea shop Add search", Scope::Sandbox),
-            ("/tasks", Scope::Sandbox),
-            ("/answer 4 Use Twilio", Scope::Sandbox),
-            ("/approve 3", Scope::Sandbox),
-            ("/deny 3", Scope::Sandbox),
-            ("/feedback shop shorter", Scope::Sandbox),
-            ("/prefer all copy Keep it short", Scope::Sandbox),
-            ("/forget 2", Scope::Sandbox),
-            ("/prefs", Scope::Sandbox),
-            ("/mode shop normal", Scope::Sandbox),
-            ("/accept 1", Scope::Sandbox),
-            ("/ignore 1", Scope::Sandbox),
-            ("plain text", Scope::Sandbox),
-            ("/frobnicate", Scope::Reply),
-        ];
-        for (text, want) in table {
-            assert_eq!(scope(&parse(text)), want, "{text}");
+        let ops = FakeOps { ctx: crate::jazari::commands::tests::ctx(&["shop"], Some("shop")), ..FakeOps::default() };
+        // Every command in the table, from its example, plus the words that reach sessions.
+        let mut lines: Vec<&str> = crate::jazari::commands::SPECS.iter().map(|s| s.example).collect();
+        lines.extend(["/start", "/tell abcd1234 run the tests", "/stop abcd1234", "plain text", "/frobnicate"]);
+        for text in &lines {
+            let cmd = crate::jazari::commands::parse(text, &ops.ctx);
+            let before = ops.log.borrow().len();
+            handle_from(text, &ops, false);
+            if reach(&cmd) == Reach::Reply {
+                assert_eq!(ops.log.borrow().len(), before, "{text} only replies in Telegram");
+            }
         }
         // /tell and /stop do nothing and say where to go instead.
-        let ops = FakeOps::default();
         for text in ["/tell abcd1234 use staging", "/stop abcd1234"] {
-            assert_eq!(handle_from(parse(text), &ops, false), HOST_ONLY);
+            assert_eq!(handle_from(text, &ops, false), HOST_ONLY);
         }
-        assert!(ops.log.borrow().is_empty());
-        assert!(!HELP.contains("/tell") && !HELP.contains("/stop"));
+        let help = crate::jazari::commands::help(Some("all"), crate::jazari::commands::Surface::Telegram);
+        assert!(!help.contains("/tell") && !help.contains("/stop"));
         // Outbound: the bridge reads nothing about those sessions, so their notes never reach the chat.
-        let code = include_str!("bridge.rs").split("#[cfg(test)]").next().unwrap();
-        for host in ["events.jsonl", "load_sessions", "attention", "crate::channel"] {
-            assert!(!code.contains(host), "the bridge must not read or reach the founder's own sessions: {host}");
+        for (file, code) in [("bridge.rs", include_str!("bridge.rs")), ("commands.rs", include_str!("commands.rs"))] {
+            let code = code.split("#[cfg(test)]").next().unwrap();
+            for host in ["events.jsonl", "load_sessions", "attention", "crate::channel"] {
+                assert!(!code.contains(host), "{file} must not read or reach the founder's own sessions: {host}");
+            }
         }
+    }
+
+    #[test]
+    fn the_bridge_sets_the_command_menu_from_the_table() {
+        let bot = Bot { transport: Fake::default() };
+        bot.set_commands(&crate::jazari::commands::telegram_menu()).unwrap();
+        let calls = bot.transport.calls.borrow();
+        assert_eq!(calls[0].0, "setMyCommands");
+        let get = |k: &str| calls[0].1.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone()).unwrap();
+        let list: serde_json::Value = serde_json::from_str(&get("commands")).unwrap();
+        let names: Vec<&str> = list.as_array().unwrap().iter().map(|c| c["command"].as_str().unwrap()).collect();
+        assert!(names.contains(&"accept") && names.contains(&"autoanswer") && names.contains(&"use"));
+        assert!(!names.contains(&"report") && !names.contains(&"quit"), "{names:?}");
+        assert!(get("scope").contains("all_private_chats"));
     }
 }

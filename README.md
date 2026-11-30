@@ -487,8 +487,9 @@ not a choice in the `c` list or in `jazari build rules`.
 
 ### Telegram
 
-`jazari build` connects jazari to a Telegram bot, so you can check on sessions and steer them
-from your phone. It is off until you set it up, and nothing is sent anywhere before that.
+`jazari build` connects jazari to a Telegram bot. Then you can follow jazari's own product work and
+decide on it from your phone. Telegram never reaches the sessions that you start yourself. It is off
+until you set it up, and nothing is sent anywhere before that.
 
 1. Create a bot with [@BotFather](https://t.me/BotFather) (`/newbot`), and send it `/setjoingroups`
    → Disable so it can't be added to groups.
@@ -538,12 +539,29 @@ jazari dashboard. In the paired chat:
 
 | Command | What it does |
 |---|---|
+| `/help`, `/help all` | The main commands and the guides, or every command |
 | `/status` | Products, tasks, the usage at the last run, and the machine's disk and memory |
-| `/pause [30m\|2h\|1d]` and `/resume` | Pause product work: the supervisor starts no new task. Your own sessions are not affected |
-| `/new <name> <idea>`, `/idea <product> <idea>` | Start a product, or give one a new idea (see Building products) |
-| `/tasks` | What the team is doing, and what waits for you |
+| `/products`, `/use <product>` | List the products, and choose the current product |
+| `/new <name> <idea>`, `/idea [product] <idea>`, `/task [product] <title>` | Start a product, give one a new idea, or queue one task (see Building products) |
+| `/tasks [product]` | What the team is doing, and what waits for you |
 | `/answer <task> <answer>` | Answer a task's question |
 | `/approve <task>`, `/deny <task>` | Decide on a deploy, spend or contact; the buttons do the same |
+| `/accept <id>`, `/ignore <id>` | Decide on a proposal: a new check, or a change from the team retro |
+| `/feedback`, `/prefer`, `/prefs`, `/forget` | Your preferences (see Learning your preferences) |
+| `/mode [product] normal\|autonomous`, `/autoanswer [product] on\|off` | How a product works, and who answers routine questions |
+| `/pause [30m\|2h\|1d]` and `/resume` | Pause product work: the supervisor starts no new task. Your own sessions are not affected |
+| `/limits`, `/plan` | The usage and your caps, and your Claude plan |
+
+A command that takes a product reads its first word. When that word is the exact name of a product,
+it is the product. Otherwise jazari uses the current product, which `/use` sets. A new product
+becomes the current product, and so does the only product. Each reply starts with the product's
+name in brackets, for example `[shop] Idea queued as task #43`. So you can see at once which product
+a command went to.
+
+Telegram shows these commands in its menu when you type `/`. Some commands work only at your computer:
+`/report`, `/reports`, `/team`, `/add` and setting the plan. The reason is that they read your files,
+change how every role works, or change how much of your own usage jazari leaves free. `/tell` and `/stop` reach your own
+sessions, so the bot refuses them.
 
 Nothing about the sessions you start yourself goes to Telegram. A `jazari watch say --attention "…"` note
 sounds, notifies you on the desktop and shows on the dashboard, because only you at your computer can answer
@@ -568,12 +586,16 @@ reviews and merges them. It asks you only for decisions and approvals.
 jazari build new notes "A private, end-to-end encrypted notes app"   # a new repo, planned by the Chief of Staff
 jazari build idea notes "Add sharing a note by link"                 # a new idea for an existing product
 jazari build product add shop ~/code/shop                            # or bring a repo you already have
+jazari build products                                                # the products, and which one is current
+jazari build use shop                                                # the product that the shell and Telegram use by default
 jazari build task shop "Add rate limiting to login" --role backend-engineer --priority 2
 jazari build plan max5                                               # pro, max5 or max20: how hard it works
 jazari build limits --max-5h 40 --max-7d 30                          # cap jazari's share of the usage windows
 jazari build run                                                     # the supervisor; --once runs at most one task
 jazari build service install supervisor                              # macOS: run it in the background, from login
+jazari build status                                                  # products, tasks, usage, disk and memory
 jazari build tasks                                                   # the queue, and what waits for you
+jazari build pause 2h                                                # start no new task for 2 hours (resume: start again)
 jazari build answer 12 "Use Twilio"                                  # answer a task's question
 jazari build approve 14                                              # decide on a deploy, spend or contact
 jazari build deny 14                                                 # or deny it
