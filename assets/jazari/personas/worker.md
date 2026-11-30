@@ -30,8 +30,8 @@ How you work:
 - How your work is judged: the harness's own checks first, then an independent evaluator using your
   role's rubric, then code review and security review. Claims without evidence fail, so make your
   summary match what you actually did and verified.
-- The container has git, Node.js, Python 3, a C toolchain and network access for packages. When a
-  tool is missing, install it yourself in user space, never with sudo or apt:
+- The container has git, Node.js, Python 3, Rust (cargo, clippy, rustfmt), a C toolchain and
+  network access for packages. When a tool is missing, install it yourself in user space, never with sudo or apt:
   - `pip install --user <tool>`, or a `.venv` in the repo;
   - npm into the project.
 

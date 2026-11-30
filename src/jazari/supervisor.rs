@@ -36,6 +36,10 @@ use std::path::{Path, PathBuf};
 pub const MAX_ATTEMPTS: i64 = 3;
 /// Fix rounds a branch gets before the founder is asked.
 pub const MAX_ROUNDS: i64 = 3;
+/// The founder's answers after which a task that asks again counts as stuck. A stuck task gets
+/// a card that says the answers did not help, and no buttons, so the founder does not send the
+/// same answer again.
+const STUCK_AFTER: usize = 2;
 /// Queued tasks a product may have before build roles' follow-ups are dropped; planning roles
 /// may still add theirs.
 pub const MAX_QUEUED: i64 = 25;
@@ -516,6 +520,71 @@ fn owner(task: &Task) -> String {
     task.owner_role.clone().unwrap_or_else(|| personas::resolve(&task.role))
 }
 
+/// A blocked result with no question, no approval and a summary that says nothing, such as
+/// `placeholder`. It names nothing the founder could answer, so it counts as a failed run.
+fn hollow(o: &Outcome) -> bool {
+    let said = o.summary.trim().trim_end_matches('.').to_lowercase();
+    o.kind == Kind::Blocked
+        && o.approval.is_none()
+        && o.needs_founder.is_none()
+        && (said.split_whitespace().count() < 2 || ["placeholder", "todo", "tbd", "n/a", "none", "no summary", "blocked"].contains(&said.as_str()))
+}
+
+fn repeat_key(task: i64) -> String {
+    format!("repeat:{task}")
+}
+
+/// Whether two questions ask about the same thing: the same words, or most of them.
+fn same_question(a: &str, b: &str) -> bool {
+    let (a, b) = (super::store::title_words(a), super::store::title_words(b));
+    !a.is_empty() && super::store::overlap(&a, &b) >= 0.6
+}
+
+/// The founder's answers that did not help the task go on, oldest first. The store keeps the
+/// task's last question, how many answers it had then, and the answers that did not help.
+/// After a new answer, the task counts as asking again when the new question is about the same
+/// thing, or when it offers the founder's answer again as one of its options. Any other question
+/// starts again from none. A run that ends `done` or `failed` clears the record, so an answer to
+/// a "failed 3 times" card never counts.
+fn repeated_answers(s: &Store, task: i64, ask: &worker::Ask) -> anyhow::Result<Vec<String>> {
+    let key = repeat_key(task);
+    let replies: Vec<String> = s.replies(Some(task))?.into_iter().filter(|r| r.what == "answer").map(|r| r.text).collect();
+    let before: Option<serde_json::Value> = s.get(&key)?.and_then(|t| serde_json::from_str(&t).ok());
+    let mut answers = Vec::new();
+    if let Some(prev) = &before {
+        let seen = prev["replies"].as_u64().unwrap_or(0) as usize;
+        let new = replies.get(seen..).unwrap_or_default();
+        let offered_again = new.iter().any(|a| ask.options.iter().any(|o| o.label.trim().eq_ignore_ascii_case(a.trim())));
+        if !new.is_empty() && (offered_again || same_question(prev["question"].as_str().unwrap_or(""), &ask.question)) {
+            answers = prev["answers"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+            answers.extend(new.iter().cloned());
+        }
+    }
+    s.put(&key, &json!({ "question": ask.question, "replies": replies.len(), "answers": answers }).to_string())?;
+    Ok(answers)
+}
+
+/// The card for a task that is blocked again after the founder's answers. It lists the answers,
+/// so the founder sees that each one arrived, and it says that something outside the task must
+/// change.
+fn stuck_card(task: &Task, o: &Outcome, ask: &worker::Ask, answers: &[String]) -> Card {
+    let n = answers.len();
+    let mut card = Card::new("⚠️", format!("#{} is still blocked after your {n} answers", task.id), format!("The worker cannot go on, so it asks again: {}", ask.question))
+        .why(format!(
+            "Each answer reached the task, but the task cannot carry it out from inside its container. Something outside the task must change, for example the worker image, the allowed hosts in company/EGRESS, or the plan. The worker said: {}",
+            o.summary
+        ))
+        .detail(format!("Task: {}", task.title))
+        .task(task.id);
+    for a in answers.iter().rev().take(3).rev() {
+        card = card.detail(format!("You answered: {}", crate::hook::truncate(a, 120)));
+    }
+    if ask.hard_line {
+        card = card.detail(format!("⚠️ Going against the recommendation crosses a hard line. To do it anyway, reply: /answer {} override: <your reason>", task.id));
+    }
+    card.reply(format!("/answer {} <a different way to go on>", task.id))
+}
+
 /// The feature a task belongs to, without the pipeline's prefixes.
 fn feature(title: &str) -> &str {
     let mut t = title;
@@ -714,7 +783,7 @@ fn run_task(d: &Deps, task: &Task, now: f64) -> anyhow::Result<Tick> {
     let rev = task.head.clone().unwrap_or_else(|| branch.clone());
     let docs = super::git::docs_only(&d.repo.changed_files(&repo, &base, &rev));
     record(d, task, &outcome, gates, docs, &branch, now)?;
-    Ok(Tick::Ran { task: task.id, kind: outcome.kind })
+    Ok(Tick::Ran { task: task.id, kind: if hollow(&outcome) { Kind::Failed } else { outcome.kind } })
 }
 
 /// Sends a branch back to the role that built it, with what to fix and the original spec. After
@@ -869,6 +938,13 @@ fn maybe_upgrade(d: &Deps, role: &str) -> anyhow::Result<()> {
 }
 
 fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, branch: &str, started: f64) -> anyhow::Result<()> {
+    let failed;
+    let o = if hollow(o) {
+        failed = Outcome { kind: Kind::Failed, summary: format!("the worker stopped without saying what it needs (it said: {})", o.summary), ..o.clone() };
+        &failed
+    } else {
+        o
+    };
     let now = (d.now)();
     let s = d.store;
     s.add_run(&Run {
@@ -910,6 +986,7 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
     };
     match o.kind {
         Kind::Done => {
+            s.put(&repeat_key(task.id), "")?;
             s.set_status(task.id, "done", Some(&o.summary), None, now)?;
             let queued = follow_ups(d, task, o)?;
             let more = if queued == 0 { String::new() } else { format!("\n+{queued} follow-up task(s) queued.") };
@@ -979,19 +1056,27 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
                     .actions(vec![("✅ Approve".into(), format!("/approve {}", task.id)), ("❌ Deny".into(), format!("/deny {}", task.id))]);
                 say(d, &card); // push: a deploy, spend or contact waits for the founder's approval
             } else {
+                let ask = o.needs_founder.clone().unwrap_or_else(|| worker::Ask { question: o.summary.clone(), ..Default::default() });
+                // The founder's answers that did not help: the task asks about the same thing
+                // again after them. jazari then does not answer by itself.
+                let answers = repeated_answers(s, task.id, &ask)?;
                 let routine = routine::check(routine::Input {
-                    enabled: s.auto_answers_on(&task.product)?,
+                    enabled: s.auto_answers_on(&task.product)? && answers.is_empty(),
                     ask: o.needs_founder.as_ref(),
                     approval: false,
                     summary: &o.summary,
                     answered: task.auto_answers,
                 });
-                let ask = o.needs_founder.clone().unwrap_or_else(|| worker::Ask { question: o.summary.clone(), ..Default::default() });
                 s.wait_for_founder_on(task.id, Some(&ask.stored()), None, ask.hard_line, now)?;
                 if let routine::Verdict::Answer(label) = &routine {
                     // No push: the founder sees it on the dashboard and can change it with /answer.
                     s.auto_answer(task.id, label, now)?;
                     (d.audit)("task.auto_answer", json!({ "task": task.id, "question": ask.question, "answer": label }));
+                    return end(d, task, o, branch);
+                }
+                if answers.len() >= STUCK_AFTER {
+                    (d.audit)("task.stuck", json!({ "task": task.id, "answers": answers.len(), "summary": o.summary }));
+                    say(d, &stuck_card(task, o, &ask, &answers)); // push: the founder's answers did not unblock the task
                     return end(d, task, o, branch);
                 }
                 if let routine::Verdict::Founder(r) = &routine {
@@ -1002,6 +1087,9 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
                     .choices(ask.options.clone(), ask.recommend.clone())
                     .task(task.id)
                     .reply(if ask.options.is_empty() { format!("/answer {} <your answer>", task.id) } else { format!("tap a button, or /answer {} <your answer>", task.id) });
+                if let Some(last) = answers.last() {
+                    card = card.detail(format!("Your answer \"{}\" reached the task, but it asks about the same thing again.", crate::hook::truncate(last, 120)));
+                }
                 if ask.hard_line {
                     card = card.detail(format!("⚠️ Choosing against the recommendation crosses a hard line. To do it anyway, reply: /answer {} override: <your reason>", task.id));
                 }
@@ -1009,16 +1097,18 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
             }
         }
         Kind::Failed => {
+            s.put(&repeat_key(task.id), "")?;
+            let why = o.summary.clone();
             let attempts = s.bump_attempts(task.id)?;
             if attempts >= MAX_ATTEMPTS {
-                let q = format!("It failed {attempts} times. Last error: {}", o.summary);
+                let q = format!("It failed {attempts} times. Last error: {why}");
                 s.wait_for_founder(task.id, Some(&q), None, now)?;
                 let card = Card::new("⛔", format!("#{} failed {attempts} times", task.id), format!("{} is set aside until you say how to go on.", task.title))
-                    .why(format!("Last error: {}", o.summary))
+                    .why(format!("Last error: {why}"))
                     .reply(format!("/answer {} <what to do>", task.id));
                 say(d, &card); // push: a task is set aside until the founder says how to go on
             } else {
-                s.set_status(task.id, "queued", Some(&o.summary), None, now)?;
+                s.set_status(task.id, "queued", Some(&why), None, now)?;
             }
         }
         Kind::Limited => {
@@ -1105,6 +1195,7 @@ mod tests {
             "supervisor.rs: a team retro proposal the founder accepts or ignores",
             "supervisor.rs: a persona got worse after a change, and the founder should check or undo it",
             "supervisor.rs: a deploy, spend or contact waits for the founder's approval",
+            "supervisor.rs: the founder's answers did not unblock the task",
             "supervisor.rs: a question only the founder can answer",
             "supervisor.rs: a task is set aside until the founder says how to go on",
             "mod.rs: helper; each caller gives its reason",
@@ -1878,6 +1969,83 @@ mod tests {
         assert_eq!(w.audit.borrow().iter().filter(|k| *k == "task.reply").count(), 1, "each reply is written once");
         assert!(w.store.replies(None).unwrap().is_empty());
         assert_eq!(w.store.replies(Some(id)).unwrap().len(), 1, "the report still reads it");
+    }
+
+    #[test]
+    fn a_task_that_asks_again_after_two_answers_is_reported_as_stuck() {
+        let w = World::new((0..3).map(|_| vec![naming_question("a longer name")]).collect());
+        w.store.set_auto_answers("shop", false).unwrap();
+        let id = w.add("Helpers");
+        let answer = |text: &str| {
+            w.store.add_reply(id, "answer", text, false, 5.0).unwrap();
+            w.store.reply(id, text, 5.0).unwrap();
+        };
+        w.tick();
+        answer("utils");
+        w.tick();
+        assert!(w.last().contains("Your answer \"utils\" reached the task, but it asks about the same thing again."), "{}", w.last());
+        answer("utils");
+        w.tick();
+        let (text, buttons) = w.sent.borrow().last().unwrap().clone();
+        assert!(text.starts_with(&format!("⚠️ #{id} is still blocked after your 2 answers")), "{text}");
+        assert!(text.matches("You answered: utils").count() == 2 && buttons == 0, "{text}");
+        assert_eq!(w.store.task(id).unwrap().unwrap().status, "blocked", "the founder can still answer it");
+        assert!(w.audit.borrow().iter().any(|k| k == "task.stuck"));
+    }
+
+    #[test]
+    fn answers_to_different_questions_never_make_a_task_stuck() {
+        let ask = |q: &str| vec![result_line(json!({"status": "blocked", "summary": "Need a choice.", "needs_founder": q}))];
+        let w = World::new(vec![ask("Which SMS provider should the login use?"), ask("Which region should the database run in?"), ask("What should the app be called?")]);
+        let id = w.add("Login");
+        let answer = |text: &str| {
+            w.store.add_reply(id, "answer", text, true, 5.0).unwrap();
+            w.store.reply(id, text, 5.0).unwrap();
+        };
+        w.tick();
+        answer("Twilio");
+        w.tick();
+        assert!(!w.last().contains("reached the task"), "{}", w.last());
+        answer("EU");
+        w.tick();
+        assert!(w.last().starts_with(&format!("❓ #{id}")), "{}", w.last());
+        assert!(!w.audit.borrow().iter().any(|k| k == "task.stuck"));
+    }
+
+    #[test]
+    fn an_answer_to_a_set_aside_task_does_not_count_as_one_that_did_not_help() {
+        let ask = || vec![result_line(json!({"status": "blocked", "summary": "Need a choice.", "needs_founder": "Which SMS provider should the login use?"}))];
+        let w = World::new(vec![vec![], vec![], vec![], ask()]);
+        let id = w.add("Login");
+        for _ in 0..3 {
+            w.tick();
+        }
+        assert!(w.last().contains("failed 3 times"));
+        w.store.add_reply(id, "answer", "use sqlite instead", true, 5.0).unwrap();
+        w.store.reply(id, "use sqlite instead", 5.0).unwrap();
+        w.tick();
+        assert!(!w.last().contains("reached the task"), "{}", w.last());
+    }
+
+    #[test]
+    fn a_blocked_result_that_names_nothing_counts_as_a_failed_run() {
+        let w = World::new(vec![vec![result_line(json!({"status": "blocked", "summary": "placeholder"}))]]);
+        let id = w.add("Docs");
+        assert_eq!(w.tick(), Tick::Ran { task: id, kind: Kind::Failed });
+        let t = w.store.task(id).unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.attempts, t.question), ("queued", 1, None));
+        assert!(t.summary.contains("without saying what it needs"), "{}", t.summary);
+        assert_eq!(w.store.runs_for(id).unwrap()[0].outcome, "failed", "the run is recorded as failed too");
+        assert!(w.sent.borrow().is_empty(), "nothing is asked of the founder");
+    }
+
+    #[test]
+    fn a_short_but_real_blocked_summary_still_reaches_the_founder() {
+        let w = World::new(vec![vec![result_line(json!({"status": "blocked", "summary": "Need Stripe API key."}))]]);
+        let id = w.add("Pay");
+        w.tick();
+        assert_eq!(w.store.task(id).unwrap().unwrap().status, "blocked");
+        assert!(w.last().contains("Need Stripe API key."), "{}", w.last());
     }
 
     #[test]
