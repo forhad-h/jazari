@@ -72,6 +72,25 @@ struct Cli {
     top: Option<Top>,
 }
 
+/// The groups and the first steps after the list of `jazari build --help`.
+const BUILD_HELP: &str = "Commands by group:
+  Start:        new, products, use, product add, idea, task
+  Decide:       answer, approve, deny, accept, ignore
+  Follow:       status, tasks, limits, report, reports
+  Preferences:  feedback, prefer, prefs, forget
+  Settings:     mode, auto-answer, plan, pause, resume
+  Team:         personas, quality, retro, evals, audit
+  Setup:        telegram, bridge, service, notify, run
+  Your own Claude Code sessions: handoff, rules, prompt, skill, project, coordination
+
+Run `jazari build` with no command to open the build shell. It starts the supervisor, shows what
+the team does, and takes the same commands as Telegram. In the shell, type /help.
+
+First time:
+  1. jazari build telegram pair         (optional: talk to jazari from your phone)
+  2. jazari build new notes \"A private notes app\"
+  3. jazari build                       (opens the shell and starts the work)";
+
 #[derive(Subcommand)]
 enum Top {
     /// Watch and protect: the dashboard (alone), sessions, usage, disk, memory and risky commands.
@@ -79,9 +98,12 @@ enum Top {
         #[command(subcommand)]
         cmd: Option<Cmd>,
     },
-    /// Build: products and tasks, Telegram, handoff, prompts and skills.
-    #[command(subcommand)]
-    Build(jazari::JazariCmd),
+    /// Build products with a team of AI roles on your Claude subscription.
+    #[command(after_help = BUILD_HELP)]
+    Build {
+        #[command(subcommand)]
+        cmd: Option<jazari::JazariCmd>,
+    },
     /// Start Claude Code here with the project's prompts and skills, or your defaults.
     Claude(launch::ClaudeArgs),
     /// Register jazari's hooks (and status line) in ~/.claude/settings.json.
@@ -120,7 +142,7 @@ impl Top {
     fn into_cmd(self) -> Option<Cmd> {
         match self {
             Top::Watch { cmd } => cmd,
-            Top::Build(c) => Some(Cmd::Build(c)),
+            Top::Build { cmd } => Some(Cmd::Build(cmd)),
             Top::Claude(a) => Some(Cmd::Claude(a)),
             Top::Install { no_statusline, refresh, exe } => Some(Cmd::Install { no_statusline, refresh, exe }),
             Top::Uninstall => Some(Cmd::Uninstall),
@@ -218,7 +240,7 @@ enum Cmd {
     /// Never parsed: `jazari build …` reaches it through [`Top::Build`] only, so no `watch` spelling
     /// of a build command slips past the command check.
     #[command(skip)]
-    Build(jazari::JazariCmd),
+    Build(Option<jazari::JazariCmd>),
     /// Never parsed: `jazari claude` reaches it through [`Top::Claude`] only.
     #[command(skip)]
     Claude(launch::ClaudeArgs),

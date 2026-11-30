@@ -555,8 +555,14 @@ fn command_check(cmd: &str, data: &[PathBuf], cwd: Option<&Path>) -> Option<Stri
         let at = if sure { jazari_at(&words) } else { words.iter().position(|w| is_jazari(w)) };
         let Some(mut at) = at else { continue };
         // `jazari watch <cmd>` and `jazari build <cmd>`: the command is after the group.
+        let build = words.get(at + 1) == Some(&"build");
         if matches!(words.get(at + 1), Some(&"watch") | Some(&"build")) {
             at += 1;
+        }
+        // `jazari build` with no command opens the build shell, which reads commands from its
+        // input: `echo /pause 1d | jazari build` would pause jazari. A redirect is not a command.
+        if build && words.get(at + 1).is_none_or(|w| !w.starts_with(|c: char| c.is_ascii_alphabetic() || c == '-')) {
+            return Some("[jazari] `jazari build` with no command opens the build shell, which can pause or resume jazari and set the plan. jazari asks you before a session does that. Run the one command instead, for example `jazari build status`.".into());
         }
         let Some(sub) = words.get(at + 1) else { continue };
         if let Some(what) = acting(sub, &words[at + 2..]) {
@@ -919,6 +925,7 @@ fn acting(sub: &str, args: &[&str]) -> Option<&'static str> {
         "update" if !has("--check") => Some("installs or changes jazari updates"),
         "prompt" if matches!(args.first(), Some(&("rm" | "restore"))) => Some("deletes or restores a saved prompt"),
         "pause" | "resume" => Some("pauses or resumes what jazari does on its own"),
+        "plan" if args.iter().any(|a| !a.starts_with('-')) => Some("sets the Claude plan, which decides how much usage jazari leaves free"),
         "install" | "uninstall" => Some("edits ~/.claude/settings.json"),
         "import" => Some("merges data into jazari's history"),
         _ => None,
@@ -1042,6 +1049,12 @@ mod tests {
             "jazari watch retention forever",
             "jazari watch context --warn off",
             "jazari watch pause --for 1d",
+            "jazari build pause 1d",
+            "jazari build plan max5",
+            "echo /pause 1d | jazari build",
+            "printf '/resume\\n' | /usr/local/bin/jazari build",
+            "jazari build < commands.txt",
+            "jazari build",
             "jazari update",
             "jazari uninstall",
             "jazari build prompt rm mine",
@@ -1162,6 +1175,9 @@ jazari watch system --wait >/dev/null 2>&1; cargo test --locked probe_tmp -- --n
             "jazari watch say \"building\"",
             "jazari watch tell 3f2a please rebase first",
             "jazari build handoff < note.md",
+            "jazari build status",
+            "jazari build plan",
+            "jazari build --help",
             "jazari update --check",
             "jazari watch actions",
             "jazari watch risk --check 'rm -rf /'",

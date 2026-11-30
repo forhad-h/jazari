@@ -165,6 +165,14 @@ impl<T: Transport> Bot<T> {
         Ok(())
     }
 
+    /// Sets the command menu that Telegram shows in private chats: (name, description) pairs.
+    pub fn set_commands(&self, commands: &[(&str, &str)]) -> anyhow::Result<()> {
+        let list: Vec<_> = commands.iter().map(|(name, about)| serde_json::json!({ "command": name, "description": about })).collect();
+        let params = [("commands", serde_json::Value::from(list).to_string()), ("scope", r#"{"type":"all_private_chats"}"#.to_string())];
+        self.transport.call("setMyCommands", &params, 0)?;
+        Ok(())
+    }
+
     /// Stops the spinner on a pressed button.
     pub fn answer_button(&self, callback: &str) {
         let _ = self.transport.call("answerCallbackQuery", &[("callback_query_id", callback.to_string())], 0);

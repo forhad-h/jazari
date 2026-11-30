@@ -845,6 +845,23 @@ impl Store {
         self.conn.execute("INSERT INTO kv (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![key, value])?;
         Ok(())
     }
+
+    /// Deletes a key and returns its value. One statement, so two processes can't both get it.
+    pub fn take(&self, key: &str) -> anyhow::Result<Option<String>> {
+        Ok(self.conn.query_row("DELETE FROM kv WHERE key = ?1 RETURNING value", [key], |r| r.get(0)).optional()?)
+    }
+
+    /// Every key that starts with `prefix`, with its value.
+    pub fn with_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare("SELECT key, value FROM kv WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key")?;
+        let rows = stmt.query_map([prefix], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn delete(&self, key: &str) -> anyhow::Result<()> {
+        self.conn.execute("DELETE FROM kv WHERE key = ?1", [key])?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

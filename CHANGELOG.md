@@ -18,6 +18,21 @@ GitHub release. Keep each bullet to one short line.
 - `r` on a worker opens its question or approval in the Build view; `x` stops a running worker
 - A stopped worker's task waits for your reply instead of running again
 - `x` stops a worker only while Claude works on its task, and only one stop runs at a time
+- Telegram and jazari share one command list; Telegram shows it as a menu when you type `/`
+- `/help` shows the main commands and guides: `/help new`, `existing`, `answer`, `feedback`, `status`, `all`
+- `/products` and `/use <product>`: commands use the current product when you don't name one
+- Telegram has `/task`, `/tasks <product>`, `/autoanswer`, `/limits` and `/plan`; each reply names the product
+- `jazari build products`, `use`, `status`, `pause` and `resume` do the same at the computer
+- `jazari build --help` lists the commands in groups, with the first steps
+- `jazari build` alone opens the build shell: it starts the supervisor and takes the same commands as Telegram
+- The shell shows a status line, asks for Touch ID before answers and approvals, and `/quit` waits for the running task
+- A plain message is sorted by one Haiku call: feedback, a question, an answer, an idea or unclear
+- Only feedback is stored at once; an answer or an idea waits for your tap, and a question gets an answer
+- jazari asks you before a Claude Code session opens the build shell or sets the plan
+- Lines piped into `jazari build` can't pause, resume or set the plan, and the reply names the command line
+- In the shell, y and n pick Yes and No only when the reply has a No choice
+- `jazari build use`, `products`, `status`, `pause` and `resume` exit with status 1 when they fail
+- `/ask <question>` answers from the data that `/status` and `/tasks` show
 
 ## 1.0.17 - 2026-11-29
 

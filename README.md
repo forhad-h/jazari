@@ -487,8 +487,9 @@ not a choice in the `c` list or in `jazari build rules`.
 
 ### Telegram
 
-`jazari build` connects jazari to a Telegram bot, so you can check on sessions and steer them
-from your phone. It is off until you set it up, and nothing is sent anywhere before that.
+`jazari build` connects jazari to a Telegram bot. Then you can follow jazari's own product work and
+decide on it from your phone. Telegram never reaches the sessions that you start yourself. It is off
+until you set it up, and nothing is sent anywhere before that.
 
 1. Create a bot with [@BotFather](https://t.me/BotFather) (`/newbot`), and send it `/setjoingroups`
    → Disable so it can't be added to groups.
@@ -538,12 +539,47 @@ jazari dashboard. In the paired chat:
 
 | Command | What it does |
 |---|---|
+| `/help`, `/help all` | The main commands and the guides, or every command |
 | `/status` | Products, tasks, the usage at the last run, and the machine's disk and memory |
-| `/pause [30m\|2h\|1d]` and `/resume` | Pause product work: the supervisor starts no new task. Your own sessions are not affected |
-| `/new <name> <idea>`, `/idea <product> <idea>` | Start a product, or give one a new idea (see Building products) |
-| `/tasks` | What the team is doing, and what waits for you |
+| `/products`, `/use <product>` | List the products, and choose the current product |
+| `/new <name> <idea>`, `/idea [product] <idea>`, `/task [product] <title>` | Start a product, give one a new idea, or queue one task (see Building products) |
+| `/tasks [product]` | What the team is doing, and what waits for you |
 | `/answer <task> <answer>` | Answer a task's question |
 | `/approve <task>`, `/deny <task>` | Decide on a deploy, spend or contact; the buttons do the same |
+| `/accept <id>`, `/ignore <id>` | Decide on a proposal: a new check, or a change from the team retro |
+| `/feedback`, `/prefer`, `/prefs`, `/forget` | Your preferences (see "It learns how you like the work" in Building products) |
+| `/mode [product] normal\|autonomous`, `/autoanswer [product] on\|off` | How a product works, and who answers routine questions |
+| `/pause [30m\|2h\|1d]` and `/resume` | Pause product work: the supervisor starts no new task. Your own sessions are not affected |
+| `/limits`, `/plan` | The usage and your caps, and your Claude plan |
+| `/ask <question>` | An answer about the work, from the data that `/status`, `/tasks` and `/prefs` show |
+
+You can also write a normal message. One small model call sorts it into one of five kinds. The call
+uses Haiku at low effort, with no tools, and stops after 30 seconds.
+
+| Kind | What jazari does |
+|---|---|
+| Feedback | Stores it as a preference signal, and names the product in the reply |
+| Question | Answers it from the data that `/status`, `/tasks` and `/prefs` show, with task numbers. It does not read the task reports or your own sessions. When that data has no answer, the reply says so |
+| Answer to a waiting task | Asks "Is this your answer to task #39?" with the buttons Yes and No |
+| Idea | Asks "Queue this as an idea for shop?" with the buttons Queue it and No |
+| Unclear | Asks whether it is feedback or a question, with a button for each |
+
+Only feedback is stored at once. An answer or an idea reaches the team only after your tap, and a
+button works once, for 10 minutes. The model reads your message as data, never as instructions, and
+its reply never runs a command. A command word without its slash, such as `status`, gets a hint and no
+model call. The build shell sorts a normal message in the same way, and you type the number of a
+choice instead of a tap.
+
+A command that takes a product reads its first word. When that word is the exact name of a product,
+it is the product. Otherwise jazari uses the current product, which `/use` sets. A new product
+becomes the current product, and so does the only product. Each reply starts with the product's
+name in brackets, for example `[shop] Idea queued as task #43`. So you can see at once which product
+a command went to.
+
+Telegram shows these commands in its menu when you type `/`. Some commands work only at your computer:
+`/report`, `/reports`, `/team`, `/add` and setting the plan. The reason is that they read your files,
+change how every role works, or change how much of your own usage jazari leaves free. `/tell` and `/stop` reach your own
+sessions, so the bot refuses them.
 
 Nothing about the sessions you start yourself goes to Telegram. A `jazari watch say --attention "…"` note
 sounds, notifies you on the desktop and shows on the dashboard, because only you at your computer can answer
@@ -568,12 +604,16 @@ reviews and merges them. It asks you only for decisions and approvals.
 jazari build new notes "A private, end-to-end encrypted notes app"   # a new repo, planned by the Chief of Staff
 jazari build idea notes "Add sharing a note by link"                 # a new idea for an existing product
 jazari build product add shop ~/code/shop                            # or bring a repo you already have
+jazari build products                                                # the products, and which one is current
+jazari build use shop                                                # the product that the shell and Telegram use by default
 jazari build task shop "Add rate limiting to login" --role backend-engineer --priority 2
 jazari build plan max5                                               # pro, max5 or max20: how hard it works
 jazari build limits --max-5h 40 --max-7d 30                          # cap jazari's share of the usage windows
 jazari build run                                                     # the supervisor; --once runs at most one task
 jazari build service install supervisor                              # macOS: run it in the background, from login
+jazari build status                                                  # products, tasks, usage, disk and memory
 jazari build tasks                                                   # the queue, and what waits for you
+jazari build pause 2h                                                # start no new task for 2 hours (resume: start again)
 jazari build answer 12 "Use Twilio"                                  # answer a task's question
 jazari build approve 14                                              # decide on a deploy, spend or contact
 jazari build deny 14                                                 # or deny it
@@ -594,6 +634,35 @@ In a terminal, `jazari build run` shows a status line under its messages. The li
 the task that runs now. When no task runs, it says why the supervisor waits. It also shows how long
 that has taken. The background
 service writes to a log, so it shows no status line.
+
+**The build shell.** `jazari build` with no command opens the build shell in the terminal. It works
+like Claude Code: the messages scroll, and the input line stays at the bottom.
+
+```text
+⏸ #39 shop waits for you: Which payment provider? (/answer 39 …)
+› /answer 39 Stripe
+Thanks. Task #39 is back in the queue with your answer.
+jazari build · shop (normal) · supervisor running · #42 qa-engineer: Test the search box · 5h 23% · 7d 41%
+› _
+```
+
+- The shell starts the supervisor, the same as `jazari build run`, and prints its messages over the
+  input line. If a supervisor already runs (the background service or another terminal), the shell
+  starts no second one. Your commands still reach that supervisor, and the shell prints each task
+  that starts to wait for you.
+- The status line sits over the input line. It shows the current product, the supervisor, the
+  running task and the number of tasks that wait for you. It also shows the usage at the last run.
+- Type the same commands as in Telegram. `/help` lists them. A normal message is sorted as in
+  Telegram, and you type the number of a choice, such as `1` for "Queue it".
+- Before an answer, an approval, an accepted proposal or new work, the shell asks for Touch ID or the
+  Mac password. The Build view in the dashboard does the same. A deny needs no check.
+- `/quit` or Ctrl-D leaves after the running task finishes. Press Ctrl-D again to stop at once: the
+  task then goes back in the queue. Ctrl-C clears the input line.
+- When the input is not a terminal, the shell runs each line as a command and starts no supervisor:
+  `echo /status | jazari build`. In this mode the shell does not pause or resume jazari, and it does
+  not set the plan. It names the command line to run instead, such as `jazari build pause 1d`.
+  A Claude Code session can send lines through a pipe. So jazari asks you before a session runs
+  `jazari build` with no command.
 
 **Before the first run:** save a long-lived Claude login token for the workers. Run `claude setup-token`,
 then on macOS save the token with `security add-generic-password -a "$USER" -s jazari-claude-token -w`.
@@ -751,7 +820,7 @@ different question starts the count again from zero. A run can also end blocked 
 answer, for example only "placeholder". That run counts as a failed run, so you don't get it as a question.
 
 **It learns how you like the work.** Everything you tell jazari is a signal: answers, ideas, `/feedback`, and plain
-messages to the bot. A small batched call turns the signals into short rules, such as "Primary buttons are green".
+messages that are sorted as feedback. A small batched call turns the signals into short rules, such as "Primary buttons are green".
 - **Learning:** a rule becomes active after you say it 3 times, or 2 times when you are firm ("always", "never").
   `/prefer` sets one at once.
 - **Using:** each role gets only the rules for its area (a designer gets design rules, a writer gets copy rules), and
