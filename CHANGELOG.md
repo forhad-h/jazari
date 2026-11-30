@@ -6,7 +6,7 @@ GitHub release. Keep each bullet to one short line.
 ## Unreleased
 
 - The worker image has Rust with clippy and rustfmt, so products whose checks run cargo can build
-- A task that asks again after 2 of your answers gets a "still blocked" card that lists your answers
+- A task that asks about the same thing after 2 of your answers gets a "still blocked" card that lists them
 - That card has no buttons, so the same answer is not sent again; jazari does not answer it by itself
 - A blocked run that names no question (for example only "placeholder") counts as a failed run
 

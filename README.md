@@ -736,11 +736,13 @@ first option. It sends no Telegram message for this answer. The audit record get
 replaces jazari's answer. `jazari build auto-answer <product> off` sends every question of that product to you.
 
 **It tells you when your answer did not help.** Some answers need a change outside the task, for example in the
-worker image or in the allowed hosts. The task can't make that change, so it asks again. After one answer, the new
-question card says that your answer reached the task. After 2 answers, you get a "still blocked" card instead. It
-lists your answers and has no buttons, so you don't send the same answer again. jazari does not answer such a task
-by itself, and the audit record gets a `task.stuck` entry. A run can also end blocked but name no question. That
-run counts as a failed run, so you don't get it as a question.
+worker image or in the allowed hosts. The task can't make that change, so it asks about the same thing again.
+An answer counts as one that did not help in two cases. Either the next question is about the same thing, or the
+question offers your answer again as an option. After one such answer, the question card says so. After 2, you
+get a "still blocked" card instead. It lists those answers and has no buttons, so you don't send the same answer
+again. jazari does not answer such a task by itself, and the audit record gets a `task.stuck` entry. A new,
+different question starts the count again from zero. A run can also end blocked but say nothing that you could
+answer, for example only "placeholder". That run counts as a failed run, so you don't get it as a question.
 
 **It learns how you like the work.** Everything you tell jazari is a signal: answers, ideas, `/feedback`, and plain
 messages to the bot. A small batched call turns the signals into short rules, such as "Primary buttons are green".

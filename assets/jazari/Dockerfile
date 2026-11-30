@@ -7,13 +7,11 @@ RUN apt-get update \
       git ca-certificates curl xz-utils jq ripgrep make build-essential pkg-config sqlite3 shellcheck \
       python3 python3-venv python3-pip python-is-python3 \
  && rm -rf /var/lib/apt/lists/*
-ARG CLAUDE_CODE_VERSION=2.1.332
-RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION} && npm cache clean --force
 USER node
 # Rust with clippy and rustfmt, for products whose checks run cargo. The proxy blocks
 # static.rust-lang.org while a task runs, so a worker cannot install Rust by itself.
 # rustup-init is checked against its sha256 file before it runs.
-ARG RUST_TOOLCHAIN=stable
+ARG RUST_TOOLCHAIN=1.100.1
 RUN f=/tmp/rustup-init \
  && url="https://static.rust-lang.org/rustup/dist/$(uname -m)-unknown-linux-gnu/rustup-init" \
  && curl -fsSLo "$f" "$url" \
@@ -23,6 +21,8 @@ RUN f=/tmp/rustup-init \
  && rm "$f" \
  && /home/node/.cargo/bin/cargo --version
 USER root
+ARG CLAUDE_CODE_VERSION=2.1.332
+RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION} && npm cache clean --force
 # jazari's risk check, which a PreToolUse hook runs before each tool call of a worker. It comes from
 # the jazari release with the supervisor's own version, checked against the release's sha256 file.
 # Without JAZARI_VERSION (a jazari version with no release), the image has no check.
