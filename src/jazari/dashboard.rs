@@ -181,6 +181,12 @@ impl Db {
         Ok(self.store.tasks(None, 1000)?.into_iter().map(TaskRow::of).filter(TaskRow::waits).count())
     }
 
+    /// The products' names and every task, without the usage reading that [`Db::snapshot`] adds.
+    pub fn work(&self) -> anyhow::Result<(Vec<String>, Vec<TaskRow>)> {
+        let products = self.store.products()?.into_iter().map(|p| p.name).collect();
+        Ok((products, self.store.tasks(None, 1000)?.into_iter().map(TaskRow::of).collect()))
+    }
+
     pub fn snapshot(&self, now: f64) -> anyhow::Result<Snapshot> {
         snapshot_with(&self.store, &limits::plan().profile(), &limits::caps(), now)
     }

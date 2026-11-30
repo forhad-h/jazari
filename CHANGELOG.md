@@ -8,6 +8,10 @@ GitHub release. Keep each bullet to one short line.
 - The session list puts a blank line above jazari's worker group, so the two groups stand apart
 - A fix with no new commits still sends its branch through the checks and the merge, so the tasks that wait for it start
 - Autonomous mode also runs its jobs while your tasks wait for an answer or for another task to be merged
+- The session list shows one row for each of jazari's products, in place of one row for each worker run
+- A product's row stays in the list while the product exists, and shows ACTIVE, IDLE or that a task needs you
+- `enter` on a product's row lists its roles with their tasks, and its queued and blocked tasks
+- On a product's row, `x` stops the run that works now, and `r` opens the oldest waiting question
 
 ## 1.1.4 - 2026-11-30
 
