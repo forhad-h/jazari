@@ -3,7 +3,7 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## Unreleased
+## 1.1.3 - 2026-11-30
 
 - The session list shows your sessions first, then jazari's worker sessions, each under a header with its counts
 - The TYPE column is gone. A worker's role follows its name, and the details pane shows it too
