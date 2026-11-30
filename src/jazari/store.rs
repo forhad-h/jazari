@@ -160,6 +160,8 @@ pub struct Task {
     pub answered_by: Option<String>,
     /// How many questions of this task jazari answered by itself.
     pub auto_answers: i64,
+    /// Unix time the task last changed, for example when a run of it started.
+    pub updated: f64,
 }
 
 /// A task to queue. `kind` defaults to `work`.
@@ -353,10 +355,11 @@ fn task_from(r: &rusqlite::Row) -> rusqlite::Result<Task> {
         head: r.get(18)?,
         answered_by: r.get(19)?,
         auto_answers: r.get(20)?,
+        updated: r.get(21)?,
     })
 }
 
-const TASK_COLUMNS: &str = "id, product, role, title, brief, priority, status, attempts, summary, branch, kind, parent, owner_role, round, question, approval, after_task, spec, head, answered_by, auto_answers";
+const TASK_COLUMNS: &str = "id, product, role, title, brief, priority, status, attempts, summary, branch, kind, parent, owner_role, round, question, approval, after_task, spec, head, answered_by, auto_answers, updated";
 
 impl Store {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
