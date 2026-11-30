@@ -24,7 +24,7 @@
 
 use super::card::Card;
 use super::git::{Stage, Staged};
-use super::limits::{self, Decision, Limits, Profile};
+use super::limits::{self, Decision, Profile};
 use super::personas::{self, Tier};
 use super::routine;
 use super::store::{NewTask, Run, Store, Task};
@@ -130,6 +130,8 @@ pub struct Deps<'a> {
     pub runner: &'a dyn Runner,
     pub repo: &'a dyn Repo,
     pub profile: Profile,
+    /// The founder's usage caps, read again on each tick so a change needs no restart.
+    pub caps: &'a dyn Fn() -> limits::Caps,
     pub now: &'a dyn Fn() -> f64,
     pub paused: &'a dyn Fn() -> bool,
     /// The product's work folder: the only folder its container mounts.
@@ -166,10 +168,6 @@ pub enum Tick {
     Sleeping { until: f64 },
     Idle,
     Ran { task: i64, kind: Kind },
-}
-
-fn limits(store: &Store) -> Limits {
-    store.get("limits").ok().flatten().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
 pub fn clock(ts: f64) -> String {
@@ -622,7 +620,7 @@ pub fn tick(d: &Deps) -> anyhow::Result<Tick> {
         announce_sleep(d, until, "a usage limit refused the last run", &format!("backoff:{until:.0}"));
         return Ok(Tick::Sleeping { until });
     }
-    if let Decision::Sleep { until, reason, key } = limits::decide(&limits(d.store), &d.profile, now) {
+    if let Decision::Sleep { until, reason, key } = limits::check(d.store, &d.profile, &(d.caps)(), now) {
         announce_sleep(d, until, &reason, &key);
         return Ok(Tick::Sleeping { until });
     }
@@ -1376,6 +1374,7 @@ mod tests {
         allowed: RefCell<Vec<Vec<String>>>,
         /// Set to write task reports into a scratch folder.
         build_dir: Option<PathBuf>,
+        caps: Cell<limits::Caps>,
     }
 
     impl World {
@@ -1399,6 +1398,7 @@ mod tests {
                 refused: RefCell::default(),
                 allowed: RefCell::default(),
                 build_dir: None,
+                caps: Cell::default(),
             }
         }
 
@@ -1422,11 +1422,13 @@ mod tests {
             let profile_file = |_t: &str| {};
             let notify = |t: &str, b: &[Button]| self.sent.borrow_mut().push((t.to_string(), b.len()));
             let audit = |k: &str, _v: serde_json::Value| self.audit.borrow_mut().push(k.to_string());
+            let caps = || self.caps.get();
             let d = Deps {
                 store: &self.store,
                 runner: &self.runner,
                 repo: &self.repo,
                 profile: Plan::Max5.profile(),
+                caps: &caps,
                 now: &now,
                 paused: &paused,
                 work: &work,
@@ -1621,7 +1623,7 @@ mod tests {
             let notify = |_t: &str, _b: &[Button]| {};
             let audit = |_k: &str, _v: serde_json::Value| {};
             let deps = Deps {
-                store: &w.store, runner: &w.runner, repo: &w.repo, profile: Plan::Max5.profile(), now, paused: &paused, work: &work,
+                store: &w.store, runner: &w.runner, repo: &w.repo, profile: Plan::Max5.profile(), caps: &limits::Caps::default, now, paused: &paused, work: &work,
                 ensure: &ensure, denied: &denied, reset: &reset, skills: &skills, llm: &failing, retro_llm: &failing, calibrate: &|| Ok(None), profile_file: &profile_file, notify: &notify, audit: &audit, build_dir: None,
             };
             tick(&deps).unwrap()
@@ -2046,6 +2048,18 @@ mod tests {
         w.tick();
         assert_eq!(w.store.task(id).unwrap().unwrap().status, "blocked");
         assert!(w.last().contains("Need Stripe API key."), "{}", w.last());
+    }
+
+    #[test]
+    fn the_founder_s_cap_stops_work_before_the_plan_s_reserve_would() {
+        let w = World::new(vec![done(json!({}))]);
+        w.store.put("limits", &json!({ "five_hour": { "used_pct": 45.0, "resets_at": 9000.0, "allowed": true }, "seven_day": null }).to_string()).unwrap();
+        let id = w.add("Build login");
+        w.caps.set(limits::Caps { max_5h_pct: Some(40), ..Default::default() });
+        assert!(matches!(w.tick(), Tick::Sleeping { .. }), "45% used is over the 40% cap");
+        assert_eq!(w.store.task(id).unwrap().unwrap().status, "queued");
+        w.caps.set(limits::Caps::default());
+        assert!(matches!(w.tick(), Tick::Ran { .. }), "without the cap, the Max 5x reserve of 15% allows work at 45%");
     }
 
     #[test]

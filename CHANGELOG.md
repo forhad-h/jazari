@@ -10,6 +10,8 @@ GitHub release. Keep each bullet to one short line.
 - That card has no buttons, so the same answer is not sent again; jazari does not answer it by itself
 - A blocked run that names no question (for example only "placeholder") counts as a failed run
 - `jazari build run` shows a spinner with the running task and its time, so you can see that it works
+- `jazari build limits --max-5h 40 --max-7d 30` caps jazari's usage; `--max-tokens-5h` caps its own tokens
+- A token cap counts only jazari's task runs, and jazari checks it before each task starts
 - The session list shows each run of a `jazari build run` worker, with its task as the name
 - A new TYPE column says who runs a session: `you` or `jazari`, with the worker's role when wide
 - `enter` and `o` show a worker's history, tokens and last reply from its saved run log

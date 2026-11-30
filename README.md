@@ -570,6 +570,7 @@ jazari build idea notes "Add sharing a note by link"                 # a new ide
 jazari build product add shop ~/code/shop                            # or bring a repo you already have
 jazari build task shop "Add rate limiting to login" --role backend-engineer --priority 2
 jazari build plan max5                                               # pro, max5 or max20: how hard it works
+jazari build limits --max-5h 40 --max-7d 30                          # cap jazari's share of the usage windows
 jazari build run                                                     # the supervisor; --once runs at most one task
 jazari build service install supervisor                              # macOS: run it in the background, from login
 jazari build tasks                                                   # the queue, and what waits for you
@@ -860,7 +861,28 @@ and jazari says so when it builds that image.
 - It also sleeps if a window refused the run.
 - It sleeps when it is ahead of an even pace through the week.
 - A task refused for usage goes back in the queue without counting as a failure.
-- `jazari build limits` shows the last reading.
+- `jazari build limits` shows the last reading, your caps, jazari's own tokens and whether it would start a task.
+
+**Usage caps.** You can set your own limits in place of the plan's share. jazari saves them in `settings.json`,
+and the supervisor reads them before each task, so a change needs no restart.
+
+```sh
+jazari build limits --max-5h 40 --max-7d 30    # stop when the account has used 40% of the 5-hour or 30% of the 7-day window
+jazari build limits --max-tokens-5h 2M         # stop when jazari's own runs have used 2M tokens in this 5-hour window
+jazari build limits --max-7d off               # remove one cap
+jazari build limits --clear                    # remove all caps
+```
+
+- The window percentages count the whole account: your own sessions and jazari's runs together. So a percent cap
+  limits the total. It replaces the plan's share for that window, and the weekly pace spreads that cap over the week.
+- A token cap counts only jazari's task runs. It adds up the input and output tokens of the runs that ended in
+  the current window. Cached reads are not counted. jazari's other small model calls are not counted either:
+  learning your preferences, lessons from rework and the team retro. jazari cannot measure its own share as a percentage,
+  because Claude reports only the total for the account.
+- jazari checks the caps before it starts each task. It does not stop a task that is running. So a long task
+  can go past a token cap, and the next task waits.
+- When a cap stops work, the sleep reason names that cap. For example: "5-hour usage is 41%, and your 5-hour cap
+  is 40%".
 
 **Telling you.** When Telegram is paired, jazari sends you a message only when you must decide or act:
 - a question, or a deploy, spend or contact to approve;

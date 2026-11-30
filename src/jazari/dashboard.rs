@@ -189,7 +189,7 @@ impl Db {
     }
 
     pub fn snapshot(&self, now: f64) -> anyhow::Result<Snapshot> {
-        snapshot_with(&self.store, &limits::plan().profile(), now)
+        snapshot_with(&self.store, &limits::plan().profile(), &limits::caps(), now)
     }
 
     /// Runs a write after the presence check it needs. The error text is shown word for word.
@@ -238,7 +238,7 @@ impl Db {
     }
 }
 
-fn snapshot_with(s: &store::Store, profile: &limits::Profile, now: f64) -> anyhow::Result<Snapshot> {
+fn snapshot_with(s: &store::Store, profile: &limits::Profile, caps: &limits::Caps, now: f64) -> anyhow::Result<Snapshot> {
     let tasks: Vec<TaskRow> = s.tasks(None, 1000)?.into_iter().map(TaskRow::of).collect();
     let count = |p: &str, status: &str| tasks.iter().filter(|t| t.product == p && t.status == status).count();
     let products = s
@@ -246,21 +246,34 @@ fn snapshot_with(s: &store::Store, profile: &limits::Profile, now: f64) -> anyho
         .into_iter()
         .map(|p| ProductRow { running: count(&p.name, "running"), blocked: count(&p.name, "blocked"), queued: count(&p.name, "queued"), name: p.name, mode: p.mode })
         .collect();
-    Ok(Snapshot { products, limits: limits_line(s, profile, now)?, supervisor: alive(s, now), tasks, exists: true })
+    Ok(Snapshot { products, limits: limits_line(s, profile, caps, now)?, supervisor: alive(s, now), tasks, exists: true })
 }
 
 /// The same reading as `jazari build limits`, on one line.
-fn limits_line(s: &store::Store, profile: &limits::Profile, now: f64) -> anyhow::Result<String> {
-    let l: limits::Limits = s.get("limits")?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    let show = |name: &str, w: Option<limits::Window>| match w {
-        Some(w) => format!("{name} {:.0}% used{}", w.used_pct, if w.allowed { "" } else { " (refused)" }),
-        None => format!("{name}: no reading yet"),
+fn limits_line(s: &store::Store, profile: &limits::Profile, caps: &limits::Caps, now: f64) -> anyhow::Result<String> {
+    let l = limits::reading(s);
+    let show = |name: &str, w: Option<limits::Window>, cap: Option<u32>| {
+        let cap = cap.map(|c| format!(" (cap {c}%)")).unwrap_or_default();
+        match w {
+            Some(w) if w.resets_at <= now => format!("{name}: reset since the last reading{cap}"),
+            Some(w) => format!("{name} {:.0}% used{}{cap}", w.used_pct, if w.allowed { "" } else { " (refused)" }),
+            None => format!("{name}: no reading yet{cap}"),
+        }
     };
-    let go = match limits::decide(&l, profile, now) {
+    let mut parts = vec![show("5-hour", l.five_hour, caps.max_5h_pct), show("7-day", l.seven_day, caps.max_7d_pct)];
+    let token_caps = caps.max_tokens_5h.is_some() || caps.max_tokens_7d.is_some();
+    let spent = if token_caps { limits::spent(s, &l, now)? } else { limits::Spent::default() };
+    if token_caps {
+        let own = |name: &str, used: u64, max: Option<u64>| max.map(|m| format!("{name} {} of {}", crate::model::fmt_count(used), crate::model::fmt_count(m)));
+        let own: Vec<String> = [own("5h", spent.tokens_5h, caps.max_tokens_5h), own("7d", spent.tokens_7d, caps.max_tokens_7d)].into_iter().flatten().collect();
+        parts.push(format!("jazari tokens {}", own.join(", ")));
+    }
+    let go = match limits::decide_capped(&l, profile, caps, &spent, now) {
         limits::Decision::Go => "jazari would start a task now".to_string(),
         limits::Decision::Sleep { reason, .. } => format!("jazari would wait: {reason}"),
     };
-    Ok(format!("{} · {} · {go}", show("5-hour", l.five_hour), show("7-day", l.seven_day)))
+    parts.push(go);
+    Ok(parts.join(" · "))
 }
 
 /// Whether the supervisor's heartbeat is recent.
@@ -349,9 +362,28 @@ mod tests {
         let _c = task(&d, "c");
         d.store.wait_for_founder(b, Some("Which?"), None, 0.0).unwrap();
         d.store.wait_for_founder(a, None, Some("deploy: to production"), 0.0).unwrap();
-        let s = snapshot_with(&d.store, &limits::Plan::Max5.profile(), 1000.0).unwrap();
+        let s = snapshot_with(&d.store, &limits::Plan::Max5.profile(), &limits::Caps::default(), 1000.0).unwrap();
         assert_eq!(s.needs_you().iter().map(|t| t.id).collect::<Vec<_>>(), vec![a, b]);
         assert_eq!(s.products, vec![ProductRow { name: "shop".into(), mode: "normal".into(), running: 0, blocked: 2, queued: 1 }]);
+    }
+
+    #[test]
+    fn the_limits_line_shows_the_caps_and_which_one_stops_work() {
+        let d = db();
+        let l = limits::Limits { five_hour: Some(limits::Window { used_pct: 45.0, resets_at: 5000.0, allowed: true }), seven_day: None };
+        d.store.put("limits", &serde_json::to_string(&l).unwrap()).unwrap();
+        let caps = limits::Caps { max_5h_pct: Some(40), max_tokens_7d: Some(2_000_000), ..Default::default() };
+        let s = snapshot_with(&d.store, &limits::Plan::Max5.profile(), &caps, 1000.0).unwrap();
+        assert_eq!(s.limits, "5-hour 45% used (cap 40%) · 7-day: no reading yet · jazari tokens 7d 0 of 2M · jazari would wait: 5-hour usage is 45%, and your 5-hour cap is 40%");
+    }
+
+    #[test]
+    fn the_limits_line_does_not_show_a_reading_from_before_its_reset_as_current() {
+        let d = db();
+        let l = limits::Limits { five_hour: Some(limits::Window { used_pct: 95.0, resets_at: 5000.0, allowed: false }), seven_day: None };
+        d.store.put("limits", &serde_json::to_string(&l).unwrap()).unwrap();
+        let s = snapshot_with(&d.store, &limits::Plan::Max5.profile(), &limits::Caps::default(), 6000.0).unwrap();
+        assert_eq!(s.limits, "5-hour: reset since the last reading · 7-day: no reading yet · jazari would start a task now");
     }
 
     #[test]

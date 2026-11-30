@@ -522,6 +522,12 @@ impl Store {
 
     /// The queued task to run next: highest priority first, then oldest, among those whose
     /// `after_task` has landed.
+    /// Runs raw SQL, so a test can break the database on purpose.
+    #[cfg(test)]
+    pub fn execute_for_tests(&self, sql: &str) {
+        self.conn.execute_batch(sql).unwrap();
+    }
+
     #[cfg(test)]
     pub fn next_task(&self) -> anyhow::Result<Option<Task>> {
         self.next_task_except(&[])
@@ -736,6 +742,13 @@ impl Store {
         let mut st = self.conn.prepare("SELECT id, product, area, lesson FROM lessons WHERE product = ?1 ORDER BY id DESC LIMIT ?2")?;
         let rows = st.query_map(params![product, n as i64], |r| Ok(Lesson { id: r.get(0)?, product: r.get(1)?, area: r.get(2)?, lesson: r.get(3)? }))?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The input and output tokens of the worker runs that ended at `t` or later. Cached reads are
+    /// not counted.
+    pub fn tokens_since(&self, t: f64) -> anyhow::Result<u64> {
+        let n: i64 = self.conn.query_row("SELECT COALESCE(SUM(MAX(input, 0) + MAX(output, 0)), 0) FROM runs WHERE ended >= ?1", [t], |r| r.get(0))?;
+        Ok(n.max(0) as u64)
     }
 
     /// A task's worker runs, oldest first.
@@ -1010,5 +1023,19 @@ mod tests {
         s.put("limits", "a").unwrap();
         s.put("limits", "b").unwrap();
         assert_eq!(s.get("limits").unwrap().as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn tokens_since_adds_input_and_output_of_runs_that_ended_since() {
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        let id = s.add_task(&NewTask { product: "shop", role: "engineer", title: "t", ..Default::default() }, 0.0).unwrap();
+        assert_eq!(s.tokens_since(0.0).unwrap(), 0);
+        for (ended, input, output) in [(100.0, 1000, 200), (200.0, 3000, 400), (300.0, 50, 5)] {
+            s.add_run(&Run { task: id, ended, input, output, cache_read: 90_000, ..Default::default() }).unwrap();
+        }
+        assert_eq!(s.tokens_since(0.0).unwrap(), 4655);
+        assert_eq!(s.tokens_since(200.0).unwrap(), 3455, "a run that ended exactly at the start counts");
+        assert_eq!(s.tokens_since(301.0).unwrap(), 0);
     }
 }

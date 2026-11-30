@@ -1,6 +1,7 @@
 //! When jazari may start work: the subscription's 5-hour and 7-day windows, as each worker run
 //! reports them (`rate_limit_event` in `stream-json`), against the plan's profile.
 
+use super::store::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -69,9 +70,164 @@ pub fn plan() -> Plan {
 }
 
 pub fn set_plan(plan: Plan) -> anyhow::Result<()> {
-    let mut j = crate::settings::get("jazari").filter(Value::is_object).unwrap_or_else(|| serde_json::json!({}));
+    let mut j = jazari_settings();
     j["plan"] = Value::from(plan.key());
     crate::settings::set("jazari", j)
+}
+
+fn jazari_settings() -> Value {
+    crate::settings::get("jazari").filter(Value::is_object).unwrap_or_else(|| serde_json::json!({}))
+}
+
+/// The founder's limits on jazari's use of the subscription. Each one is off until it is set.
+///
+/// The window percentages that runs report count the whole account: the founder's own sessions
+/// and jazari's runs together. So a percent cap limits the total use. A percent cap replaces the
+/// plan's reserve for its window. For example, a 5-hour cap of 40 stops work when the account
+/// has used 40% of the 5-hour window. A token cap limits only jazari's own runs: it adds up the
+/// input and output tokens of jazari's task runs in the current window. jazari's other small model
+/// calls (learning preferences, lessons from rework, the team retro) are not counted. The caps are
+/// checked before each task starts, so a long task can go past a token cap.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Caps {
+    pub max_5h_pct: Option<u32>,
+    pub max_7d_pct: Option<u32>,
+    pub max_tokens_5h: Option<u64>,
+    pub max_tokens_7d: Option<u64>,
+}
+
+const CAP_KEYS: [&str; 4] = ["max_5h_pct", "max_7d_pct", "max_tokens_5h", "max_tokens_7d"];
+
+impl Caps {
+    fn from_settings(j: &Value) -> Caps {
+        let pct = |k: &str| j[k].as_u64().filter(|n| (1..=100).contains(n)).map(|n| n as u32);
+        let tokens = |k: &str| j[k].as_u64().filter(|n| *n > 0);
+        Caps { max_5h_pct: pct("max_5h_pct"), max_7d_pct: pct("max_7d_pct"), max_tokens_5h: tokens("max_tokens_5h"), max_tokens_7d: tokens("max_tokens_7d") }
+    }
+
+    fn write(&self, j: &mut Value) {
+        let values = [self.max_5h_pct.map(u64::from), self.max_7d_pct.map(u64::from), self.max_tokens_5h, self.max_tokens_7d];
+        let Some(map) = j.as_object_mut() else { return };
+        for (key, v) in CAP_KEYS.iter().zip(values) {
+            match v {
+                Some(n) => map.insert((*key).into(), Value::from(n)),
+                None => map.remove(*key),
+            };
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == Caps::default()
+    }
+
+    /// The caps on one line, or "no caps".
+    pub fn describe(&self) -> String {
+        let mut out = Vec::new();
+        if let Some(n) = self.max_5h_pct {
+            out.push(format!("5-hour window at most {n}%"));
+        }
+        if let Some(n) = self.max_7d_pct {
+            out.push(format!("7-day window at most {n}%"));
+        }
+        if let Some(n) = self.max_tokens_5h {
+            out.push(format!("jazari at most {} tokens per 5 hours", crate::model::fmt_count(n)));
+        }
+        if let Some(n) = self.max_tokens_7d {
+            out.push(format!("jazari at most {} tokens per 7 days", crate::model::fmt_count(n)));
+        }
+        if out.is_empty() { "no caps".into() } else { out.join(", ") }
+    }
+}
+
+/// Reads a percent cap: a whole number from 1 to 100.
+pub fn parse_pct(s: &str) -> anyhow::Result<u32> {
+    let n: u32 = s.trim().trim_end_matches('%').parse().map_err(|_| anyhow::anyhow!("expected a percent from 1 to 100, got {s}"))?;
+    anyhow::ensure!((1..=100).contains(&n), "expected a percent from 1 to 100, got {s}");
+    Ok(n)
+}
+
+/// Reads a token count such as `500000`, `500k` or `2M`.
+pub fn parse_tokens(s: &str) -> anyhow::Result<u64> {
+    let t = s.trim().to_ascii_lowercase();
+    let (digits, unit) = match t.chars().last() {
+        Some('k') => (&t[..t.len() - 1], 1e3),
+        Some('m') => (&t[..t.len() - 1], 1e6),
+        Some('b') => (&t[..t.len() - 1], 1e9),
+        _ => (t.as_str(), 1.0),
+    };
+    let n = digits.parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0).map(|n| (n * unit).round() as u64);
+    n.filter(|n| *n > 0).ok_or_else(|| anyhow::anyhow!("expected a token count such as 500000, 500k or 2M, got {s}"))
+}
+
+/// The caps from `settings.json` (`jazari.max_5h_pct` and the others). A value that is not valid
+/// counts as not set.
+#[cfg(not(test))]
+pub fn caps() -> Caps {
+    Caps::from_settings(&jazari_settings())
+}
+
+/// No caps in tests, so that a test never reads the real settings file.
+#[cfg(test)]
+pub fn caps() -> Caps {
+    Caps::default()
+}
+
+pub fn set_caps(caps: &Caps) -> anyhow::Result<()> {
+    let mut j = jazari_settings();
+    caps.write(&mut j);
+    crate::settings::set("jazari", j)
+}
+
+const FIVE_HOURS: f64 = 5.0 * 3600.0;
+const SEVEN_DAYS: f64 = 7.0 * 86_400.0;
+
+/// The tokens that jazari's own runs used in the current 5-hour and 7-day windows.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Spent {
+    pub tokens_5h: u64,
+    pub tokens_7d: u64,
+}
+
+/// When the current window started. A window whose reset time has passed started again at that
+/// reset. Without a reading, the window is the last `span` seconds.
+fn window_start(w: Option<Window>, span: f64, now: f64) -> f64 {
+    match w {
+        Some(w) if w.resets_at > now => w.resets_at - span,
+        Some(w) => w.resets_at.max(now - span),
+        None => now - span,
+    }
+}
+
+/// Adds up the input and output tokens of the task runs that ended in each window. Cached reads
+/// and jazari's other small model calls are not counted.
+pub fn spent(store: &Store, l: &Limits, now: f64) -> anyhow::Result<Spent> {
+    Ok(Spent {
+        tokens_5h: store.tokens_since(window_start(l.five_hour, FIVE_HOURS, now))?,
+        tokens_7d: store.tokens_since(window_start(l.seven_day, SEVEN_DAYS, now))?,
+    })
+}
+
+/// The last usage reading that a run reported.
+pub fn reading(store: &Store) -> Limits {
+    store.get("limits").ok().flatten().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+/// Whether jazari may start work now: the last reading, the plan, the founder's caps and the
+/// tokens that jazari's runs used. The supervisor passes [`caps`] on each tick, so a change to
+/// the caps takes effect without a restart. When jazari's tokens can't be read, the token caps
+/// are left out of this decision.
+pub fn check(store: &Store, p: &Profile, caps: &Caps, now: f64) -> Decision {
+    let l = reading(store);
+    if caps.max_tokens_5h.is_none() && caps.max_tokens_7d.is_none() {
+        return decide_capped(&l, p, caps, &Spent::default(), now);
+    }
+    match spent(store, &l, now) {
+        Ok(spent) => decide_capped(&l, p, caps, &spent, now),
+        Err(e) => {
+            eprintln!("jazari: can't read jazari's own tokens, so the token caps are skipped this time: {e:#}");
+            decide_capped(&l, p, &Caps { max_tokens_5h: None, max_tokens_7d: None, ..*caps }, &Spent::default(), now)
+        }
+    }
 }
 
 /// One usage window as a run last reported it.
@@ -136,36 +292,66 @@ fn after(reset: f64) -> f64 {
     reset + 60.0 + (reset as u64 % 180) as f64
 }
 
-pub fn decide(l: &Limits, p: &Profile, now: f64) -> Decision {
-    let windows = [("5-hour", l.five_hour, p.reserve_5h), ("7-day", l.seven_day, p.reserve_7d)];
+/// The decision without founder caps: only the plan's reserve and the weekly pace.
+#[cfg(test)]
+fn decide(l: &Limits, p: &Profile, now: f64) -> Decision {
+    decide_capped(l, p, &Caps::default(), &Spent::default(), now)
+}
+
+/// The 7-day use that the weekly pace allows now, or None without a current reading. The pace
+/// spreads the week evenly: by the time a share of the week has passed, about that share of the
+/// allowance may be used.
+pub fn pace(l: &Limits, p: &Profile, caps: &Caps, now: f64) -> Option<f64> {
+    let w = l.seven_day.filter(|w| w.resets_at > now)?;
+    let allowance_7d = caps.max_7d_pct.map_or(100.0 - p.reserve_7d, f64::from);
+    let left = ((w.resets_at - now) / 3600.0).clamp(0.0, WEEK_HOURS);
+    Some(allowance_7d * (1.0 - left / WEEK_HOURS) + PACE_SLACK)
+}
+
+pub fn decide_capped(l: &Limits, p: &Profile, caps: &Caps, spent: &Spent, now: f64) -> Decision {
+    let windows = [
+        ("5-hour", l.five_hour, FIVE_HOURS, p.reserve_5h, caps.max_5h_pct, caps.max_tokens_5h, spent.tokens_5h),
+        ("7-day", l.seven_day, SEVEN_DAYS, p.reserve_7d, caps.max_7d_pct, caps.max_tokens_7d, spent.tokens_7d),
+    ];
     // A window whose reset time has passed starts again from zero.
-    for (name, w, reserve) in windows {
+    for (name, w, _, reserve, cap, _, _) in windows {
         let Some(w) = w.filter(|w| w.resets_at > now) else { continue };
         let key = format!("{name}:{:.0}", w.resets_at);
         if !w.allowed {
             return Decision::Sleep { until: after(w.resets_at), reason: format!("the {name} limit is used up"), key };
         }
-        if w.used_pct >= 100.0 - reserve {
-            return Decision::Sleep {
-                until: after(w.resets_at),
-                reason: format!("{name} usage is {:.0}%, and {reserve:.0}% is kept for you", w.used_pct),
-                key,
-            };
-        }
+        // A cap stop has its own key, so a cap set after the reserve's notice is announced too.
+        let (reason, key) = match cap {
+            Some(cap) if w.used_pct >= cap as f64 => (format!("{name} usage is {:.0}%, and your {name} cap is {cap}%", w.used_pct), format!("cap-{key}")),
+            None if w.used_pct >= 100.0 - reserve => (format!("{name} usage is {:.0}%, and {reserve:.0}% is kept for you", w.used_pct), key),
+            _ => continue,
+        };
+        return Decision::Sleep { until: after(w.resets_at), reason, key };
     }
-    // Spread the week evenly: by the time a share of the week has passed, about that share of the
-    // allowance may be used.
-    if let Some(w) = l.seven_day.filter(|w| w.resets_at > now) {
-        let left = ((w.resets_at - now) / 3600.0).clamp(0.0, WEEK_HOURS);
-        let pace = (100.0 - p.reserve_7d) * (1.0 - left / WEEK_HOURS) + PACE_SLACK;
-        if w.used_pct > pace {
-            return Decision::Sleep {
-                until: now + PACE_WAIT,
-                reason: format!("ahead of the weekly pace (7-day usage {:.0}%, pace {:.0}%)", w.used_pct, pace.min(100.0)),
-                // One notice per week: the pace check repeats every few minutes.
-                key: format!("pace:{:.0}", w.resets_at),
-            };
-        }
+    for (name, w, span, _, _, max, used) in windows {
+        let Some(max) = max.filter(|max| used >= *max) else { continue };
+        let w = w.filter(|w| w.resets_at > now);
+        return Decision::Sleep {
+            // Without a reading the reset time is unknown, so check again later.
+            until: w.map_or(now + PACE_WAIT, |w| after(w.resets_at)),
+            reason: format!(
+                "jazari used {} tokens in this {name} window, and your cap is {}",
+                crate::model::fmt_count(used),
+                crate::model::fmt_count(max)
+            ),
+            // Without a reading, one notice per window-long stretch of time.
+            key: format!("tokens-{name}:{:.0}", w.map_or((now / span).floor() * span, |w| w.resets_at)),
+        };
+    }
+    if let (Some(w), Some(pace)) = (l.seven_day, pace(l, p, caps, now))
+        && w.used_pct > pace
+    {
+        return Decision::Sleep {
+            until: now + PACE_WAIT,
+            reason: format!("ahead of the weekly pace (7-day usage {:.0}%, pace {:.0}%)", w.used_pct, pace.min(100.0)),
+            // One notice per week: the pace check repeats every few minutes.
+            key: format!("pace:{:.0}", w.resets_at),
+        };
     }
     Decision::Go
 }
@@ -238,5 +424,133 @@ mod tests {
         assert_eq!(key, later, "the same pace sleep keeps its key, so it is announced once");
         // On the last day the whole allowance is open.
         assert_eq!(decide(&limits(0.0, 70.0, now + 3600.0), &p, now), Decision::Go);
+    }
+
+    #[test]
+    fn caps_parse_and_round_trip_through_settings() {
+        assert_eq!(parse_pct("40").unwrap(), 40);
+        assert_eq!(parse_pct(" 100% ").unwrap(), 100);
+        assert!(parse_pct("0").is_err() && parse_pct("101").is_err() && parse_pct("x").is_err());
+        assert_eq!(parse_tokens("500k").unwrap(), 500_000);
+        assert_eq!(parse_tokens("2.5M").unwrap(), 2_500_000);
+        assert_eq!(parse_tokens("1200").unwrap(), 1200);
+        assert!(parse_tokens("0").is_err() && parse_tokens("-3k").is_err() && parse_tokens("lots").is_err());
+
+        let caps = Caps { max_5h_pct: Some(40), max_7d_pct: None, max_tokens_5h: None, max_tokens_7d: Some(9_000_000) };
+        let mut j = json!({"plan": "max5", "max_7d_pct": 30});
+        caps.write(&mut j);
+        assert_eq!(j, json!({"plan": "max5", "max_5h_pct": 40, "max_tokens_7d": 9_000_000}), "a cap that is not set is removed");
+        assert_eq!(Caps::from_settings(&j), caps);
+        // A value out of range counts as not set.
+        assert_eq!(Caps::from_settings(&json!({"max_5h_pct": 0, "max_7d_pct": 250, "max_tokens_5h": "lots"})), Caps::default());
+        assert_eq!(Caps::default().describe(), "no caps");
+        assert_eq!(caps.describe(), "5-hour window at most 40%, jazari at most 9M tokens per 7 days");
+    }
+
+    #[test]
+    fn a_percent_cap_replaces_the_reserve_for_its_window() {
+        let p = Plan::Max20.profile();
+        let now = 5_000.0;
+        let late_week = now + 3600.0;
+        let none = Spent::default();
+        let caps = Caps { max_5h_pct: Some(40), ..Default::default() };
+        // The reserve alone allows 41%, and the cap stops it.
+        assert_eq!(decide(&limits(41.0, 10.0, late_week), &p, now), Decision::Go);
+        let Decision::Sleep { until, reason, .. } = decide_capped(&limits(41.0, 10.0, late_week), &p, &caps, &none, now) else { panic!() };
+        assert!(until > 10_000.0 && reason.contains("your 5-hour cap is 40%"), "{reason}");
+        // A cap above the reserve's limit lets work go further.
+        let high = Caps { max_5h_pct: Some(95), ..Default::default() };
+        assert_eq!(decide_capped(&limits(92.0, 10.0, late_week), &p, &high, &none, now), Decision::Go);
+        // After the reset the cap counts from zero again.
+        assert_eq!(decide_capped(&limits(41.0, 10.0, late_week), &p, &caps, &none, 10_001.0), Decision::Go);
+    }
+
+    #[test]
+    fn the_weekly_pace_spreads_the_7_day_cap() {
+        let p = Plan::Max20.profile();
+        let now = 1_000_000.0;
+        let day_in = now + 6.0 * 86_400.0;
+        let caps = Caps { max_7d_pct: Some(30), ..Default::default() };
+        // A day into the week: about 4% of the 30% cap, plus slack.
+        assert_eq!(decide(&limits(0.0, 15.0, day_in), &p, now), Decision::Go);
+        let Decision::Sleep { reason, .. } = decide_capped(&limits(0.0, 15.0, day_in), &p, &caps, &Spent::default(), now) else { panic!() };
+        assert!(reason.contains("weekly pace"), "{reason}");
+    }
+
+    #[test]
+    fn a_token_cap_counts_only_jazaris_runs() {
+        let p = Plan::Max5.profile();
+        let now = 5_000.0;
+        let caps = Caps { max_tokens_5h: Some(1_000_000), ..Default::default() };
+        let l = limits(10.0, 10.0, now + 3600.0);
+        assert_eq!(decide_capped(&l, &p, &caps, &Spent { tokens_5h: 999_999, tokens_7d: 0 }, now), Decision::Go);
+        let Decision::Sleep { until, reason, key } = decide_capped(&l, &p, &caps, &Spent { tokens_5h: 1_200_000, tokens_7d: 0 }, now) else { panic!() };
+        assert!(until > 10_000.0 && until < 10_300.0, "sleeps until the 5-hour reset");
+        assert_eq!(reason, "jazari used 1.2M tokens in this 5-hour window, and your cap is 1M");
+        assert_eq!(key, "tokens-5-hour:10000");
+        // Without a reading the reset time is unknown, so jazari checks again later.
+        let over = Spent { tokens_5h: 2_000_000, tokens_7d: 0 };
+        let Decision::Sleep { until, key, .. } = decide_capped(&Limits::default(), &p, &caps, &over, now) else { panic!() };
+        assert_eq!(until, now + PACE_WAIT);
+        // Its key stays the same through one 5-hour stretch and changes in the next, so each
+        // window's stop is announced once.
+        let key_of = |l: &Limits, t: f64| match decide_capped(l, &p, &caps, &over, t) {
+            Decision::Sleep { key, .. } => key,
+            Decision::Go => panic!(),
+        };
+        assert_eq!(key_of(&Limits::default(), now + 600.0), key);
+        assert_ne!(key_of(&Limits::default(), now + FIVE_HOURS), key);
+        // A reading whose reset has passed counts as no reading.
+        let old = Limits { five_hour: Some(Window { used_pct: 10.0, resets_at: 1_000.0, allowed: true }), seven_day: None };
+        assert_eq!(key_of(&old, now), key);
+    }
+
+    #[test]
+    fn a_cap_stop_has_its_own_key_so_a_new_cap_is_announced() {
+        let p = Plan::Max5.profile();
+        let now = 5_000.0;
+        let l = limits(90.0, 10.0, now + 3600.0);
+        let Decision::Sleep { key: reserve, .. } = decide(&l, &p, now) else { panic!() };
+        let caps = Caps { max_5h_pct: Some(40), ..Default::default() };
+        let Decision::Sleep { key: cap, .. } = decide_capped(&l, &p, &caps, &Spent::default(), now) else { panic!() };
+        assert_eq!(reserve, "5-hour:10000");
+        assert_eq!(cap, "cap-5-hour:10000");
+    }
+
+    #[test]
+    fn spent_adds_the_runs_that_ended_in_each_window() {
+        use super::super::store::{NewTask, Run};
+        let store = Store::memory();
+        store.add_product("shop", "/repos/shop", 0.0).unwrap();
+        let id = store.add_task(&NewTask { product: "shop", role: "engineer", title: "t", brief: "", ..Default::default() }, 0.0).unwrap();
+        let now = 1_000_000.0;
+        let run = |ended: f64, input: i64, output: i64| {
+            store.add_run(&Run { task: id, started: ended - 60.0, ended, outcome: "done".into(), input, output, cache_read: 50_000, ..Default::default() }).unwrap();
+        };
+        run(now - 600.0, 1000, 200); // in both windows
+        run(now - 10.0 * 3600.0, 3000, 400); // in the 7-day window only
+        run(now - 8.0 * 86_400.0, 9000, 900); // older than both
+        let l = Limits {
+            five_hour: Some(Window { used_pct: 20.0, resets_at: now + 3600.0, allowed: true }),
+            seven_day: Some(Window { used_pct: 20.0, resets_at: now + 86_400.0, allowed: true }),
+        };
+        assert_eq!(spent(&store, &l, now).unwrap(), Spent { tokens_5h: 1200, tokens_7d: 4600 });
+        // A 5-hour window that reset 5 minutes ago starts again at that reset.
+        let reset = Limits { five_hour: Some(Window { used_pct: 90.0, resets_at: now - 300.0, allowed: true }), ..l };
+        assert_eq!(spent(&store, &reset, now).unwrap().tokens_5h, 0);
+
+        store.put("limits", &serde_json::to_string(&l).unwrap()).unwrap();
+        let caps = Caps { max_tokens_7d: Some(4000), ..Default::default() };
+        let Decision::Sleep { reason, .. } = check(&store, &Plan::Max5.profile(), &caps, now) else { panic!() };
+        assert!(reason.contains("7-day window"), "{reason}");
+        assert_eq!(check(&store, &Plan::Max5.profile(), &Caps::default(), now), Decision::Go);
+
+        // When the runs can't be read, the token caps are skipped and the percent caps still count.
+        store.execute_for_tests("DROP TABLE runs");
+        assert!(spent(&store, &l, now).is_err());
+        assert_eq!(check(&store, &Plan::Max5.profile(), &caps, now), Decision::Go);
+        let both = Caps { max_7d_pct: Some(15), ..caps };
+        let Decision::Sleep { reason, .. } = check(&store, &Plan::Max5.profile(), &both, now) else { panic!() };
+        assert!(reason.contains("your 7-day cap is 15%"), "{reason}");
     }
 }
