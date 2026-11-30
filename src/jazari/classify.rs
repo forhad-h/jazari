@@ -179,8 +179,15 @@ pub fn held_key(key: &str) -> String {
 }
 
 /// Keeps a message until the founder taps, and returns its key. A new key each time, so an old
-/// card's button can't act on a newer message.
+/// card's button can't act on a newer message. The held messages that are too old to take are
+/// deleted here.
 pub fn hold(store: &Store, held: &Held) -> anyhow::Result<String> {
+    for (k, text) in store.with_prefix("held:")? {
+        if serde_json::from_str::<Held>(&text).is_ok_and(|h| held.at - h.at <= HOLD_SECS) {
+            continue;
+        }
+        store.delete(&k)?;
+    }
     let mut bytes = [0u8; 4];
     super::bridge::random_bytes(&mut bytes);
     let key = format!("{:08x}", u32::from_le_bytes(bytes));
@@ -190,9 +197,7 @@ pub fn hold(store: &Store, held: &Held) -> anyhow::Result<String> {
 
 /// Takes a held message, once. An old one (after [`HOLD_SECS`]) is gone.
 pub fn take(store: &Store, key: &str, now: f64) -> anyhow::Result<Option<Held>> {
-    let k = held_key(key);
-    let Some(text) = store.get(&k)?.filter(|t| !t.is_empty()) else { return Ok(None) };
-    store.put(&k, "")?;
+    let Some(text) = store.take(&held_key(key))? else { return Ok(None) };
     let held: Option<Held> = serde_json::from_str(&text).ok();
     Ok(held.filter(|h| now - h.at <= HOLD_SECS))
 }
@@ -287,6 +292,23 @@ mod tests {
         let k = hold(&s, &h).unwrap();
         assert_eq!(take(&s, &k, 100.0 + HOLD_SECS + 1.0).unwrap(), None, "too old");
         assert_eq!(take(&s, "nope", 0.0).unwrap(), None);
+        assert!(s.with_prefix("held:").unwrap().is_empty(), "a taken message leaves no row");
+    }
+
+    #[test]
+    fn holding_a_message_deletes_the_held_messages_that_are_too_old() {
+        let s = Store::memory();
+        let at = |at: f64| Held { text: "x".into(), product: None, task: None, at };
+        let old = hold(&s, &at(0.0)).unwrap();
+        let fresh = hold(&s, &at(HOLD_SECS)).unwrap();
+        s.put("held:broken", "not json").unwrap();
+        s.put("heldover", "kept").unwrap();
+        let new = hold(&s, &at(HOLD_SECS + 10.0)).unwrap();
+        let keys: Vec<String> = s.with_prefix("held:").unwrap().into_iter().map(|(k, _)| k).collect();
+        let mut want = vec![held_key(&fresh), held_key(&new)];
+        want.sort();
+        assert_eq!(keys, want, "the old one ({old}) and the broken one are gone");
+        assert_eq!(s.get("heldover").unwrap().as_deref(), Some("kept"), "only held: keys are deleted");
     }
 
     #[test]

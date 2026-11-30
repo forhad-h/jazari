@@ -178,6 +178,7 @@ pub fn pair<T: Transport>(bot: &Bot<T>, dir: &Path) -> anyhow::Result<()> {
 /// makes a command run twice.
 pub fn serve_once<T: Transport>(bot: &Bot<T>, chat: i64, offset: Option<i64>, ops: &dyn Ops, seen: &mut dyn FnMut(i64)) -> anyhow::Result<Option<i64>> {
     let (updates, next) = bot.updates(offset, POLL_SECS)?;
+    let mut carded = false;
     for u in updates {
         seen(u.id + 1);
         if u.chat_id != chat || !u.private {
@@ -198,7 +199,15 @@ pub fn serve_once<T: Transport>(bot: &Bot<T>, chat: i64, offset: Option<i64>, op
             }
         }
         if u.callback.is_none() && !u.text.trim_start().starts_with('/') {
-            // A plain message waits for a model call: Telegram shows "typing" meanwhile.
+            // A plain message waits for a model call, which can take up to 30 seconds. A new card
+            // that asks to close apps goes out first, because memory can't wait that long.
+            if !carded {
+                carded = true;
+                if let Err(e) = focus_round(bot, chat, ops, crate::now()) {
+                    eprintln!("[jazari] {e}");
+                }
+            }
+            // Telegram shows "typing" while the model call runs.
             let _ = bot.transport.call("sendChatAction", &[("chat_id", chat.to_string()), ("action", "typing".into())], 0);
         }
         // The task of a replied-to card is not known yet, so a reply is sorted like any message.
