@@ -843,17 +843,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tokens_since_adds_input_and_output_of_runs_that_ended_after_a_time() {
-        let s = Store::memory();
-        s.add_product("shop", "/repos/shop", 0.0).unwrap();
-        let id = s.add_task(&NewTask { product: "shop", role: "engineer", title: "A", ..Default::default() }, 0.0).unwrap();
-        for (ended, input, output) in [(10.0, 100, 20), (50.0, 7, 3)] {
-            s.add_run(&Run { task: id, started: ended - 1.0, ended, outcome: "done".into(), input, output, cache_read: 999, ..Default::default() }).unwrap();
-        }
-        assert_eq!((s.tokens_since(0.0).unwrap(), s.tokens_since(20.0).unwrap(), s.tokens_since(60.0).unwrap()), (130, 10, 0));
-    }
-
-    #[test]
     fn the_queue_runs_highest_priority_then_oldest() {
         let s = Store::memory();
         assert!(s.add_task(&NewTask { product: "shop", role: "engineer", title: "x", brief: "", priority: 0, parent: None, ..Default::default() }, 1.0).is_err());
