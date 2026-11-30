@@ -1718,8 +1718,9 @@ fn heading(lines: &mut Vec<Line<'static>>, name: &str, count: usize) {
 
 /// A row of the session table.
 enum TableItem<'a> {
-    /// A group's header: the group, its session count and how many of them are active.
-    Header { group: Group, count: usize, active: usize, folded: bool },
+    /// A group's header: the group, its session count, how many of them are active and how many
+    /// wait for the founder's answer or approval.
+    Header { group: Group, count: usize, active: usize, waiting: usize, folded: bool },
     Session(&'a Session),
 }
 
@@ -1734,7 +1735,8 @@ fn table_items<'a>(listed: &[&'a Session], workers_folded: bool) -> Vec<TableIte
         }
         let folded = group == Group::Jazari && workers_folded;
         let active = members.iter().filter(|s| s.status == Status::Active).count();
-        items.push(TableItem::Header { group, count: members.len(), active, folded });
+        let waiting = members.iter().filter(|s| matches!(s.status, Status::Question | Status::Approve)).count();
+        items.push(TableItem::Header { group, count: members.len(), active, waiting, folded });
         if !folded {
             items.extend(members.into_iter().map(TableItem::Session));
         }
@@ -1748,11 +1750,15 @@ fn item_row(items: &[TableItem], id: Option<&str>) -> Option<usize> {
 }
 
 /// A group's header row, for example `Your sessions · 5 · 1 active`.
-fn group_header(group: Group, count: usize, active: usize, folded: bool) -> Row<'static> {
+fn group_header(group: Group, count: usize, active: usize, waiting: usize, folded: bool) -> Row<'static> {
     let mut spans = vec![
         Span::styled(format!(" {}", group.name()), Style::new().fg(ACCENT).bold()),
         dim(format!(" · {count} · {active} active")),
     ];
+    // A hidden worker that waits for an answer must still be seen.
+    if waiting > 0 {
+        spans.push(Span::styled(format!(" · {waiting} need you"), Style::new().fg(Color::Magenta).bold()));
+    }
     if folded {
         spans.push(dim(" · hidden (w)"));
     }
@@ -1800,7 +1806,7 @@ fn draw_table(f: &mut Frame, area: Rect, app: &App, listed: &[&Session]) {
     let items = table_items(listed, app.workers_folded);
     let selected = item_row(&items, app.selected_session().map(|s| s.id.as_str()));
     let rows = items.into_iter().map(|item| match item {
-        TableItem::Header { group, count, active, folded } => group_header(group, count, active, folded),
+        TableItem::Header { group, count, active, waiting, folded } => group_header(group, count, active, waiting, folded),
         TableItem::Session(s) => session_row(app, s, now),
     });
     let widths = [
@@ -2709,7 +2715,7 @@ mod tests {
         items
             .iter()
             .map(|i| match i {
-                TableItem::Header { group, count, active, folded } => format!("{}:{count}:{active}{}", group.name(), if *folded { ":folded" } else { "" }),
+                TableItem::Header { group, count, active, waiting, folded } => format!("{}:{count}:{active}:{waiting}{}", group.name(), if *folded { ":folded" } else { "" }),
                 TableItem::Session(s) => s.id.clone(),
             })
             .collect()
@@ -2728,7 +2734,7 @@ mod tests {
         let items = table_items(&list, false);
         assert_eq!(
             kinds(&items),
-            ["Your sessions:3:1", "mine-active", "mine-asks", "mine-idle", "jazari:2:1", "w-active", "w-idle"],
+            ["Your sessions:3:1:1", "mine-active", "mine-asks", "mine-idle", "jazari:2:1:0", "w-active", "w-idle"],
             "each group keeps the chosen sort order"
         );
         // The selected session's row counts the header rows above it.
@@ -2738,14 +2744,14 @@ mod tests {
 
         // Folded, jazari's header keeps its counts and its sessions are gone from the table.
         let folded = table_items(&list, true);
-        assert_eq!(kinds(&folded), ["Your sessions:3:1", "mine-active", "mine-asks", "mine-idle", "jazari:2:1:folded"]);
+        assert_eq!(kinds(&folded), ["Your sessions:3:1:1", "mine-active", "mine-asks", "mine-idle", "jazari:2:1:0:folded"]);
         assert_eq!(item_row(&folded, Some("w-active")), None);
 
         // One kind of session still gets its header; an empty group gets none.
         let workers = in_list_order(&sessions[..1], SortKey::Status);
-        assert_eq!(kinds(&table_items(&workers, false)), ["jazari:1:0", "w-idle"]);
+        assert_eq!(kinds(&table_items(&workers, false)), ["jazari:1:0:0", "w-idle"]);
         let mine = in_list_order(&sessions[1..2], SortKey::Status);
-        assert_eq!(kinds(&table_items(&mine, false)), ["Your sessions:1:0", "mine-idle"]);
+        assert_eq!(kinds(&table_items(&mine, false)), ["Your sessions:1:0:0", "mine-idle"]);
         assert!(table_items(&[], false).is_empty());
     }
 

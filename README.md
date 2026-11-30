@@ -1123,7 +1123,8 @@ the name in grey when there is room, and the details pane always shows it. The p
 product.
 
 `w` hides the worker sessions, and `w` again shows them. While they are hidden, the `jazari`
-header stays in the list with its counts. `↑↓` then moves only through your own sessions.
+header stays in the list with its counts. `↑↓` then moves only through your own sessions. When a
+worker waits for your answer or approval, its group's header says so, for example `1 need you`.
 
 A worker runs `claude -p` in the product's container, so its transcript stays in the container.
 For this reason, `jazari build run` saves the output of each run on your computer, in

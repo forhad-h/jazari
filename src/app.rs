@@ -1732,7 +1732,12 @@ impl App {
             (View::List, KeyCode::Home | KeyCode::Char('g')) => self.move_selection(isize::MIN / 2),
             (View::List, KeyCode::End | KeyCode::Char('G')) => self.move_selection(isize::MAX / 2),
             (View::List, KeyCode::Char('a')) => self.show_ended = !self.show_ended,
-            (View::List, KeyCode::Char('w')) => self.workers_folded = !self.workers_folded,
+            (View::List, KeyCode::Char('w')) => {
+                self.workers_folded = !self.workers_folded;
+                // Keep the row that is highlighted now, so showing the workers again doesn't
+                // jump back to a worker that was hidden.
+                self.selected = self.selected_session().map(|s| s.id.clone());
+            }
             (View::List, KeyCode::Char('m')) => {
                 self.alerts_on = !self.alerts_on;
                 if let Err(e) = crate::settings::set_alerts(self.alerts_on) {

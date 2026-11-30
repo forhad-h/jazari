@@ -8,6 +8,7 @@ GitHub release. Keep each bullet to one short line.
 - The session list shows your sessions first, then jazari's worker sessions, each under a header with its counts
 - The TYPE column is gone. A worker's role follows its name, and the details pane shows it too
 - `w` hides or shows jazari's worker sessions in the session list
+- A group's header counts its sessions that wait for your answer, also while the group is hidden
 
 ## 1.1.2 - 2026-11-30
 
