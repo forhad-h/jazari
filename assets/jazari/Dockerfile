@@ -9,6 +9,20 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 ARG CLAUDE_CODE_VERSION=2.1.332
 RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION} && npm cache clean --force
+USER node
+# Rust with clippy and rustfmt, for products whose checks run cargo. The proxy blocks
+# static.rust-lang.org while a task runs, so a worker cannot install Rust by itself.
+# rustup-init is checked against its sha256 file before it runs.
+ARG RUST_TOOLCHAIN=stable
+RUN f=/tmp/rustup-init \
+ && url="https://static.rust-lang.org/rustup/dist/$(uname -m)-unknown-linux-gnu/rustup-init" \
+ && curl -fsSLo "$f" "$url" \
+ && echo "$(curl -fsSL "$url.sha256" | cut -d' ' -f1)  $f" | sha256sum -c - \
+ && chmod +x "$f" \
+ && "$f" -y --no-modify-path --profile minimal --default-toolchain "$RUST_TOOLCHAIN" --component clippy,rustfmt \
+ && rm "$f" \
+ && /home/node/.cargo/bin/cargo --version
+USER root
 # jazari's risk check, which a PreToolUse hook runs before each tool call of a worker. It comes from
 # the jazari release with the supervisor's own version, checked against the release's sha256 file.
 # Without JAZARI_VERSION (a jazari version with no release), the image has no check.
@@ -21,7 +35,7 @@ RUN if [ -n "$JAZARI_VERSION" ]; then \
       && jazari --version; \
     fi
 USER node
-ENV PATH=/home/node/.local/bin:$PATH \
+ENV PATH=/home/node/.cargo/bin:/home/node/.local/bin:$PATH \
     PIP_BREAK_SYSTEM_PACKAGES=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 WORKDIR /home/node

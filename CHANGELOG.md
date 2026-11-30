@@ -3,6 +3,13 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- The worker image has Rust with clippy and rustfmt, so products whose checks run cargo can build
+- A task that asks again after 2 of your answers gets a "still blocked" card that lists your answers
+- That card has no buttons, so the same answer is not sent again; jazari does not answer it by itself
+- A blocked run that names no question (for example only "placeholder") counts as a failed run
+
 ## 1.0.17 - 2026-11-29
 
 - The red team proves each finding with an exploit that has a harmless control request; no proof means no finding

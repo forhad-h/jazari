@@ -770,6 +770,17 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// The founder's answers to a task after its last run that ended `done`, oldest first. When the
+    /// task is blocked again after these answers, the answers did not help it go on.
+    pub fn answers_since_done(&self, task: i64) -> anyhow::Result<Vec<Reply>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, task, what, text, typed, at FROM replies WHERE task = ?1 AND what = 'answer'
+             AND at > COALESCE((SELECT MAX(ended) FROM runs WHERE task = ?1 AND outcome = 'done'), 0) ORDER BY id",
+        )?;
+        let rows = st.query_map([task], |r| Ok(Reply { id: r.get(0)?, task: r.get(1)?, what: r.get(2)?, text: r.get(3)?, typed: r.get(4)?, at: r.get(5)? }))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn replies_audited(&self, ids: &[i64]) -> anyhow::Result<()> {
         for id in ids {
             self.conn.execute("UPDATE replies SET audited = 1 WHERE id = ?1", [id])?;

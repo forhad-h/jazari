@@ -735,6 +735,13 @@ first option. It sends no Telegram message for this answer. The audit record get
 `jazari build tasks` shows the task as "answered by jazari". While the task is still queued, `/answer <task> <answer>`
 replaces jazari's answer. `jazari build auto-answer <product> off` sends every question of that product to you.
 
+**It tells you when your answer did not help.** Some answers need a change outside the task, for example in the
+worker image or in the allowed hosts. The task can't make that change, so it asks again. After one answer, the new
+question card says that your answer reached the task. After 2 answers, you get a "still blocked" card instead. It
+lists your answers and has no buttons, so you don't send the same answer again. jazari does not answer such a task
+by itself, and the audit record gets a `task.stuck` entry. A run can also end blocked but name no question. That
+run counts as a failed run, so you don't get it as a question.
+
 **It learns how you like the work.** Everything you tell jazari is a signal: answers, ideas, `/feedback`, and plain
 messages to the bot. A small batched call turns the signals into short rules, such as "Primary buttons are green".
 - **Learning:** a rule becomes active after you say it 3 times, or 2 times when you are firm ("always", "never").
@@ -779,7 +786,7 @@ that copy instead of the built-in file. So later jazari updates to that file don
 `"jazari": {"skills": ["easy-english", "ae-bangla-copy"]}` in `settings.json` picks others, and `["all"]` gives
 every skill in the library. The checker's report on changed docs goes to the evaluator as evidence.
 
-**The container.** The first task builds the worker image (`jazari-worker:3-<version>`: Node.js, Python 3, a C toolchain, git, ripgrep and shellcheck; workers install anything else in user space) and creates the product's container
+**The container.** The first task builds the worker image (`jazari-worker:4-<version>`: Node.js, Python 3, Rust with clippy and rustfmt, a C toolchain, git, ripgrep and shellcheck; workers install anything else in user space) and creates the product's container
 (`jazari-<name>`). The container:
 - sees only the product's work folder (the clones jazari makes), mounted at `/work`;
 - runs as a normal user, with no Linux capabilities;
