@@ -4,6 +4,11 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
+/// The message ledger: the founder's messages and jazari's cards, with their status.
+#[allow(dead_code)]
+#[path = "ledger.rs"]
+pub mod ledger;
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS products (
     name TEXT PRIMARY KEY,
@@ -94,7 +99,64 @@ CREATE TABLE IF NOT EXISTS kv (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS cards (
+    id INTEGER PRIMARY KEY,
+    key TEXT UNIQUE,
+    task INTEGER,
+    question TEXT,
+    text TEXT NOT NULL,
+    buttons TEXT NOT NULL DEFAULT '[]',
+    created REAL NOT NULL,
+    sent REAL,
+    chat_message_id INTEGER,
+    tries INTEGER NOT NULL DEFAULT 0,
+    next_try REAL NOT NULL DEFAULT 0,
+    error TEXT,
+    open INTEGER NOT NULL DEFAULT 1,
+    note TEXT NOT NULL DEFAULT '',
+    shown TEXT NOT NULL DEFAULT '',
+    audited INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS cards_outbox ON cards(sent, next_try);
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY,
+    channel TEXT NOT NULL,
+    update_id INTEGER UNIQUE,
+    chat_message_id INTEGER,
+    ack_message_id INTEGER,
+    card INTEGER REFERENCES cards(id),
+    received REAL NOT NULL,
+    text TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'unknown',
+    tapped INTEGER NOT NULL DEFAULT 0,
+    product TEXT,
+    task INTEGER,
+    run INTEGER,
+    status TEXT NOT NULL DEFAULT 'received',
+    effect TEXT,
+    detail TEXT NOT NULL DEFAULT '',
+    shown TEXT NOT NULL DEFAULT '',
+    updated REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS messages_open ON messages(status, task);
+CREATE TABLE IF NOT EXISTS message_events (
+    id INTEGER PRIMARY KEY,
+    message INTEGER NOT NULL REFERENCES messages(id),
+    at REAL NOT NULL,
+    status TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    audited INTEGER NOT NULL DEFAULT 0
+);
 ";
+
+/// Columns added to other tables after their first schema: (table, column, definition).
+const LATER_COLUMNS: [(&str, &str, &str); 3] = [
+    // The run that used a founder's reply, and what came of it: `changed` or `no_effect`.
+    ("replies", "run", "INTEGER"),
+    ("replies", "effect", "TEXT"),
+    // The ledger message a signal came from, when it came through the bridge.
+    ("signals", "message", "INTEGER"),
+];
 
 /// Columns added after the first schema, so older databases gain them.
 const NEW_COLUMNS: [(&str, &str); 12] = [
@@ -391,7 +453,19 @@ impl Store {
                 conn.execute_batch(&format!("ALTER TABLE tasks ADD COLUMN {col} {ddl}"))?;
             }
         }
+        for (table, col, ddl) in LATER_COLUMNS {
+            let have: Vec<String> = conn.prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            if !have.iter().any(|h| h == col) {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {ddl}"))?;
+            }
+        }
         Ok(Store { conn })
+    }
+
+    /// The connection, for the message ledger's own queries (`ledger.rs`).
+    #[allow(dead_code)]
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
     }
 
     pub fn add_product(&self, name: &str, repo: &str, now: f64) -> anyhow::Result<()> {
@@ -590,13 +664,14 @@ impl Store {
         Ok(self.conn.execute("UPDATE tasks SET status = 'queued', updated = ?1 WHERE status = 'running'", [now])?)
     }
 
-    pub fn add_run(&self, r: &Run) -> anyhow::Result<()> {
+    /// Records a finished run and returns its id.
+    pub fn add_run(&self, r: &Run) -> anyhow::Result<i64> {
         self.conn.execute(
             "INSERT INTO runs (task, started, ended, outcome, session, input, output, cache_read, used_5h, used_7d)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![r.task, r.started, r.ended, r.outcome, r.session, r.input, r.output, r.cache_read, r.used_5h, r.used_7d],
         )?;
-        Ok(())
+        Ok(self.conn.last_insert_rowid())
     }
 
     /// Whether the product already has this task: the same title (ignoring case and punctuation)
