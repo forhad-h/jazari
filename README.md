@@ -784,7 +784,8 @@ worker writes can run there. A branch with new commits passes these gates in ord
 3. **Code review, then security review.** Both reviewers are read-only. Changes to `*.md` files only skip both
    reviews; any other change, `team/checks.sh` included, gets both.
 4. **The merge queue.** The merge commit is built aside, `team/checks.sh` runs again on the merged result, and
-   only then does `main` move.
+   only then does the base branch move. The base branch is `develop` when the repo has one, so `main` keeps
+   only your releases. Without `develop`, it is `main`, then `master`.
 
 A failed gate sends a fix task back to the role that built the branch. The fix carries the findings, the failed
 criteria and the original spec. After three rounds the task waits for you. A merge that conflicts goes back to

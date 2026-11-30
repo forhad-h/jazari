@@ -57,10 +57,11 @@ fn ok(dir: &Path, args: &[&str]) -> bool {
     Command::new("git").arg("-C").arg(dir).args(safety).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
-/// The branch work is based on and merged into: `main`, else `master`, else whatever the repo's
-/// main checkout has.
+/// The branch work is based on and merged into: `develop`, else `main`, else `master`, else
+/// whatever the repo's main checkout has. A repo with `develop` keeps `main` for releases, so
+/// jazari's work goes to `develop` like any other change.
 pub fn default_branch(repo: &Path) -> anyhow::Result<String> {
-    for b in ["main", "master"] {
+    for b in ["develop", "main", "master"] {
         if ok(repo, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{b}")]) {
             return Ok(b.into());
         }
@@ -412,6 +413,15 @@ pub mod tests {
         assert!(docs_only(&["team/VISION.md".into(), "README.md".into()]) && !docs_only(&["team/checks.sh".into()]) && !docs_only(&[]));
         assert_eq!(show(&r, "main", "b.txt").as_deref(), Some("b"));
         std::fs::remove_dir_all(r.with_extension("work")).ok();
+        std::fs::remove_dir_all(r).ok();
+    }
+
+    #[test]
+    fn work_goes_to_develop_when_the_repo_has_it() {
+        let r = repo("base");
+        assert_eq!(default_branch(&r).unwrap(), "main");
+        run(&r, &["branch", "develop"]).unwrap();
+        assert_eq!(default_branch(&r).unwrap(), "develop");
         std::fs::remove_dir_all(r).ok();
     }
 
