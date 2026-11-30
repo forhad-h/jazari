@@ -28,8 +28,8 @@ pub trait Ops: commands::Ops {
 
 /// The reply to one message from the paired chat; `tapped` says it came from a button rather
 /// than from the founder's typing.
-pub fn handle_from(text: &str, ops: &dyn Ops, tapped: bool) -> String {
-    commands::execute(commands::parse(text, &ops.context()), Surface::Telegram, ops, tapped)
+pub fn handle_from(text: &str, ops: &dyn Ops, tapped: bool) -> commands::Reply {
+    commands::reply(commands::parse(text, &ops.context()), Surface::Telegram, ops, tapped)
 }
 
 impl Ops for Machine {
@@ -75,7 +75,7 @@ const CODE_LEN: usize = 10;
 
 /// Random bytes from the system: /dev/urandom, or the keys that the standard library takes from
 /// the system's random source for each `RandomState`.
-fn random_bytes(buf: &mut [u8]) {
+pub(crate) fn random_bytes(buf: &mut [u8]) {
     if std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, buf)).is_ok() {
         return;
     }
@@ -195,7 +195,12 @@ pub fn serve_once<T: Transport>(bot: &Bot<T>, chat: i64, offset: Option<i64>, op
                 continue;
             }
         }
-        bot.send(chat, &handle_from(&u.text, ops, u.callback.is_some()))?; // push: a reply to the founder's command
+        if u.callback.is_none() && !u.text.trim_start().starts_with('/') {
+            // A plain message waits for a model call: Telegram shows "typing" meanwhile.
+            let _ = bot.transport.call("sendChatAction", &[("chat_id", chat.to_string()), ("action", "typing".into())], 0);
+        }
+        let reply = handle_from(&u.text, ops, u.callback.is_some());
+        bot.send_with_buttons(chat, &reply.text, &reply.buttons)?; // push: a reply to the founder's command
     }
     Ok(next.or(offset))
 }
@@ -330,6 +335,8 @@ mod tests {
             | Command::Limits
             | Command::Plan(_)
             | Command::Proposal { .. }
+            | Command::Ask(_)
+            | Command::Confirm { .. }
             | Command::Plain(_) => Reach::Sandbox,
         }
     }
@@ -542,6 +549,9 @@ mod tests {
         lines.extend(["/start", "/tell abcd1234 run the tests", "/stop abcd1234", "plain text", "/frobnicate"]);
         for text in &lines {
             let cmd = crate::jazari::commands::parse(text, &ops.ctx);
+            if matches!(cmd, Command::Plain(_)) {
+                continue;
+            }
             let before = ops.log.borrow().len();
             handle_from(text, &ops, false);
             if reach(&cmd) == Reach::Reply {
@@ -550,7 +560,7 @@ mod tests {
         }
         // /tell and /stop do nothing and say where to go instead.
         for text in ["/tell abcd1234 use staging", "/stop abcd1234"] {
-            assert_eq!(handle_from(text, &ops, false), HOST_ONLY);
+            assert_eq!(handle_from(text, &ops, false).text, HOST_ONLY);
         }
         let help = crate::jazari::commands::help(Some("all"), crate::jazari::commands::Surface::Telegram);
         assert!(!help.contains("/tell") && !help.contains("/stop"));
@@ -575,5 +585,22 @@ mod tests {
         assert!(names.contains(&"accept") && names.contains(&"autoanswer") && names.contains(&"use"));
         assert!(!names.contains(&"report") && !names.contains(&"quit"), "{names:?}");
         assert!(get("scope").contains("all_private_chats"));
+    }
+
+    #[test]
+    fn a_plain_message_shows_typing_and_its_reply_has_buttons() {
+        use crate::jazari::classify::{Kind, Verdict};
+        let ops = FakeOps { ctx: crate::jazari::commands::tests::ctx(&["shop"], Some("shop")), ..FakeOps::default() };
+        *ops.verdict.borrow_mut() = Some(Verdict { kind: Kind::Idea, answer: String::new(), task: None, product: None });
+        let fake = Fake::default();
+        fake.replies.borrow_mut().push(json!([msg(1, 42, "private", "add gift cards")]));
+        let bot = Bot { transport: fake };
+        serve_once(&bot, 42, None, &ops, &mut |_| {}).unwrap();
+        let calls = bot.transport.calls.borrow();
+        assert_eq!(calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["getUpdates", "sendChatAction", "sendMessage"]);
+        let (text, data) = card_of(&calls[2]);
+        assert_eq!(text, "[shop] Queue this as an idea for shop?");
+        assert_eq!(data, ["/confirm k1 idea", "/confirm k1 no"]);
+        assert!(!ops.log.borrow().iter().any(|l| l.starts_with("idea")), "nothing is queued before the tap");
     }
 }

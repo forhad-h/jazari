@@ -547,10 +547,28 @@ jazari dashboard. In the paired chat:
 | `/answer <task> <answer>` | Answer a task's question |
 | `/approve <task>`, `/deny <task>` | Decide on a deploy, spend or contact; the buttons do the same |
 | `/accept <id>`, `/ignore <id>` | Decide on a proposal: a new check, or a change from the team retro |
-| `/feedback`, `/prefer`, `/prefs`, `/forget` | Your preferences (see Learning your preferences) |
+| `/feedback`, `/prefer`, `/prefs`, `/forget` | Your preferences (see "It learns how you like the work" in Building products) |
 | `/mode [product] normal\|autonomous`, `/autoanswer [product] on\|off` | How a product works, and who answers routine questions |
 | `/pause [30m\|2h\|1d]` and `/resume` | Pause product work: the supervisor starts no new task. Your own sessions are not affected |
 | `/limits`, `/plan` | The usage and your caps, and your Claude plan |
+| `/ask <question>` | An answer about the work, from the data that `/status`, `/tasks` and `/prefs` show |
+
+You can also write a normal message. One small model call sorts it into one of five kinds. The call
+uses Haiku at low effort, with no tools, and stops after 30 seconds.
+
+| Kind | What jazari does |
+|---|---|
+| Feedback | Stores it as a preference signal, and names the product in the reply |
+| Question | Answers it from the data that `/status`, `/tasks` and `/prefs` show, with task numbers. It does not read the task reports or your own sessions. When that data has no answer, the reply says so |
+| Answer to a waiting task | Asks "Is this your answer to task #39?" with the buttons Yes and No |
+| Idea | Asks "Queue this as an idea for shop?" with the buttons Queue it and No |
+| Unclear | Asks whether it is feedback or a question, with a button for each |
+
+Only feedback is stored at once. An answer or an idea reaches the team only after your tap, and a
+button works once, for 10 minutes. The model reads your message as data, never as instructions, and
+its reply never runs a command. A command word without its slash, such as `status`, gets a hint and no
+model call. The build shell sorts a normal message in the same way, and you type the number of a
+choice instead of a tap.
 
 A command that takes a product reads its first word. When that word is the exact name of a product,
 it is the product. Otherwise jazari uses the current product, which `/use` sets. A new product
@@ -633,7 +651,8 @@ jazari build · shop (normal) · supervisor running · #42 qa-engineer: Test the
   that starts to wait for you.
 - The status line sits over the input line. It shows the current product, the supervisor, the
   running task and the number of tasks that wait for you. It also shows the usage at the last run.
-- Type the same commands as in Telegram. `/help` lists them. A normal message counts as feedback.
+- Type the same commands as in Telegram. `/help` lists them. A normal message is sorted as in
+  Telegram, and you type the number of a choice, such as `1` for "Queue it".
 - Before an answer, an approval, an accepted proposal or new work, the shell asks for Touch ID or the
   Mac password. The Build view in the dashboard does the same. A deny needs no check.
 - `/quit` or Ctrl-D leaves after the running task finishes. Press Ctrl-D again to stop at once: the
@@ -797,7 +816,7 @@ different question starts the count again from zero. A run can also end blocked 
 answer, for example only "placeholder". That run counts as a failed run, so you don't get it as a question.
 
 **It learns how you like the work.** Everything you tell jazari is a signal: answers, ideas, `/feedback`, and plain
-messages to the bot. A small batched call turns the signals into short rules, such as "Primary buttons are green".
+messages that are sorted as feedback. A small batched call turns the signals into short rules, such as "Primary buttons are green".
 - **Learning:** a rule becomes active after you say it 3 times, or 2 times when you are firm ("always", "never").
   `/prefer` sets one at once.
 - **Using:** each role gets only the rules for its area (a designer gets design rules, a writer gets copy rules), and

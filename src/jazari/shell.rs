@@ -159,7 +159,7 @@ impl Editor {
 /// What a line does.
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
-    Reply(String),
+    Reply(commands::Reply),
     Quit,
 }
 
@@ -173,11 +173,31 @@ pub fn run_line(line: &str, ops: &dyn Ops, presence: &dyn Fn(&str) -> Presence) 
     if cmd.needs_presence() {
         match presence(&cmd.reason()) {
             Presence::Confirmed => {}
-            Presence::Failed => return Outcome::Reply(super::dashboard::NOT_CONFIRMED.into()),
-            Presence::Unavailable => return Outcome::Reply(NO_CHECK.into()),
+            Presence::Failed => return Outcome::Reply(super::dashboard::NOT_CONFIRMED.to_string().into()),
+            Presence::Unavailable => return Outcome::Reply(NO_CHECK.to_string().into()),
         }
     }
-    Outcome::Reply(commands::execute(cmd, Surface::Terminal, ops, false))
+    Outcome::Reply(commands::reply(cmd, Surface::Terminal, ops, false))
+}
+
+/// The reply as the shell prints it: the buttons become numbered choices.
+pub fn show(r: &commands::Reply) -> String {
+    if r.buttons.is_empty() {
+        return r.text.clone();
+    }
+    let choices: Vec<String> = r.buttons.iter().enumerate().map(|(i, (label, _))| format!("{}: {label}", i + 1)).collect();
+    format!("{}\n{}. Type the number.", r.text, choices.join(" · "))
+}
+
+/// The command for a typed choice: a number from the last reply's buttons. y and n stand for 1
+/// and 2.
+pub fn pick(line: &str, buttons: &[(String, String)]) -> Option<String> {
+    let n: usize = match line.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => 1,
+        "n" | "no" => 2,
+        other => other.parse().ok()?,
+    };
+    buttons.get(n.checked_sub(1)?).map(|(_, cmd)| cmd.clone())
 }
 
 // ---------- what the shell shows ----------
@@ -373,7 +393,7 @@ pub fn run() -> anyhow::Result<()> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         for line in std::io::stdin().lock().lines() {
             match run_line(&line?, &commands::Machine, &super::dashboard::presence) {
-                Outcome::Reply(r) => println!("{r}"),
+                Outcome::Reply(r) => println!("{}", show(&r)),
                 Outcome::Quit => break,
             }
         }
@@ -413,6 +433,8 @@ fn shell_loop(tx: &Sender<Msg>, rx: &Receiver<Msg>, child: &mut Option<std::proc
     }
     let mut editor = Editor::default();
     let mut busy = false;
+    // The buttons of the last reply, which a typed number picks.
+    let mut buttons: Vec<(String, String)> = Vec::new();
     let mut leaving = false;
     let mut seen = HashSet::new();
     let mut status = String::new();
@@ -424,7 +446,8 @@ fn shell_loop(tx: &Sender<Msg>, rx: &Receiver<Msg>, child: &mut Option<std::proc
                 Msg::Line(line) => term.print(&line),
                 Msg::Done(Outcome::Reply(r)) => {
                     busy = false;
-                    term.print(&r);
+                    term.print(&show(&r));
+                    buttons = r.buttons;
                 }
                 Msg::Done(Outcome::Quit) => {}
             }
@@ -476,6 +499,7 @@ fn shell_loop(tx: &Sender<Msg>, rx: &Receiver<Msg>, child: &mut Option<std::proc
                 Key::Submit(line) if line.trim().is_empty() => false,
                 Key::Submit(line) => {
                     term.print(&format!("{PROMPT}{line}"));
+                    let line = if busy { line } else { pick(&line, &std::mem::take(&mut buttons)).unwrap_or(line) };
                     if busy {
                         term.print("Wait: the last command is still running.");
                         false
@@ -573,19 +597,32 @@ mod tests {
             Presence::Failed
         };
         for line in ["/approve 3", "/answer 3 Stripe", "/idea Add search", "/task Fix login", "/new notes An app", "/mode autonomous", "/autoanswer on", "/accept 1"] {
-            assert_eq!(run_line(line, &ops, &failing), Outcome::Reply(crate::jazari::dashboard::NOT_CONFIRMED.into()), "{line}");
+            assert_eq!(run_line(line, &ops, &failing), Outcome::Reply(crate::jazari::dashboard::NOT_CONFIRMED.to_string().into()), "{line}");
         }
         assert!(ops.log.borrow().is_empty(), "nothing ran without the check: {:?}", ops.log.borrow());
         assert_eq!(asked.borrow()[0], "approve the request of build task #3");
-        assert_eq!(run_line("/answer 3 Stripe", &ops, &|_| Presence::Unavailable), Outcome::Reply(NO_CHECK.into()));
+        assert_eq!(run_line("/answer 3 Stripe", &ops, &|_| Presence::Unavailable), Outcome::Reply(NO_CHECK.to_string().into()));
         for line in ["/deny 3", "/ignore 1", "/status", "/feedback shorter", "/use shop", "/pause 2h"] {
             run_line(line, &ops, &|_| panic!("{line} needs no check"));
         }
-        assert_eq!(run_line("/approve 3", &ops, &|_| Presence::Confirmed), Outcome::Reply("ok".into()));
+        assert_eq!(run_line("/approve 3", &ops, &|_| Presence::Confirmed), Outcome::Reply("ok".to_string().into()));
         assert_eq!(ops.log.borrow().last().unwrap(), "decide 3 true");
         assert_eq!(run_line("/quit", &ops, &|_| panic!()), Outcome::Quit);
         let Outcome::Reply(r) = run_line("/tell abcd hi", &ops, &|_| panic!()) else { panic!() };
-        assert!(r.contains("jazari watch tell"), "{r}");
+        assert!(r.text.contains("jazari watch tell"), "{r:?}");
+    }
+
+    #[test]
+    fn a_typed_number_picks_a_button_of_the_last_reply() {
+        let r = commands::Reply { text: "Is this your answer to task #39?".into(), buttons: vec![("Yes, send it".into(), "/confirm k1 answer".into()), ("No".into(), "/confirm k1 no".into())] };
+        assert_eq!(show(&r), "Is this your answer to task #39?\n1: Yes, send it · 2: No. Type the number.");
+        assert_eq!(pick("1", &r.buttons).as_deref(), Some("/confirm k1 answer"));
+        assert_eq!(pick(" Y ", &r.buttons).as_deref(), Some("/confirm k1 answer"));
+        assert_eq!(pick("no", &r.buttons).as_deref(), Some("/confirm k1 no"));
+        assert_eq!(pick("3", &r.buttons), None);
+        assert_eq!(pick("0", &r.buttons), None);
+        assert_eq!(pick("yes please", &r.buttons), None, "other text is a new message");
+        assert_eq!(pick("1", &[]), None);
     }
 
     #[test]

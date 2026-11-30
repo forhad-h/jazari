@@ -26,6 +26,9 @@ GitHub release. Keep each bullet to one short line.
 - `jazari build --help` lists the commands in groups, with the first steps
 - `jazari build` alone opens the build shell: it starts the supervisor and takes the same commands as Telegram
 - The shell shows a status line, asks for Touch ID before answers and approvals, and `/quit` waits for the running task
+- A plain message is sorted by one Haiku call: feedback, a question, an answer, an idea or unclear
+- Only feedback is stored at once; an answer or an idea waits for your tap, and a question gets an answer
+- `/ask <question>` answers from the data that `/status` and `/tasks` show
 
 ## 1.0.17 - 2026-11-29
 

@@ -9,6 +9,7 @@ mod audit;
 mod bridge;
 mod cadence;
 mod card;
+mod classify;
 pub mod commands;
 pub mod dashboard;
 mod egress;

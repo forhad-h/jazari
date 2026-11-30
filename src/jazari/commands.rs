@@ -5,6 +5,7 @@
 //! product, it is the product. Otherwise the current product is used (`/use`). Every reply to
 //! such a command starts with the product's name in brackets, so a wrong guess is easy to see.
 
+use super::classify::{self, Held, Kind, Verdict};
 use super::{limits, store};
 
 /// Where a command can run.
@@ -57,6 +58,7 @@ pub const SPECS: &[Spec] = &[
     spec("accept", "<proposal>", "accept a proposal: a new check, or a change from the team retro", "/accept 3", Scope::Both, "Decide"),
     spec("ignore", "<proposal>", "ignore a proposal", "/ignore 3", Scope::Both, "Decide"),
     spec("tasks", "[product]", "what runs, what waits for you, and what comes next", "/tasks", Scope::Both, "Follow"),
+    spec("ask", "<question>", "ask about the work; the answer uses what /status and /tasks show", "/ask why did #40 fail?", Scope::Both, "Follow"),
     spec("limits", "", "the usage, your caps, and whether jazari would start a task now", "/limits", Scope::Both, "Follow"),
     spec("report", "<task>", "what jazari did for a task, and why", "/report 12", Scope::Terminal, "Follow"),
     spec("reports", "[product]", "the task reports, newest first", "/reports", Scope::Terminal, "Follow"),
@@ -130,6 +132,10 @@ pub enum Command {
     Report(i64),
     Reports(Option<String>),
     Team,
+    Ask(String),
+    /// A tap on a button under a plain message's reply: `key` names the held message, and
+    /// `choice` is what to do with it (answer, idea, feedback, question or no).
+    Confirm { key: String, choice: String },
     Quit,
     /// `/tell` or `/stop`: they would reach a session that the founder started.
     HostOnly,
@@ -171,8 +177,9 @@ impl Command {
             Command::Report(_) => "report",
             Command::Reports(_) => "reports",
             Command::Team => "team",
+            Command::Ask(_) => "ask",
             Command::Quit => "quit",
-            Command::HostOnly | Command::Plain(_) | Command::Unknown(_) => return None,
+            Command::HostOnly | Command::Confirm { .. } | Command::Plain(_) | Command::Unknown(_) => return None,
         };
         find(name)
     }
@@ -200,7 +207,7 @@ impl Command {
                 | Command::Proposal { accept: true, .. }
                 | Command::Mode { .. }
                 | Command::AutoAnswer { .. }
-        )
+        ) || matches!(self, Command::Confirm { choice, .. } if choice == "answer" || choice == "idea")
     }
 
     /// The reason that the Touch ID or password dialog shows: "jazari is trying to <reason>".
@@ -214,6 +221,8 @@ impl Command {
             Command::Proposal { id, .. } => format!("accept proposal #{id}"),
             Command::Mode { product, mode } => format!("set {product} to {mode} mode"),
             Command::AutoAnswer { product, .. } => format!("change who answers the questions for {product}"),
+            Command::Confirm { choice, .. } if choice == "answer" => "send your answer to a build task".into(),
+            Command::Confirm { .. } => "queue your idea".into(),
             _ => "run a build command".into(),
         }
     }
@@ -313,6 +322,12 @@ pub fn parse(text: &str, ctx: &Ctx) -> Command {
         "report" => number(rest).map_or_else(|| usage("report"), Command::Report),
         "reports" => Command::Reports(arg(rest)),
         "team" => Command::Team,
+        "ask" if !rest.is_empty() => Command::Ask(rest.into()),
+        "ask" => usage("ask"),
+        "confirm" => match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
+            [key, choice] => Command::Confirm { key: key.to_string(), choice: choice.to_ascii_lowercase() },
+            _ => Command::Unknown("That button is broken. Send the message again.".into()),
+        },
         "quit" | "exit" => Command::Quit,
         "tell" | "stop" => Command::HostOnly,
         _ => Command::Unknown(format!("I don't know {head:?}. Send /help for the commands.")),
@@ -355,11 +370,44 @@ pub trait Ops {
     fn report(&self, task: i64) -> anyhow::Result<String>;
     fn reports(&self, product: Option<&str>) -> anyhow::Result<String>;
     fn team(&self) -> anyhow::Result<String>;
+    /// Sorts a plain message with one model call; `question` forces a question (`/ask`).
+    fn sort(&self, text: &str, question: bool) -> Verdict;
+    /// Keeps a message until the founder taps, and returns its key.
+    fn hold(&self, held: &Held) -> anyhow::Result<String>;
+    /// Takes a held message, once, while it is fresh.
+    fn take(&self, key: &str) -> anyhow::Result<Option<Held>>;
+}
+
+/// A reply, with buttons that each send a command (label, command). The shell shows the buttons
+/// as numbered choices.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Reply {
+    pub text: String,
+    pub buttons: Vec<(String, String)>,
+}
+
+impl From<String> for Reply {
+    fn from(text: String) -> Self {
+        Reply { text, buttons: Vec::new() }
+    }
 }
 
 /// Runs one command and returns the reply. `tapped` says that it came from a button, not from
 /// the founder's typing. A command that only the terminal may run is refused in Telegram.
 pub fn execute(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> String {
+    reply(cmd, surface, ops, tapped).text
+}
+
+/// Runs one command, like [`execute`], and returns the reply with its buttons.
+pub fn reply(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> Reply {
+    match cmd {
+        Command::Plain(text) => plain(&text, ops),
+        Command::Confirm { key, choice } => confirm(&key, &choice, ops),
+        cmd => run(cmd, surface, ops, tapped).into(),
+    }
+}
+
+fn run(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> String {
     if surface == Surface::Telegram {
         match (&cmd, cmd.scope()) {
             (Command::HostOnly, _) => return HOST_ONLY.into(),
@@ -371,9 +419,7 @@ pub fn execute(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> S
             _ => {}
         }
     }
-    let done = |r: anyhow::Result<String>| r.unwrap_or_else(|e| format!("Couldn't: {e}"));
     // Replies about one product name it first, so a wrong guess of the product is easy to see.
-    let about = |p: &str, r: anyhow::Result<String>| done(r.map(|s| format!("[{p}] {s}")));
     match cmd {
         Command::Help(topic) => help(topic.as_deref(), surface),
         Command::Status => ops.status(),
@@ -400,14 +446,72 @@ pub fn execute(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> S
         Command::Report(task) => done(ops.report(task)),
         Command::Reports(p) => done(ops.reports(p.as_deref())),
         Command::Team => done(ops.team()),
+        Command::Ask(q) => answer_of(ops.sort(&q, true)),
         Command::Quit => "Type /quit in the build shell to leave it.".into(),
         Command::HostOnly => "To send a message to a session that you started, use `jazari watch tell`. To stop it, use the jazari dashboard.".into(),
-        // A plain message is feedback on the current product, or on all products.
-        Command::Plain(text) => {
-            let product = ops.context().current.unwrap_or_else(|| "all".into());
-            about(&product, ops.feedback(&product, &text))
-        }
+        Command::Plain(_) | Command::Confirm { .. } => reply(cmd, surface, ops, tapped).text,
         Command::Unknown(why) => why,
+    }
+}
+
+fn answer_of(v: Verdict) -> String {
+    if v.kind == Kind::Question { v.answer } else { "Sorry, I couldn't answer that now. /status and /tasks show the work.".into() }
+}
+
+fn done(r: anyhow::Result<String>) -> String {
+    r.unwrap_or_else(|e| format!("Couldn't: {e}"))
+}
+
+fn about(p: &str, r: anyhow::Result<String>) -> String {
+    done(r.map(|s| format!("[{p}] {s}")))
+}
+
+/// A plain message: a command word without its slash gets a hint; everything else is sorted by
+/// one model call. Only feedback is stored at once. An answer or an idea waits for a tap, and so
+/// does a message that the model could not sort.
+fn plain(text: &str, ops: &dyn Ops) -> Reply {
+    if let Some(hint) = classify::bare_command(text) {
+        return hint.into();
+    }
+    let v = ops.sort(text, false);
+    let current = ops.context().current;
+    let product = v.product.clone().or(current);
+    let held = |task: Option<i64>| ops.hold(&Held { text: text.into(), product: product.clone(), task, at: crate::now() });
+    let ask = |question: String, buttons: [(&str, &str); 2]| match held(v.task) {
+        Ok(key) => Reply { text: question, buttons: buttons.iter().map(|(label, choice)| (label.to_string(), format!("/confirm {key} {choice}"))).collect() },
+        Err(e) => format!("Couldn't: {e}").into(),
+    };
+    match (v.kind, &product, v.task) {
+        (Kind::Feedback, p, _) => {
+            let p = p.clone().unwrap_or_else(|| "all".into());
+            about(&p, ops.feedback(&p, text)).into()
+        }
+        (Kind::Question, ..) => v.answer.into(),
+        (Kind::Answer, _, Some(task)) => ask(format!("Is this your answer to task #{task}?"), [("Yes, send it", "answer"), ("No", "no")]),
+        (Kind::Idea, Some(p), _) => ask(format!("[{p}] Queue this as an idea for {p}?"), [("Queue it", "idea"), ("No", "no")]),
+        (Kind::Idea, None, _) => format!("This sounds like an idea. Send /idea <product> {text}").into(),
+        _ => ask("I'm not sure what you mean. Is this feedback or a question?".into(), [("It is feedback", "feedback"), ("It is a question", "question")]),
+    }
+}
+
+/// A tap on a button under a plain message's reply.
+fn confirm(key: &str, choice: &str, ops: &dyn Ops) -> Reply {
+    let held = match ops.take(key) {
+        Ok(Some(h)) => h,
+        Ok(None) => return "That choice is too old or was already used. Send the message again.".to_string().into(),
+        Err(e) => return format!("Couldn't: {e}").into(),
+    };
+    match (choice, held.task, held.product.as_deref()) {
+        ("no", ..) => "OK. Nothing was sent.".to_string().into(),
+        // The founder's own words, confirmed with a tap: a typed answer, so it can teach a preference.
+        ("answer", Some(task), _) => done(ops.answer(task, &held.text, false)).into(),
+        ("idea", _, Some(p)) => about(p, ops.idea(p, &held.text)).into(),
+        ("feedback", _, p) => {
+            let p = p.unwrap_or("all");
+            about(p, ops.feedback(p, &held.text)).into()
+        }
+        ("question", ..) => answer_of(ops.sort(&held.text, true)).into(),
+        _ => "That button is broken. Send the message again.".to_string().into(),
     }
 }
 
@@ -425,7 +529,7 @@ Start here:
 Guides: /help new · /help existing · /help answer · /help feedback · /help status
 All commands: /help all";
 
-const PLAIN: &str = "A normal message counts as feedback on the current product.";
+const PLAIN: &str = "You can also write a normal message. jazari records feedback and answers questions. An idea or an answer waits for your tap.";
 
 const GUIDE_NEW: &str = "Start a new product:
 1. Send /new notes A private, end-to-end encrypted notes app.
@@ -447,7 +551,7 @@ const GUIDE_ANSWER: &str = "Answer a question from the team:
 4. To choose against a hard-line warning, send /answer 39 override: <your reason>.";
 
 const GUIDE_FEEDBACK: &str = "Tell the team how you like the work:
-1. Send /feedback <text>, for example /feedback keep the screen text short.
+1. Write a normal message, such as \"keep the screen text short\", or send /feedback <text>.
 2. jazari learns a rule after you say it a few times, and sooner when you say \"always\" or \"never\".
 3. /prefer all copy Keep the screen text short makes it a rule at once.
 4. /prefs lists the rules. /forget 4 drops rule 4.";
@@ -456,7 +560,8 @@ const GUIDE_STATUS: &str = "Check the work and the limits:
 1. /status: the products, the tasks, the usage at the last run, and the machine's disk and memory.
 2. /tasks: what runs, what waits for you, and what comes next.
 3. /limits: the 5-hour and 7-day usage, and whether jazari would start a task now.
-4. /pause 2h starts no new task for 2 hours. /resume starts tasks again. A running task finishes.";
+4. /ask <question> answers from the same data, for example /ask why did #40 fail?
+5. /pause 2h starts no new task for 2 hours. /resume starts tasks again. A running task finishes.";
 
 /// The help: the overview, a guide, or every command (`all`).
 pub fn help(topic: Option<&str>, surface: Surface) -> String {
@@ -643,6 +748,25 @@ impl Ops for Machine {
         super::report::list(&super::open()?, &super::dir(), product, 30)
     }
 
+    fn sort(&self, text: &str, question: bool) -> Verdict {
+        let Ok(store) = super::open() else { return Verdict::unclear() };
+        let ctx = self.context();
+        let Ok(snapshot) = classify::snapshot(&store, ctx.current.as_deref(), &self.status()) else { return Verdict::unclear() };
+        let waiting: Vec<i64> = store.tasks(None, 500).unwrap_or_default().into_iter().filter(|t| t.status == "blocked" && t.question.is_some()).map(|t| t.id).collect();
+        let llm = |system: &str, prompt: &str, schema: &str| {
+            super::llm::claude(&super::llm::Ask { system, prompt, schema, model: super::llm::SMALL, effort: "low", timeout: std::time::Duration::from_secs(classify::TIMEOUT_SECS) })
+        };
+        classify::classify(text, &snapshot, &ctx.products, &waiting, question, &llm)
+    }
+
+    fn hold(&self, held: &Held) -> anyhow::Result<String> {
+        classify::hold(&super::open()?, held)
+    }
+
+    fn take(&self, key: &str) -> anyhow::Result<Option<Held>> {
+        classify::take(&super::open()?, key, crate::now())
+    }
+
     fn team(&self) -> anyhow::Result<String> {
         let store = super::open()?;
         Ok(format!("{}\n\n{}\n\n{}", super::personas_text(), super::quality_text(&store)?, super::retro::status(&store, limits::plan(), crate::now())?))
@@ -764,6 +888,9 @@ pub(crate) mod tests {
         pub focus: RefCell<Option<crate::focus::Request>>,
         /// The machine that a tap on that card acts on.
         pub machine: RefCell<Option<crate::focus::tests::Fake>>,
+        /// What the model makes of a plain message; unclear when not set.
+        pub verdict: RefCell<Option<Verdict>>,
+        pub held: RefCell<std::collections::HashMap<String, Held>>,
     }
 
     impl FakeOps {
@@ -849,6 +976,18 @@ pub(crate) mod tests {
         fn team(&self) -> anyhow::Result<String> {
             self.note("team".into())
         }
+        fn sort(&self, text: &str, question: bool) -> Verdict {
+            self.log.borrow_mut().push(format!("sort {text} question={question}"));
+            self.verdict.borrow().clone().unwrap_or_else(Verdict::unclear)
+        }
+        fn hold(&self, held: &Held) -> anyhow::Result<String> {
+            let key = format!("k{}", self.held.borrow().len() + 1);
+            self.held.borrow_mut().insert(key.clone(), held.clone());
+            Ok(key)
+        }
+        fn take(&self, key: &str) -> anyhow::Result<Option<Held>> {
+            Ok(self.held.borrow_mut().remove(key))
+        }
     }
 
     #[test]
@@ -867,8 +1006,9 @@ pub(crate) mod tests {
         assert_eq!(*ops.log.borrow(), ["plan None", "report 3"]);
 
         assert_eq!(run("/idea Add search", Surface::Telegram), "[shop] ok");
+        *ops.verdict.borrow_mut() = Some(Verdict { kind: Kind::Feedback, answer: String::new(), task: None, product: None });
         assert_eq!(run("make the buttons green", Surface::Telegram), "[shop] ok");
-        assert_eq!(ops.log.borrow()[3], "feedback shop make the buttons green");
+        assert_eq!(ops.log.borrow()[4], "feedback shop make the buttons green");
         assert!(run("/resume", Surface::Telegram).starts_with("Couldn't: nothing to resume"));
         assert!(run("/answer 4 yes", Surface::Terminal).contains("ok"));
     }
@@ -882,5 +1022,65 @@ pub(crate) mod tests {
         for t in ["/deny 3", "/ignore 1", "/status", "/feedback x", "/pause", "/use shop"] {
             assert!(!parse(t, &c).needs_presence(), "{t}");
         }
+    }
+
+    fn verdict(kind: Kind, answer: &str, task: Option<i64>, product: Option<&str>) -> Option<Verdict> {
+        Some(Verdict { kind, answer: answer.into(), task, product: product.map(String::from) })
+    }
+
+    #[test]
+    fn plain_messages_are_sorted_and_only_feedback_is_stored_at_once() {
+        let ops = FakeOps { ctx: ctx(&["shop", "notes"], Some("shop")), ..Default::default() };
+        let send = |t: &str| reply(parse(t, &ops.ctx), Surface::Telegram, &ops, false);
+        let log = || std::mem::take(&mut *ops.log.borrow_mut());
+
+        // A command word without its slash: a hint, and no model call.
+        assert!(send("status").text.contains("Did you mean /status?"));
+        assert!(log().is_empty());
+
+        *ops.verdict.borrow_mut() = verdict(Kind::Feedback, "", None, Some("notes"));
+        assert_eq!(send("keep the screen text short").text, "[notes] ok");
+        assert_eq!(log(), ["sort keep the screen text short question=false", "feedback notes keep the screen text short"]);
+
+        *ops.verdict.borrow_mut() = verdict(Kind::Question, "#41 was merged at 14:02.", None, None);
+        assert_eq!(send("is the search box done?").text, "#41 was merged at 14:02.");
+        assert_eq!(log(), ["sort is the search box done? question=false"], "a question stores nothing");
+
+        // An idea waits for a tap, and the tap queues it once.
+        *ops.verdict.borrow_mut() = verdict(Kind::Idea, "", None, None);
+        let r = send("add gift cards");
+        assert_eq!(r.text, "[shop] Queue this as an idea for shop?");
+        assert_eq!(r.buttons, [("Queue it".to_string(), "/confirm k1 idea".to_string()), ("No".to_string(), "/confirm k1 no".to_string())]);
+        assert_eq!(log().len(), 1, "nothing queued before the tap");
+        assert_eq!(reply(parse("/confirm k1 idea", &ops.ctx), Surface::Telegram, &ops, true).text, "[shop] ok");
+        assert_eq!(log(), ["idea shop add gift cards"]);
+        assert!(send("/confirm k1 idea").text.contains("too old or was already used"));
+        assert!(log().is_empty());
+
+        // An answer waits for a tap too, and then counts as the founder's own words.
+        *ops.verdict.borrow_mut() = verdict(Kind::Answer, "", Some(39), None);
+        let r = send("Stripe");
+        assert_eq!(r.text, "Is this your answer to task #39?");
+        log();
+        reply(parse(&r.buttons[0].1, &ops.ctx), Surface::Telegram, &ops, true);
+        assert_eq!(log(), ["answer 39 Stripe tapped=false"]);
+
+        // Unclear: the founder chooses. No stops it.
+        *ops.verdict.borrow_mut() = None;
+        let r = send("hmm the colours");
+        assert_eq!(r.buttons.iter().map(|b| b.0.as_str()).collect::<Vec<_>>(), ["It is feedback", "It is a question"]);
+        log();
+        reply(parse(&r.buttons[0].1, &ops.ctx), Surface::Telegram, &ops, true);
+        assert_eq!(log(), ["feedback shop hmm the colours"]);
+        let r = send("hmm");
+        log();
+        assert_eq!(reply(parse(&r.buttons[1].1.replace("question", "no"), &ops.ctx), Surface::Telegram, &ops, true).text, "OK. Nothing was sent.");
+        assert!(log().is_empty());
+
+        // /ask always answers, and stores nothing.
+        *ops.verdict.borrow_mut() = verdict(Kind::Question, "Nothing waits for you.", None, None);
+        assert_eq!(send("/ask anything for me?").text, "Nothing waits for you.");
+        assert_eq!(log(), ["sort anything for me? question=true"]);
+        assert!(parse("/confirm k1 answer", &ops.ctx).needs_presence() && !parse("/confirm k1 no", &ops.ctx).needs_presence());
     }
 }
