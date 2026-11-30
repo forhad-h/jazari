@@ -403,6 +403,8 @@ pub enum Origin {
     You,
     /// A worker of `jazari build run`: headless `claude -p` in a product's container, for one task.
     Worker(Worker),
+    /// jazari's team for one product: the row that stands for all of the product's workers.
+    Team(Team),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -411,6 +413,60 @@ pub struct Worker {
     pub task: i64,
     pub role: String,
     pub title: String,
+}
+
+/// A product's team: its roles, what they work on, and the tasks that wait.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Team {
+    pub product: String,
+    /// The run the row shows: the newest working run, else the newest run that waits for the
+    /// founder. Its session id, in the dashboard's sessions.
+    pub lead: Option<String>,
+    /// Each role that has run or runs now, working roles first.
+    pub roles: Vec<Role>,
+    /// Tasks that wait for a worker, in the order the store lists them.
+    pub queued: Vec<TeamTask>,
+    /// Tasks that wait for the founder or are stuck.
+    pub blocked: Vec<TeamTask>,
+}
+
+impl Team {
+    /// Whether a worker of the team works now.
+    pub fn working(&self) -> bool {
+        self.roles.iter().any(|r| r.active)
+    }
+
+    /// The first task that waits for the founder's answer or approval.
+    pub fn waiting(&self) -> Option<&TeamTask> {
+        self.blocked.iter().find(|t| t.waits)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Role {
+    pub name: String,
+    /// A run of this role works now.
+    pub active: bool,
+    /// The task it works on now, else the task it worked on last.
+    pub task: Option<TeamTask>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TeamTask {
+    pub id: i64,
+    pub role: String,
+    pub title: String,
+    /// The task's status in jazari's store, such as `queued`, `running` or `done`.
+    pub status: String,
+    /// For a blocked task: what it waits for.
+    pub note: String,
+    /// It waits for the founder's answer or approval.
+    pub waits: bool,
+}
+
+/// A role's name to show; a run whose task is not in jazari's store has none.
+pub fn role_name(name: &str) -> &str {
+    if name.is_empty() { "a worker" } else { name }
 }
 
 /// A group of the session list: the user's own sessions come first, then jazari's workers.
@@ -422,7 +478,7 @@ pub enum Group {
 
 impl Group {
     pub fn of(s: &Session) -> Group {
-        if s.worker().is_some() { Group::Jazari } else { Group::You }
+        if s.origin == Origin::You { Group::You } else { Group::Jazari }
     }
 
     /// The group header's name.
@@ -582,13 +638,30 @@ impl Session {
     pub fn worker(&self) -> Option<&Worker> {
         match &self.origin {
             Origin::Worker(w) => Some(w),
-            Origin::You => None,
+            Origin::You | Origin::Team(_) => None,
         }
+    }
+
+    /// The team behind the row, if the row stands for a product's team.
+    pub fn team(&self) -> Option<&Team> {
+        match &self.origin {
+            Origin::Team(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// Whether the session works now. A team works while any of its workers does, even when the
+    /// row shows that a task waits for the founder.
+    pub fn working(&self) -> bool {
+        self.status == Status::Active || self.team().is_some_and(Team::working)
     }
 
     pub fn project(&self) -> String {
         if let Some(w) = self.worker() {
             return w.product.clone();
+        }
+        if let Some(t) = self.team() {
+            return t.product.clone();
         }
         std::path::Path::new(&self.cwd)
             .file_name()
@@ -605,6 +678,9 @@ impl Session {
     fn title_text(&self) -> Option<String> {
         if let Some(w) = self.worker() {
             return Some(if w.title.is_empty() { format!("task #{}", w.task) } else { format!("#{} {}", w.task, w.title) });
+        }
+        if let Some(t) = self.team() {
+            return Some(format!("{} team", t.product));
         }
         // A `/rename` reaches the transcript at once, and the hooks' title only with the next event,
         // so the transcript's name is never older than the hooks' title.
