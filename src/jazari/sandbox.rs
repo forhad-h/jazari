@@ -105,14 +105,14 @@ fn choose_image() -> anyhow::Result<String> {
     if exists(&checked)? {
         return Ok(checked);
     }
-    println!("Building the worker image {checked} (a few minutes the first time)…");
+    super::spinner::line(&format!("Building the worker image {checked} (a few minutes the first time)…"));
     if build(&checked, Some(env!("CARGO_PKG_VERSION")))? {
         return Ok(checked);
     }
-    println!(
+    super::spinner::line(&format!(
         "jazari {} has no release to install in the worker image, so workers run without the risk check.",
         env!("CARGO_PKG_VERSION")
-    );
+    ));
     if !exists(UNCHECKED_IMAGE)? {
         anyhow::ensure!(build(UNCHECKED_IMAGE, None)?, "building {UNCHECKED_IMAGE} failed");
     }

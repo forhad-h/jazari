@@ -3,6 +3,10 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- `jazari build run` shows a spinner with the running task and its time, so you can see that it works
+
 ## 1.0.17 - 2026-11-29
 
 - The red team proves each finding with an exploit that has a harmless control request; no proof means no finding

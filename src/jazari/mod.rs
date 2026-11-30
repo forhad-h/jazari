@@ -23,6 +23,7 @@ mod routine;
 mod sandbox;
 pub mod secrets;
 mod service;
+mod spinner;
 mod store;
 mod supervisor;
 pub mod telegram;
@@ -811,11 +812,11 @@ fn open() -> anyhow::Result<store::Store> {
 
 /// Tells the founder on Telegram when it is set up, and always prints it.
 fn tell_founder(text: &str, buttons: &[supervisor::Button]) {
-    println!("{text}");
+    spinner::line(text);
     if let (Ok(bot), Ok(chat)) = (bot(), chat())
         && let Err(e) = bot.send_with_buttons(chat, text, buttons) // push: helper; each caller gives its reason
     {
-        eprintln!("[jazari] couldn't reach Telegram: {e}");
+        spinner::eline(&format!("[jazari] couldn't reach Telegram: {e}"));
     }
 }
 
@@ -880,15 +881,19 @@ fn run_supervisor(once: bool, skip_evals: bool) -> anyhow::Result<()> {
     // Read once: the supervisor is the only writer (its lock is held), so it carries the count and head.
     let audit_tail = std::cell::RefCell::new(audit::tail(&audit_path));
     let audit = |kind: &str, data: serde_json::Value| {
+        if kind == "task.start" {
+            let title = crate::hook::truncate(data["title"].as_str().unwrap_or(""), 50);
+            spinner::set(&format!("task #{} ({}): {title}", data["task"], data["role"].as_str().unwrap_or("worker")));
+        }
         let mut t = audit_tail.borrow_mut();
         match audit::append(&audit_path, &mut t, crate::now(), kind, data) {
             Ok(()) if t.count.is_multiple_of(audit::EVERY) => {
                 if let Err(e) = audit::save_head(&audit_path, t.count, &t.head) {
-                    eprintln!("[jazari] couldn't save the audit head: {e}");
+                    spinner::eline(&format!("[jazari] couldn't save the audit head: {e}"));
                 }
             }
             Ok(()) => {}
-            Err(e) => eprintln!("[jazari] couldn't write the audit record: {e}"),
+            Err(e) => spinner::eline(&format!("[jazari] couldn't write the audit record: {e}")),
         }
     };
     let profile = limits::plan().profile();
@@ -917,7 +922,9 @@ fn run_supervisor(once: bool, skip_evals: bool) -> anyhow::Result<()> {
     stop_signal::catch();
     let started_as = binary_stamp();
     let heartbeat = dashboard::Heartbeat::start();
+    spinner::start("starting…");
     let result = supervise(&deps, once, &|| !once && started_as.is_some() && binary_stamp() != started_as);
+    spinner::stop();
     // Before the exit below, which skips destructors.
     heartbeat.stop();
     save_audit_head(&audit_path);
@@ -958,7 +965,7 @@ fn save_audit_head(record: &std::path::Path) {
     match audit::check(record) {
         Ok(w) => {
             if let Err(e) = audit::save_head(record, w.count, &w.head) {
-                eprintln!("[jazari] couldn't save the audit head: {e}");
+                spinner::eline(&format!("[jazari] couldn't save the audit head: {e}"));
             }
         }
         Err(e) => tell_founder(&format!("⚠️ The audit record was changed: {e}. Run `jazari build audit`."), &[]), // push: the audit record was changed, and the founder must check it
@@ -1015,14 +1022,23 @@ fn supervise(deps: &supervisor::Deps, once: bool, replaced: &dyn Fn() -> bool) -
     let mut errors = 0u32;
     loop {
         if stop_signal::ASKED.load(std::sync::atomic::Ordering::SeqCst) {
-            println!("Stopping: the audit head is saved, and a task left running goes back in the queue next start.");
+            spinner::line("Stopping: the audit head is saved, and a task left running goes back in the queue next start.");
             return Ok(Stopped::Done);
         }
         if replaced() {
-            println!("The jazari binary was updated: restarting on the new version.");
+            spinner::line("The jazari binary was updated: restarting on the new version.");
             return Ok(Stopped::NewBinary);
         }
-        let wait = match supervisor::tick(deps) {
+        // A task's start sets its own label, through the audit record.
+        let tick = supervisor::tick(deps);
+        spinner::set(&match &tick {
+            Ok(supervisor::Tick::Ran { .. }) => "checking the queue…".to_string(),
+            Ok(supervisor::Tick::Idle) => "waiting for a task".to_string(),
+            Ok(supervisor::Tick::Paused) => "paused (`jazari watch resume` turns it back on)".to_string(),
+            Ok(supervisor::Tick::Sleeping { until }) => format!("waiting for usage to free up, until {}", supervisor::clock(*until)),
+            Err(_) => "retrying after an error".to_string(),
+        });
+        let wait = match tick {
             Ok(supervisor::Tick::Ran { .. }) => {
                 errors = 0;
                 if once {
@@ -1031,15 +1047,15 @@ fn supervise(deps: &supervisor::Deps, once: bool, replaced: &dyn Fn() -> bool) -
                 0.0
             }
             Ok(supervisor::Tick::Idle) if once => {
-                println!("No queued tasks.");
+                spinner::line("No queued tasks.");
                 return Ok(Stopped::Done);
             }
             Ok(supervisor::Tick::Sleeping { until }) if once => {
-                println!("Waiting for usage to free up until {until:.0}.");
+                spinner::line(&format!("Waiting for usage to free up until {until:.0}."));
                 return Ok(Stopped::Done);
             }
             Ok(supervisor::Tick::Paused) if once => {
-                println!("jazari is paused (`jazari watch resume` turns it back on).");
+                spinner::line("jazari is paused (`jazari watch resume` turns it back on).");
                 return Ok(Stopped::Done);
             }
             Ok(supervisor::Tick::Idle | supervisor::Tick::Paused) => 60.0,
@@ -1050,7 +1066,7 @@ fn supervise(deps: &supervisor::Deps, once: bool, replaced: &dyn Fn() -> bool) -
                     tell_founder(&format!("⚠️ jazari supervisor keeps failing: {e}"), &[]); // push: the supervisor keeps failing, and the founder must act
                 }
                 anyhow::ensure!(!once, "{e}");
-                eprintln!("[jazari] {e}");
+                spinner::eline(&format!("[jazari] {e}"));
                 (30.0 * f64::from(errors)).min(600.0)
             }
         };
