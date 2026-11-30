@@ -3,6 +3,15 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## 1.1.4 - 2026-11-30
+
+- `jazari manifest` prints jazari's commands, roles, scheduled jobs and team/ files (`--format json` for tools)
+- `/run <job> [product]` runs a scheduled job now, such as `/run red-team`. `/run` alone lists the jobs
+- `/run` queues no second copy of a job that is already queued, running or waiting for you
+- `jazari build run-job <job> [product]` does the same on the command line
+- The prompt and skill generator knows jazari's exact command, role and job names when an idea is about jazari
+- A question to jazari about how to do something gets an answer with the exact command
+
 ## 1.1.3 - 2026-11-30
 
 - The session list shows your sessions first, then jazari's worker sessions, each under a header with its counts

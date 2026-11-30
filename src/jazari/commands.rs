@@ -6,7 +6,7 @@
 //! such a command starts with the product's name in brackets, so a wrong guess is easy to see.
 
 use super::classify::{self, Held, Kind, Verdict};
-use super::{limits, store};
+use super::{cadence, limits, store};
 
 /// Where a command can run.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -52,6 +52,7 @@ pub const SPECS: &[Spec] = &[
     spec("add", "<name> <repo folder>", "add a git repo that you already have as a product", "/add shop ~/code/shop", Scope::Terminal, "Start"),
     spec("idea", "[product] <idea>", "give a product a new idea to plan", "/idea Add gift cards", Scope::Both, "Start"),
     spec("task", "[product] <title>", "queue one task for a product", "/task Add rate limiting to login", Scope::Both, "Start"),
+    spec("run", "[job] [product]", "run a scheduled job now, such as red-team; alone, list the jobs", "/run red-team", Scope::Both, "Start"),
     spec("answer", "<task> <answer>", "answer a question from the team", "/answer 39 Stripe", Scope::Both, "Decide"),
     spec("approve", "<task>", "approve a deploy, a spend or a contact", "/approve 14", Scope::Both, "Decide"),
     spec("deny", "<task>", "deny a deploy, a spend or a contact", "/deny 14", Scope::Both, "Decide"),
@@ -116,6 +117,10 @@ pub enum Command {
     Add { name: String, repo: String },
     Idea { product: String, text: String },
     Task { product: String, title: String },
+    /// `/run` alone: the scheduled jobs.
+    Jobs,
+    /// `/run <job> [product]`: queue a scheduled job now. `job` is a key of [`cadence::JOBS`].
+    RunJob { product: String, job: String },
     Tasks(Option<String>),
     Answer { task: i64, text: String },
     Decide { task: i64, approve: bool },
@@ -161,6 +166,7 @@ impl Command {
             Command::Add { .. } => "add",
             Command::Idea { .. } => "idea",
             Command::Task { .. } => "task",
+            Command::Jobs | Command::RunJob { .. } => "run",
             Command::Tasks(_) => "tasks",
             Command::Answer { .. } => "answer",
             Command::Decide { approve: true, .. } => "approve",
@@ -206,6 +212,7 @@ impl Command {
                 | Command::Add { .. }
                 | Command::Idea { .. }
                 | Command::Task { .. }
+                | Command::RunJob { .. }
                 | Command::Answer { .. }
                 | Command::Decide { approve: true, .. }
                 | Command::Proposal { accept: true, .. }
@@ -234,6 +241,7 @@ impl Command {
             Command::New { name, .. } | Command::Add { name, .. } => format!("start the product {name}"),
             Command::Idea { product, .. } => format!("give {product} a new idea"),
             Command::Task { product, .. } => format!("queue a task for {product}"),
+            Command::RunJob { product, job } => format!("run the {job} job for {product}"),
             Command::Answer { task, .. } => format!("answer build task #{task}"),
             Command::Decide { task, .. } => format!("approve the request of build task #{task}"),
             Command::Proposal { id, .. } => format!("accept proposal #{id}"),
@@ -303,6 +311,7 @@ pub fn parse(text: &str, ctx: &Ctx) -> Command {
         },
         "idea" => needs_product("idea", &|product, t| (!t.is_empty()).then(|| Command::Idea { product, text: t.into() })),
         "task" => needs_product("task", &|product, t| (!t.is_empty()).then(|| Command::Task { product, title: t.into() })),
+        "run" => run_job(rest, ctx),
         "tasks" => Command::Tasks(arg(rest)),
         "answer" => match first_word(rest) {
             (id, t) if number(id).is_some() && !t.is_empty() => Command::Answer { task: number(id).unwrap_or_default(), text: t.into() },
@@ -356,6 +365,32 @@ pub fn parse(text: &str, ctx: &Ctx) -> Command {
     }
 }
 
+/// `/run [job] [product]`. The product may also come first, as in the other commands.
+fn run_job(rest: &str, ctx: &Ctx) -> Command {
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    let (job, product) = match words.as_slice() {
+        [] => return Command::Jobs,
+        // The documented order first: `/run next docs` is the `next` job on product `docs`.
+        [j, p] if cadence::find(j).is_some() && ctx.is_product(p) => (*j, Some(*p)),
+        [p, j] if ctx.is_product(p) && cadence::find(j).is_some() => (*j, Some(*p)),
+        [j] => (*j, None),
+        [j, p] => (*j, Some(*p)),
+        _ => return usage("run"),
+    };
+    let Some(job) = cadence::find(job) else {
+        return Command::Unknown(format!("There is no job called {job:?}.\n\n{}", cadence::list()));
+    };
+    match product {
+        Some(p) if ctx.is_product(p) => Command::RunJob { product: p.into(), job: job.key.into() },
+        Some(p) => Command::Unknown(format!("There is no product called {p:?}. /products lists them.")),
+        None => match &ctx.current {
+            Some(p) => Command::RunJob { product: p.clone(), job: job.key.into() },
+            None if ctx.products.is_empty() => Command::Unknown(ctx.which_product()),
+            None => Command::Unknown(format!("Which product? You have: {}. Send /run {} {}, or /use <product> first.", ctx.products.join(", "), job.key, ctx.products[0])),
+        },
+    }
+}
+
 fn usage_text(name: &str) -> String {
     match usage(name) {
         Command::Unknown(t) => t,
@@ -376,6 +411,8 @@ pub trait Ops {
     fn new_product(&self, name: &str, idea: &str) -> anyhow::Result<String>;
     fn add_product(&self, name: &str, repo: &str) -> anyhow::Result<String>;
     fn task(&self, product: &str, title: &str) -> anyhow::Result<String>;
+    /// Queues the scheduled job `job` (a key of [`cadence::JOBS`]) now.
+    fn run_job(&self, product: &str, job: &str) -> anyhow::Result<String>;
     fn tasks(&self, product: Option<&str>) -> anyhow::Result<String>;
     /// `tapped`: the answer came from a button, so its words are an option that a worker wrote.
     fn answer(&self, task: i64, text: &str, tapped: bool) -> anyhow::Result<String>;
@@ -472,6 +509,8 @@ fn run(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> Result<St
         Command::Add { name, repo } => about(&name, ops.add_product(&name, &repo)),
         Command::Idea { product, text } => about(&product, ops.idea(&product, &text)),
         Command::Task { product, title } => about(&product, ops.task(&product, &title)),
+        Command::Jobs => Ok(cadence::list()),
+        Command::RunJob { product, job } => about(&product, ops.run_job(&product, &job)),
         Command::Tasks(p) => done(ops.tasks(p.as_deref())),
         Command::Answer { task, text } => done(ops.answer(task, &text, tapped)),
         Command::Decide { task, approve } => done(ops.decide(task, approve)),
@@ -744,6 +783,18 @@ impl Ops for Machine {
         Ok(format!("Queued task #{id}."))
     }
 
+    fn run_job(&self, product: &str, job: &str) -> anyhow::Result<String> {
+        let store = super::open()?;
+        let job = cadence::find(job).ok_or_else(|| anyhow::anyhow!("no job called {job}. /run lists them"))?;
+        let p = store.product(product)?.ok_or_else(|| anyhow::anyhow!("no product called {product}. /products lists them"))?;
+        let repo = std::path::Path::new(&p.repo);
+        let head = super::git::default_branch(repo).ok().and_then(|b| super::git::head(repo, &b)).unwrap_or_default();
+        Ok(match cadence::queue_now(&store, product, job, &head, crate::now())? {
+            cadence::Queued::New(id) => format!("Queued task #{id}: {} (role {}). The schedule counts it as run now.", job.title, job.role),
+            cadence::Queued::Already(id) => format!("Task #{id} already does this job for {product}: {}. Nothing new was queued.", job.title),
+        })
+    }
+
     fn tasks(&self, product: Option<&str>) -> anyhow::Result<String> {
         super::task_summary(&super::open()?, product)
     }
@@ -991,6 +1042,9 @@ pub(crate) mod tests {
         fn task(&self, p: &str, t: &str) -> anyhow::Result<String> {
             self.note(format!("task {p} {t}"))
         }
+        fn run_job(&self, p: &str, j: &str) -> anyhow::Result<String> {
+            self.note(format!("run_job {p} {j}"))
+        }
         fn tasks(&self, p: Option<&str>) -> anyhow::Result<String> {
             self.note(format!("tasks {p:?}"))
         }
@@ -1079,10 +1133,10 @@ pub(crate) mod tests {
     #[test]
     fn approvals_answers_and_new_work_need_presence_in_the_shell() {
         let c = ctx(&["shop"], Some("shop"));
-        for t in ["/answer 3 yes", "/approve 3", "/idea x", "/task x", "/new a b", "/add a b", "/mode normal", "/autoanswer on", "/accept 1"] {
+        for t in ["/answer 3 yes", "/approve 3", "/idea x", "/task x", "/run red-team", "/new a b", "/add a b", "/mode normal", "/autoanswer on", "/accept 1"] {
             assert!(parse(t, &c).needs_presence(), "{t}");
         }
-        for t in ["/deny 3", "/ignore 1", "/status", "/feedback x", "/pause", "/use shop"] {
+        for t in ["/deny 3", "/ignore 1", "/run", "/status", "/feedback x", "/pause", "/use shop"] {
             assert!(!parse(t, &c).needs_presence(), "{t}");
         }
     }
@@ -1173,5 +1227,28 @@ pub(crate) mod tests {
         assert_eq!(send("/ask anything for me?").text, "Nothing waits for you.");
         assert_eq!(log(), ["sort anything for me? question=true"]);
         assert!(parse("/confirm k1 answer", &ops.ctx).needs_presence() && !parse("/confirm k1 no", &ops.ctx).needs_presence());
+    }
+
+    #[test]
+    fn run_queues_a_scheduled_job_and_alone_lists_the_jobs() {
+        let ops = FakeOps { ctx: ctx(&["shop", "notes"], Some("shop")), ..Default::default() };
+        let p = |t: &str| parse(t, &ops.ctx);
+        assert_eq!(p("/run red-team"), Command::RunJob { product: "shop".into(), job: "red-team".into() });
+        assert_eq!(p("/run RED-TEAM notes"), Command::RunJob { product: "notes".into(), job: "red-team".into() });
+        assert_eq!(p("/run notes bugs"), Command::RunJob { product: "notes".into(), job: "bugs".into() }, "the product may come first");
+        assert_eq!(p("/run"), Command::Jobs);
+        let clash = ctx(&["next", "docs"], None);
+        assert_eq!(parse("/run next docs", &clash), Command::RunJob { product: "docs".into(), job: "next".into() }, "job then product wins when both readings fit");
+        let send = |t: &str| reply(p(t), Surface::Telegram, &ops, false);
+        assert_eq!(send("/run red-team").text, "[shop] ok");
+        assert_eq!(*ops.log.borrow(), ["run_job shop red-team"]);
+        let jobs = send("/run");
+        assert!(!jobs.failed && cadence::JOBS.iter().all(|j| jobs.text.contains(j.key)), "{}", jobs.text);
+        let unknown = send("/run pentest");
+        assert!(unknown.failed && unknown.text.contains("no job called \"pentest\"") && unknown.text.contains("red-team – Red-team the app"), "{}", unknown.text);
+        assert!(send("/run red-team nope").text.contains("no product called \"nope\""));
+        let Command::Unknown(why) = parse("/run ux", &ctx(&["shop", "notes"], None)) else { panic!() };
+        assert!(why.contains("/run ux shop"), "{why}");
+        assert_eq!(ops.log.borrow().len(), 1, "only the first /run queued anything");
     }
 }

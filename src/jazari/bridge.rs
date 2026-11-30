@@ -517,6 +517,8 @@ mod tests {
             | Command::Idea { .. }
             | Command::New { .. }
             | Command::Task { .. }
+            | Command::Jobs
+            | Command::RunJob { .. }
             | Command::Tasks(_)
             | Command::Answer { .. }
             | Command::Decide { .. }
