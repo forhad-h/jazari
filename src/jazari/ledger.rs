@@ -216,18 +216,18 @@ pub fn used(store: &Store, task: i64, now: f64) -> anyhow::Result<Vec<i64>> {
     Ok(waiting.iter().map(|m| m.id).collect())
 }
 
-/// A run of `task` ended with a known effect. Each answer and decision that waited for it or was
-/// in it gets the run and its result. So do the founder's replies in the `replies` table, from
-/// every channel, and the task's last answered card.
-pub fn finished(store: &Store, task: i64, run: i64, effect: &str, detail: &str, now: f64) -> anyhow::Result<Vec<i64>> {
+/// A run of `task` that started at `started` ended with a known effect. Each answer and decision
+/// in that run gets the run and its result. So do the founder's replies in the `replies` table
+/// from before the start, from every channel, and the task's last answered card.
+pub fn finished(store: &Store, task: i64, run: i64, started: f64, effect: &str, detail: &str, now: f64) -> anyhow::Result<Vec<i64>> {
     anyhow::ensure!(EFFECTS.contains(&effect), "not an effect: {effect}");
     let c = store.conn();
-    let open = query(store, &format!("task = ?1 AND status IN ('acted', 'in_run') AND {USED_KINDS} ORDER BY id"), [task])?;
+    let open = query(store, &format!("task = ?1 AND status = 'in_run' AND {USED_KINDS} ORDER BY id"), [task])?;
     for m in &open {
         c.execute("UPDATE messages SET run = ?2, effect = ?3 WHERE id = ?1", params![m.id, run, effect])?;
         step(store, m.id, "result", detail, now)?;
     }
-    c.execute("UPDATE replies SET run = ?2, effect = ?3 WHERE task = ?1 AND run IS NULL", params![task, run, effect])?;
+    c.execute("UPDATE replies SET run = ?2, effect = ?3 WHERE task = ?1 AND run IS NULL AND at <= ?4", params![task, run, effect, started])?;
     if !open.is_empty() {
         let ids: Vec<String> = open.iter().map(|m| format!("M{}", m.id)).collect();
         c.execute(
@@ -236,6 +236,14 @@ pub fn finished(store: &Store, task: i64, run: i64, effect: &str, detail: &str, 
         )?;
     }
     Ok(open.iter().map(|m| m.id).collect())
+}
+
+/// Whether two stored questions ask about the same thing: the same words for the most part,
+/// options included, after case and punctuation are set aside.
+pub fn same_question(a: &str, b: &str) -> bool {
+    let norm = |t: &str| t.chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).collect::<String>().to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+    let (a, b) = (norm(a), norm(b));
+    a == b || crate::jazari::store::overlap(&crate::jazari::store::title_words(&a), &crate::jazari::store::title_words(&b)) >= 0.6
 }
 
 /// The messages that a run used, oldest first.
@@ -671,7 +679,7 @@ mod tests {
         assert_eq!(used(&s, t, 3.0).unwrap(), vec![m]);
         assert_eq!(message(&s, m).unwrap().unwrap().status, "in_run");
         let run = s.add_run(&crate::jazari::store::Run { task: t, started: 3.0, ended: 4.0, outcome: "blocked".into(), ..Default::default() }).unwrap();
-        assert_eq!(finished(&s, t, run, "no_effect", &format!("run {run} asked the same question again"), 4.0).unwrap(), vec![m]);
+        assert_eq!(finished(&s, t, run, 3.0, "no_effect", &format!("run {run} asked the same question again"), 4.0).unwrap(), vec![m]);
         let got = message(&s, m).unwrap().unwrap();
         assert_eq!((got.status.as_str(), got.effect.as_deref(), got.run), ("result", Some("no_effect"), Some(run)));
         assert_eq!(statuses(&s, m), ["received", "understood", "acted", "in_run", "result"]);
@@ -680,7 +688,21 @@ mod tests {
         let (run_of_reply, effect): (Option<i64>, Option<String>) = s.conn().query_row("SELECT run, effect FROM replies WHERE task = ?1", [t], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!((run_of_reply, effect.as_deref()), (Some(run), Some("no_effect")), "the replies table knows the run too");
         assert_eq!(of_run(&s, run).unwrap().len(), 1);
-        assert!(finished(&s, t, run, "maybe", "", 5.0).is_err());
+        assert!(finished(&s, t, run, 3.0, "maybe", "", 5.0).is_err());
+        // A reply that came after the run started was not used by it.
+        s.add_reply(t, "answer", "later", true, 3.5).unwrap();
+        finished(&s, t, run, 3.0, "changed", "", 5.0).unwrap();
+        let later: Option<i64> = s.conn().query_row("SELECT run FROM replies WHERE text = 'later'", [], |r| r.get(0)).unwrap();
+        assert_eq!(later, None);
+    }
+
+    #[test]
+    fn questions_about_the_same_thing_match_and_new_ones_do_not() {
+        let a = "How should the worker container get a Rust toolchain?\n1. Preinstall Rust in image: no download\n2. Allow static.rust-lang.org: a new host\nRecommended: Preinstall Rust in image";
+        let b = "The proxy refused static.rust-lang.org. How should the worker get a Rust toolchain?\n1. Preinstall Rust in image\n2. Allow static.rust-lang.org\nRecommended: Preinstall Rust in image";
+        assert!(same_question(a, b));
+        assert!(same_question("Which name?", "which NAME"));
+        assert!(!same_question(a, "Which SMS provider should login use?\n1. Twilio\n2. MessageBird"));
     }
 
     #[test]

@@ -690,6 +690,7 @@ fn held(d: &Deps, now: f64) -> anyhow::Result<Vec<String>> {
 
 pub fn tick(d: &Deps) -> anyhow::Result<Tick> {
     audit_replies(d)?;
+    audit_messages(d)?;
     flush_outbox(d)?;
     if (d.paused)() {
         return Ok(Tick::Paused);
@@ -821,6 +822,7 @@ fn run_task(d: &Deps, task: &Task, now: f64) -> anyhow::Result<Tick> {
     d.runner.run(&container, super::sandbox::WORK, &link, false, &mut |_| {})?;
     let since = d.repo.head(&repo, &format!("refs/heads/{branch}")).or_else(|| d.repo.head(&repo, &base)).unwrap_or_default();
     d.store.set_status(task.id, "running", None, Some(&branch), now)?;
+    ledger::used(d.store, task.id, now)?;
     (d.audit)("task.start", json!({ "task": task.id, "product": task.product, "role": task.role, "kind": task.kind, "title": task.title, "branch": branch }));
     let persona = personas::find(&task.role);
     let system_prompt = if task.kind == "eval" {
@@ -1015,6 +1017,23 @@ fn maybe_upgrade(d: &Deps, role: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What a run did with the founder's answers that it used: (effect, detail). None when the run
+/// failed or names nothing, so the answers wait for the next run.
+fn effect_of(o: &Outcome, run: i64, asked_before: Option<&str>) -> Option<(&'static str, String)> {
+    match o.kind {
+        Kind::Done => Some(("changed", format!("run {run} finished the work"))),
+        Kind::Blocked if !hollow(o) && o.approval.is_some() => Some(("changed", format!("run {run} went on, and now asks for an approval"))),
+        Kind::Blocked if !hollow(o) => {
+            let now_asked = o.needs_founder.as_ref().map(|a| a.stored()).unwrap_or_else(|| o.summary.clone());
+            Some(match asked_before {
+                Some(q) if ledger::same_question(q, &now_asked) => ("no_effect", format!("run {run} asked the same question again and changed nothing")),
+                _ => ("changed", format!("run {run} went on, and asks a new question")),
+            })
+        }
+        _ => None,
+    }
+}
+
 fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, branch: &str, started: f64) -> anyhow::Result<()> {
     let failed;
     let o = if hollow(o) {
@@ -1025,7 +1044,8 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
     };
     let now = (d.now)();
     let s = d.store;
-    s.add_run(&Run {
+    let asked_before = ledger::last_question(s, task.id)?.map(|(_, q)| q);
+    let run = s.add_run(&Run {
         task: task.id,
         started,
         ended: now,
@@ -1037,6 +1057,14 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
         used_5h: o.limits.and_then(|l| l.five_hour).map(|w| w.used_pct),
         used_7d: o.limits.and_then(|l| l.seven_day).map(|w| w.used_pct),
     })?;
+    // The founder's answers that this run used, and what came of them.
+    let effect = effect_of(o, run, asked_before.as_deref());
+    if let Some((effect, detail)) = &effect {
+        let used = ledger::finished(s, task.id, run, started, effect, detail, now)?;
+        if *effect == "no_effect" {
+            (d.audit)("task.no_effect", json!({ "task": task.id, "run": run, "messages": used }));
+        }
+    }
     if let Some(l) = o.limits {
         s.put("limits", &serde_json::to_string(&l)?)?;
     }
@@ -1167,7 +1195,15 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
                     .question(ask.stored())
                     .reply(if ask.options.is_empty() { format!("/answer {} <your answer>", task.id) } else { format!("tap a button, or /answer {} <your answer>", task.id) });
                 if let Some(last) = answers.last() {
-                    card = card.detail(format!("Your answer \"{}\" reached the task, but it asks about the same thing again.", crate::hook::truncate(last, 120)));
+                    let text = crate::hook::truncate(last, 120);
+                    card = card.detail(match &effect {
+                        Some(("no_effect", detail)) => {
+                            let ids: Vec<String> = ledger::of_run(s, run)?.iter().map(|m| format!("M{}", m.id)).collect();
+                            let ids = if ids.is_empty() { String::new() } else { format!(" ({})", ids.join(", ")) };
+                            format!("Your answer \"{text}\"{ids} had no effect: {detail}.")
+                        }
+                        _ => format!("Your answer \"{text}\" reached the task, but it asks about the same thing again."),
+                    });
                 }
                 if ask.hard_line {
                     card = card.detail(format!("⚠️ Choosing against the recommendation crosses a hard line. To do it anyway, reply: /answer {} override: <your reason>", task.id));
@@ -1210,6 +1246,16 @@ fn audit_replies(d: &Deps) -> anyhow::Result<()> {
         (d.audit)("task.reply", json!({ "task": r.task, "what": r.what, "text": r.text, "typed": r.typed, "at": r.at }));
     }
     d.store.replies_audited(&replies.iter().map(|r| r.id).collect::<Vec<_>>())
+}
+
+/// Copies each change in the message ledger into the audit record, with ids and status but not
+/// the text. The bridge and the CLI write the ledger, and only the supervisor writes the record.
+fn audit_messages(d: &Deps) -> anyhow::Result<()> {
+    let events = ledger::unaudited(d.store)?;
+    for (e, m) in &events {
+        (d.audit)(ledger::audit_kind(&e.status), ledger::audit_data(e, m));
+    }
+    ledger::audited(d.store, &events.iter().map(|(e, _)| e.id).collect::<Vec<_>>())
 }
 
 fn end(d: &Deps, task: &Task, o: &Outcome, branch: &str) -> anyhow::Result<()> {
@@ -2077,7 +2123,7 @@ mod tests {
         w.tick();
         answer("utils");
         w.tick();
-        assert!(w.last().contains("Your answer \"utils\" reached the task, but it asks about the same thing again."), "{}", w.last());
+        assert!(w.last().contains("Your answer \"utils\" had no effect: run 2 asked the same question again and changed nothing."), "{}", w.last());
         answer("utils");
         w.tick();
         let (text, buttons) = w.sent.borrow().last().unwrap().clone();
@@ -2248,5 +2294,41 @@ mod tests {
         w.tick();
         assert!(w.sent.borrow().is_empty() && ledger::outbox(&w.store, f64::MAX).unwrap().is_empty());
         assert!(w.audit.borrow().iter().any(|k| k == "card.dropped"));
+    }
+
+    #[test]
+    fn an_answer_from_telegram_is_tied_to_the_run_that_used_it_and_its_result_is_audited() {
+        let w = World::new(vec![vec![naming_question("a longer name")], vec![naming_question("a longer name")], done(json!({}))]);
+        w.store.set_auto_answers("shop", false).unwrap();
+        let id = w.add("Helpers");
+        w.tick();
+        // The founder answers in Telegram, the way the bridge records it.
+        let answer = |update: i64, text: &str| {
+            let m = ledger::received(&w.store, &ledger::Incoming { channel: "telegram", update_id: Some(update), text, ..Default::default() }, 1100.0).unwrap().unwrap();
+            ledger::understood(&w.store, m, "answer", Some("shop"), Some(id), 1100.0).unwrap();
+            w.store.reply(id, text, 1100.0).unwrap();
+            w.store.add_reply(id, "answer", text, true, 1100.0).unwrap();
+            ledger::acted(&w.store, m, "back in the queue", 1100.0).unwrap();
+            m
+        };
+        let first = answer(1, "utils");
+        w.now.set(1200.0);
+        w.tick();
+        let m = ledger::message(&w.store, first).unwrap().unwrap();
+        assert_eq!((m.status.as_str(), m.effect.as_deref(), m.run), ("result", Some("no_effect"), Some(2)));
+        assert!(w.last().contains(&format!("(M{first}) had no effect: run 2 asked the same question again")), "{}", w.last());
+        let second = answer(2, "helpers, then");
+        w.now.set(1300.0);
+        w.tick();
+        let m = ledger::message(&w.store, second).unwrap().unwrap();
+        assert_eq!((m.effect.as_deref(), m.run, m.detail.as_str()), (Some("changed"), Some(3), "run 3 finished the work"));
+        let kinds = w.audit.borrow().clone();
+        w.tick();
+        let audit = w.audit.borrow();
+        assert!(kinds.iter().any(|k| k == "task.no_effect"));
+        for kind in ["message.received", "message.understood", "message.acted", "message.used", "message.result"] {
+            assert_eq!(audit.iter().filter(|k| *k == kind).count(), 2, "{kind}: {audit:?}");
+        }
+        assert!(ledger::unaudited(&w.store).unwrap().is_empty(), "each event reaches the audit record once");
     }
 }
