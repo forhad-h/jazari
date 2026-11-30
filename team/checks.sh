@@ -21,7 +21,11 @@ cargo build --locked
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 
+# Windows runners often have only "python". Use whichever one really runs.
+if python3 -c "" >/dev/null 2>&1; then PY=python3
+elif python -c "" >/dev/null 2>&1; then PY=python
+else echo "checks: python is missing. Install Python 3." >&2; exit 1; fi
 # Every relative markdown link in the docs must point to a file that exists.
-python3 -I team/check_links.py .
+"$PY" -I team/check_links.py .
 bash team/test_check_links.sh
 echo "checks: ok"
