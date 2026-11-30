@@ -3,6 +3,12 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- The session list shows your sessions first, then jazari's worker sessions, each under a header with its counts
+- The TYPE column is gone. A worker's role follows its name, and the details pane shows it too
+- `w` hides or shows jazari's worker sessions in the session list
+
 ## 1.1.2 - 2026-11-30
 
 - `team/checks.sh` gets its own path as `$0`, so a script that finds the project from its own folder works

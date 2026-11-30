@@ -1,7 +1,7 @@
 use crate::app::{App, FooterNote, HistoryFilter, View};
 use crate::update::Notice;
 use crate::usage::{Pane, Usage};
-use crate::model::{ContextInfo, DAY_FMT, EventKind, Level, fmt_tokens, MAIN_AGENT, MessageState, Session, SortKey, Status, TimelineEntry, TokenUsage, Via};
+use crate::model::{ContextInfo, DAY_FMT, EventKind, Group, Level, fmt_tokens, MAIN_AGENT, MessageState, Session, SortKey, Status, TimelineEntry, TokenUsage, Via};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -177,7 +177,7 @@ fn context_spans(ctx: &ContextInfo, width: usize, long: bool) -> Vec<Span<'stati
 }
 
 pub fn draw(f: &mut Frame, app: &App) {
-    let visible = app.visible();
+    let listed = app.listed();
     let note_height = if app.copy_note.is_some() { 4 } else { 0 };
     let status = status_row(app);
     let [header, body, copy_note, status_area, footer] = Layout::vertical([
@@ -188,7 +188,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         Constraint::Length(1),
     ])
     .areas(f.area());
-    draw_header(f, header, app, &visible);
+    draw_header(f, header, app, &listed);
     if let Some(build) = status {
         // Reset times go first when the row doesn't fit.
         let line = Some(build(true)).filter(|l| l.width() <= status_area.width as usize).unwrap_or_else(|| build(false));
@@ -253,7 +253,7 @@ pub fn draw(f: &mut Frame, app: &App) {
             ]
         }
         _ => {
-            draw_list(f, body, app, &visible);
+            draw_list(f, body, app, &listed);
             let ended = if app.show_ended { "hide ended" } else { "show ended" };
             // A prompt waiting for an answer comes first, so a narrow footer still shows it.
             let waiting = app.answers.as_ref().map_or(0, |a| a.count());
@@ -279,6 +279,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                 ("c", "launch cmd".into()),
                 ("n", "new prompt".into()),
                 ("a", ended.into()),
+                ("w", if app.workers_folded { "show jazari" } else { "hide jazari" }.into()),
                 ("m", format!("alerts: {}", if app.alerts_on { "on" } else { "off" })),
                 ("s/S", format!("sort: {}", app.sort.label())),
                 ("q", "quit".into()),
@@ -716,17 +717,17 @@ fn draw_clean(f: &mut Frame, area: Rect, v: &crate::clean_view::CleanView, sys: 
     f.render_widget(Paragraph::new(out).wrap(Wrap { trim: false }), status);
 }
 
-fn draw_list(f: &mut Frame, area: Rect, app: &App, visible: &[&Session]) {
+fn draw_list(f: &mut Frame, area: Rect, app: &App, listed: &[&Session]) {
     let selected = app.selected_session();
     // Session info on the left, the machine on the right; the taller side sets the height.
     let session_rows = selected.map_or(0, |s| 5 + u16::from(s.flag.is_some()) + u16::from(s.said.is_some() || s.waiting > 0 || s.stop_requested));
     let system_rows = app.system.as_ref().map_or(1, |s| 3 + u16::from(s.disk.is_some()) + u16::from(s.swap_total > 0));
     let [table, bottom] =
         Layout::vertical([Constraint::Min(4), Constraint::Length(2 + session_rows.max(system_rows))]).areas(area);
-    if visible.is_empty() {
+    if listed.is_empty() {
         draw_empty(f, table, app);
     } else {
-        draw_table(f, table, app, visible);
+        draw_table(f, table, app, listed);
     }
     match selected {
         Some(s) => {
@@ -1715,45 +1716,96 @@ fn heading(lines: &mut Vec<Line<'static>>, name: &str, count: usize) {
     }
 }
 
-fn draw_table(f: &mut Frame, area: Rect, app: &App, visible: &[&Session]) {
-    let now = crate::now();
-    // A wide table names the worker's role; a narrow one only says who runs the session.
-    let type_width: u16 = if area.width >= 150 { 26 } else { 7 };
-    let rows = visible.iter().map(|s| {
-        let (style, label) = status_style(s.status);
-        let running = s.subagents.values().filter(|a| a.running).count();
-        let agents = if running > 0 { format!("+{running}") } else { String::new() };
-        let context = match s.context(app.compact_window) {
-            Some(ctx) => {
-                let style = Style::new().fg(ratio_color(ctx.used_ratio()));
-                Line::from(vec![
-                    Span::styled(bar(ctx.used_ratio(), 5), style),
-                    Span::styled(format!(" {:>6}", fmt_tokens(ctx.left())), style),
-                ])
-            }
-            None => Line::from(""),
-        };
-        // Status sits at the right edge so it stays visible when another window covers the left side.
-        let row = Row::new(vec![
-            Cell::from(Span::styled(format!(" {}", s.name()), Style::new().bold())),
-            Cell::from(Span::styled(agents, Style::new().fg(ACCENT))),
-            Cell::from(Span::styled(s.origin.label(type_width as usize), Style::new().fg(if s.worker().is_some() { Color::Cyan } else { MUTED }))),
-            Cell::from(Span::styled(s.project(), Style::new().fg(ACCENT))),
-            Cell::from(context),
-            right_cell(fmt_duration(s.running_secs(now))),
-            right_cell(fmt_tokens(s.total_tokens().total())),
-            Cell::from(Line::from(vec![
-                Span::styled(label, style),
-                Span::styled(format!(" {} ", status_glyph(s.status, app.tick)), style),
+/// A row of the session table.
+enum TableItem<'a> {
+    /// A group's header: the group, its session count and how many of them are active.
+    Header { group: Group, count: usize, active: usize, folded: bool },
+    Session(&'a Session),
+}
+
+/// The session table's rows: each group's header, then its sessions unless the group is folded.
+/// An empty group gets no header. `listed` is in group order, as [`App::listed`] gives it.
+fn table_items<'a>(listed: &[&'a Session], workers_folded: bool) -> Vec<TableItem<'a>> {
+    let mut items = Vec::new();
+    for group in [Group::You, Group::Jazari] {
+        let members: Vec<&Session> = listed.iter().copied().filter(|s| Group::of(s) == group).collect();
+        if members.is_empty() {
+            continue;
+        }
+        let folded = group == Group::Jazari && workers_folded;
+        let active = members.iter().filter(|s| s.status == Status::Active).count();
+        items.push(TableItem::Header { group, count: members.len(), active, folded });
+        if !folded {
+            items.extend(members.into_iter().map(TableItem::Session));
+        }
+    }
+    items
+}
+
+/// The table row of the session `id`, counting the header rows above it.
+fn item_row(items: &[TableItem], id: Option<&str>) -> Option<usize> {
+    items.iter().position(|i| matches!(i, TableItem::Session(s) if Some(s.id.as_str()) == id))
+}
+
+/// A group's header row, for example `Your sessions · 5 · 1 active`.
+fn group_header(group: Group, count: usize, active: usize, folded: bool) -> Row<'static> {
+    let mut spans = vec![
+        Span::styled(format!(" {}", group.name()), Style::new().fg(ACCENT).bold()),
+        dim(format!(" · {count} · {active} active")),
+    ];
+    if folded {
+        spans.push(dim(" · hidden (w)"));
+    }
+    Row::new(vec![Cell::from(Line::from(spans))])
+}
+
+fn session_row<'a>(app: &App, s: &'a Session, now: f64) -> Row<'a> {
+    let (style, label) = status_style(s.status);
+    let running = s.subagents.values().filter(|a| a.running).count();
+    let agents = if running > 0 { format!("+{running}") } else { String::new() };
+    let context = match s.context(app.compact_window) {
+        Some(ctx) => {
+            let style = Style::new().fg(ratio_color(ctx.used_ratio()));
+            Line::from(vec![
+                Span::styled(bar(ctx.used_ratio(), 5), style),
+                Span::styled(format!(" {:>6}", fmt_tokens(ctx.left())), style),
             ])
-            .alignment(Alignment::Right)),
-        ]);
-        if s.status == Status::Ended { row.style(Style::new().fg(MUTED)) } else { row }
+        }
+        None => Line::from(""),
+    };
+    // A worker's role follows its name dimly; the cell cuts it first when the name is long.
+    let mut name = vec![Span::styled(format!(" {}", s.name()), Style::new().bold())];
+    if let Some(w) = s.worker().filter(|w| !w.role.is_empty()) {
+        name.push(dim(format!(" · {}", w.role)));
+    }
+    // Status sits at the right edge so it stays visible when another window covers the left side.
+    let row = Row::new(vec![
+        Cell::from(Line::from(name)),
+        Cell::from(Span::styled(agents, Style::new().fg(ACCENT))),
+        Cell::from(Span::styled(s.project(), Style::new().fg(ACCENT))),
+        Cell::from(context),
+        right_cell(fmt_duration(s.running_secs(now))),
+        right_cell(fmt_tokens(s.total_tokens().total())),
+        Cell::from(Line::from(vec![
+            Span::styled(label, style),
+            Span::styled(format!(" {} ", status_glyph(s.status, app.tick)), style),
+        ])
+        .alignment(Alignment::Right)),
+    ]);
+    if s.status == Status::Ended { row.style(Style::new().fg(MUTED)) } else { row }
+}
+
+fn draw_table(f: &mut Frame, area: Rect, app: &App, listed: &[&Session]) {
+    let now = crate::now();
+    let items = table_items(listed, app.workers_folded);
+    let selected = item_row(&items, app.selected_session().map(|s| s.id.as_str()));
+    let rows = items.into_iter().map(|item| match item {
+        TableItem::Header { group, count, active, folded } => group_header(group, count, active, folded),
+        TableItem::Session(s) => session_row(app, s, now),
     });
     let widths = [
         Constraint::Fill(1),
         Constraint::Length(3),
-        Constraint::Length(type_width),
         Constraint::Length(18),
         Constraint::Length(13),
         Constraint::Length(5),
@@ -1761,18 +1813,18 @@ fn draw_table(f: &mut Frame, area: Rect, app: &App, visible: &[&Session]) {
         Constraint::Length(13),
     ];
     let sorted_col = match app.sort {
-        SortKey::Project => 3,
-        SortKey::Context => 4,
-        SortKey::Age => 5,
-        SortKey::Tokens => 6,
-        SortKey::Status => 7,
+        SortKey::Project => 2,
+        SortKey::Context => 3,
+        SortKey::Age => 4,
+        SortKey::Tokens => 5,
+        SortKey::Status => 6,
     };
     let arrow = if app.sort_reversed { "▴" } else { "▾" };
-    let header = Row::new([" SESSION", "", "TYPE", "PROJECT", "CONTEXT LEFT", "TIME", "TOKENS", "STATUS"].into_iter().enumerate().map(
+    let header = Row::new([" SESSION", "", "PROJECT", "CONTEXT LEFT", "TIME", "TOKENS", "STATUS"].into_iter().enumerate().map(
         |(i, h)| {
             let span = if i == sorted_col { Span::styled(format!("{h}{arrow}"), Style::new().fg(ACCENT)) } else { Span::raw(h) };
             // Status hugs the right edge, so its header does too.
-            if i == 7 { Cell::from(Line::from(vec![span, Span::raw(" ")]).alignment(Alignment::Right)) } else { Cell::from(span) }
+            if i == 6 { Cell::from(Line::from(vec![span, Span::raw(" ")]).alignment(Alignment::Right)) } else { Cell::from(span) }
         },
     ))
     .style(Style::new().fg(MUTED));
@@ -1781,7 +1833,7 @@ fn draw_table(f: &mut Frame, area: Rect, app: &App, visible: &[&Session]) {
         .border_style(FRAME).title_style(TITLE)
         .title(Line::from(" Sessions ").fg(ACCENT));
     let table = styled_table(rows, &widths, block).header(header);
-    let mut state = TableState::default().with_selected(app.selected_index());
+    let mut state = TableState::default().with_selected(selected);
     f.render_stateful_widget(table, area, &mut state);
 }
 
@@ -2633,6 +2685,82 @@ fn draw_drill(f: &mut Frame, area: Rect, u: &Usage) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A session in folder `/x/<project>`; a `role` makes it a jazari worker of that product.
+    fn listed_session(id: &str, project: &str, status: Status, started: f64, role: Option<&str>) -> Session {
+        let mut s = Session::new(id, started);
+        s.cwd = format!("/x/{project}");
+        s.status = status;
+        if let Some(role) = role {
+            s.origin = crate::model::Origin::Worker(crate::model::Worker { product: project.into(), task: 1, role: role.into(), title: id.into() });
+        }
+        s
+    }
+
+    /// `sessions` sorted by `key` and put in group order, as the session list shows them.
+    fn in_list_order(sessions: &[Session], key: SortKey) -> Vec<&Session> {
+        let mut list: Vec<&Session> = sessions.iter().collect();
+        crate::model::sort_sessions(&mut list, key, false, None);
+        crate::model::group_sessions(&mut list);
+        list
+    }
+
+    fn kinds(items: &[TableItem]) -> Vec<String> {
+        items
+            .iter()
+            .map(|i| match i {
+                TableItem::Header { group, count, active, folded } => format!("{}:{count}:{active}{}", group.name(), if *folded { ":folded" } else { "" }),
+                TableItem::Session(s) => s.id.clone(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_session_table_shows_your_sessions_then_jazaris_under_group_headers() {
+        let sessions = [
+            listed_session("w-idle", "shop", Status::Idle, 1.0, Some("backend engineer")),
+            listed_session("mine-idle", "alpha", Status::Idle, 2.0, None),
+            listed_session("w-active", "shop", Status::Active, 3.0, Some("tester")),
+            listed_session("mine-active", "beta", Status::Active, 4.0, None),
+            listed_session("mine-asks", "gamma", Status::Question, 5.0, None),
+        ];
+        let list = in_list_order(&sessions, SortKey::Status);
+        let items = table_items(&list, false);
+        assert_eq!(
+            kinds(&items),
+            ["Your sessions:3:1", "mine-active", "mine-asks", "mine-idle", "jazari:2:1", "w-active", "w-idle"],
+            "each group keeps the chosen sort order"
+        );
+        // The selected session's row counts the header rows above it.
+        assert_eq!(item_row(&items, Some("mine-asks")), Some(2));
+        assert_eq!(item_row(&items, Some("w-active")), Some(5));
+        assert_eq!(item_row(&items, None), None);
+
+        // Folded, jazari's header keeps its counts and its sessions are gone from the table.
+        let folded = table_items(&list, true);
+        assert_eq!(kinds(&folded), ["Your sessions:3:1", "mine-active", "mine-asks", "mine-idle", "jazari:2:1:folded"]);
+        assert_eq!(item_row(&folded, Some("w-active")), None);
+
+        // One kind of session still gets its header; an empty group gets none.
+        let workers = in_list_order(&sessions[..1], SortKey::Status);
+        assert_eq!(kinds(&table_items(&workers, false)), ["jazari:1:0", "w-idle"]);
+        let mine = in_list_order(&sessions[1..2], SortKey::Status);
+        assert_eq!(kinds(&table_items(&mine, false)), ["Your sessions:1:0", "mine-idle"]);
+        assert!(table_items(&[], false).is_empty());
+    }
+
+    #[test]
+    fn a_resort_keeps_the_groups_apart() {
+        let sessions = [
+            listed_session("w", "aaa", Status::Active, 1.0, Some("tester")),
+            listed_session("m1", "zzz", Status::Idle, 2.0, None),
+            listed_session("m2", "bbb", Status::Active, 3.0, None),
+        ];
+        let ids = |key| in_list_order(&sessions, key).iter().map(|s| s.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(SortKey::Status), ["m2", "m1", "w"]);
+        assert_eq!(ids(SortKey::Project), ["m2", "m1", "w"], "the worker of project aaa stays below the user's sessions");
+        assert_eq!(ids(SortKey::Age), ["m1", "m2", "w"]);
+    }
 
     fn text(rows: &[Line]) -> Vec<String> {
         rows.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect()

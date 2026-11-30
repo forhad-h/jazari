@@ -1,6 +1,6 @@
 use crate::events;
 use crate::jsonl::JsonlTail;
-use crate::model::{EventKind, RateWindow, Session, SortKey, Status, Subagent, TimelineEntry};
+use crate::model::{EventKind, Group, RateWindow, Session, SortKey, Status, Subagent, TimelineEntry};
 use crate::transcript::{self, TranscriptReader};
 use crate::badges::Badges;
 use crate::share_view::{Outcome, ShareView};
@@ -132,6 +132,8 @@ pub struct App {
     pub sessions: HashMap<String, Session>,
     pub selected: Option<String>,
     pub show_ended: bool,
+    /// jazari's worker sessions are hidden under their group header (`w`).
+    pub workers_folded: bool,
     pub sort: SortKey,
     pub sort_reversed: bool,
     pub view: View,
@@ -707,6 +709,7 @@ impl App {
             sessions,
             selected: None,
             show_ended: false,
+            workers_folded: false,
             sort: SortKey::default(),
             sort_reversed: false,
             view: View::List,
@@ -758,8 +761,9 @@ impl App {
         }
     }
 
-    /// Sessions to show, in the chosen sort order (working sessions on top by default).
-    pub fn visible(&self) -> Vec<&Session> {
+    /// Sessions in the list, folded group included: the user's own sessions first, then jazari's
+    /// workers, each group in the chosen sort order (working sessions on top by default).
+    pub fn listed(&self) -> Vec<&Session> {
         let now = crate::now();
         let mut list: Vec<&Session> = self
             .sessions
@@ -767,6 +771,14 @@ impl App {
             .filter(|s| self.show_ended || s.status != Status::Ended || now - s.status_since < ENDED_GRACE_SECS)
             .collect();
         crate::model::sort_sessions(&mut list, self.sort, self.sort_reversed, self.compact_window);
+        crate::model::group_sessions(&mut list);
+        list
+    }
+
+    /// Sessions that can be selected: [`App::listed`] without the folded group.
+    pub fn visible(&self) -> Vec<&Session> {
+        let mut list = self.listed();
+        list.retain(|s| !(self.workers_folded && Group::of(s) == Group::Jazari));
         list
     }
 
@@ -778,24 +790,15 @@ impl App {
             .or_else(|| visible.first().copied())
     }
 
-    pub fn selected_index(&self) -> Option<usize> {
-        let sel = self.selected_session()?;
-        self.visible().iter().position(|s| s.id == sel.id)
-    }
-
     /// Account-wide 5-hour and 7-day usage, from the most recent status line report.
     pub fn rate_limits(&self) -> Option<(Option<RateWindow>, Option<RateWindow>)> {
         latest_rate_limits(&self.sessions)
     }
 
     fn move_selection(&mut self, delta: isize) {
-        let ids: Vec<String> = self.visible().iter().map(|s| s.id.clone()).collect();
-        if ids.is_empty() {
-            return;
+        if let Some(id) = step_selection(&self.visible(), self.selected.as_deref(), delta) {
+            self.selected = Some(id);
         }
-        let cur = self.selected_index().unwrap_or(0) as isize;
-        let next = (cur + delta).clamp(0, ids.len() as isize - 1) as usize;
-        self.selected = Some(ids[next].clone());
     }
 
     /// Opens a full-screen view of the highlighted session, scrolled to the top.
@@ -1114,7 +1117,7 @@ impl App {
 
     fn pin_text(&self) -> String {
         let ctx = self.selected_session().and_then(|s| s.context(self.compact_window));
-        crate::pin::text(&self.visible(), ctx, self.rate_limits())
+        crate::pin::text(&self.listed(), ctx, self.rate_limits())
     }
 
     /// Keeps the window on top current, and notices when the user closed it.
@@ -1523,7 +1526,7 @@ impl App {
     }
 
     fn refresh_transcripts(&mut self) {
-        let ids: Vec<String> = self.visible().iter().map(|s| s.id.clone()).collect();
+        let ids: Vec<String> = self.listed().iter().map(|s| s.id.clone()).collect();
         for id in ids {
             let Some(session) = self.sessions.get_mut(&id) else { continue };
             let Some(path) = session.transcript_path.clone() else { continue };
@@ -1729,6 +1732,7 @@ impl App {
             (View::List, KeyCode::Home | KeyCode::Char('g')) => self.move_selection(isize::MIN / 2),
             (View::List, KeyCode::End | KeyCode::Char('G')) => self.move_selection(isize::MAX / 2),
             (View::List, KeyCode::Char('a')) => self.show_ended = !self.show_ended,
+            (View::List, KeyCode::Char('w')) => self.workers_folded = !self.workers_folded,
             (View::List, KeyCode::Char('m')) => {
                 self.alerts_on = !self.alerts_on;
                 if let Err(e) = crate::settings::set_alerts(self.alerts_on) {
@@ -1974,9 +1978,68 @@ pub fn run() -> anyhow::Result<()> {
     result
 }
 
+/// The session `delta` rows away from `current` in `visible`, stopping at either end. Group headers
+/// are not in `visible`, so moving never lands on one. A `current` that is not shown counts as the
+/// first session, as [`App::selected_session`] does.
+fn step_selection(visible: &[&Session], current: Option<&str>, delta: isize) -> Option<String> {
+    let last = visible.len().checked_sub(1)? as isize;
+    let cur = current.and_then(|id| visible.iter().position(|s| s.id == id)).unwrap_or(0) as isize;
+    Some(visible[cur.saturating_add(delta).clamp(0, last) as usize].id.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A session in folder `/x/<project>`; a `role` makes it a jazari worker of that product.
+    fn listed_session(id: &str, project: &str, status: Status, started: f64, role: Option<&str>) -> Session {
+        let mut s = Session::new(id, started);
+        s.cwd = format!("/x/{project}");
+        s.status = status;
+        if let Some(role) = role {
+            s.origin = crate::model::Origin::Worker(crate::model::Worker { product: project.into(), task: 1, role: role.into(), title: id.into() });
+        }
+        s
+    }
+
+    /// `sessions` sorted by `key` and put in group order, as the session list shows them.
+    fn in_list_order(sessions: &[Session], key: SortKey) -> Vec<&Session> {
+        let mut list: Vec<&Session> = sessions.iter().collect();
+        crate::model::sort_sessions(&mut list, key, false, None);
+        crate::model::group_sessions(&mut list);
+        list
+    }
+
+    #[test]
+    fn selection_moves_over_group_headers_and_stays_on_its_session() {
+        let mut sessions = vec![
+            listed_session("mine-idle", "alpha", Status::Idle, 1.0, None),
+            listed_session("w-active", "shop", Status::Active, 2.0, Some("tester")),
+            listed_session("mine-active", "beta", Status::Active, 3.0, None),
+            listed_session("w-idle", "shop", Status::Idle, 4.0, Some("tester")),
+        ];
+        let list = in_list_order(&sessions, SortKey::Status);
+        let step = |current: Option<&str>, delta| step_selection(&list, current, delta);
+        // The last of the user's sessions steps down to jazari's first, past its header.
+        assert_eq!(step(Some("mine-idle"), 1).as_deref(), Some("w-active"));
+        assert_eq!(step(Some("w-active"), -1).as_deref(), Some("mine-idle"));
+        assert_eq!(step(Some("w-idle"), 1).as_deref(), Some("w-idle"), "the end holds");
+        assert_eq!(step(Some("mine-active"), isize::MIN / 2).as_deref(), Some("mine-active"));
+        assert_eq!(step(Some("mine-active"), isize::MAX / 2).as_deref(), Some("w-idle"));
+        assert_eq!(step(Some("gone"), 1).as_deref(), Some("mine-idle"), "a session no longer shown counts as the first");
+        assert_eq!(step_selection(&[], Some("mine-idle"), 1), None);
+
+        // The selection is a session id, so a re-sort moves the row but not the session.
+        let by_project = in_list_order(&sessions, SortKey::Project);
+        assert_eq!(by_project.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["mine-idle", "mine-active", "w-active", "w-idle"]);
+        assert_eq!(step_selection(&by_project, Some("w-active"), 0).as_deref(), Some("w-active"));
+        assert_eq!(step_selection(&by_project, Some("mine-active"), 1).as_deref(), Some("w-active"));
+
+        // When the selected session leaves the list, moving starts from the top again.
+        sessions.retain(|s| s.id != "w-active");
+        let after = in_list_order(&sessions, SortKey::Status);
+        assert_eq!(step_selection(&after, Some("w-active"), 0).as_deref(), Some("mine-active"));
+    }
 
     #[test]
     fn the_restore_codes_turn_off_mouse_paste_and_the_alternate_screen() {
