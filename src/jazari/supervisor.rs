@@ -172,7 +172,7 @@ fn limits(store: &Store) -> Limits {
     store.get("limits").ok().flatten().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
-fn clock(ts: f64) -> String {
+pub fn clock(ts: f64) -> String {
     chrono::DateTime::from_timestamp(ts as i64, 0).map(|t| t.with_timezone(&chrono::Local).format("%a %H:%M").to_string()).unwrap_or_default()
 }
 
@@ -184,7 +184,7 @@ fn say(d: &Deps, card: &Card) {
 /// Writes a card to the supervisor's own output only. The founder gets news like this on request
 /// (`/status`, `/tasks`), not as a push, so the messages that need them aren't missed.
 fn note(card: &Card) {
-    println!("{}", card.text());
+    super::spinner::line(&card.text());
 }
 
 /// Sends a card once per `key`, however often it is true again.
@@ -908,7 +908,7 @@ fn retro(d: &Deps, now: f64) {
         Ok(Some(p)) => {
             let file = dir.join("retros").join(format!("{}.md", p.id));
             if let Err(e) = std::fs::create_dir_all(dir.join("retros")).and_then(|_| std::fs::write(&file, super::retro::markdown(&p))) {
-                eprintln!("[jazari] couldn't write {}: {e}", file.display());
+                super::spinner::eline(&format!("[jazari] couldn't write {}: {e}", file.display()));
             }
             (d.audit)("retro.proposed", json!({ "proposal": p.id, "edits": p.edits.len() }));
             say(d, &super::retro::card(&p)); // push: a team retro proposal the founder accepts or ignores
@@ -1149,7 +1149,7 @@ fn end(d: &Deps, task: &Task, o: &Outcome, branch: &str) -> anyhow::Result<()> {
         && super::report::FINAL.contains(&t.status.as_str())
         && let Err(e) = super::report::write_for(d.store, d.repo, build, &t, (d.now)())
     {
-        eprintln!("[jazari] couldn't write the report for task #{}: {e}", task.id);
+        super::spinner::eline(&format!("[jazari] couldn't write the report for task #{}: {e}", task.id));
     }
     Ok(())
 }

@@ -589,6 +589,11 @@ jazari build retro                                                   # the team 
 jazari build accept 3                                                # accept proposal #3 (or: ignore 3)
 ```
 
+In a terminal, `jazari build run` shows a status line under its messages. The line has a spinner and
+the task that runs now. When no task runs, it says why the supervisor waits. It also shows how long
+that has taken. The background
+service writes to a log, so it shows no status line.
+
 **Before the first run:** save a long-lived Claude login token for the workers. Run `claude setup-token`,
 then on macOS save the token with `security add-generic-password -a "$USER" -s jazari-claude-token -w`.
 Elsewhere, set `JAZARI_CLAUDE_TOKEN`. Docker must be running. New products' repos go in
