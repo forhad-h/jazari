@@ -42,6 +42,8 @@ jazari build pause 2h | resume | plan max5         # change what jazari does on 
 jazari build report <task> --ai                     # what jazari did for a build task and why: the full report
 jazari build reports                                # every task report, newest first
 jazari build messages [<id>] --format json          # the user's Telegram messages to jazari: status and effect of each, or one message's trail
+jazari build run-job [<job>] [<product>]            # queue a scheduled job (bugs, red-team, ux, …) now as a task; no job: list them; only when the user asks
+jazari manifest [--format json]                     # jazari's build commands, roles, scheduled jobs and team/ files, with exact names
 jazari watch tell <session-id> "message"                  # queue a message; an idle session also gets a wake-up
 jazari watch tell <session-id> --stop                     # stop that session before its next tool call
 jazari watch answer                                       # whether the user answers prompts from the dashboard (--on, --off, --wait <secs>); --on also adds a missing answer hook

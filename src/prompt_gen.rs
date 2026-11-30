@@ -181,7 +181,17 @@ pub fn stdin_text(req: &Request) -> String {
     if !req.other_files.is_empty() {
         out += &format!("<other_files>\n{}\n</other_files>\n", req.other_files.join("\n"));
     }
-    out
+    // Only a request about jazari itself gets the manifest: other drafts don't pay for it and
+    // aren't pulled toward jazari's terms.
+    let about_jazari = [req.idea.as_str(), req.name.as_str(), req.feedback.as_str(), req.previous.as_deref().unwrap_or("")]
+        .iter()
+        .any(|t| t.to_lowercase().contains("jazari"));
+    if about_jazari { out + &manifest_tag() } else { out }
+}
+
+/// What jazari has, with exact names, for an idea about jazari itself.
+fn manifest_tag() -> String {
+    format!("<jazari_manifest>\n{}\n</jazari_manifest>\n", crate::jazari::manifest::render().trim())
 }
 
 /// The generator's system prompt: its instructions for a prompt or a skill, then the output
@@ -906,7 +916,9 @@ mod tests {
     #[test]
     fn the_idea_and_the_revision_go_in_their_own_tags() {
         let first = stdin_text(&Request { idea: "  stop over-explaining in PRs \n".into(), ..Request::default() });
-        assert_eq!(first, "<rough_idea>\nstop over-explaining in PRs\n</rough_idea>\n");
+        assert_eq!(first, "<rough_idea>\nstop over-explaining in PRs\n</rough_idea>\n", "an idea not about jazari gets no manifest");
+        let about = stdin_text(&Request { idea: "a prompt that starts Jazari's red-teaming".into(), ..Request::default() });
+        assert!(about.contains("<jazari_manifest>\n# jazari manifest") && about.contains("`/run [job] [product]`") && about.contains("`red-team`: Red-team the app"));
         let again = stdin_text(&Request {
             idea: "idea".into(),
             name: "Short PRs".into(),
@@ -919,7 +931,7 @@ mod tests {
             "<rough_idea>\nidea\n</rough_idea>\n<preferred_name>\nShort PRs\n</preferred_name>\n<previous_draft>\n# Old\n</previous_draft>\n<feedback>\ncommits too\n</feedback>\n"
         );
         let no_previous = stdin_text(&Request { idea: "x".into(), feedback: "ignored".into(), ..Request::default() });
-        assert!(!no_previous.contains("feedback"), "feedback only revises a draft");
+        assert!(!no_previous.contains("<feedback>"), "feedback only revises a draft");
     }
 
     #[test]
@@ -1016,6 +1028,9 @@ mod tests {
         let text = stdin_text(&req);
         assert!(text.contains("<skill_file path=\"scripts/a.py\">\nprint(1)\n</skill_file>\n"), "{text}");
         assert!(text.contains("<other_files>\ndata/big.csv\n</other_files>"));
+        assert!(!text.contains("<jazari_manifest>"), "a skill not about jazari gets no manifest");
+        let about = stdin_text(&Request { idea: "a skill for jazari's build shell".into(), kind: Kind::Skill, ..Request::default() });
+        assert!(about.contains("<jazari_manifest>"), "the skill generator gets the manifest for jazari");
     }
 
     #[test]

@@ -545,6 +545,7 @@ jazari dashboard. In the paired chat:
 | `/status` | Products, tasks, the usage at the last run, and the machine's disk and memory |
 | `/products`, `/use <product>` | List the products, and choose the current product |
 | `/new <name> <idea>`, `/idea [product] <idea>`, `/task [product] <title>` | Start a product, give one a new idea, or queue one task (see Building products) |
+| `/run [job] [product]` | Run a scheduled job now as a normal task, for example `/run red-team`. `/run` alone lists the jobs |
 | `/tasks [product]` | What the team is doing, and what waits for you |
 | `/answer <task> <answer>` | Answer a task's question |
 | `/approve <task>`, `/deny <task>` | Decide on a deploy, spend or contact; the buttons do the same |
@@ -664,6 +665,7 @@ jazari build product add shop ~/code/shop                            # or bring 
 jazari build products                                                # the products, and which one is current
 jazari build use shop                                                # the product that the shell and Telegram use by default
 jazari build task shop "Add rate limiting to login" --role backend-engineer --priority 2
+jazari build run-job red-team shop                                   # run a scheduled job now, as a normal task (alone: list the jobs)
 jazari build plan max5                                               # pro, max5 or max20: how hard it works
 jazari build limits --max-5h 40 --max-7d 30                          # cap jazari's share of the usage windows
 jazari build run                                                     # the supervisor; --once runs at most one task
@@ -833,6 +835,14 @@ tells you.
 
 Use `jazari build new <name> <idea> --autonomous`, `jazari build mode <product> autonomous|normal`, or
 `/mode` in Telegram.
+
+**Run a job now.** `/run <job> [product]` queues one of these jobs at once, as a normal task for the product.
+It works in any mode. Without a product, it uses the current product. For example, `/run red-team` starts a
+red-team attack on the current product. jazari then counts the job as run, so the schedule does not queue it
+again before its next interval. `/run` alone lists the jobs: `bugs`, `dependencies`, `red-team`, `ux`,
+`performance`, `docs` and `next`. It works in the build shell, in the Build view's command line and in
+Telegram. In the shell and the Build view, it asks for Touch ID or the Mac password, like `/task`. On the
+command line, use `jazari build run-job <job> [product]`.
 
 **What needs you.** Every message jazari sends you is a short card in Easy English:
 1. an icon and a title;
@@ -1059,6 +1069,27 @@ jazari build report 12 --ai --path  # only its file path, to cite it
 jazari build report 12 --refresh    # build it again from the current data
 jazari build reports --product shop # list the reports
 ```
+
+### jazari manifest
+
+`jazari manifest` prints a short description of jazari, in Markdown. It lists:
+
+- the build commands, where each one works, and its command line form
+- the scheduled jobs, with their roles and how often each one runs on each plan
+- the roles that workers take
+- the files in each product's `team/` folder that jazari and its roles read and write.
+
+jazari makes this text from the tables that its code runs on, so the names in it are always exact.
+`jazari manifest --format json` prints the same data as JSON, for tools.
+
+Two parts of jazari send the manifest to Claude:
+
+- The prompt and skill generator (`n` in the dashboard) gets the whole manifest when your idea, its name or
+  your feedback says "jazari", such as "a prompt about jazari's red-teaming". Then the draft uses the exact
+  names, such as the `red-team` role and `/run red-team`, and the generator does not ask you for them. Other
+  ideas don't get the manifest.
+- A plain message to jazari, in Telegram or in the build shell, gets the commands and the jobs. So a
+  question such as "how do I start red-teaming?" gets an answer that names `/run red-team`.
 
 ### Build view
 

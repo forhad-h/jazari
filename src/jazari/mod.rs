@@ -18,6 +18,7 @@ mod git;
 mod ledger;
 mod limits;
 mod llm;
+pub mod manifest;
 mod personas;
 mod profile;
 mod report;
@@ -71,6 +72,12 @@ pub enum JazariCmd {
         /// More detail for the worker.
         #[arg(long, default_value = "")]
         brief: String,
+    },
+    /// Queue a scheduled job now (bugs, red-team, ux, …) as a normal task for a product (default:
+    /// the current product). With no job, list the jobs.
+    RunJob {
+        job: Option<String>,
+        product: Option<String>,
     },
     /// Answer a blocked task's question; it goes back in the queue with your answer.
     Answer { task: i64, answer: Vec<String> },
@@ -375,6 +382,11 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
             let id = queue_task(&open()?, &product, &title.join(" "), &role, priority, &brief)?;
             println!("Queued task #{id} for {product}.");
             Ok(())
+        }
+        JazariCmd::RunJob { job, product } => {
+            use commands::Ops;
+            let line = format!("/run {} {}", job.unwrap_or_default(), product.unwrap_or_default());
+            run_command(commands::parse(&line, &commands::Machine::default().context()))
         }
         JazariCmd::Tasks { product, limit } => {
             let store = open()?;

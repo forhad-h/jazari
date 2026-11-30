@@ -98,6 +98,49 @@ pub fn mark(store: &Store, product: &str, job: &Job, head: &str, now: f64) -> an
     store.put(&format!("cadence:{product}:{}", job.key), &format!("{now}|{head}"))
 }
 
+/// The job with this key.
+pub fn find(key: &str) -> Option<&'static Job> {
+    JOBS.iter().find(|j| j.key == key.trim().to_ascii_lowercase())
+}
+
+/// How often a job runs on each plan: "every 30, 7 or 3 days on Pro, Max 5x or Max 20x".
+pub fn every(job: &Job) -> String {
+    let [pro, max5, max20] = job.days;
+    format!("every {pro}, {max5} or {max20} days on Pro, Max 5x or Max 20x")
+}
+
+/// The jobs, one per line, and how to run one now.
+pub fn list() -> String {
+    let mut out = vec!["The scheduled jobs. A product in autonomous mode runs them on its own. To run one now: /run <job> [product].".to_string()];
+    out.extend(JOBS.iter().map(|j| format!("{} – {} (role {}, {})", j.key, j.title, j.role, every(j))));
+    out.join("\n")
+}
+
+/// Queues a job now as a normal task for a product, and records it as run, so the schedule
+/// doesn't queue it again before its interval has passed. `head` is the head of the product's
+/// main branch, or empty when it can't be read.
+/// What `/run` did: queued a new task, or found one that already does the job.
+#[derive(Debug, PartialEq)]
+pub enum Queued {
+    New(i64),
+    Already(i64),
+}
+
+pub fn queue_now(store: &Store, product: &str, job: &Job, head: &str, now: f64) -> anyhow::Result<Queued> {
+    anyhow::ensure!(store.product(product)?.is_some(), "no product called {product}");
+    // A job that is already queued, running or waiting for the founder is not queued twice,
+    // because a second copy would spend the usage window again for the same work.
+    let open = store.tasks(Some(product), usize::MAX)?.into_iter().find(|t| t.role == job.role && t.title == job.title && ["queued", "running", "blocked"].contains(&t.status.as_str()));
+    if let Some(t) = open {
+        return Ok(Queued::Already(t.id));
+    }
+    // The mark goes first: if the task can't be added, the job only waits for its next turn, and
+    // a retry can't queue it twice.
+    mark(store, product, job, head, now)?;
+    let brief = format!("{}\n\nThe founder asked for this scheduled job now, with /run {}.", job.brief, job.key);
+    Ok(Queued::New(store.add_task(&super::store::NewTask { product, role: job.role, title: job.title, brief: &brief, ..Default::default() }, now)?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,5 +160,26 @@ mod tests {
         assert_eq!(due(&store, "shop", "a1", Plan::Max5, 4.0 * 86_400.0).unwrap().key, "bugs", "after twice the interval it runs anyway");
         assert!(due(&store, "shop", "b2", Plan::Pro, three_days).is_none(), "Pro runs less often");
         assert!(JOBS.iter().all(|j| crate::jazari::personas::all().iter().any(|p| p.key == j.role)), "every job's role is in the roster");
+    }
+
+    #[test]
+    fn a_job_run_now_is_a_task_with_its_brief_and_is_not_queued_again_at_once() {
+        let store = Store::memory();
+        store.add_product("shop", "/r", 0.0).unwrap();
+        let red = find(" Red-Team").unwrap();
+        let Queued::New(id) = queue_now(&store, "shop", red, "a1", 0.0).unwrap() else { panic!("a new task") };
+        assert_eq!(queue_now(&store, "shop", red, "a1", 0.0).unwrap(), Queued::Already(id), "an open job is not queued twice");
+        let task = store.tasks(Some("shop"), 10).unwrap().into_iter().find(|t| t.id == id).unwrap();
+        assert_eq!((task.role.as_str(), task.title.as_str(), task.status.as_str()), ("red-team", "Red-team the app", "queued"));
+        assert!(task.brief.starts_with(red.brief) && task.brief.contains("/run red-team"), "{}", task.brief);
+        for j in JOBS.iter().filter(|j| j.key != "red-team") {
+            mark(&store, "shop", j, "a1", 0.0).unwrap();
+        }
+        assert!(due(&store, "shop", "b2", Plan::Max20, 43_200.0).is_none(), "red-team ran now, so it is not due half a day later");
+        assert_eq!(due(&store, "shop", "b2", Plan::Max20, 3.0 * 86_400.0).unwrap().key, "bugs", "the other jobs come first again");
+        assert!(queue_now(&store, "nope", red, "", 0.0).is_err());
+        assert!(find("pentest").is_none());
+        assert!(JOBS.iter().all(|j| list().contains(&format!("{} – {}", j.key, j.title))));
+        assert_eq!(every(red), "every 30, 7 or 3 days on Pro, Max 5x or Max 20x");
     }
 }
