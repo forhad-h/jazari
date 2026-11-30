@@ -159,8 +159,20 @@ pub fn parse_tokens(s: &str) -> anyhow::Result<u64> {
 
 /// The caps from `settings.json` (`jazari.max_5h_pct` and the others). A value that is not valid
 /// counts as not set.
+#[cfg(not(test))]
 pub fn caps() -> Caps {
     Caps::from_settings(&jazari_settings())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The caps that [`caps`] returns in tests, so that a test never reads the real settings file.
+    pub static TEST_CAPS: std::cell::Cell<Caps> = const { std::cell::Cell::new(Caps { max_5h_pct: None, max_7d_pct: None, max_tokens_5h: None, max_tokens_7d: None }) };
+}
+
+#[cfg(test)]
+pub fn caps() -> Caps {
+    TEST_CAPS.get()
 }
 
 pub fn set_caps(caps: &Caps) -> anyhow::Result<()> {
@@ -192,20 +204,10 @@ fn window_start(w: Option<Window>, span: f64, now: f64) -> f64 {
 /// Adds up the input and output tokens of the runs that ended in each window. Cached reads are
 /// not counted.
 pub fn spent(store: &Store, l: &Limits, now: f64) -> anyhow::Result<Spent> {
-    let (from_5h, from_7d) = (window_start(l.five_hour, FIVE_HOURS, now), window_start(l.seven_day, SEVEN_DAYS, now));
-    let mut out = Spent::default();
-    for task in store.tasks(None, i64::MAX as usize)? {
-        for r in store.runs_for(task.id)? {
-            let tokens = (r.input.max(0) + r.output.max(0)) as u64;
-            if r.ended >= from_5h {
-                out.tokens_5h += tokens;
-            }
-            if r.ended >= from_7d {
-                out.tokens_7d += tokens;
-            }
-        }
-    }
-    Ok(out)
+    Ok(Spent {
+        tokens_5h: store.tokens_since(window_start(l.five_hour, FIVE_HOURS, now))?,
+        tokens_7d: store.tokens_since(window_start(l.seven_day, SEVEN_DAYS, now))?,
+    })
 }
 
 /// The last usage reading that a run reported.
@@ -285,7 +287,8 @@ fn after(reset: f64) -> f64 {
 }
 
 /// The decision without founder caps: only the plan's reserve and the weekly pace.
-pub fn decide(l: &Limits, p: &Profile, now: f64) -> Decision {
+#[cfg(test)]
+fn decide(l: &Limits, p: &Profile, now: f64) -> Decision {
     decide_capped(l, p, &Caps::default(), &Spent::default(), now)
 }
 

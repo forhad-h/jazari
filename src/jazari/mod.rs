@@ -967,6 +967,7 @@ fn run_supervisor(once: bool, skip_evals: bool) -> anyhow::Result<()> {
         runner: &runner,
         repo: &supervisor::Git,
         profile,
+        caps: &limits::caps,
         now: &now,
         paused: &paused,
         work: &work,

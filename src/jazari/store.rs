@@ -735,6 +735,13 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// The input and output tokens of the worker runs that ended at `t` or later. Cached reads are
+    /// not counted.
+    pub fn tokens_since(&self, t: f64) -> anyhow::Result<u64> {
+        let n: i64 = self.conn.query_row("SELECT COALESCE(SUM(MAX(input, 0) + MAX(output, 0)), 0) FROM runs WHERE ended >= ?1", [t], |r| r.get(0))?;
+        Ok(n.max(0) as u64)
+    }
+
     /// A task's worker runs, oldest first.
     pub fn runs_for(&self, task: i64) -> anyhow::Result<Vec<Run>> {
         let mut st = self.conn.prepare("SELECT task, started, ended, outcome, session, input, output, cache_read, used_5h, used_7d FROM runs WHERE task = ?1 ORDER BY id")?;
@@ -834,6 +841,17 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tokens_since_adds_input_and_output_of_runs_that_ended_after_a_time() {
+        let s = Store::memory();
+        s.add_product("shop", "/repos/shop", 0.0).unwrap();
+        let id = s.add_task(&NewTask { product: "shop", role: "engineer", title: "A", ..Default::default() }, 0.0).unwrap();
+        for (ended, input, output) in [(10.0, 100, 20), (50.0, 7, 3)] {
+            s.add_run(&Run { task: id, started: ended - 1.0, ended, outcome: "done".into(), input, output, cache_read: 999, ..Default::default() }).unwrap();
+        }
+        assert_eq!((s.tokens_since(0.0).unwrap(), s.tokens_since(20.0).unwrap(), s.tokens_since(60.0).unwrap()), (130, 10, 0));
+    }
 
     #[test]
     fn the_queue_runs_highest_priority_then_oldest() {
@@ -1007,5 +1025,19 @@ mod tests {
         s.put("limits", "a").unwrap();
         s.put("limits", "b").unwrap();
         assert_eq!(s.get("limits").unwrap().as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn tokens_since_adds_input_and_output_of_runs_that_ended_since() {
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        let id = s.add_task(&NewTask { product: "shop", role: "engineer", title: "t", ..Default::default() }, 0.0).unwrap();
+        assert_eq!(s.tokens_since(0.0).unwrap(), 0);
+        for (ended, input, output) in [(100.0, 1000, 200), (200.0, 3000, 400), (300.0, 50, 5)] {
+            s.add_run(&Run { task: id, ended, input, output, cache_read: 90_000, ..Default::default() }).unwrap();
+        }
+        assert_eq!(s.tokens_since(0.0).unwrap(), 4655);
+        assert_eq!(s.tokens_since(200.0).unwrap(), 3455, "a run that ended exactly at the start counts");
+        assert_eq!(s.tokens_since(301.0).unwrap(), 0);
     }
 }
