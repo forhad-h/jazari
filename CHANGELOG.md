@@ -3,6 +3,10 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- The session list puts a blank line above jazari's worker group, so the two groups stand apart
+
 ## 1.1.4 - 2026-11-30
 
 - `jazari manifest` prints jazari's commands, roles, scheduled jobs and team/ files (`--format json` for tools)
