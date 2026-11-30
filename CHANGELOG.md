@@ -3,7 +3,7 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## Unreleased
+## 1.1.2 - 2026-11-30
 
 - `team/checks.sh` gets its own path as `$0`, so a script that finds the project from its own folder works
 
