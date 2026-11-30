@@ -3,6 +3,10 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- The README is now a short front door, and the full guide moved to the `docs/` folder
+
 ## 1.1.7 - 2026-12-01
 
 - An agent team's lead spawns a teammate for each task and only manages, so its own tokens go to planning and checking

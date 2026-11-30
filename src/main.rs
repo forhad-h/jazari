@@ -369,13 +369,22 @@ mod cli_tests {
     use super::*;
 
     /// The docs that sessions and people read, with every command line in them checked.
-    const DOCS: [(&str, &str); 7] = [
+    const DOCS: [(&str, &str); 16] = [
         ("assets/SKILL.md", include_str!("../assets/SKILL.md")),
         ("assets/JAZARI.md", include_str!("../assets/JAZARI.md")),
         ("assets/COORDINATION.md", include_str!("../assets/COORDINATION.md")),
         ("assets/OUTPUT-HYGIENE.md", include_str!("../assets/OUTPUT-HYGIENE.md")),
         ("assets/PROMPT-GENERATOR.md", include_str!("../assets/PROMPT-GENERATOR.md")),
         ("assets/SKILL-GENERATOR.md", include_str!("../assets/SKILL-GENERATOR.md")),
+        ("docs/watch.md", include_str!("../docs/watch.md")),
+        ("docs/guards.md", include_str!("../docs/guards.md")),
+        ("docs/build.md", include_str!("../docs/build.md")),
+        ("docs/telegram.md", include_str!("../docs/telegram.md")),
+        ("docs/skills.md", include_str!("../docs/skills.md")),
+        ("docs/usage-history.md", include_str!("../docs/usage-history.md")),
+        ("docs/badges.md", include_str!("../docs/badges.md")),
+        ("docs/how-it-works.md", include_str!("../docs/how-it-works.md")),
+        ("docs/development.md", include_str!("../docs/development.md")),
         ("README.md", include_str!("../README.md")),
     ];
 
