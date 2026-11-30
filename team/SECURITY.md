@@ -14,7 +14,7 @@ the product, not an extra.
 - Dependencies are pinned. New ones need a reason, an exact version and a committed `Cargo.lock`.
 - Development never writes to `~/.jazari` or `~/.claude`. Use `JAZARI_HOME`.
 
-The threats and their mitigations are in `company/THREAT-MODEL.md`.
+The threats and their mitigations are in `team/THREAT-MODEL.md`.
 
 ## Report a problem
 

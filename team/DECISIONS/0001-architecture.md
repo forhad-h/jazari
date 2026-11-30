@@ -39,9 +39,9 @@ history and the never-pruned day counter. Nothing leaves the machine unless the 
 
 - `watch` is the dashboard and the guards. It covers sessions, usage, disk, memory, risk checks,
   messages, answers, coordination, prompts, skills, badges, share and Telegram.
-- `build` (the AI company): a supervisor runs tasks from a queue. Each task is a fresh headless
+- `build` (the AI team): a supervisor runs tasks from a queue. Each task is a fresh headless
   Claude session in a container, in a fresh clone. Gates run in order: harness checks
-  (`company/checks.sh`), evaluator, code review, security review, merge queue.
+  (`team/checks.sh`), evaluator, code review, security review, merge queue.
 
 **Slow work runs on a thread** and reports through a channel that `tick()` reads. Side effects (clipboard,
 browser, network, `claude -p`) go through injectable functions, so tests never touch them.

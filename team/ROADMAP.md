@@ -7,7 +7,7 @@ Every change also updates `README.md`, `CHANGELOG.md` and the footer key hints, 
 ## Day 1: clean documentation and a clear front door (first milestone)
 
 Goal: a new reader knows what jazari is, and how to start, in one minute.
-- The quality gate `company/checks.sh` runs in CI.
+- The quality gate `team/checks.sh` runs in CI.
 - `README.md` becomes a short front door. The long reference moves to `docs/`, with nothing lost.
 - A short architecture guide describes what is built, by module.
 - `jazari --help` groups commands so the main ones come first.
@@ -17,7 +17,7 @@ Done when:
 - Every old README section exists under `docs/`.
 - All doc links resolve.
 - The Easy English checker passes on the new docs.
-- `company/checks.sh` passes.
+- `team/checks.sh` passes.
 
 ## Day 2: first run in one step
 

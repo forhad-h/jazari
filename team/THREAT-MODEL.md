@@ -26,7 +26,7 @@ Scope: jazari 1.0.15, the `watch` and `build` parts, on a developer's own machin
 |---|---|---|
 | Spoofing | A program or session sends a message that looks like the user's. | Private socket. Jazari checks the peer's user and program, and that no Claude process is among its parents. Failed checks mark the message "not confirmed". Inbox files always count as not from the user. |
 | Tampering | A worker or a tool call edits jazari's data or hooks. | Edits and shell writes into jazari's data, also through `..` or links, ask the user first. The safety net covers jazari's own actions. Hook ownership is by file name and path checks. |
-| Tampering | A worker weakens its own gate. | `company/checks.sh` comes from `main`. The passing commit is pinned and merged as is. |
+| Tampering | A worker weakens its own gate. | `team/checks.sh` comes from `main`. The passing commit is pinned and merged as is. |
 | Repudiation | Nobody can tell what jazari did. | `jazari watch actions` and an audit record, with answers and approvals, secrets redacted. A copy that the machine cannot change is a founder decision, open. |
 | Information disclosure | Secrets leave through the share flow, Telegram or `claude -p`. | Redaction before sending. The user reviews the post first. Telegram is off until paired. The diff scan finds credentials before merge. |
 | Information disclosure | Pasted images or attachments stay on disk. | Folder and files are owner-only on macOS and Linux. Files are deleted after 7 days. |

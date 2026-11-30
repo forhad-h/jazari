@@ -16,7 +16,7 @@ cargo clippy --locked --all-targets -- -D warnings
 python3 -I - <<'PY'
 import pathlib, re, sys
 bad = []
-for md in list(pathlib.Path(".").glob("*.md")) + list(pathlib.Path("company").rglob("*.md")) + list(pathlib.Path("docs").rglob("*.md")):
+for md in list(pathlib.Path(".").glob("*.md")) + list(pathlib.Path("team").rglob("*.md")) + list(pathlib.Path("docs").rglob("*.md")):
     for target in re.findall(r"\]\(([^)#\s]+)(?:#[^)]*)?\)", md.read_text(encoding="utf-8")):
         if re.match(r"[a-z]+:", target):
             continue

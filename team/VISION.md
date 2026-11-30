@@ -34,13 +34,13 @@ jazari is one Rust program. `jazari` alone opens a terminal dashboard. It has tw
 - Ranks, achievements, and a LinkedIn share card.
 - Telegram bridge, off until the user pairs a chat.
 
-**`jazari build`: an AI software company.**
+**`jazari build`: an AI software team.**
 - An idea goes to the Chief of Staff. A team of 36 roles plans, builds, checks, reviews and merges.
 - Every task runs in a container. Harness checks, an evaluator, code review and security review gate
-  each merge. The merge queue runs `company/checks.sh` again.
+  each merge. The merge queue runs `team/checks.sh` again.
 - It learns the founder's preferences. Autonomous mode keeps improving the product.
 
-The details are in `README.md`. The design is in `company/DECISIONS/0001-architecture.md`.
+The details are in `README.md`. The design is in `team/DECISIONS/0001-architecture.md`.
 
 ## Value
 
@@ -69,7 +69,7 @@ A hard problem, a simple solution.
 4. `jazari build setup` takes a developer from nothing to a first queued task.
    It needs no token or Docker step that the README does not show.
 5. No removed feature. Every command in the 1.0.15 README still works.
-6. `company/checks.sh` passes on Linux, macOS and Windows CI.
+6. `team/checks.sh` passes on Linux, macOS and Windows CI.
 
 ## Non-goals
 
