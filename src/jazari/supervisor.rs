@@ -27,9 +27,11 @@ use super::git::{Stage, Staged};
 use super::limits::{self, Decision, Profile};
 use super::personas::{self, Tier};
 use super::routine;
+use super::store::ledger;
 use super::store::{NewTask, Run, Store, Task};
 use super::worker::{self, Kind, Outcome, Runner, Setup};
 use serde_json::json;
+use sha2::Digest;
 use std::path::{Path, PathBuf};
 
 /// Failed attempts before a task is set aside for the founder.
@@ -121,8 +123,41 @@ impl Repo for Git {
     }
 }
 
-/// A Telegram button: its label and the command it sends back.
+/// A Telegram button: its label and the data it sends back.
 pub type Button = (String, String);
+
+/// Sends a card to the founder. Returns the Telegram message id when it is known, or the error
+/// when the card did not go out; the card then stays in the outbox.
+pub trait Notify {
+    fn send(&self, text: &str, buttons: &[Button]) -> anyhow::Result<Option<i64>>;
+}
+
+/// What a send function returns: a result, or nothing when it can't tell (it counts as sent).
+pub trait Delivered {
+    fn delivered(self) -> anyhow::Result<Option<i64>>;
+}
+
+impl Delivered for () {
+    fn delivered(self) -> anyhow::Result<Option<i64>> {
+        Ok(None)
+    }
+}
+
+impl Delivered for anyhow::Result<Option<i64>> {
+    fn delivered(self) -> anyhow::Result<Option<i64>> {
+        self
+    }
+}
+
+impl<F, R> Notify for F
+where
+    F: Fn(&str, &[Button]) -> R,
+    R: Delivered,
+{
+    fn send(&self, text: &str, buttons: &[Button]) -> anyhow::Result<Option<i64>> {
+        self(text, buttons).delivered()
+    }
+}
 
 /// The supervisor's surroundings, so tests run without Docker, git, Telegram or a clock.
 pub struct Deps<'a> {
@@ -153,7 +188,7 @@ pub struct Deps<'a> {
     pub calibrate: &'a dyn Fn() -> anyhow::Result<Option<String>>,
     /// Writes the founder's profile where they can read it.
     pub profile_file: &'a dyn Fn(&str),
-    pub notify: &'a dyn Fn(&str, &[Button]),
+    pub notify: &'a dyn Notify,
     pub audit: &'a dyn Fn(&str, serde_json::Value),
     /// jazari's build folder, which holds `audit.jsonl` and `reports/`. None: no task reports.
     pub build_dir: Option<&'a Path>,
@@ -176,7 +211,7 @@ pub fn clock(ts: f64) -> String {
 
 /// Sends the founder a card. Only for what needs their decision or action: see [`PUSHES`].
 fn say(d: &Deps, card: &Card) {
-    (d.notify)(&card.text(), &card.buttons()); // push: helper; each caller gives its reason
+    post(d, None, card);
 }
 
 /// Writes a card to the supervisor's own output only. The founder gets news like this on request
@@ -185,13 +220,61 @@ fn note(card: &Card) {
     super::spinner::line(&card.text());
 }
 
-/// Sends a card once per `key`, however often it is true again.
+/// Sends a card once per `key`, however often it is true again. The card is stored first, so a
+/// card that Telegram did not take is sent again later, and never twice.
 fn once(d: &Deps, key: &str, card: &Card) {
-    let key = format!("told:{key}");
-    if d.store.get(&key).ok().flatten().is_none() {
-        let _ = d.store.put(&key, "1");
-        say(d, card); // push: helper; each caller gives its reason
+    // An older version kept only this mark, after it had tried to send the card.
+    if d.store.get(&format!("told:{key}")).ok().flatten().is_none() {
+        post(d, Some(key), card);
     }
+}
+
+/// Stores a card in the outbox, then sends it.
+fn post(d: &Deps, key: Option<&str>, card: &Card) {
+    match ledger::store_card(d.store, key, card.task, card.question.as_deref(), &card.text(), &card.buttons(), (d.now)()) {
+        Ok(Some(id)) => deliver(d, id),
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("[jazari] couldn't store a card, so it is sent without buttons and can't be sent again: {e}");
+            let _ = d.notify.send(&card.text(), &[]); // push: helper; each caller gives its reason
+        }
+    }
+}
+
+/// Sends one card from the outbox. Only a send that Telegram took marks it sent; after a failed
+/// send it waits in the outbox for the next try.
+fn deliver(d: &Deps, id: i64) {
+    let Ok(Some(c)) = ledger::card(d.store, id) else { return };
+    let now = (d.now)();
+    match d.notify.send(&c.text, &ledger::button_data(&c)) { // push: helper; each caller gives its reason
+        Ok(message) => {
+            if let Err(e) = ledger::card_sent(d.store, id, message, now) {
+                eprintln!("[jazari] couldn't mark card C{id} as sent: {e}");
+            }
+            let hash: String = sha2::Sha256::digest(c.text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+            (d.audit)("card.sent", json!({ "card": id, "task": c.task, "telegram_message": message, "tries": c.tries + 1, "sha256": hash }));
+        }
+        Err(e) => match ledger::card_failed(d.store, id, &e.to_string(), now) {
+            Ok(next) => eprintln!("[jazari] card C{id} didn't go out ({e}); the next try is at {}", clock(next)),
+            Err(e2) => eprintln!("[jazari] card C{id} didn't go out ({e}), and couldn't be kept for a next try: {e2}"),
+        },
+    }
+}
+
+/// Sends the cards that are still in the outbox and due for a try. A card about a task that no
+/// longer waits for the founder is closed instead, because its question was answered some other
+/// way in the meantime.
+fn flush_outbox(d: &Deps) -> anyhow::Result<()> {
+    ledger::close_answered(d.store)?;
+    for c in ledger::outbox(d.store, (d.now)())? {
+        if c.task.is_some() && !c.open {
+            ledger::card_dropped(d.store, c.id, (d.now)())?;
+            (d.audit)("card.dropped", json!({ "card": c.id, "task": c.task, "why": "closed before Telegram took it" }));
+            continue;
+        }
+        deliver(d, c.id);
+    }
+    Ok(())
 }
 
 fn announce_sleep(d: &Deps, until: f64, reason: &str, key: &str) {
@@ -219,11 +302,7 @@ fn refused_hosts(d: &Deps, task: &Task, since: f64) {
         (d.audit)("egress.denied", json!({ "task": task.id, "product": task.product, "role": task.role, "host": host }));
         let card = Card::new("🌐", format!("Task #{} tried to reach {host}", task.id), format!("The proxy refused it. To allow it for {}, add `{host}` to `{}`.", task.product, super::egress::FILE))
             .why("Each allowed host is a way for code and data to leave the container, so only you add one.");
-        let key = format!("egress:{}:{host}", task.product);
-        if d.store.get(&format!("told:{key}")).ok().flatten().is_none() {
-            let _ = d.store.put(&format!("told:{key}"), "1");
-            (d.notify)(&card.text(), &card.buttons()); // push: a worker needs a host that only the founder can allow
-        }
+        once(d, &format!("egress:{}:{host}", task.product), &card); // push: a worker needs a host that only the founder can allow
     }
 }
 
@@ -611,6 +690,7 @@ fn held(d: &Deps, now: f64) -> anyhow::Result<Vec<String>> {
 
 pub fn tick(d: &Deps) -> anyhow::Result<Tick> {
     audit_replies(d)?;
+    flush_outbox(d)?;
     if (d.paused)() {
         return Ok(Tick::Paused);
     }
@@ -1074,7 +1154,7 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
                 }
                 if answers.len() >= STUCK_AFTER {
                     (d.audit)("task.stuck", json!({ "task": task.id, "answers": answers.len(), "summary": o.summary }));
-                    say(d, &stuck_card(task, o, &ask, &answers)); // push: the founder's answers did not unblock the task
+                    say(d, &stuck_card(task, o, &ask, &answers).question(ask.stored())); // push: the founder's answers did not unblock the task
                     return end(d, task, o, branch);
                 }
                 if let routine::Verdict::Founder(r) = &routine {
@@ -1084,6 +1164,7 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
                     .why(ask.why.clone())
                     .choices(ask.options.clone(), ask.recommend.clone())
                     .task(task.id)
+                    .question(ask.stored())
                     .reply(if ask.options.is_empty() { format!("/answer {} <your answer>", task.id) } else { format!("tap a button, or /answer {} <your answer>", task.id) });
                 if let Some(last) = answers.last() {
                     card = card.detail(format!("Your answer \"{}\" reached the task, but it asks about the same thing again.", crate::hook::truncate(last, 120)));
@@ -1206,7 +1287,7 @@ mod tests {
             "bridge.rs: a reply to the founder's command",
             "bridge.rs: memory is high, and the founder decides which apps to close",
         ];
-        let sends = ["say(d,", "once(d,", "tell_founder(", "bot.send(", "send_with_buttons(", "(d.notify)(", "send_card("];
+        let sends = ["say(d,", "once(d,", "tell_founder(", "bot.send(", "send_with_buttons(", "d.notify.send(", "send_card("];
         let mut found = Vec::new();
         for (file, text) in [("supervisor.rs", include_str!("supervisor.rs")), ("mod.rs", include_str!("mod.rs")), ("bridge.rs", include_str!("bridge.rs"))] {
             let code = text.split("#[cfg(test)]").next().unwrap();
@@ -1375,6 +1456,10 @@ mod tests {
         /// Set to write task reports into a scratch folder.
         build_dir: Option<PathBuf>,
         caps: Cell<limits::Caps>,
+        /// Telegram can't be reached: every send fails.
+        down: Cell<bool>,
+        /// The button data of each card that went out.
+        buttons: RefCell<Vec<Vec<String>>>,
     }
 
     impl World {
@@ -1399,6 +1484,8 @@ mod tests {
                 allowed: RefCell::default(),
                 build_dir: None,
                 caps: Cell::default(),
+                down: Cell::new(false),
+                buttons: RefCell::default(),
             }
         }
 
@@ -1420,7 +1507,12 @@ mod tests {
             let retro_llm = |_s: &str, _p: &str, _sc: &str| Ok(json!({"summary": "", "edits": []}));
             let calibrate = || Ok(None);
             let profile_file = |_t: &str| {};
-            let notify = |t: &str, b: &[Button]| self.sent.borrow_mut().push((t.to_string(), b.len()));
+            let notify = |t: &str, b: &[Button]| -> anyhow::Result<Option<i64>> {
+                anyhow::ensure!(!self.down.get(), "Telegram couldn't be reached");
+                self.sent.borrow_mut().push((t.to_string(), b.len()));
+                self.buttons.borrow_mut().push(b.iter().map(|(_, data)| data.clone()).collect());
+                Ok(Some(500 + self.sent.borrow().len() as i64))
+            };
             let audit = |k: &str, _v: serde_json::Value| self.audit.borrow_mut().push(k.to_string());
             let caps = || self.caps.get();
             let d = Deps {
@@ -2087,5 +2179,74 @@ mod tests {
         assert_eq!(w.tick(), Tick::Sleeping { until: 1000.0 + BACKOFF_SECS });
         w.now.set(1000.0 + BACKOFF_SECS + 1.0);
         assert!(matches!(w.tick(), Tick::Ran { .. }));
+    }
+
+    #[test]
+    fn a_card_waits_in_the_outbox_while_telegram_is_down_and_goes_out_once() {
+        let w = World::new(vec![vec![result_line(json!({"status": "blocked", "summary": "Need a provider.", "needs_founder": "Twilio or MessageBird?"}))]]);
+        w.store.set_auto_answers("shop", false).unwrap();
+        let id = w.add("SMS login");
+        w.down.set(true);
+        w.tick();
+        assert!(w.sent.borrow().is_empty());
+        let waiting = ledger::outbox(&w.store, f64::MAX).unwrap();
+        assert_eq!(waiting.len(), 1, "the question is kept, not lost");
+        assert!(waiting[0].error.as_deref().unwrap().contains("couldn't be reached"));
+        assert!(!w.audit.borrow().iter().any(|k| k == "card.sent"));
+        // Telegram is back, but the next try is not due yet.
+        w.down.set(false);
+        w.tick();
+        assert!(w.sent.borrow().is_empty());
+        w.now.set(w.now.get() + 60.0);
+        w.tick();
+        assert_eq!(w.sent.borrow().len(), 1);
+        assert!(w.last().starts_with(&format!("❓ #{id} SMS login")));
+        let card = ledger::card(&w.store, waiting[0].id).unwrap().unwrap();
+        assert_eq!((card.chat_message_id, card.tries), (Some(501), 2), "the message id is kept for edits");
+        w.now.set(w.now.get() + 3600.0);
+        w.tick();
+        assert_eq!(w.sent.borrow().len(), 1, "a card that went out is never sent again");
+        assert_eq!(w.audit.borrow().iter().filter(|k| *k == "card.sent").count(), 1);
+    }
+
+    #[test]
+    fn a_once_card_is_marked_only_by_a_send_that_worked() {
+        let blocked = || vec![result_line(json!({"status": "blocked", "summary": "Can't reach the payments API.", "needs_founder": "May I use api.stripe.com?"}))];
+        let w = World::new(vec![blocked(), blocked()]);
+        *w.refused.borrow_mut() = vec!["paste.ee".into()];
+        w.down.set(true);
+        w.add("Pay");
+        w.tick();
+        let pushes = |w: &World| w.sent.borrow().iter().filter(|(t, _)| t.contains("tried to reach paste.ee")).count();
+        assert_eq!(pushes(&w), 0);
+        w.down.set(false);
+        w.now.set(w.now.get() + 60.0);
+        w.add("Pay again");
+        w.tick();
+        assert_eq!(pushes(&w), 1, "the stored card went out, and the second refusal added no copy");
+    }
+
+    #[test]
+    fn buttons_carry_the_card_and_a_card_answered_meanwhile_is_not_sent() {
+        let w = World::new(vec![vec![naming_question("a longer name")]]);
+        w.store.set_auto_answers("shop", false).unwrap();
+        let id = w.add("Helpers");
+        w.tick();
+        let card = ledger::last_question(&w.store, id).unwrap().unwrap().0;
+        assert_eq!(w.buttons.borrow()[0], [ledger::callback(card, 0), ledger::callback(card, 1)], "Telegram gets the card and the button's place, not the command");
+        assert_eq!(ledger::tap(&w.store, &ledger::callback(card, 0)).unwrap().unwrap().command, format!("/answer {id} utils"));
+        // A card that is still in the outbox when the founder answers in the terminal is dropped.
+        let w = World::new(vec![vec![naming_question("a longer name")]]);
+        w.store.set_auto_answers("shop", false).unwrap();
+        let id = w.add("Helpers");
+        w.down.set(true);
+        w.tick();
+        w.store.reply(id, "utils", 2000.0).unwrap();
+        w.down.set(false);
+        w.now.set(w.now.get() + 3600.0);
+        w.paused.set(true);
+        w.tick();
+        assert!(w.sent.borrow().is_empty() && ledger::outbox(&w.store, f64::MAX).unwrap().is_empty());
+        assert!(w.audit.borrow().iter().any(|k| k == "card.dropped"));
     }
 }

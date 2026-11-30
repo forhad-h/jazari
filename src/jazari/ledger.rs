@@ -510,6 +510,13 @@ pub fn card_failed(store: &Store, id: i64, error: &str, now: f64) -> anyhow::Res
     Ok(next)
 }
 
+/// A card that was closed before Telegram took it leaves the outbox unsent. Its row keeps the
+/// reason.
+pub fn card_dropped(store: &Store, id: i64, now: f64) -> anyhow::Result<()> {
+    store.conn().execute("UPDATE cards SET sent = ?2, error = 'closed before Telegram took it' WHERE id = ?1", params![id, now])?;
+    Ok(())
+}
+
 /// Closes the open cards of tasks that no longer wait for the founder, whichever way the answer
 /// came (Telegram, the terminal or the dashboard).
 pub fn close_answered(store: &Store) -> anyhow::Result<usize> {
