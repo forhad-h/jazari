@@ -634,6 +634,7 @@ In a terminal, `jazari build run` shows a status line under its messages. The li
 the task that runs now. When no task runs, it says why the supervisor waits. It also shows how long
 that has taken. The background
 service writes to a log, so it shows no status line.
+
 **The build shell.** `jazari build` with no command opens the build shell in the terminal. It works
 like Claude Code: the messages scroll, and the input line stays at the bottom.
 
@@ -658,7 +659,10 @@ jazari build · shop (normal) · supervisor running · #42 qa-engineer: Test the
 - `/quit` or Ctrl-D leaves after the running task finishes. Press Ctrl-D again to stop at once: the
   task then goes back in the queue. Ctrl-C clears the input line.
 - When the input is not a terminal, the shell runs each line as a command and starts no supervisor:
-  `echo /status | jazari build`.
+  `echo /status | jazari build`. In this mode the shell does not pause or resume jazari, and it does
+  not set the plan. It names the command line to run instead, such as `jazari build pause 1d`.
+  A Claude Code session can send lines through a pipe. So jazari asks you before a session runs
+  `jazari build` with no command.
 
 **Before the first run:** save a long-lived Claude login token for the workers. Run `claude setup-token`,
 then on macOS save the token with `security add-generic-password -a "$USER" -s jazari-claude-token -w`.

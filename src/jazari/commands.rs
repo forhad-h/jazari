@@ -210,6 +210,20 @@ impl Command {
         ) || matches!(self, Command::Confirm { choice, .. } if choice == "answer" || choice == "idea")
     }
 
+    /// The command line for a command that changes what jazari does on its own. A Claude Code
+    /// session can type into the shell through a pipe, so the shell runs these commands only
+    /// from the keyboard. The command check asks the founder before a session runs this
+    /// command line.
+    pub fn acting_cli(&self) -> Option<String> {
+        match self {
+            Command::Pause(None) => Some("jazari build pause".into()),
+            Command::Pause(Some(d)) => Some(format!("jazari build pause {d}")),
+            Command::Resume => Some("jazari build resume".into()),
+            Command::Plan(Some(p)) => Some(format!("jazari build plan {p}")),
+            _ => None,
+        }
+    }
+
     /// The reason that the Touch ID or password dialog shows: "jazari is trying to <reason>".
     pub fn reason(&self) -> String {
         match self {
@@ -345,7 +359,7 @@ fn usage_text(name: &str) -> String {
 pub trait Ops {
     /// The product names and the current product, for the parser.
     fn context(&self) -> Ctx;
-    fn status(&self) -> String;
+    fn status(&self) -> anyhow::Result<String>;
     fn products(&self) -> anyhow::Result<String>;
     fn use_product(&self, product: &str) -> anyhow::Result<String>;
     fn pause(&self, duration: Option<&str>) -> anyhow::Result<String>;
@@ -392,13 +406,25 @@ impl From<String> for Reply {
     }
 }
 
-/// Runs one command and returns the reply. `tapped` says that it came from a button, not from
-/// the founder's typing. A command that only the terminal may run is refused in Telegram.
-pub fn execute(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> String {
-    reply(cmd, surface, ops, tapped).text
+/// A failed command's reply is shown like any other.
+impl From<Result<String, String>> for Reply {
+    fn from(r: Result<String, String>) -> Self {
+        r.unwrap_or_else(|e| e).into()
+    }
 }
 
-/// Runs one command, like [`execute`], and returns the reply with its buttons.
+/// Runs one command from the command line. `Err` holds the reply when the command was refused or
+/// failed, so the caller can exit with an error.
+pub fn execute_checked(cmd: Command, ops: &dyn Ops) -> Result<String, String> {
+    match cmd {
+        Command::Plain(_) | Command::Confirm { .. } => Ok(reply(cmd, Surface::Terminal, ops, false).text),
+        cmd => run(cmd, Surface::Terminal, ops, false),
+    }
+}
+
+/// Runs one command and returns the reply with its buttons. `tapped` says that it came from a
+/// button, not from the founder's typing. A command that only the terminal may run is refused in
+/// Telegram.
 pub fn reply(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> Reply {
     match cmd {
         Command::Plain(text) => plain(&text, ops),
@@ -407,22 +433,24 @@ pub fn reply(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> Rep
     }
 }
 
-fn run(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> String {
+/// Runs a command that is not a plain message. `Err` holds the reply when the command was
+/// refused or failed.
+fn run(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> Result<String, String> {
     if surface == Surface::Telegram {
         match (&cmd, cmd.scope()) {
-            (Command::HostOnly, _) => return HOST_ONLY.into(),
-            (Command::Plan(Some(_)), _) => return "You can set the plan only at your computer: type /plan <plan> in the build shell (`jazari build`).".into(),
-            (_, Scope::Shell) => return format!("/{} works only in the build shell at your computer.", cmd.spec().map_or("", |s| s.name)),
+            (Command::HostOnly, _) => return Err(HOST_ONLY.into()),
+            (Command::Plan(Some(_)), _) => return Err("You can set the plan only at your computer: type /plan <plan> in the build shell (`jazari build`).".into()),
+            (_, Scope::Shell) => return Err(format!("/{} works only in the build shell at your computer.", cmd.spec().map_or("", |s| s.name))),
             (_, Scope::Terminal) => {
-                return format!("/{} works only at your computer: type it in the build shell, which `jazari build` opens.", cmd.spec().map_or("", |s| s.name));
+                return Err(format!("/{} works only at your computer: type it in the build shell, which `jazari build` opens.", cmd.spec().map_or("", |s| s.name)));
             }
             _ => {}
         }
     }
     // Replies about one product name it first, so a wrong guess of the product is easy to see.
     match cmd {
-        Command::Help(topic) => help(topic.as_deref(), surface),
-        Command::Status => ops.status(),
+        Command::Help(topic) => Ok(help(topic.as_deref(), surface)),
+        Command::Status => done(ops.status()),
         Command::Products => done(ops.products()),
         Command::Use(p) => about(&p, ops.use_product(&p)),
         Command::New { name, idea } => about(&name, ops.new_product(&name, &idea)),
@@ -446,11 +474,11 @@ fn run(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> String {
         Command::Report(task) => done(ops.report(task)),
         Command::Reports(p) => done(ops.reports(p.as_deref())),
         Command::Team => done(ops.team()),
-        Command::Ask(q) => answer_of(ops.sort(&q, true)),
-        Command::Quit => "Type /quit in the build shell to leave it.".into(),
-        Command::HostOnly => "To send a message to a session that you started, use `jazari watch tell`. To stop it, use the jazari dashboard.".into(),
-        Command::Plain(_) | Command::Confirm { .. } => reply(cmd, surface, ops, tapped).text,
-        Command::Unknown(why) => why,
+        Command::Ask(q) => Ok(answer_of(ops.sort(&q, true))),
+        Command::Quit => Ok("Type /quit in the build shell to leave it.".into()),
+        Command::HostOnly => Err("To send a message to a session that you started, use `jazari watch tell`. To stop it, use the jazari dashboard.".into()),
+        Command::Plain(_) | Command::Confirm { .. } => Ok(reply(cmd, surface, ops, tapped).text),
+        Command::Unknown(why) => Err(why),
     }
 }
 
@@ -458,11 +486,11 @@ fn answer_of(v: Verdict) -> String {
     if v.kind == Kind::Question { v.answer } else { "Sorry, I couldn't answer that now. /status and /tasks show the work.".into() }
 }
 
-fn done(r: anyhow::Result<String>) -> String {
-    r.unwrap_or_else(|e| format!("Couldn't: {e}"))
+fn done(r: anyhow::Result<String>) -> Result<String, String> {
+    r.map_err(|e| format!("Couldn't: {e}"))
 }
 
-fn about(p: &str, r: anyhow::Result<String>) -> String {
+fn about(p: &str, r: anyhow::Result<String>) -> Result<String, String> {
     done(r.map(|s| format!("[{p}] {s}")))
 }
 
@@ -618,10 +646,11 @@ pub fn telegram_menu() -> Vec<(&'static str, &'static str)> {
 
 // ---------- the real machine ----------
 
-/// The current product: the one chosen with `/use`, or the only product.
+/// The current product: the one chosen with `/use` or the newest product made, or the only
+/// product.
 pub(crate) fn current_product(store: &store::Store) -> Option<String> {
     let products = store.products().ok()?;
-    let chosen = store.get(CURRENT).ok().flatten().or_else(|| store.get("last_product").ok().flatten());
+    let chosen = store.get(CURRENT).ok().flatten();
     chosen.filter(|c| products.iter().any(|p| &p.name == c)).or_else(|| (products.len() == 1).then(|| products[0].name.clone()))
 }
 
@@ -637,8 +666,8 @@ impl Ops for Machine {
         Ctx { products: store.products().map(|p| p.into_iter().map(|p| p.name).collect()).unwrap_or_default(), current: current_product(&store) }
     }
 
-    fn status(&self) -> String {
-        super::open().and_then(|s| super::sandbox_status(&s)).unwrap_or_else(|e| format!("Couldn't: {e}"))
+    fn status(&self) -> anyhow::Result<String> {
+        super::sandbox_status(&super::open()?)
     }
 
     fn products(&self) -> anyhow::Result<String> {
@@ -751,7 +780,7 @@ impl Ops for Machine {
     fn sort(&self, text: &str, question: bool) -> Verdict {
         let Ok(store) = super::open() else { return Verdict::unclear() };
         let ctx = self.context();
-        let Ok(snapshot) = classify::snapshot(&store, ctx.current.as_deref(), &self.status()) else { return Verdict::unclear() };
+        let Ok(snapshot) = classify::snapshot(&store, ctx.current.as_deref(), &self.status().unwrap_or_default()) else { return Verdict::unclear() };
         let waiting: Vec<i64> = store.tasks(None, 500).unwrap_or_default().into_iter().filter(|t| t.status == "blocked" && t.question.is_some()).map(|t| t.id).collect();
         let llm = |system: &str, prompt: &str, schema: &str| {
             super::llm::claude(&super::llm::Ask { system, prompt, schema, model: super::llm::SMALL, effort: "low", timeout: std::time::Duration::from_secs(classify::TIMEOUT_SECS) })
@@ -904,8 +933,8 @@ pub(crate) mod tests {
         fn context(&self) -> Ctx {
             self.ctx.clone()
         }
-        fn status(&self) -> String {
-            "status".into()
+        fn status(&self) -> anyhow::Result<String> {
+            Ok("status".into())
         }
         fn products(&self) -> anyhow::Result<String> {
             Ok("shop".into())
@@ -993,7 +1022,7 @@ pub(crate) mod tests {
     #[test]
     fn telegram_refuses_the_commands_for_the_computer_and_replies_name_the_product() {
         let ops = FakeOps { ctx: ctx(&["shop"], Some("shop")), ..Default::default() };
-        let run = |t: &str, s: Surface| execute(parse(t, &ops.ctx), s, &ops, false);
+        let run = |t: &str, s: Surface| reply(parse(t, &ops.ctx), s, &ops, false).text;
         for t in ["/add shop ~/code/shop", "/report 3", "/reports", "/team", "/plan max5", "/quit"] {
             let reply = run(t, Surface::Telegram);
             assert!(reply.contains("at your computer") || reply.contains("build shell"), "{t}: {reply}");
@@ -1026,6 +1055,34 @@ pub(crate) mod tests {
 
     fn verdict(kind: Kind, answer: &str, task: Option<i64>, product: Option<&str>) -> Option<Verdict> {
         Some(Verdict { kind, answer: answer.into(), task, product: product.map(String::from) })
+    }
+
+    #[test]
+    fn the_current_product_is_the_chosen_one_or_the_only_one() {
+        let s = store::Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        assert_eq!(current_product(&s).as_deref(), Some("shop"), "the only product");
+        s.add_product("notes", "/r2", 0.0).unwrap();
+        // Older stores kept the last product named in a command here; that key is ignored now.
+        s.put("last_product", "notes").unwrap();
+        assert_eq!(current_product(&s), None, "two products and none chosen");
+        s.put(CURRENT, "shop").unwrap();
+        assert_eq!(current_product(&s).as_deref(), Some("shop"));
+        s.put(CURRENT, "gone").unwrap();
+        assert_eq!(current_product(&s), None, "a deleted product is not current");
+    }
+
+    #[test]
+    fn a_command_line_command_fails_when_it_is_refused_or_fails() {
+        let ops = FakeOps { ctx: ctx(&["shop"], Some("shop")), ..Default::default() };
+        let run = |t: &str| execute_checked(parse(t, &ops.ctx), &ops);
+        assert_eq!(run("/status"), Ok("status".into()));
+        assert_eq!(run("/products"), Ok("shop".into()));
+        assert_eq!(run("/pause 2h"), Ok("ok".into()));
+        assert_eq!(run("/resume"), Err("Couldn't: nothing to resume".into()));
+        assert!(run("/use").is_err(), "a usage line is a failure");
+        assert!(run("/frobnicate").is_err());
+        assert!(run("/tell abcd hi").is_err());
     }
 
     #[test]

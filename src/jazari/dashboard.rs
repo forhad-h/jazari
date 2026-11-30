@@ -16,7 +16,7 @@ const BEAT_SECS: u64 = 30;
 
 /// What the footer says when a write was not sent.
 pub const NOT_CONFIRMED: &str = "Not sent: the presence check failed or was cancelled.";
-pub const NO_CHECK: &str = "Not sent: this needs Touch ID or the Mac password. Use `jazari build` in a terminal.";
+pub const NO_CHECK: &str = "Not sent: this needs Touch ID or the Mac password. Run it as a command line in a terminal instead, for example `jazari build answer 12 Stripe` or `jazari build approve 14`.";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProductRow {

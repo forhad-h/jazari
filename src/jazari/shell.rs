@@ -180,6 +180,16 @@ pub fn run_line(line: &str, ops: &dyn Ops, presence: &dyn Fn(&str) -> Presence) 
     Outcome::Reply(commands::reply(cmd, Surface::Terminal, ops, false))
 }
 
+/// Runs one line that came through a pipe, not from the keyboard. A Claude Code session can
+/// send such a line. So a command that pauses or resumes jazari or sets the plan is refused here,
+/// and the reply names its command line, which the command check asks the founder about.
+pub fn run_piped_line(line: &str, ops: &dyn Ops, presence: &dyn Fn(&str) -> Presence) -> Outcome {
+    if let Some(cli) = commands::parse(line, &ops.context()).acting_cli() {
+        return Outcome::Reply(format!("Not done: the build shell runs this command only when you type it. Run `{cli}` instead.").into());
+    }
+    run_line(line, ops, presence)
+}
+
 /// The reply as the shell prints it: the buttons become numbered choices.
 pub fn show(r: &commands::Reply) -> String {
     if r.buttons.is_empty() {
@@ -189,15 +199,33 @@ pub fn show(r: &commands::Reply) -> String {
     format!("{}\n{}. Type the number.", r.text, choices.join(" · "))
 }
 
-/// The command for a typed choice: a number from the last reply's buttons. y and n stand for 1
-/// and 2.
-pub fn pick(line: &str, buttons: &[(String, String)]) -> Option<String> {
-    let n: usize = match line.trim().to_ascii_lowercase().as_str() {
-        "y" | "yes" => 1,
-        "n" | "no" => 2,
-        other => other.parse().ok()?,
+/// What a typed line picks from the last reply's buttons.
+#[derive(Debug, PartialEq)]
+pub enum Pick {
+    /// The command of the button that the line picks.
+    Button(String),
+    /// A yes or a no, but the buttons have no clear No: the founder types the number.
+    AskNumber,
+    /// The line picks no button: it runs as a new line.
+    Other,
+}
+
+/// The button for a typed choice: its number. When the reply has two buttons and one of them is
+/// No, n or no picks that button, and y or yes picks the other one.
+pub fn pick(line: &str, buttons: &[(String, String)]) -> Pick {
+    let typed = line.trim().to_ascii_lowercase();
+    let yes_no = matches!(typed.as_str(), "y" | "yes" | "n" | "no");
+    let no = buttons.iter().position(|(label, cmd)| label.eq_ignore_ascii_case("no") || cmd.ends_with(" no"));
+    let n = match (typed.as_str(), no) {
+        ("n" | "no", Some(no)) if buttons.len() == 2 => Some(no),
+        ("y" | "yes", Some(no)) if buttons.len() == 2 => Some(1 - no),
+        _ if yes_no => return if buttons.is_empty() { Pick::Other } else { Pick::AskNumber },
+        (other, _) => other.parse::<usize>().ok().and_then(|n| n.checked_sub(1)),
     };
-    buttons.get(n.checked_sub(1)?).map(|(_, cmd)| cmd.clone())
+    match n.and_then(|n| buttons.get(n)) {
+        Some((_, cmd)) => Pick::Button(cmd.clone()),
+        None => Pick::Other,
+    }
 }
 
 // ---------- what the shell shows ----------
@@ -310,11 +338,32 @@ impl Term {
         let width = terminal::size().ok().map(|(w, _)| usize::from(w)).filter(|w| *w > 0).unwrap_or(80);
         let (line, col) = editor.view(width);
         // One row each: a wrapped line can't be cleared from the input line.
-        let status = crate::hook::truncate(status, width.saturating_sub(1).max(10));
+        let status = fit(status, width.saturating_sub(1).max(10));
         let _ = queue!(self.out, Print(status), Print("\r\n"), Print(line), cursor::MoveToColumn(col as u16));
         let _ = self.out.flush();
         self.drawn = true;
     }
+}
+
+/// The start of `s` that fits in `width` columns, with "…" at the end when it was cut. A wide
+/// character, such as a CJK character or an emoji, takes two columns.
+fn fit(s: &str, width: usize) -> String {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    if s.width() <= width {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for c in s.chars() {
+        let w = c.width().unwrap_or(0);
+        if used + w + 1 > width {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    out.push('…');
+    out
 }
 
 impl Drop for Term {
@@ -377,13 +426,19 @@ fn ask_to_stop(child: &mut std::process::Child) {
     unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
 }
 
-/// Windows has no SIGINT for a child, so the supervisor stops at once.
+/// Windows has no SIGINT for a child, so the supervisor stops at once, and the running task goes
+/// back in the queue.
 #[cfg(not(unix))]
 fn ask_to_stop(child: &mut std::process::Child) {
     let _ = child.kill();
 }
 
 // ---------- the loop ----------
+
+#[cfg(unix)]
+const LEAVING: &str = "Leaving after the running task finishes. Press Ctrl-D again to stop now: the task then goes back in the queue.";
+#[cfg(not(unix))]
+const LEAVING: &str = "Leaving now. The running task stops and goes back in the queue.";
 
 const INTRO: &str = "jazari build shell. Type /help for the commands. /quit or Ctrl-D leaves.";
 
@@ -392,7 +447,7 @@ const INTRO: &str = "jazari build shell. Type /help for the commands. /quit or C
 pub fn run() -> anyhow::Result<()> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         for line in std::io::stdin().lock().lines() {
-            match run_line(&line?, &commands::Machine, &super::dashboard::presence) {
+            match run_piped_line(&line?, &commands::Machine, &super::dashboard::presence) {
                 Outcome::Reply(r) => println!("{}", show(&r)),
                 Outcome::Quit => break,
             }
@@ -499,19 +554,29 @@ fn shell_loop(tx: &Sender<Msg>, rx: &Receiver<Msg>, child: &mut Option<std::proc
                 Key::Submit(line) if line.trim().is_empty() => false,
                 Key::Submit(line) => {
                     term.print(&format!("{PROMPT}{line}"));
-                    let line = if busy { line } else { pick(&line, &std::mem::take(&mut buttons)).unwrap_or(line) };
                     if busy {
                         term.print("Wait: the last command is still running.");
                         false
-                    } else if commands::parse(&line, &commands::Ctx::default()) == Command::Quit {
-                        true
                     } else {
-                        busy = true;
-                        let tx = tx.clone();
-                        std::thread::spawn(move || {
-                            let _ = tx.send(Msg::Done(run_line(&line, &commands::Machine, &super::dashboard::presence)));
-                        });
-                        false
+                        let line = match pick(&line, &buttons) {
+                            Pick::AskNumber => String::new(),
+                            Pick::Button(cmd) => cmd,
+                            Pick::Other => line,
+                        };
+                        if line.is_empty() {
+                            term.print("Type the number of your choice.");
+                            false
+                        } else if commands::parse(&line, &commands::Ctx::default()) == Command::Quit {
+                            true
+                        } else {
+                            buttons.clear();
+                            busy = true;
+                            let tx = tx.clone();
+                            std::thread::spawn(move || {
+                                let _ = tx.send(Msg::Done(run_line(&line, &commands::Machine, &super::dashboard::presence)));
+                            });
+                            false
+                        }
                     }
                 }
                 Key::Quit => true,
@@ -533,7 +598,7 @@ fn shell_loop(tx: &Sender<Msg>, rx: &Receiver<Msg>, child: &mut Option<std::proc
                 Some(c) if !leaving => {
                     leaving = true;
                     *supervisor = Supervisor::Stopping;
-                    term.print("Leaving after the running task finishes. Press Ctrl-D again to stop now: the task then goes back in the queue.");
+                    term.print(LEAVING);
                     ask_to_stop(c);
                     read_at = None;
                 }
@@ -616,13 +681,47 @@ mod tests {
     fn a_typed_number_picks_a_button_of_the_last_reply() {
         let r = commands::Reply { text: "Is this your answer to task #39?".into(), buttons: vec![("Yes, send it".into(), "/confirm k1 answer".into()), ("No".into(), "/confirm k1 no".into())] };
         assert_eq!(show(&r), "Is this your answer to task #39?\n1: Yes, send it · 2: No. Type the number.");
-        assert_eq!(pick("1", &r.buttons).as_deref(), Some("/confirm k1 answer"));
-        assert_eq!(pick(" Y ", &r.buttons).as_deref(), Some("/confirm k1 answer"));
-        assert_eq!(pick("no", &r.buttons).as_deref(), Some("/confirm k1 no"));
-        assert_eq!(pick("3", &r.buttons), None);
-        assert_eq!(pick("0", &r.buttons), None);
-        assert_eq!(pick("yes please", &r.buttons), None, "other text is a new message");
-        assert_eq!(pick("1", &[]), None);
+        let button = |c: &str| Pick::Button(c.to_string());
+        assert_eq!(pick("1", &r.buttons), button("/confirm k1 answer"));
+        assert_eq!(pick(" Y ", &r.buttons), button("/confirm k1 answer"));
+        assert_eq!(pick("no", &r.buttons), button("/confirm k1 no"));
+        assert_eq!(pick("3", &r.buttons), Pick::Other);
+        assert_eq!(pick("0", &r.buttons), Pick::Other);
+        assert_eq!(pick("yes please", &r.buttons), Pick::Other, "other text is a new message");
+        assert_eq!(pick("1", &[]), Pick::Other);
+        assert_eq!(pick("yes", &[]), Pick::Other, "with no buttons, yes is a new message");
+
+        let no_first = [("No".to_string(), "/confirm k2 no".to_string()), ("Send it".to_string(), "/confirm k2 answer".to_string())];
+        assert_eq!(pick("n", &no_first), button("/confirm k2 no"), "no picks the No button wherever it is");
+        assert_eq!(pick("y", &no_first), button("/confirm k2 answer"));
+        let kinds = [("Feedback".to_string(), "/confirm k3 feedback".to_string()), ("Idea".to_string(), "/confirm k3 idea".to_string())];
+        assert_eq!(pick("yes", &kinds), Pick::AskNumber, "no button means No");
+        assert_eq!(pick("no", &kinds), Pick::AskNumber);
+        assert_eq!(pick("2", &kinds), button("/confirm k3 idea"));
+        let three = [("Answer".to_string(), "/confirm k4 answer".to_string()), ("Idea".to_string(), "/confirm k4 idea".to_string()), ("No".to_string(), "/confirm k4 no".to_string())];
+        assert_eq!(pick("y", &three), Pick::AskNumber, "yes is unclear among three buttons");
+    }
+
+    #[test]
+    fn the_status_line_is_cut_by_columns() {
+        assert_eq!(fit("short", 10), "short");
+        assert_eq!(fit("abcdefghijkl", 6), "abcde…");
+        // Each of these characters takes two columns.
+        assert_eq!(fit("日本語のテキスト", 7), "日本語…");
+        assert_eq!(unicode_width::UnicodeWidthStr::width(fit("📦 shop 📦 shop", 8).as_str()), 8);
+    }
+
+    #[test]
+    fn piped_lines_cannot_pause_resume_or_set_the_plan() {
+        let ops = FakeOps { ctx: ctx(&["shop"], Some("shop")), ..Default::default() };
+        for (line, cli) in [("/pause 1d", "jazari build pause 1d"), ("/pause", "jazari build pause"), ("/resume", "jazari build resume"), ("/plan max5", "jazari build plan max5")] {
+            let Outcome::Reply(r) = run_piped_line(line, &ops, &|_| panic!("{line} needs no check")) else { panic!() };
+            assert!(r.text.starts_with("Not done") && r.text.contains(&format!("`{cli}`")), "{line}: {r:?}");
+        }
+        assert!(ops.log.borrow().is_empty(), "nothing ran: {:?}", ops.log.borrow());
+        assert_eq!(run_piped_line("/status", &ops, &|_| panic!()), Outcome::Reply("status".to_string().into()));
+        assert!(matches!(run_piped_line("/plan", &ops, &|_| panic!()), Outcome::Reply(r) if !r.text.starts_with("Not done")), "reading the plan works");
+        assert_eq!(run_line("/pause 1d", &ops, &|_| panic!()), Outcome::Reply("ok".to_string().into()), "typed in the shell, /pause runs");
     }
 
     #[test]

@@ -549,9 +549,16 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
     }
 }
 
-/// Runs a shared command as `jazari build <command>` and prints its reply.
+/// Runs a shared command as `jazari build <command>` and prints its reply. A refused or failed
+/// command prints its reply on stderr and exits with status 1.
 fn run_command(cmd: commands::Command) -> anyhow::Result<()> {
-    println!("{}", commands::execute(cmd, commands::Surface::Terminal, &commands::Machine, false));
+    match commands::execute_checked(cmd, &commands::Machine) {
+        Ok(text) => println!("{text}"),
+        Err(text) => {
+            eprintln!("{text}");
+            std::process::exit(1);
+        }
+    }
     Ok(())
 }
 

@@ -28,6 +28,10 @@ GitHub release. Keep each bullet to one short line.
 - The shell shows a status line, asks for Touch ID before answers and approvals, and `/quit` waits for the running task
 - A plain message is sorted by one Haiku call: feedback, a question, an answer, an idea or unclear
 - Only feedback is stored at once; an answer or an idea waits for your tap, and a question gets an answer
+- jazari asks you before a Claude Code session opens the build shell or sets the plan
+- Lines piped into `jazari build` can't pause, resume or set the plan, and the reply names the command line
+- In the shell, y and n pick Yes and No only when the reply has a No choice
+- `jazari build use`, `products`, `status`, `pause` and `resume` exit with status 1 when they fail
 - `/ask <question>` answers from the data that `/status` and `/tasks` show
 
 ## 1.0.17 - 2026-11-29
