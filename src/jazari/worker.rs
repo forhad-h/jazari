@@ -276,6 +276,8 @@ pub struct RunLog {
     pending: Vec<String>,
     file: Option<std::fs::File>,
     session: Option<String>,
+    /// The log file couldn't be opened, so this run is not logged.
+    off: bool,
 }
 
 impl RunLog {
@@ -288,7 +290,7 @@ impl RunLog {
         std::fs::create_dir_all(&dir).ok()?;
         prune(&dir, LOG_KEEP);
         let _ = std::fs::remove_file(stop_file(logs, product, task));
-        let mut log = RunLog { logs: logs.to_path_buf(), product: product.to_string(), task, cwd: workdir.to_string(), pending: Vec::new(), file: None, session: None };
+        let mut log = RunLog { logs: logs.to_path_buf(), product: product.to_string(), task, cwd: workdir.to_string(), pending: Vec::new(), file: None, session: None, off: false };
         // `claude -p <prompt>`: the prompt is the founder's side of the conversation.
         if let Some(prompt) = command.iter().position(|a| a == "-p").and_then(|i| command.get(i + 1)) {
             let entry = serde_json::json!({"type": "user", "message": {"role": "user", "content": prompt}});
@@ -309,6 +311,7 @@ impl RunLog {
     }
 
     /// Adds one line of the run's output, received at `at`. Lines that aren't JSON are left out.
+    /// If the log file can't be opened, the rest of the run is not logged.
     pub fn line(&mut self, text: &str, at: &str) {
         let Ok(v) = serde_json::from_str::<Value>(text) else { return };
         if self.session.is_none()
@@ -317,6 +320,13 @@ impl RunLog {
             self.session = Some(s.to_string());
             let path = log_file(&self.logs, &self.product, self.task, s);
             self.file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok();
+            if self.file.is_none() {
+                self.off = true;
+                self.pending.clear();
+            }
+        }
+        if self.off {
+            return;
         }
         let mut out = vec![self.stamp(v.clone(), at)];
         if v["type"] == "result" {
@@ -522,6 +532,7 @@ pub mod tests {
             spec: "5 tries per minute per IP.".into(),
             answered_by: None,
             auto_answers: 0,
+            updated: 0.0,
         }
     }
 
@@ -655,6 +666,21 @@ pub mod tests {
         assert_eq!(o.kind, Kind::Blocked);
         assert!(o.needs_founder.unwrap().question.contains("stopped this run"));
         let _ = std::fs::remove_dir_all(&logs);
+    }
+
+    #[test]
+    fn a_run_log_that_cannot_be_opened_keeps_no_lines() {
+        let logs = std::env::temp_dir().join(format!("jazari-runlog-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&logs);
+        let command: Vec<String> = ["claude", "-p", "Task #7"].map(String::from).to_vec();
+        let mut log = RunLog::open(&logs, "jazari-shop", "/work/task-7", &command).unwrap();
+        // The product's folder is gone, so the log file can't be created.
+        std::fs::remove_dir_all(&logs).unwrap();
+        let at = "2026-11-30T10:00:00.000Z";
+        log.line("{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-1\"}", at);
+        log.line("{\"type\":\"assistant\",\"session_id\":\"s-1\"}", at);
+        assert!(log.off && log.pending.is_empty(), "the lines of an unlogged run are not kept");
+        assert!(!logs.join("shop").join("task-7-s-1.jsonl").exists());
     }
 
     #[test]

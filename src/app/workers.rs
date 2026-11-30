@@ -117,19 +117,31 @@ fn watch(tx: Sender<Found>) {
             db = Db::open().ok();
         }
         let tasks = match (&db, runs.is_empty()) {
-            (Some(d), false) => d.snapshot(now).map(|s| s.tasks).unwrap_or_default(),
-            _ => Vec::new(),
+            (Some(d), false) => Some(d.snapshot(now).map(|s| s.tasks)),
+            _ => None,
         };
-        let tasks = tasks.into_iter().filter(|t| runs.iter().any(|r| r.task == t.id)).map(|t| (t.id, t)).collect();
-        if tx.send(Found { runs, tasks }).is_err() {
+        if let Some(found) = found(runs, tasks)
+            && tx.send(found).is_err()
+        {
             return;
         }
         std::thread::sleep(READ_EVERY);
     }
 }
 
+/// The runs and the tasks they ran, from one reading. `tasks` is None when the store wasn't read.
+/// A failed read of the store gives None, so the dashboard keeps its last good reading: with no
+/// tasks, every worker would show as ended until the next reading.
+fn found(runs: Vec<Run>, tasks: Option<anyhow::Result<Vec<TaskRow>>>) -> Option<Found> {
+    let tasks = tasks.unwrap_or(Ok(Vec::new())).ok()?;
+    let tasks = tasks.into_iter().filter(|t| runs.iter().any(|r| r.task == t.id)).map(|t| (t.id, t)).collect();
+    Some(Found { runs, tasks })
+}
+
 /// Adds the runs to `sessions` and sets each one's status from its task. Only a task's latest run
-/// can be working or waiting; its earlier runs are over.
+/// can be working or waiting; its earlier runs are over. A run is working only when its log
+/// changed after the task last started: before a new run of the task writes its first line, the
+/// latest log is still the one of the run before.
 pub fn apply(sessions: &mut HashMap<String, Session>, found: &Found, now: f64) {
     let mut latest: HashMap<i64, f64> = HashMap::new();
     for r in &found.runs {
@@ -154,7 +166,7 @@ pub fn apply(sessions: &mut HashMap<String, Session>, found: &Found, now: f64) {
         let newest = latest.get(&r.task) == Some(&r.modified);
         let first_line = |text: &str| text.lines().next().unwrap_or_default().to_string();
         let (status, detail) = match task {
-            Some(t) if newest && t.status == "running" && now - r.modified < RUN_SECS => {
+            Some(t) if newest && t.status == "running" && r.modified >= t.updated && now - r.modified < RUN_SECS => {
                 // The run is over once its result is in; the supervisor then checks the work.
                 let detail = if s.stats.turn_ended_at.is_some() { "run finished; jazari checks the work" } else { "working on the task" };
                 (Status::Active, detail.to_string())
@@ -170,16 +182,54 @@ pub fn apply(sessions: &mut HashMap<String, Session>, found: &Found, now: f64) {
     }
 }
 
+/// Why `x` can't stop the worker `s` now, or None when it can. `stopping` says that a stop is
+/// already in progress. A worker can be stopped only while Claude works on its task: after the
+/// run's result, the restart would end jazari's checks of the work, and nothing would stop the run.
+pub fn stop_refusal(s: &Session, stopping: bool) -> Option<String> {
+    if stopping {
+        Some("a worker is being stopped; wait until that stop ends ".to_string())
+    } else if s.status != Status::Active {
+        Some(format!("{} isn't running: answer it with r, or deny it in B ", s.name()))
+    } else if s.stats.turn_ended_at.is_some() {
+        Some(format!("{}'s run has finished, and jazari checks its work now. That can't be stopped ", s.name()))
+    } else {
+        None
+    }
+}
+
+/// Whether the run log at `path` has the run's result, so the run is over.
+fn finished(path: &Path) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|text| {
+        text.lines().any(|l| serde_json::from_str::<serde_json::Value>(l).is_ok_and(|v| v["type"] == "result"))
+    })
+}
+
+/// How long [`stop`] waits for the supervisor to see the stop request after the restart.
+pub const STOP_WAIT: Duration = Duration::from_secs(5);
+
 /// Stops a worker's run: asks for the stop in `logs`, then restarts the product's container with
 /// `restart`, which ends the run at once. The run then ends as a question to the founder, so
-/// jazari doesn't try the task again on its own.
-pub fn stop(logs: &Path, w: &Worker, session: &str, restart: &dyn Fn(&str) -> anyhow::Result<()>) -> anyhow::Result<()> {
+/// jazari doesn't try the task again on its own. `log` is the run's log. A run whose result is in
+/// the log is over, so it is not stopped. The stop succeeds only when the supervisor removes the
+/// request within `wait`. If the request is still there, the run had ended before the restart: the
+/// request is removed, and the error says so.
+pub fn stop(logs: &Path, w: &Worker, session: &str, log: &Path, restart: &dyn Fn(&str) -> anyhow::Result<()>, wait: Duration) -> anyhow::Result<()> {
+    anyhow::ensure!(!finished(log), "its run has already finished");
     let file = stop_file(logs, &w.product, w.task);
     std::fs::create_dir_all(file.parent().unwrap_or(logs))?;
     std::fs::write(&file, session)?;
     restart(&container(&w.product)).inspect_err(|_| {
         let _ = std::fs::remove_file(&file);
-    })
+    })?;
+    let until = std::time::Instant::now() + wait;
+    while file.exists() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if file.exists() {
+        let _ = std::fs::remove_file(&file);
+        anyhow::bail!("its run had already ended when the container restarted. The restart can make jazari's checks of the work fail");
+    }
+    Ok(())
 }
 
 /// Restarts a container, as the supervisor does between tasks.
@@ -217,6 +267,7 @@ mod tests {
             question: None,
             approval: None,
             answered_by: None,
+            updated: 0.0,
         }
     }
 
@@ -261,6 +312,14 @@ mod tests {
         assert_eq!(status("c"), Status::Approve);
         assert_eq!((status("d"), sessions["d"].detail.as_str()), (Status::Ended, "task done"));
         assert_eq!(status("e"), Status::Ended, "a run whose log stopped long ago is over");
+        // Task 12 runs again, but its new run hasn't written its log yet.
+        let mut again = task(12, "running");
+        again.updated = now - 30.0;
+        let found2 = Found { runs: vec![run("before", 12, now - 300.0)], tasks: [(12, again)].into_iter().collect() };
+        let mut later = HashMap::new();
+        apply(&mut later, &found2, now);
+        assert_eq!(later["before"].status, Status::Ended, "the run before the task started again doesn't work");
+        assert!(stop_refusal(&later["before"], false).is_some(), "so x can't stop the new run through it");
         let a = &sessions["a"];
         assert_eq!((a.project(), a.name(), a.origin.label(20)), ("shop".to_string(), "#7 Add rate limiting".to_string(), "jazari · backend en…".to_string()));
         assert_eq!(a.origin.label(6), "jazari");
@@ -274,19 +333,62 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_reading_of_the_store_keeps_the_last_one() {
+        let runs = vec![run("a", 7, 1.0)];
+        let read = found(runs.clone(), Some(Ok(vec![task(7, "running"), task(8, "done")]))).unwrap();
+        assert_eq!(read.tasks.keys().collect::<Vec<_>>(), [&7], "only the tasks of the runs are kept");
+        assert!(found(runs.clone(), Some(Err(anyhow::anyhow!("database is locked")))).is_none(), "a failed reading is not sent");
+        assert!(found(runs, None).is_some_and(|f| f.tasks.is_empty()), "with no store, the runs show without tasks");
+    }
+
+    #[test]
+    fn x_stops_a_worker_only_while_claude_works_and_only_once() {
+        let mut s = Session::new("a", 0.0);
+        s.origin = Origin::Worker(Worker { product: "shop".into(), task: 7, ..Default::default() });
+        s.set_status(Status::Active, 0.0);
+        assert_eq!(stop_refusal(&s, false), None);
+        assert!(stop_refusal(&s, true).is_some_and(|w| w.contains("wait until that stop ends")), "a second x waits for the first stop");
+        s.stats.turn_ended_at = Some(1.0);
+        assert!(stop_refusal(&s, false).is_some_and(|w| w.contains("checks its work")), "the checks after the run can't be stopped");
+        s.stats.turn_ended_at = None;
+        s.set_status(Status::Question, 0.0);
+        assert!(stop_refusal(&s, false).is_some_and(|w| w.contains("isn't running")));
+    }
+
+    #[test]
     fn a_stop_names_the_run_and_restarts_its_container() {
         let logs = scratch("stop");
         let w = Worker { product: "shop".into(), task: 7, ..Default::default() };
+        let log = log_file(&logs, "shop", 7, "s-1");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(&log, "{\"type\":\"assistant\"}\n").unwrap();
+        let file = stop_file(&logs, "shop", 7);
+        // The supervisor uses the request when the restart ends the run.
         let restarted = std::cell::RefCell::new(Vec::new());
-        stop(&logs, &w, "s-1", &|name| {
+        stop(&logs, &w, "s-1", &log, &|name| {
             restarted.borrow_mut().push(name.to_string());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "s-1");
+            std::fs::remove_file(&file).unwrap();
             Ok(())
-        })
+        }, Duration::ZERO)
         .unwrap();
         assert_eq!(restarted.borrow().as_slice(), ["jazari-shop"]);
-        assert_eq!(std::fs::read_to_string(stop_file(&logs, "shop", 7)).unwrap(), "s-1");
-        let failed = stop(&logs, &w, "s-2", &|_| anyhow::bail!("no docker"));
-        assert!(failed.is_err() && !stop_file(&logs, "shop", 7).exists(), "a stop that didn't happen leaves no request");
+
+        let failed = stop(&logs, &w, "s-1", &log, &|_| anyhow::bail!("no docker"), Duration::ZERO);
+        assert!(failed.is_err() && !file.exists(), "a stop that didn't happen leaves no request");
+
+        // The run ended before the restart, so nothing used the request.
+        let unused = stop(&logs, &w, "s-1", &log, &|_| Ok(()), Duration::ZERO);
+        assert!(unused.is_err_and(|e| e.to_string().contains("already ended")) && !file.exists(), "an unused request is removed");
+
+        // A run whose result is in its log is over, so its container isn't restarted.
+        std::fs::write(&log, "{\"type\":\"result\"}\n").unwrap();
+        let restarts = std::cell::Cell::new(0);
+        let done = stop(&logs, &w, "s-1", &log, &|_| {
+            restarts.set(restarts.get() + 1);
+            Ok(())
+        }, Duration::ZERO);
+        assert!(done.is_err() && restarts.get() == 0 && !file.exists());
         let _ = std::fs::remove_dir_all(&logs);
     }
 }

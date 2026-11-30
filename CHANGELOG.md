@@ -15,6 +15,7 @@ GitHub release. Keep each bullet to one short line.
 - `enter` and `o` show a worker's history, tokens and last reply from its saved run log
 - `r` on a worker opens its question or approval in the Build view; `x` stops a running worker
 - A stopped worker's task waits for your reply instead of running again
+- `x` stops a worker only while Claude works on its task, and only one stop runs at a time
 
 ## 1.0.17 - 2026-11-29
 

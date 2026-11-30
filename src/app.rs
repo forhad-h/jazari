@@ -1467,11 +1467,20 @@ impl App {
 
     fn apply_control(&mut self, c: &Control) {
         if let Some(w) = c.worker.clone() {
+            // The run can change while the confirmation is open, so the checks of `x` run again.
+            let Some(s) = self.sessions.get(&c.session) else {
+                self.error = Some(format!("couldn't stop {}: the session is gone ", c.name));
+                return;
+            };
+            if let Some(why) = workers::stop_refusal(s, self.stop_rx.is_some()) {
+                self.info = Some(why);
+                return;
+            }
             // `docker restart` takes a few seconds, so it runs on a thread.
             let (tx, rx) = std::sync::mpsc::channel();
-            let (session, name) = (c.session.clone(), c.name.clone());
+            let (session, name, log) = (c.session.clone(), c.name.clone(), s.transcript_path.clone().unwrap_or_default());
             std::thread::spawn(move || {
-                let result = workers::stop(&workers::logs_dir(), &w, &session, &workers::docker_restart)
+                let result = workers::stop(&workers::logs_dir(), &w, &session, &log, &workers::docker_restart, workers::STOP_WAIT)
                     .map(|()| format!("stopped {name}: task #{} now waits for your reply in B ", w.task))
                     .map_err(|e| format!("couldn't stop {name}: {e:#} "));
                 let _ = tx.send(result);
@@ -1521,9 +1530,14 @@ impl App {
 
             // Keyed like the indexer: the transcript's file name and the agent id.
             let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            // A worker's run log is not in the usage index, so its tokens stay out of the header's
+            // totals too. Otherwise the header and the usage history (`u`) would disagree.
+            let live = session.worker().is_none();
             let reader = self.readers.entry(path.clone()).or_insert_with(|| TranscriptReader::new(path.clone()));
             if reader.poll() {
-                self.counter.set_live(&stem, crate::model::MAIN_AGENT, reader);
+                if live {
+                    self.counter.set_live(&stem, crate::model::MAIN_AGENT, reader);
+                }
                 session.stats = reader.stats();
                 if session.model.is_none() {
                     session.model = session.stats.model.clone();
@@ -1547,7 +1561,9 @@ impl App {
                 }
                 let reader = self.readers.entry(file.clone()).or_insert_with(|| TranscriptReader::subagent(file));
                 if reader.poll() {
-                    self.counter.set_live(&stem, &agent_id, reader);
+                    if live {
+                        self.counter.set_live(&stem, &agent_id, reader);
+                    }
                     agent.stats = reader.stats();
                 }
             }
@@ -1677,8 +1693,8 @@ impl App {
             (View::List | View::History, KeyCode::Char('o')) => self.open_reply(),
             (View::List, KeyCode::Char(k @ ('x' | 'X'))) => match self.selected_session().filter(|s| s.status != Status::Ended) {
                 // A worker has one way to stop: its container restarts, so `X` does the same as `x`.
-                Some(s) if s.worker().is_some() && s.status != Status::Active => {
-                    self.info = Some(format!("{} isn't running: answer it with r, or deny it in B ", s.name()));
+                Some(s) if s.worker().is_some() && workers::stop_refusal(s, self.stop_rx.is_some()).is_some() => {
+                    self.info = workers::stop_refusal(s, self.stop_rx.is_some());
                 }
                 Some(s) => {
                     let worker = s.worker().cloned();

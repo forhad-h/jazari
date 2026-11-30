@@ -41,11 +41,13 @@ pub struct TaskRow {
     pub approval: Option<String>,
     /// `jazari` when jazari answered the question by itself.
     pub answered_by: Option<String>,
+    /// Unix time the task last changed, for example when a run of it started.
+    pub updated: f64,
 }
 
 impl TaskRow {
     fn of(t: store::Task) -> Self {
-        TaskRow { id: t.id, product: t.product, role: t.role, title: t.title, status: t.status, summary: t.summary, brief: t.brief, branch: t.branch, question: t.question, approval: t.approval, answered_by: t.answered_by }
+        TaskRow { id: t.id, product: t.product, role: t.role, title: t.title, status: t.status, summary: t.summary, brief: t.brief, branch: t.branch, question: t.question, approval: t.approval, answered_by: t.answered_by, updated: t.updated }
     }
 
     /// Whether the task waits for the founder: a question or an approval.

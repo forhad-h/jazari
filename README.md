@@ -955,7 +955,8 @@ A worker can't take a message while it runs, so the keys do different things for
   Touch ID or password check as everywhere else.
 - `x` (and `X`) stops a running worker. jazari restarts the product's container, which ends the
   run at once. The task then waits for your reply, so jazari does not run it again until you
-  answer.
+  answer. `x` works only while Claude works on the task. After the run's result, jazari checks
+  the work, and that step can't be stopped. While one stop is in progress, `x` waits for it.
 - `t` says that a worker takes no messages.
 
 A worker's question does not play the dashboard's alert sound. It reaches you through the count
