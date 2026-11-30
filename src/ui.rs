@@ -1805,8 +1805,9 @@ fn draw_table(f: &mut Frame, area: Rect, app: &App, listed: &[&Session]) {
     let now = crate::now();
     let items = table_items(listed, app.workers_folded);
     let selected = item_row(&items, app.selected_session().map(|s| s.id.as_str()));
-    let rows = items.into_iter().map(|item| match item {
-        TableItem::Header { group, count, active, waiting, folded } => group_header(group, count, active, waiting, folded),
+    let rows = items.into_iter().enumerate().map(|(i, item)| match item {
+        // A blank line above every group but the first keeps the groups apart.
+        TableItem::Header { group, count, active, waiting, folded } => group_header(group, count, active, waiting, folded).top_margin(u16::from(i > 0)),
         TableItem::Session(s) => session_row(app, s, now),
     });
     let widths = [
