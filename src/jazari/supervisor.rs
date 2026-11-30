@@ -2259,7 +2259,7 @@ mod tests {
         assert!(matches!(w.tick(), Tick::Sleeping { .. }), "45% used is over the 40% cap");
         assert_eq!(w.store.task(id).unwrap().unwrap().status, "queued");
         w.caps.set(limits::Caps::default());
-        assert!(matches!(w.tick(), Tick::Ran { .. }), "without the cap, the Max 5x reserve of 15% allows work at 45%");
+        assert!(matches!(w.tick(), Tick::Ran { .. }), "without the cap, the plan keeps 30% back, so work goes on at 45%");
     }
 
     #[test]

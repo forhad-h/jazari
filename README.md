@@ -981,8 +981,9 @@ and jazari says so when it builds that image.
   payment or outreach credentials in the container.
 
 **Usage limits.** Each run reports the 5-hour and 7-day windows, and jazari waits when it must.
-- When the next task would eat into the share kept for you, jazari sleeps until that window resets. The share is
-  30%/25% on Pro, 15%/15% on Max 5x and 10%/10% on Max 20x.
+- When the next task would eat into the share kept for you, jazari sleeps until that window resets. On every plan,
+  jazari keeps 30% of the 5-hour window and 25% of the 7-day window for your own sessions. So it stops at 70% and
+  75% of the account's use. Bigger plans get more turns per task, not a smaller share.
 - It also sleeps if a window refused the run.
 - It sleeps when it is ahead of an even pace through the week.
 - A task refused for usage goes back in the queue without counting as a failure.
