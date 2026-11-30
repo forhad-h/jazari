@@ -371,6 +371,20 @@ fn follows_recommendation(question: &str, reply: &str) -> bool {
     reply == rec.to_lowercase() || number.is_some_and(|n| reply == n || reply == format!("option {n}"))
 }
 
+/// The option of a stored question that a reply picks: its number and label, when the reply is
+/// the label, the number, or "option <number>".
+fn picked_option(question: &str, reply: &str) -> Option<(String, String)> {
+    let reply = reply.trim().to_lowercase();
+    question.lines().find_map(|l| {
+        let (n, rest) = l.trim().split_once(". ")?;
+        if n.is_empty() || !n.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let label = rest.split(": ").next().unwrap_or(rest).trim();
+        (reply == label.to_lowercase() || reply == n || reply == format!("option {n}")).then(|| (n.to_string(), label.to_string()))
+    })
+}
+
 /// How long done work still counts when [`Store::has_similar`] compares reworded titles: 30 days.
 pub const RECENT_DONE_SECS: f64 = 30.0 * 86_400.0;
 
@@ -559,7 +573,12 @@ impl Store {
             );
         }
         let asked = t.question.as_deref().or(t.approval.as_deref()).map(|q| format!("You asked: {q}\n")).unwrap_or_default();
-        let brief = format!("{}\n\n{asked}The founder replied: {}", t.brief, reply.trim());
+        // A picked option is the worker's own words, so it is not quoted as the founder's.
+        let said = match picked_option(question, reply) {
+            Some((n, label)) => format!("The founder chose option {n} of the options you offered: \"{label}\". You wrote that option; the founder did not write it."),
+            None => format!("The founder replied: {}", reply.trim()),
+        };
+        let brief = format!("{}\n\n{asked}{said}", t.brief);
         self.conn.execute(
             "UPDATE tasks SET status = 'queued', brief = ?2, question = NULL, approval = NULL, attempts = 0, answered_by = NULL, updated = ?3 WHERE id = ?1",
             params![id, brief.trim(), now],
@@ -753,8 +772,10 @@ impl Store {
 
     // ---------- the founder's signals and preferences ----------
 
+    /// Stores something the founder said. Secrets are redacted first, because the learner sends
+    /// signals to a model and the text is kept.
     pub fn add_signal(&self, product: &str, source: &str, text: &str, now: f64) -> anyhow::Result<i64> {
-        self.conn.execute("INSERT INTO signals (product, source, text, at) VALUES (?1, ?2, ?3, ?4)", params![product, source, text.trim(), now])?;
+        self.conn.execute("INSERT INTO signals (product, source, text, at) VALUES (?1, ?2, ?3, ?4)", params![product, source, super::telegram::redact(text.trim()), now])?;
         Ok(self.conn.last_insert_rowid())
     }
 
@@ -1017,6 +1038,24 @@ mod tests {
     }
 
     #[test]
+    fn a_picked_option_is_written_as_a_choice_of_the_worker_s_words() {
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        let q = "How do we get Rust?\n1. Preinstall Rust in image: no download\n2. Allow the host: one more host\nRecommended: Preinstall Rust in image";
+        for reply in ["Preinstall Rust in image", "option 1", "1"] {
+            let id = s.add_task(&NewTask { product: "shop", role: "e", title: "Rust", ..Default::default() }, 1.0).unwrap();
+            s.wait_for_founder(id, Some(q), None, 2.0).unwrap();
+            s.reply(id, reply, 3.0).unwrap();
+            let brief = s.task(id).unwrap().unwrap().brief;
+            assert!(brief.ends_with("The founder chose option 1 of the options you offered: \"Preinstall Rust in image\". You wrote that option; the founder did not write it."), "{reply}: {brief}");
+        }
+        let id = s.add_task(&NewTask { product: "shop", role: "e", title: "Rust", ..Default::default() }, 1.0).unwrap();
+        s.wait_for_founder(id, Some(q), None, 2.0).unwrap();
+        s.reply(id, "use the image, and pin 1.83", 3.0).unwrap();
+        assert!(s.task(id).unwrap().unwrap().brief.ends_with("The founder replied: use the image, and pin 1.83"));
+    }
+
+    #[test]
     fn jazari_answers_with_the_recommendation_and_the_founder_can_change_it() {
         let s = Store::memory();
         s.add_product("shop", "/r", 0.0).unwrap();
@@ -1101,6 +1140,9 @@ mod tests {
         assert!(s.set_pref_status(p, "forgotten", 7.0).is_err() && s.set_pref_status(99, "retired", 7.0).is_err());
         let sig = s.add_signal("shop", "answer", " make it simpler ", 1.0).unwrap();
         assert_eq!(s.pending_signals(10).unwrap()[0].text, "make it simpler");
+        s.signals_done(&[sig]).unwrap();
+        let sig = s.add_signal("shop", "feedback", "deploy with GITHUB_TOKEN=ghx1234567890", 1.0).unwrap();
+        assert_eq!(s.pending_signals(10).unwrap()[0].text, "deploy with GITHUB_TOKEN=[redacted]", "a pasted secret is not kept");
         s.signals_done(&[sig]).unwrap();
         assert!(s.pending_signals(10).unwrap().is_empty());
         s.add_lesson("shop", "code", "Pin the Python version the lockfile is built for.", Some(3), 1.0).unwrap();
