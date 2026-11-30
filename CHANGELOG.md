@@ -3,6 +3,10 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## 1.1.2 - 2026-11-30
+
+- `team/checks.sh` gets its own path as `$0`, so a script that finds the project from its own folder works
+
 ## 1.1.1 - 2026-11-30
 
 - In the Build view, `/` opens a command line for the same commands as `jazari build` and Telegram
