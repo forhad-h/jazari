@@ -444,7 +444,7 @@ pub fn run<T: Transport>(bot: &Bot<T>, chat: i64, dir: &Path) -> anyhow::Result<
         eprintln!("[jazari] couldn't set the Telegram command menu: {e}");
     }
     let store = super::open()?;
-    if let Err(e) = catch_up(bot, chat, &store, &Machine) {
+    if let Err(e) = catch_up(bot, chat, &store, &Machine::default()) {
         eprintln!("[jazari] couldn't handle the messages left from the last run: {e}");
     }
     let mut offset = load_offset(dir);
@@ -452,12 +452,12 @@ pub fn run<T: Transport>(bot: &Bot<T>, chat: i64, dir: &Path) -> anyhow::Result<
     let mut failures = 0u32;
     loop {
         let mut seen = offset;
-        let round = serve_once(bot, chat, offset, &Machine, &store, &mut |o| {
+        let round = serve_once(bot, chat, offset, &Machine::default(), &store, &mut |o| {
             save_offset(dir, Some(o));
             seen = Some(o);
         });
         offset = seen;
-        if let Err(e) = focus_round(bot, chat, &Machine, crate::now()) {
+        if let Err(e) = focus_round(bot, chat, &Machine::default(), crate::now()) {
             eprintln!("[jazari] {e}");
         }
         // Edits that show what came of each message and each card.

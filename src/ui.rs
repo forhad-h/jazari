@@ -215,7 +215,9 @@ pub fn draw(f: &mut Frame, app: &App) {
         (View::Build, _) if app.build.is_some() => {
             let build = app.build.as_ref().unwrap();
             crate::build_ui::draw(f, body, build);
-            build.keys().into_iter().map(|(k, label)| (k, label.to_string())).chain([("q", "quit".to_string())]).collect()
+            // `q` goes into the command line or a box, so it quits only when none is open.
+            let quit = (!build.asking()).then(|| ("q", "quit".to_string()));
+            build.keys().into_iter().map(|(k, label)| (k, label.to_string())).chain(quit).collect()
         }
         (View::Settings, _) if app.settings.is_some() => {
             let settings = app.settings.as_ref().unwrap();

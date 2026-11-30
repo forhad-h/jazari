@@ -2,7 +2,7 @@
 //! through the same functions as the CLI and the Telegram bridge, so their rules (the hard-line
 //! override, which answers become founder signals) stay in one place.
 
-use super::{limits, personas, store};
+use super::{limits, store};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -80,6 +80,8 @@ pub struct Snapshot {
     /// The last usage reading and whether jazari would start a task now.
     pub limits: String,
     pub supervisor: bool,
+    /// The product that commands use when they name none (`/use`).
+    pub current: Option<String>,
     /// False when jazari has no store yet (no product was ever made).
     pub exists: bool,
 }
@@ -106,10 +108,6 @@ pub enum Action {
     Pick { task: i64, label: String },
     Approve { task: i64 },
     Deny { task: i64 },
-    Idea { product: String, text: String },
-    Task { product: String, title: String },
-    NewProduct { name: String, idea: String },
-    Mode { product: String, mode: String },
 }
 
 impl Action {
@@ -126,10 +124,6 @@ impl Action {
             Action::Answer { task, .. } | Action::Pick { task, .. } => format!("answer build task #{task}"),
             Action::Approve { task } => format!("approve the request of build task #{task}"),
             Action::Deny { task } => format!("deny the request of build task #{task}"),
-            Action::Idea { product, .. } => format!("give {product} a new idea"),
-            Action::Task { product, .. } => format!("queue a task for {product}"),
-            Action::NewProduct { name, .. } => format!("start the product {name}"),
-            Action::Mode { product, mode } => format!("set {product} to {mode} mode"),
         }
     }
 }
@@ -165,7 +159,6 @@ pub fn presence(reason: &str) -> Presence {
 /// jazari's store, as the Build view uses it.
 pub struct Db {
     store: store::Store,
-    create: fn(&store::Store, &str, &str) -> anyhow::Result<(PathBuf, i64)>,
 }
 
 impl Db {
@@ -180,7 +173,7 @@ impl Db {
     }
 
     pub fn open() -> anyhow::Result<Self> {
-        Ok(Db { store: super::open()?, create: super::create_product })
+        Ok(Db { store: super::open()? })
     }
 
     /// How many tasks wait for the founder, for the count in the List view.
@@ -218,22 +211,6 @@ impl Db {
             }
             Action::Approve { task } => super::decide(s, *task, true),
             Action::Deny { task } => super::decide(s, *task, false),
-            Action::Idea { product, text } => {
-                let id = super::queue_idea(s, product, text)?;
-                Ok(format!("Queued task #{id}: the Chief of Staff turns the idea into a plan."))
-            }
-            Action::Task { product, title } => {
-                anyhow::ensure!(!title.trim().is_empty(), "say what to do");
-                anyhow::ensure!(s.product(product)?.is_some(), "no product called {product}");
-                let role = personas::resolve("engineer");
-                let id = s.add_task(&store::NewTask { product, role: &role, title: title.trim(), brief: "", ..Default::default() }, crate::now())?;
-                Ok(format!("Queued task #{id} for {product}."))
-            }
-            Action::NewProduct { name, idea } => {
-                let (repo, id) = (self.create)(s, name.trim(), idea)?;
-                Ok(format!("Created {} in {}. Task #{id}: the Chief of Staff turns the idea into a plan.", name.trim(), repo.display()))
-            }
-            Action::Mode { product, mode } => super::set_mode(s, product, mode),
         }
     }
 }
@@ -246,7 +223,7 @@ fn snapshot_with(s: &store::Store, profile: &limits::Profile, caps: &limits::Cap
         .into_iter()
         .map(|p| ProductRow { running: count(&p.name, "running"), blocked: count(&p.name, "blocked"), queued: count(&p.name, "queued"), name: p.name, mode: p.mode })
         .collect();
-    Ok(Snapshot { products, limits: limits_line(s, profile, caps, now)?, supervisor: alive(s, now), tasks, exists: true })
+    Ok(Snapshot { products, limits: limits_line(s, profile, caps, now)?, supervisor: alive(s, now), tasks, current: super::commands::current_product(s), exists: true })
 }
 
 /// The same reading as `jazari build limits`, on one line.
@@ -326,14 +303,9 @@ mod tests {
     use super::*;
 
     fn db() -> Db {
-        fn fake_create(s: &store::Store, name: &str, idea: &str) -> anyhow::Result<(PathBuf, i64)> {
-            s.add_product(name, &format!("/repos/{name}"), 0.0)?;
-            let id = s.add_task(&store::NewTask { product: name, role: "chief-of-staff", title: idea, brief: idea, ..Default::default() }, 0.0)?;
-            Ok((PathBuf::from(format!("/repos/{name}")), id))
-        }
         let store = store::Store::memory();
         store.add_product("shop", "/repos/shop", 0.0).unwrap();
-        Db { store, create: fake_create }
+        Db { store }
     }
 
     fn task(d: &Db, title: &str) -> i64 {
@@ -365,6 +337,7 @@ mod tests {
         let s = snapshot_with(&d.store, &limits::Plan::Max5.profile(), &limits::Caps::default(), 1000.0).unwrap();
         assert_eq!(s.needs_you().iter().map(|t| t.id).collect::<Vec<_>>(), vec![a, b]);
         assert_eq!(s.products, vec![ProductRow { name: "shop".into(), mode: "normal".into(), running: 0, blocked: 2, queued: 1 }]);
+        assert_eq!(s.current.as_deref(), Some("shop"), "the only product is the current one");
     }
 
     #[test]
@@ -428,10 +401,6 @@ mod tests {
             Action::Approve { task: id },
             Action::Answer { task: id, text: "go".into() },
             Action::Pick { task: id, label: "x".into() },
-            Action::Idea { product: "shop".into(), text: "an idea".into() },
-            Action::Task { product: "shop".into(), title: "a task".into() },
-            Action::NewProduct { name: "cafe".into(), idea: "an idea".into() },
-            Action::Mode { product: "shop".into(), mode: "autonomous".into() },
         ];
         for (check, said) in [(Presence::Failed, NOT_CONFIRMED), (Presence::Unavailable, NO_CHECK)] {
             for a in &writes {
@@ -439,9 +408,6 @@ mod tests {
             }
         }
         assert_eq!(status(&d, id), "blocked");
-        assert_eq!(d.store.tasks(None, 100).unwrap().len(), 1);
-        assert_eq!(d.store.products().unwrap().len(), 1);
-        assert_eq!(d.store.product("shop").unwrap().unwrap().mode, "normal");
         assert_eq!(signals(&d), 0);
     }
 
@@ -453,20 +419,6 @@ mod tests {
         let said = d.run(&Action::Deny { task: id }, &|_| Presence::Unavailable).unwrap();
         assert!(said.starts_with("Denied"), "{said}");
         assert_eq!(status(&d, id), "queued");
-    }
-
-    #[test]
-    fn ideas_tasks_products_and_modes_use_the_cli_paths() {
-        let d = db();
-        d.run(&Action::Idea { product: "shop".into(), text: "gift cards".into() }, &yes).unwrap();
-        d.run(&Action::Task { product: "shop".into(), title: "fix the cart".into() }, &yes).unwrap();
-        d.run(&Action::NewProduct { name: "cafe".into(), idea: "a menu app".into() }, &yes).unwrap();
-        d.run(&Action::Mode { product: "shop".into(), mode: "autonomous".into() }, &yes).unwrap();
-        let roles: Vec<String> = d.store.tasks(Some("shop"), 10).unwrap().into_iter().map(|t| t.role).collect();
-        assert!(roles.contains(&"chief-of-staff".to_string()) && roles.contains(&personas::resolve("engineer")), "{roles:?}");
-        assert!(d.store.product("cafe").unwrap().is_some());
-        assert_eq!(d.store.product("shop").unwrap().unwrap().mode, "autonomous");
-        assert!(d.run(&Action::Task { product: "nope".into(), title: "x".into() }, &yes).is_err());
     }
 
     #[test]

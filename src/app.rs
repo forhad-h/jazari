@@ -1928,6 +1928,10 @@ pub fn run() -> anyhow::Result<()> {
                             share.on_paste(&text);
                         } else if let Some(view) = app.prompt_view.as_mut() {
                             view.on_paste(&text);
+                        } else if app.view == View::Build
+                            && let Some(build) = app.build.as_mut()
+                        {
+                            build.on_paste(&text);
                         }
                     }
                     Event::Key(key) if key.kind == KeyEventKind::Press => match app.on_key(key) {

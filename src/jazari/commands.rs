@@ -674,12 +674,20 @@ pub(crate) fn current_product(store: &store::Store) -> Option<String> {
 pub(crate) const CURRENT: &str = "current_product";
 
 /// jazari's products and tasks, its pause, and the machine's health.
-pub struct Machine;
+#[derive(Default)]
+pub struct Machine {
+    /// The product that commands use when they name none, in place of the stored current
+    /// product. The Build view sets it to the product selected there. Only `/use` changes the
+    /// stored one.
+    pub current: Option<String>,
+}
 
 impl Ops for Machine {
     fn context(&self) -> Ctx {
         let Ok(store) = super::open() else { return Ctx::default() };
-        Ctx { products: store.products().map(|p| p.into_iter().map(|p| p.name).collect()).unwrap_or_default(), current: current_product(&store) }
+        let products: Vec<String> = store.products().map(|p| p.into_iter().map(|p| p.name).collect()).unwrap_or_default();
+        let current = self.current.clone().filter(|c| products.contains(c)).or_else(|| current_product(&store));
+        Ctx { products, current }
     }
 
     fn status(&self) -> anyhow::Result<String> {
