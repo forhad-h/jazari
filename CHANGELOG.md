@@ -6,6 +6,8 @@ GitHub release. Keep each bullet to one short line.
 ## Unreleased
 
 - The session list puts a blank line above jazari's worker group, so the two groups stand apart
+- A fix with no new commits still sends its branch through the checks and the merge, so the tasks that wait for it start
+- Autonomous mode also runs its jobs while your tasks wait for an answer or for another task to be merged
 
 ## 1.1.4 - 2026-11-30
 

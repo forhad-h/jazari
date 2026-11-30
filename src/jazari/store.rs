@@ -524,8 +524,15 @@ impl Store {
     }
 
     /// Whether a product has tasks queued or running.
+    /// The product has work that runs now or can start now. A queued task that waits for another
+    /// task to land, and a blocked task, don't count, so they don't leave the team idle.
     pub fn busy(&self, product: &str) -> anyhow::Result<bool> {
-        Ok(self.conn.query_row("SELECT COUNT(*) FROM tasks WHERE product = ?1 AND status IN ('queued', 'running')", [product], |r| r.get::<_, i64>(0))? > 0)
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE product = ?1 AND (status = 'running'
+             OR (status = 'queued' AND (after_task IS NULL OR after_task IN (SELECT id FROM tasks WHERE landed = 1))))",
+            [product],
+            |r| r.get::<_, i64>(0),
+        )? > 0)
     }
 
     pub fn add_task(&self, t: &NewTask, now: f64) -> anyhow::Result<i64> {

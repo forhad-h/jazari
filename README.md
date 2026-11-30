@@ -827,7 +827,8 @@ tells you.
 
 **Two modes, set per product.**
 - **Normal (the default):** jazari does the tasks from your ideas and answers, then stops.
-- **Autonomous:** when your tasks are done, jazari keeps improving the product. The jobs are a bug hunt, a dependency
+- **Autonomous:** when none of your tasks can start, jazari keeps improving the product. This includes the time when
+  your tasks wait for your answer, or wait for another task to be merged. The jobs are a bug hunt, a dependency
   vulnerability check, a red-team attack on the local app, a usability and accessibility audit, a performance check,
   a docs refresh, and finding the next improvement. Each job runs only when it is due and the code changed since it
   last ran, so an idle product costs no tokens. Cheaper plans run the jobs less often: for example, the bug hunt runs

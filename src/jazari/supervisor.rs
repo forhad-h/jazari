@@ -732,8 +732,9 @@ pub fn tick(d: &Deps) -> anyhow::Result<Tick> {
     let mut held = held(d, now)?;
     loop {
         let Some(task) = d.store.next_task_except(&held)? else {
-            // The founder's tasks are done. Products in autonomous mode get their next improvement
-            // job; normal ones stop here.
+            // No task can start now: the founder's tasks are done, wait for an answer, or wait for
+            // another task to land. Products in autonomous mode get their next improvement job;
+            // normal ones stop here.
             if improve(d, &held, now)? {
                 continue;
             }
@@ -807,7 +808,7 @@ fn improve(d: &Deps, held: &[String], now: f64) -> anyhow::Result<bool> {
         let Some(head) = d.repo.head(&repo, &base) else { continue };
         let Some(job) = super::cadence::due(d.store, &p.name, &head, d.profile.plan, now) else { continue };
         super::cadence::mark(d.store, &p.name, job, &head, now)?;
-        let brief = format!("{}\n\nThis is a regular improvement job: the product is in autonomous mode, and the founder's own tasks are done.", job.brief);
+        let brief = format!("{}\n\nThis is a regular improvement job: the product is in autonomous mode, and none of the founder's own tasks can start now.", job.brief);
         let id = d.store.add_task(&NewTask { product: &p.name, role: job.role, title: job.title, brief: &brief, priority: -10, ..Default::default() }, now)?;
         (d.audit)("improve", json!({ "product": p.name, "job": job.key, "task": id }));
         return Ok(true);
@@ -841,7 +842,8 @@ fn run_task(d: &Deps, task: &Task, now: f64) -> anyhow::Result<Tick> {
     // Claude Code in the container finds the skills in its own folder.
     let link: Vec<String> = ["sh", "-c", &format!("mkdir -p \"$HOME/.claude\" && ln -sfn {} \"$HOME/.claude/skills\"", super::sandbox::inside(".skills"))].map(String::from).to_vec();
     d.runner.run(&container, super::sandbox::WORK, &link, false, &mut |_| {})?;
-    let since = d.repo.head(&repo, &format!("refs/heads/{branch}")).or_else(|| d.repo.head(&repo, &base)).unwrap_or_default();
+    let earlier = d.repo.head(&repo, &format!("refs/heads/{branch}"));
+    let since = earlier.clone().or_else(|| d.repo.head(&repo, &base)).unwrap_or_default();
     d.store.set_status(task.id, "running", None, Some(&branch), now)?;
     ledger::used(d.store, task.id, now)?;
     (d.audit)("task.start", json!({ "task": task.id, "product": task.product, "role": task.role, "kind": task.kind, "title": task.title, "branch": branch }));
@@ -876,6 +878,12 @@ fn run_task(d: &Deps, task: &Task, now: f64) -> anyhow::Result<Tick> {
         let command: Vec<String> = ["git", "bundle", "create", &format!("{workdir}/{BUNDLE}"), &branch, &format!("^{since}")].map(String::from).to_vec();
         if d.runner.run(&container, &workdir, &command, false, &mut |_| {}).is_ok_and(|code| code == 0) {
             d.repo.import_bundle(&repo, &clone.join(BUNDLE), &branch)?;
+            built = d.repo.commits_ahead(&repo, &base, &branch) > 0;
+        } else if earlier.is_some() {
+            // No new commits, so git made no bundle. A fix run can still end with nothing to add,
+            // for example when the checks pass now. Its branch keeps the earlier commits, and they
+            // must still pass the gates and merge. Otherwise only this fix task counts as landed,
+            // and the tasks that wait for the branch's first task never start.
             built = d.repo.commits_ahead(&repo, &base, &branch) > 0;
         }
     }
@@ -1707,6 +1715,19 @@ mod tests {
     }
 
     #[test]
+    fn an_autonomous_product_keeps_improving_while_its_tasks_wait() {
+        let w = World::new(vec![done(json!({}))]);
+        w.runner.no_bundle.set(true);
+        w.repo.heads.borrow_mut().insert("main".into(), "base0".into());
+        w.store.set_mode("shop", "autonomous").unwrap();
+        let first = w.store.add_task(&NewTask { product: "shop", role: "engineer", title: "Login", ..Default::default() }, 0.0).unwrap();
+        w.store.set_status(first, "blocked", None, None, 0.0).unwrap();
+        w.store.add_task(&NewTask { product: "shop", role: "engineer", title: "Logout", after: Some(first), ..Default::default() }, 0.0).unwrap();
+        let Tick::Ran { task, .. } = w.tick() else { panic!("an improvement job runs while the founder's tasks wait") };
+        assert_eq!(w.store.task(task).unwrap().unwrap().title, "Hunt for bugs");
+    }
+
+    #[test]
     fn a_normal_product_stops_when_its_tasks_are_done_and_an_autonomous_one_keeps_improving() {
         let w = World::new(vec![done(json!({}))]);
         w.runner.no_bundle.set(true);
@@ -1971,6 +1992,24 @@ mod tests {
         w.runner.no_bundle.set(true);
         w.tick();
         assert_eq!(w.next().title, "Engine", "nothing to merge counts as landed");
+    }
+
+    #[test]
+    fn a_fix_with_no_new_commits_still_merges_the_branch_so_the_waiting_tasks_start() {
+        let w = World::new(vec![done(json!({})), approve()]);
+        *w.repo.files.borrow_mut() = vec!["team/VISION.md".into()];
+        let plan = w.store.add_task(&NewTask { product: "shop", role: "chief-of-staff", title: "Plan: notes", ..Default::default() }, 0.0).unwrap();
+        w.store.set_status(plan, "done", None, Some("jazari/task-1"), 0.0).unwrap();
+        let waiting = w.store.add_task(&NewTask { product: "shop", role: "engineer", title: "Skeleton", after: Some(plan), ..Default::default() }, 0.0).unwrap();
+        // The plan's branch has commits, and the last fix run adds none.
+        w.repo.heads.borrow_mut().insert("jazari/task-1".into(), "old".into());
+        let fix = w.store.add_task(&NewTask { product: "shop", role: "chief-of-staff", title: "Fix: Plan: notes", branch: Some("jazari/task-1"), round: 3, priority: 100, ..Default::default() }, 0.0).unwrap();
+        w.runner.no_bundle.set(true);
+        assert_eq!(w.tick(), Tick::Ran { task: fix, kind: Kind::Done });
+        assert_eq!(w.runner.of("checks").len(), 1, "the branch's earlier commits get their checks");
+        assert_eq!(w.next().title, "Evaluate: Plan: notes", "the branch goes through the gates, it doesn't count as landed");
+        w.tick();
+        assert_eq!(w.next().id, waiting, "the merge lands the plan, so the task that waits for it is next");
     }
 
     #[test]
