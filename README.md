@@ -551,6 +551,7 @@ jazari dashboard. In the paired chat:
 | `/mode [product] normal\|autonomous`, `/autoanswer [product] on\|off` | How a product works, and who answers routine questions |
 | `/pause [30m\|2h\|1d]` and `/resume` | Pause product work: the supervisor starts no new task. Your own sessions are not affected |
 | `/limits`, `/plan` | The usage and your caps, and your Claude plan |
+| `/messages`, `/messages <id>` | Your recent messages and what came of each, or the full trail of one message |
 | `/ask <question>` | An answer about the work, from the data that `/status`, `/tasks` and `/prefs` show |
 
 You can also write a normal message. One small model call sorts it into one of five kinds. The call
@@ -595,6 +596,60 @@ Before anything is sent, credentials are replaced with `[redacted]`:
 `jazari build telegram status` checks the setup, `telegram test` sends a test message, and
 `telegram unpair` forgets the chat.
 
+#### What happens to each message you send
+
+jazari stores each message from the paired chat before it acts on it, and gives it an id such as
+`M41`. jazari keeps the text in `jazari.db` on your Mac, with secrets redacted. The text never
+expires. So you can always see what happened to a message.
+
+A message moves through these states:
+
+| State | Meaning |
+|---|---|
+| received | jazari stored the message. |
+| understood | jazari decided what it is: an answer to a task, a decision, an idea, feedback or a command. |
+| acted | jazari did something with it, for example it put the task back in the queue. |
+| in run | A worker run uses your answer. |
+| result | The effect is known. `changed`: the work continued. `no effect`: the run asked the same question again. `recorded`: jazari stored the feedback for later. |
+| ignored | jazari did not act on it, on purpose. The reply says why. |
+| failed | jazari tried and could not. The reply says why. |
+
+What you see in the chat:
+
+1. jazari replies to your own message with one line, for example `M41 · answer to #7 · back in the
+   queue, waiting for a run`. It also puts a reaction on your message. 👀 means that the work
+   continues. 👌 means a result. 🤔 means no effect, ignored or failed.
+2. jazari edits that reply when a run uses your answer and when the run ends. It also edits the
+   question card: the card says which message answered it, and it loses its buttons. Telegram does
+   not notify you about an edit, so your phone stays quiet.
+3. When your answer had no effect, the next question card says so, with the message id.
+
+jazari stores and answers these messages, but it never runs them:
+
+- A forwarded message, because someone else might have written it. Type it yourself.
+- An edited message, so a command can't run twice. Send it again as a new message.
+- A photo, a voice note, a file or a sticker. jazari reads only text.
+- A tap on a button of an old card, or a typed reply to an old card. A newer question waits on a
+  newer card, and the reply names it.
+
+To answer a question card, tap a button, or use Telegram's reply on the card and type your answer.
+A reply to an open card answers that card's task. A command that you send as a reply still runs
+as a command.
+
+After a restart, jazari runs only the typed messages and taps that it stored but did not handle.
+A stored message that had a secret in it does not run. jazari keeps that text without the secret,
+so it is not what you sent. Send it again.
+
+`/messages` lists your recent messages. Messages with no effect, ignored or failed come first.
+`/messages 41` shows each step of `M41` with its time, task, run and card. At the computer,
+`jazari build messages` does the same (`--all`, `--product <name>`, `--format json`).
+
+jazari stores each card before it sends it. When jazari can't reach Telegram, the card waits.
+jazari tries again after 30 seconds, then after twice as long each time, up to every 30 minutes.
+Only the supervisor writes the audit record. It copies each change of a message's state there
+(`message.received`, `message.result` and the others) without the text. It also writes
+`card.sent` with a hash of the card's text.
+
 ### Building products
 
 jazari runs a small AI software company on your Claude subscription. You bring the ideas, and it plans, builds,
@@ -619,6 +674,7 @@ jazari build approve 14                                              # decide on
 jazari build deny 14                                                 # or deny it
 jazari build report 12                                               # what jazari did for task 12, and why (--ai: full version)
 jazari build reports                                                 # every task report, newest first
+jazari build messages                                                # your messages to jazari and what came of each (41: one message's trail)
 jazari build personas                                                # the roles workers take
 jazari build mode notes autonomous                                   # keep improving it after your tasks (or: normal)
 jazari build auto-answer notes off                                   # send every worker question to you (default: on)
@@ -986,7 +1042,7 @@ Every fact in a report comes from the task queue, the audit record or git. No mo
   look next.
 - `ai.md` is the full version for Claude sessions. It has front matter with the schema and the jazari version.
   Then it has the brief and a timeline with the line number of each audit entry. It also has questions and
-  answers, approvals, gates, risk refusals, refused hosts, runs and tokens, the commits and files changed, and
+  answers, your messages and what came of each, approvals, gates, risk refusals, refused hosts, runs and tokens, the commits and files changed, and
   related tasks.
   Text that a worker wrote is quoted in fenced blocks marked `untrusted`.
 - Both versions have secrets redacted. Reports are never sent to Telegram.

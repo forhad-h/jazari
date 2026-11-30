@@ -679,7 +679,7 @@ mod tests {
 
     #[test]
     fn a_typed_number_picks_a_button_of_the_last_reply() {
-        let r = commands::Reply { text: "Is this your answer to task #39?".into(), buttons: vec![("Yes, send it".into(), "/confirm k1 answer".into()), ("No".into(), "/confirm k1 no".into())] };
+        let r = commands::Reply { text: "Is this your answer to task #39?".into(), buttons: vec![("Yes, send it".into(), "/confirm k1 answer".into()), ("No".into(), "/confirm k1 no".into())], failed: false };
         assert_eq!(show(&r), "Is this your answer to task #39?\n1: Yes, send it · 2: No. Type the number.");
         let button = |c: &str| Pick::Button(c.to_string());
         assert_eq!(pick("1", &r.buttons), button("/confirm k1 answer"));

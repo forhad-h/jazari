@@ -34,6 +34,16 @@ GitHub release. Keep each bullet to one short line.
 - In the shell, y and n pick Yes and No only when the reply has a No choice
 - `jazari build use`, `products`, `status`, `pause` and `resume` exit with status 1 when they fail
 - `/ask <question>` answers from the data that `/status` and `/tasks` show
+- Each message you send in Telegram gets an id (M41) and a status, kept on your Mac with no time limit
+- jazari replies to your message with that id and status, and edits the reply as a run uses it
+- A question card shows which message answered it, and says when your answer had no effect
+- `/messages` and `jazari build messages` list your messages and what came of each; with an id, the full trail
+- Forwarded and edited messages, photos, and taps or replies on old cards get the reason, and never run
+- A Telegram reply to an open question card answers that card's task
+- A command that Telegram refuses is listed as failed in `/messages`
+- A card that Telegram did not take waits and is sent again, up to every 30 minutes
+- Task reports list your messages about the task, with the run that used each one and its effect
+- Secrets in feedback are redacted before they are stored
 
 ## 1.0.17 - 2026-11-29
 

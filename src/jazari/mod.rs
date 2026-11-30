@@ -15,6 +15,7 @@ pub mod dashboard;
 mod egress;
 mod evals;
 mod git;
+mod ledger;
 mod limits;
 mod llm;
 mod personas;
@@ -128,6 +129,19 @@ pub enum JazariCmd {
         product: Option<String>,
         #[arg(short = 'n', long, default_value_t = 30)]
         limit: usize,
+    },
+    /// Your messages to jazari and what came of each, the ones that need a look first. With an id,
+    /// the full trail of that message.
+    Messages {
+        /// A message id, such as 41 or M41.
+        id: Option<String>,
+        #[arg(long)]
+        product: Option<String>,
+        /// Every message, not only the newest 20.
+        #[arg(long)]
+        all: bool,
+        #[arg(long, value_enum, default_value = "table")]
+        format: crate::act::Format,
     },
     /// Tell the team something about how you like the work done; jazari learns it after a few times.
     Feedback { product: String, text: Vec<String> },
@@ -437,6 +451,18 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
         },
         JazariCmd::Report { task, ai, path, refresh } => {
             println!("{}", report::show(&open()?, &supervisor::Git, &dir(), task, ai, path, refresh, crate::now())?.trim_end());
+            Ok(())
+        }
+        JazariCmd::Messages { id, product, all, format } => {
+            let store = open()?;
+            let id = match id {
+                Some(i) => Some(i.trim_start_matches(['M', 'm']).parse::<i64>().map_err(|_| anyhow::anyhow!("a message id is a number, such as 41 or M41"))?),
+                None => None,
+            };
+            match format {
+                crate::act::Format::Table => println!("{}", ledger::show(&store, id, product.as_deref(), if all { None } else { Some(20) })?),
+                crate::act::Format::Json => println!("{}", serde_json::to_string_pretty(&ledger::json(&store, id, product.as_deref(), if all { None } else { Some(20) })?)?),
+            }
             Ok(())
         }
         JazariCmd::Reports { product, limit } => {
@@ -963,12 +989,19 @@ fn open() -> anyhow::Result<store::Store> {
     store::Store::open(&dir().join("jazari.db"))
 }
 
-/// Tells the founder on Telegram when it is set up, and always prints it.
-fn tell_founder(text: &str, buttons: &[supervisor::Button]) {
+/// Prints a card, and sends it to the founder on Telegram when Telegram is set up. Returns the
+/// Telegram message id, or the error when Telegram did not take the card, so the supervisor keeps
+/// it in its outbox and tries again.
+fn send_to_founder(text: &str, buttons: &[supervisor::Button]) -> anyhow::Result<Option<i64>> {
     spinner::line(text);
-    if let (Ok(bot), Ok(chat)) = (bot(), chat())
-        && let Err(e) = bot.send_with_buttons(chat, text, buttons) // push: helper; each caller gives its reason
-    {
+    let (Ok(bot), Ok(chat)) = (bot(), chat()) else { return Ok(None) };
+    bot.send_card(chat, text, buttons) // push: helper; each caller gives its reason
+}
+
+/// Tells the founder on Telegram when it is set up, and always prints it. One try only: for
+/// messages from the supervisor's start and its failures, which have no outbox.
+fn tell_founder(text: &str, buttons: &[supervisor::Button]) {
+    if let Err(e) = send_to_founder(text, buttons) {
         spinner::eline(&format!("[jazari] couldn't reach Telegram: {e}"));
     }
 }
@@ -1067,7 +1100,7 @@ fn run_supervisor(once: bool, skip_evals: bool) -> anyhow::Result<()> {
         retro_llm: &strong,
         calibrate: &calibrate,
         profile_file: &profile_file,
-        notify: &tell_founder,
+        notify: &send_to_founder,
         audit: &audit,
         build_dir: Some(&dir),
     };

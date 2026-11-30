@@ -32,6 +32,9 @@ pub struct Card {
     pub task: Option<i64>,
     /// Buttons with their own commands, instead of one per option.
     pub actions: Vec<(String, String)>,
+    /// The task's question as stored, when the card asks it. A later card compares its own
+    /// question with it, to see whether the founder's answer changed anything.
+    pub question: Option<String>,
 }
 
 /// Telegram's limit for a button's data.
@@ -62,6 +65,11 @@ impl Card {
 
     pub fn task(mut self, id: i64) -> Self {
         self.task = Some(id);
+        self
+    }
+
+    pub fn question(mut self, stored: impl Into<String>) -> Self {
+        self.question = Some(stored.into());
         self
     }
 

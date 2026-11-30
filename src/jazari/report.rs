@@ -11,6 +11,7 @@
 //! Reports live in `<build>/reports/<product>/task-<id>/`. The supervisor writes them when a task
 //! is done, failed or waits for the founder, and `jazari build report` rebuilds them on request.
 
+use super::ledger::Message;
 use super::store::{Judgment, Reply, Run, Store, Task};
 use super::supervisor::Repo;
 use super::telegram::redact;
@@ -77,6 +78,8 @@ pub struct Facts {
     pub runs: Vec<Run>,
     pub judgments: Vec<Judgment>,
     pub replies: Vec<Reply>,
+    /// The founder's messages about the task, from the message ledger.
+    pub messages: Vec<Message>,
     pub entries: Vec<Entry>,
     /// None when the task has no branch or the repo can't be read.
     pub changes: Option<Changes>,
@@ -105,6 +108,7 @@ pub fn gather(store: &Store, repo: &dyn Repo, build: &Path, task: &Task, now: f6
         runs: store.runs_for(task.id)?,
         judgments: store.judgments(task.id)?,
         replies: store.replies(Some(task.id))?,
+        messages: super::ledger::of_task(store, task.id)?,
         entries: entries(&build.join("audit.jsonl"), task.id),
         changes,
         build: build.to_path_buf(),
@@ -253,6 +257,10 @@ fn meaning(e: &Entry) -> String {
         "gate.failed" => format!("a gate failed: {}", short("why")),
         "merge" => format!("merged into {} as {}", short("base"), short("commit")),
         "merge.skipped" => format!("merge skipped: {}", short("why")),
+        "task.no_effect" => format!("the founder's answers had no effect on run {}", short("run")),
+        "card.sent" => format!("card C{} went to the founder", short("card")),
+        "card.dropped" => format!("card C{} was not sent, because the task was answered first", short("card")),
+        k if k.starts_with("message.") => format!("message M{}: {} ({})", short("message"), short("status"), short("detail")),
         "stage.skipped" => "stage skipped: the branch moved after it was queued".into(),
         other => one_line(other, 40),
     }
@@ -384,6 +392,23 @@ pub fn ai_version(f: &Facts) -> String {
     for r in &answers {
         add(&format!("- {} · the founder answered ({}):", iso(r.at), if r.typed { "typed" } else { "a button" }));
         add(&quoted(&r.text, "untrusted"));
+    }
+
+    add("");
+    add("## Founder messages");
+    add("");
+    if f.messages.is_empty() {
+        add("None in the message ledger.");
+    }
+    for m in &f.messages {
+        let run = m.run.map(|r| format!(" · run {r}")).unwrap_or_default();
+        let card = m.card.map(|c| format!(" · card C{c}")).unwrap_or_default();
+        let effect = m.effect.as_deref().map(|e| format!(" · effect `{e}`")).unwrap_or_default();
+        add(&format!("- M{} · {} · {} · `{}` · status `{}`{effect}{run}{card}: {}", m.id, iso(m.received), one_line(&m.channel, 20), one_line(&m.kind, 20), one_line(&m.status, 20), one_line(&m.detail, 200)));
+        if m.tapped {
+            add("A button tap. A worker wrote the words of the option:");
+        }
+        add(&quoted(&m.text, "untrusted"));
     }
 
     add("");
@@ -570,6 +595,23 @@ pub fn human_version(f: &Facts) -> String {
     }
     add("");
 
+    if !f.messages.is_empty() {
+        add("## Your messages");
+        add("");
+        for m in &f.messages {
+            let state = match (m.status.as_str(), m.effect.as_deref()) {
+                ("result", Some("no_effect")) => "no effect",
+                ("result", Some("changed")) => "it changed the work",
+                ("result", _) => "recorded",
+                ("in_run", _) => "a run is using it",
+                ("ignored", _) => "not acted on",
+                (s, _) => s,
+            };
+            add(&format!("- M{} ({}): {state}. {}", m.id, if m.tapped { "a button" } else { "typed" }, one_line(&m.detail, 160)));
+        }
+        add("");
+    }
+
     add("## Needs your attention");
     add("");
     let mut items = Vec::new();
@@ -685,6 +727,10 @@ mod tests {
         s.add_run(&super::super::store::Run { task: id, started: 1_000.0, ended: 1_900.0, outcome: "done".into(), session: Some("s-1".into()), input: 1200, output: 300, ..Default::default() }).unwrap();
         s.add_eval(id, "evaluator", "eval", true, Some(4), "", 2_000.0, "v1").unwrap();
         s.add_reply(id, "answer", "Use Redis", true, 1_500.0).unwrap();
+        let ledger = super::super::ledger::Incoming { channel: "telegram", update_id: Some(7), text: "Use Redis", ..Default::default() };
+        let m = super::super::ledger::received(&s, &ledger, 1_500.0).unwrap().unwrap();
+        super::super::ledger::understood(&s, m, "answer", Some("shop"), Some(id), 1_500.0).unwrap();
+        super::super::ledger::result(&s, m, "no_effect", "run 2 asked the same question again", 1_600.0).unwrap();
         let record = build.join("audit.jsonl");
         let mut tail = super::super::audit::tail(&record);
         let mut log = |kind: &str, data: Value| super::super::audit::append(&record, &mut tail, 1_000.0, kind, data).unwrap();
@@ -712,6 +758,7 @@ mod tests {
         assert!(ai.contains("audit.jsonl:3 ·") && ai.contains("rule `rm-root`"));
         assert!(ai.contains("host `evil.example.net`"));
         assert!(ai.contains("the founder answered (typed)"));
+        assert!(ai.contains("## Founder messages\n\n- M1 · ") && ai.contains("· `answer` · status `result` · effect `no_effect`: run 2 asked the same question again"), "{ai}");
         assert!(ai.contains("`eval`: passed, score 4"));
         assert!(ai.contains("tokens in 1200 out 300"));
         assert!(ai.contains("Not available: the task has no branch"), "the repo folder is missing");
@@ -721,6 +768,7 @@ mod tests {
         assert!(human.contains("The risk check refused 1 tool call(s): rm-root."));
         assert!(human.contains("The network proxy refused: evil.example.net."));
         assert!(human.contains("jazari answered a question for you with \"Redis\""));
+        assert!(human.contains("- M1 (typed): no effect. run 2 asked the same question again"), "{human}");
         assert!(human.lines().count() < 40, "the human version stays short");
         std::fs::remove_dir_all(build).ok();
     }

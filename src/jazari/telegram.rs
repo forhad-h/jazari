@@ -6,7 +6,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 /// Telegram refuses longer messages.
-const MAX_MESSAGE_CHARS: usize = 4000;
+pub(crate) const MAX_MESSAGE_CHARS: usize = 4000;
 
 /// One Bot API call: the method, its form fields and how long the server may hold it.
 pub trait Transport {
@@ -79,6 +79,22 @@ impl Transport for Curl {
     }
 }
 
+/// What an update holds, beyond plain text that someone typed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Form {
+    /// Text typed into the chat.
+    Typed,
+    /// A button press.
+    Tap,
+    /// A change to a message sent earlier. jazari never acts on it, so an edited command can't
+    /// run twice.
+    Edited,
+    /// A message forwarded from somewhere else. Someone else may have written it.
+    Forwarded,
+    /// Not text: a photo, a voice note, a file or a sticker. The word says which.
+    Other(&'static str),
+}
+
 /// A message someone sent the bot.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Update {
@@ -86,9 +102,34 @@ pub struct Update {
     pub chat_id: i64,
     /// A one-to-one chat with the bot, not a group or a channel.
     pub private: bool,
+    /// The text to act on: the typed text, or a button's data. Empty for an edit, a forwarded
+    /// message and a message with no text.
     pub text: String,
     /// Set when this is a button press: the id Telegram wants answered.
     pub callback: Option<String>,
+    /// The message in the chat: the founder's own, or for a button press, the card's.
+    pub message_id: Option<i64>,
+    pub form: Form,
+    /// The message the founder replied to with Telegram's reply.
+    pub reply_to: Option<i64>,
+    /// The text or caption as sent, even when it is not acted on.
+    pub raw: String,
+}
+
+/// What a message that isn't plain typed text is.
+fn form_of(m: &Value) -> Form {
+    if m.get("forward_origin").is_some() || m.get("forward_date").is_some() || m.get("forward_from").is_some() {
+        return Form::Forwarded;
+    }
+    if m["text"].is_string() {
+        return Form::Typed;
+    }
+    for (key, word) in [("photo", "a photo"), ("voice", "a voice note"), ("audio", "an audio file"), ("video", "a video"), ("video_note", "a video note"), ("document", "a file"), ("sticker", "a sticker"), ("location", "a location"), ("contact", "a contact")] {
+        if m.get(key).is_some() {
+            return Form::Other(word);
+        }
+    }
+    Form::Other("a message with no text")
 }
 
 /// The messages in a `getUpdates` result, and the offset that acknowledges all of it (other kinds
@@ -103,21 +144,34 @@ pub fn parse_updates(result: &Value) -> (Vec<Update>, Option<i64>) {
             if let Some(q) = u.get("callback_query") {
                 // A button press: its data is the command the button stands for.
                 let m = &q["message"];
+                let data = q["data"].as_str()?.to_string();
                 return Some(Update {
                     id,
                     chat_id: m["chat"]["id"].as_i64()?,
                     private: m["chat"]["type"] == "private" && q["from"]["id"] == m["chat"]["id"],
-                    text: q["data"].as_str()?.to_string(),
+                    text: data.clone(),
                     callback: q["id"].as_str().map(String::from),
+                    message_id: m["message_id"].as_i64(),
+                    form: Form::Tap,
+                    reply_to: None,
+                    raw: data,
                 });
             }
-            let m = &u["message"];
+            let (m, form) = match u.get("edited_message") {
+                Some(m) => (m, Form::Edited),
+                None => (&u["message"], form_of(&u["message"])),
+            };
+            let raw = m["text"].as_str().or(m["caption"].as_str()).unwrap_or_default().to_string();
             Some(Update {
                 id,
                 chat_id: m["chat"]["id"].as_i64()?,
                 private: m["chat"]["type"] == "private",
-                text: m["text"].as_str()?.to_string(),
+                text: if form == Form::Typed { raw.clone() } else { String::new() },
                 callback: None,
+                message_id: m["message_id"].as_i64(),
+                form,
+                reply_to: m["reply_to_message"]["message_id"].as_i64(),
+                raw,
             })
         })
         .collect();
@@ -137,7 +191,7 @@ impl<T: Transport> Bot<T> {
 
     /// Waits up to `wait_secs` for messages after `offset`, acknowledging everything before it.
     pub fn updates(&self, offset: Option<i64>, wait_secs: u64) -> anyhow::Result<(Vec<Update>, Option<i64>)> {
-        let mut params = vec![("timeout", wait_secs.to_string()), ("allowed_updates", r#"["message","callback_query"]"#.to_string())];
+        let mut params = vec![("timeout", wait_secs.to_string()), ("allowed_updates", r#"["message","edited_message","callback_query"]"#.to_string())];
         if let Some(o) = offset {
             params.push(("offset", o.to_string()));
         }
@@ -150,19 +204,65 @@ impl<T: Transport> Bot<T> {
     }
 
     /// Sends `text` with one row of buttons under its last part; each button sends back its
-    /// command (label, command).
+    /// data (label, data).
     pub fn send_with_buttons(&self, chat: i64, text: &str, buttons: &[(String, String)]) -> anyhow::Result<()> {
+        self.post(chat, text, buttons, None).map(|_| ())
+    }
+
+    /// Like [`Bot::send_with_buttons`], and returns the id of the last part, which later edits
+    /// change.
+    pub fn send_card(&self, chat: i64, text: &str, buttons: &[(String, String)]) -> anyhow::Result<Option<i64>> {
+        self.post(chat, text, buttons, None)
+    }
+
+    /// Sends `text` as a reply to the message `to` in the chat, such as the founder's own message,
+    /// with buttons under its last part. Returns the id of the reply's first part.
+    pub fn reply(&self, chat: i64, to: i64, text: &str, buttons: &[(String, String)]) -> anyhow::Result<Option<i64>> {
+        self.post(chat, text, buttons, Some(to))
+    }
+
+    fn post(&self, chat: i64, text: &str, buttons: &[(String, String)], reply_to: Option<i64>) -> anyhow::Result<Option<i64>> {
         let parts = split(&redact(text), MAX_MESSAGE_CHARS);
         let last = parts.len().saturating_sub(1);
+        let mut id = None;
         for (i, part) in parts.into_iter().enumerate() {
             let mut params = vec![("chat_id", chat.to_string()), ("text", part), ("disable_web_page_preview", "true".into())];
             if i == last && !buttons.is_empty() {
-                let row: Vec<_> = buttons.iter().map(|(label, data)| serde_json::json!({ "text": label, "callback_data": data })).collect();
-                params.push(("reply_markup", serde_json::json!({ "inline_keyboard": [row] }).to_string()));
+                params.push(("reply_markup", markup(buttons)));
             }
-            self.transport.call("sendMessage", &params, 0)?;
+            if let (0, Some(to)) = (i, reply_to) {
+                params.push(("reply_parameters", serde_json::json!({ "message_id": to, "allow_sending_without_reply": true }).to_string()));
+            }
+            let sent = self.transport.call("sendMessage", &params, 0)?;
+            // A reply is known by its first part; a card by its last, which has the buttons.
+            if reply_to.is_none() || i == 0 {
+                id = sent["message_id"].as_i64();
+            }
         }
-        Ok(())
+        Ok(id)
+    }
+
+    /// Changes a message the bot sent: its text and its buttons (none removes them). An edit
+    /// doesn't notify the phone. An edit that changes nothing is not an error.
+    pub fn edit(&self, chat: i64, message_id: i64, text: &str, buttons: &[(String, String)]) -> anyhow::Result<()> {
+        let mut text = redact(text);
+        if text.chars().count() > MAX_MESSAGE_CHARS {
+            text = crate::hook::truncate(&text, MAX_MESSAGE_CHARS);
+        }
+        let params = [("chat_id", chat.to_string()), ("message_id", message_id.to_string()), ("text", text), ("reply_markup", markup(buttons))];
+        match self.transport.call("editMessageText", &params, 0) {
+            Err(e) if e.to_string().contains("message is not modified") => Ok(()),
+            other => other.map(|_| ()),
+        }
+    }
+
+    /// Puts one reaction on a message in the chat, in place of any earlier one. A reaction is a
+    /// small sign, so a failure is only logged.
+    pub fn react(&self, chat: i64, message_id: i64, emoji: &str) {
+        let reaction = serde_json::json!([{ "type": "emoji", "emoji": emoji }]).to_string();
+        if let Err(e) = self.transport.call("setMessageReaction", &[("chat_id", chat.to_string()), ("message_id", message_id.to_string()), ("reaction", reaction)], 0) {
+            eprintln!("[jazari] couldn't react to a message: {e}");
+        }
     }
 
     /// Sets the command menu that Telegram shows in private chats: (name, description) pairs.
@@ -179,8 +279,16 @@ impl<T: Transport> Bot<T> {
     }
 }
 
+/// One row of buttons as Telegram's `reply_markup`. No buttons gives an empty keyboard, which
+/// removes the buttons of an edited message.
+fn markup(buttons: &[(String, String)]) -> String {
+    let row: Vec<_> = buttons.iter().map(|(label, data)| serde_json::json!({ "text": label, "callback_data": data })).collect();
+    let rows: Vec<Vec<Value>> = if row.is_empty() { Vec::new() } else { vec![row] };
+    serde_json::json!({ "inline_keyboard": rows }).to_string()
+}
+
 /// Splits on line breaks where it can, so no part is longer than `max` characters.
-fn split(text: &str, max: usize) -> Vec<String> {
+pub(crate) fn split(text: &str, max: usize) -> Vec<String> {
     let mut parts = vec![String::new()];
     for line in text.split_inclusive('\n') {
         let mut line = line.to_string();
@@ -302,14 +410,24 @@ pub mod tests {
         ]);
         let (u, next) = parse_updates(&result);
         assert_eq!(next, Some(14));
-        assert_eq!(u, vec![
-            Update { id: 10, chat_id: 42, private: true, text: "/status".into(), callback: None },
-            Update { id: 11, chat_id: -7, private: false, text: "hi".into(), callback: None },
-        ]);
+        let typed = |id, chat, private, text: &str| Update { id, chat_id: chat, private, text: text.into(), callback: None, message_id: None, form: Form::Typed, reply_to: None, raw: text.into() };
+        assert_eq!(u[..2], [typed(10, 42, true, "/status"), typed(11, -7, false, "hi")]);
+        // An edit and a photo are kept, so they get a reply, but they have no text to act on.
+        assert_eq!((u[2].form, u[2].text.as_str(), u[2].raw.as_str()), (Form::Edited, "", "x"));
+        assert_eq!((u[3].form, u[3].text.as_str()), (Form::Other("a photo"), ""));
         let press = json!([{"update_id": 20, "callback_query": {"id": "cb1", "from": {"id": 42}, "data": "/approve 7",
-            "message": {"chat": {"id": 42, "type": "private"}}}}]);
-        assert_eq!(parse_updates(&press).0, vec![Update { id: 20, chat_id: 42, private: true, text: "/approve 7".into(), callback: Some("cb1".into()) }]);
+            "message": {"message_id": 300, "chat": {"id": 42, "type": "private"}}}}]);
+        let tap = &parse_updates(&press).0[0];
+        assert_eq!((tap.text.as_str(), tap.callback.as_deref(), tap.message_id, tap.form), ("/approve 7", Some("cb1"), Some(300), Form::Tap));
         assert_eq!(parse_updates(&json!([])), (vec![], None));
+        // A forwarded command is never text to act on; a reply to a card names the card.
+        let more = json!([
+            {"update_id": 30, "message": {"message_id": 5, "chat": {"id": 42, "type": "private"}, "text": "/approve 14", "forward_origin": {"type": "user"}}},
+            {"update_id": 31, "message": {"message_id": 6, "chat": {"id": 42, "type": "private"}, "text": "Image", "reply_to_message": {"message_id": 300}}},
+        ]);
+        let u = parse_updates(&more).0;
+        assert_eq!((u[0].form, u[0].text.as_str(), u[0].raw.as_str()), (Form::Forwarded, "", "/approve 14"));
+        assert_eq!((u[1].form, u[1].reply_to, u[1].message_id), (Form::Typed, Some(300), Some(6)));
     }
 
     #[test]
@@ -374,6 +492,36 @@ pub mod tests {
         let calls = bot.transport.calls.borrow();
         let markup = &calls[1].1.iter().find(|(k, _)| k == "reply_markup").unwrap().1;
         assert_eq!(markup, r#"{"inline_keyboard":[[{"text":"Approve","callback_data":"/approve 3"}]]}"#);
+    }
+
+    #[test]
+    fn sends_return_the_message_id_and_edits_and_reactions_name_it() {
+        let bot = Bot { transport: Fake::default() };
+        bot.transport.replies.borrow_mut().extend([json!({"message_id": 71}), json!({"message_id": 72}), json!(true)]);
+        assert_eq!(bot.send_card(42, "hi", &[]).unwrap(), Some(71));
+        assert_eq!(bot.reply(42, 9, "M3 · feedback · saved", &[]).unwrap(), Some(72));
+        bot.edit(42, 72, "M3 · feedback · learned", &[]).unwrap();
+        bot.react(42, 9, "👌");
+        let calls = bot.transport.calls.borrow();
+        assert!(calls[1].1.contains(&("reply_parameters".into(), r#"{"message_id":9,"allow_sending_without_reply":true}"#.into())), "{:?}", calls[1]);
+        assert_eq!(calls[2].0, "editMessageText");
+        assert!(calls[2].1.contains(&("message_id".into(), "72".into())) && calls[2].1.contains(&("reply_markup".into(), r#"{"inline_keyboard":[]}"#.into())));
+        assert_eq!(calls[3].0, "setMessageReaction");
+        assert!(calls[3].1.contains(&("reaction".into(), r#"[{"type":"emoji","emoji":"👌"}]"#.into())));
+    }
+
+    /// Fails every call with the given error.
+    struct Refuses(&'static str);
+    impl Transport for Refuses {
+        fn call(&self, _m: &str, _p: &[(&str, String)], _w: u64) -> anyhow::Result<Value> {
+            anyhow::bail!("{}", self.0)
+        }
+    }
+
+    #[test]
+    fn an_edit_that_changes_nothing_is_not_an_error() {
+        assert!(Bot { transport: Refuses("Telegram refused editMessageText: Bad Request: message is not modified") }.edit(1, 2, "x", &[]).is_ok());
+        assert!(Bot { transport: Refuses("Telegram couldn't be reached") }.edit(1, 2, "x", &[]).is_err());
     }
 
     #[test]

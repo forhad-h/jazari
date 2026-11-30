@@ -59,6 +59,7 @@ pub const SPECS: &[Spec] = &[
     spec("ignore", "<proposal>", "ignore a proposal", "/ignore 3", Scope::Both, "Decide"),
     spec("tasks", "[product]", "what runs, what waits for you, and what comes next", "/tasks", Scope::Both, "Follow"),
     spec("ask", "<question>", "ask about the work; the answer uses what /status and /tasks show", "/ask why did #40 fail?", Scope::Both, "Follow"),
+    spec("messages", "[id]", "your recent messages and what came of each; with an id, its full trail", "/messages 41", Scope::Both, "Follow"),
     spec("limits", "", "the usage, your caps, and whether jazari would start a task now", "/limits", Scope::Both, "Follow"),
     spec("report", "<task>", "what jazari did for a task, and why", "/report 12", Scope::Terminal, "Follow"),
     spec("reports", "[product]", "the task reports, newest first", "/reports", Scope::Terminal, "Follow"),
@@ -128,6 +129,8 @@ pub enum Command {
     Pause(Option<String>),
     Resume,
     Limits,
+    /// The founder's messages in the ledger, or one message's trail.
+    Messages(Option<i64>),
     Plan(Option<String>),
     Report(i64),
     Reports(Option<String>),
@@ -173,6 +176,7 @@ impl Command {
             Command::Pause(_) => "pause",
             Command::Resume => "resume",
             Command::Limits => "limits",
+            Command::Messages(_) => "messages",
             Command::Plan(_) => "plan",
             Command::Report(_) => "report",
             Command::Reports(_) => "reports",
@@ -332,6 +336,10 @@ pub fn parse(text: &str, ctx: &Ctx) -> Command {
         "pause" => Command::Pause(arg(rest)),
         "resume" => Command::Resume,
         "limits" => Command::Limits,
+        "messages" | "message" => match rest {
+            "" => Command::Messages(None),
+            r => r.trim_start_matches(['M', 'm']).parse().map_or_else(|_| usage("messages"), |id| Command::Messages(Some(id))),
+        },
         "plan" => Command::Plan(arg(rest).map(|p| p.to_ascii_lowercase())),
         "report" => number(rest).map_or_else(|| usage("report"), Command::Report),
         "reports" => Command::Reports(arg(rest)),
@@ -380,6 +388,8 @@ pub trait Ops {
     fn mode(&self, product: &str, mode: &str) -> anyhow::Result<String>;
     fn auto_answer(&self, product: &str, on: bool) -> anyhow::Result<String>;
     fn limits(&self) -> anyhow::Result<String>;
+    /// The newest messages with what came of each, or the trail of message `id`.
+    fn messages(&self, id: Option<i64>) -> anyhow::Result<String>;
     fn plan(&self, plan: Option<&str>) -> anyhow::Result<String>;
     fn report(&self, task: i64) -> anyhow::Result<String>;
     fn reports(&self, product: Option<&str>) -> anyhow::Result<String>;
@@ -398,18 +408,23 @@ pub trait Ops {
 pub struct Reply {
     pub text: String,
     pub buttons: Vec<(String, String)>,
+    /// The command was refused or failed. The text says why.
+    pub failed: bool,
 }
 
 impl From<String> for Reply {
     fn from(text: String) -> Self {
-        Reply { text, buttons: Vec::new() }
+        Reply { text, ..Default::default() }
     }
 }
 
-/// A failed command's reply is shown like any other.
+/// A failed command's reply is shown like any other, and marked as failed.
 impl From<Result<String, String>> for Reply {
     fn from(r: Result<String, String>) -> Self {
-        r.unwrap_or_else(|e| e).into()
+        match r {
+            Ok(text) => text.into(),
+            Err(text) => Reply { text, failed: true, ..Default::default() },
+        }
     }
 }
 
@@ -470,6 +485,7 @@ fn run(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> Result<St
         Command::Pause(d) => done(ops.pause(d.as_deref())),
         Command::Resume => done(ops.resume()),
         Command::Limits => done(ops.limits()),
+        Command::Messages(id) => done(ops.messages(id)),
         Command::Plan(p) => done(ops.plan(p.as_deref())),
         Command::Report(task) => done(ops.report(task)),
         Command::Reports(p) => done(ops.reports(p.as_deref())),
@@ -506,8 +522,8 @@ fn plain(text: &str, ops: &dyn Ops) -> Reply {
     let product = v.product.clone().or(current);
     let held = |task: Option<i64>| ops.hold(&Held { text: text.into(), product: product.clone(), task, at: crate::now() });
     let ask = |question: String, buttons: [(&str, &str); 2]| match held(v.task) {
-        Ok(key) => Reply { text: question, buttons: buttons.iter().map(|(label, choice)| (label.to_string(), format!("/confirm {key} {choice}"))).collect() },
-        Err(e) => format!("Couldn't: {e}").into(),
+        Ok(key) => Reply { text: question, buttons: buttons.iter().map(|(label, choice)| (label.to_string(), format!("/confirm {key} {choice}"))).collect(), failed: false },
+        Err(e) => Err::<String, String>(format!("Couldn't: {e}")).into(),
     };
     match (v.kind, &product, v.task) {
         (Kind::Feedback, p, _) => {
@@ -527,7 +543,7 @@ fn confirm(key: &str, choice: &str, ops: &dyn Ops) -> Reply {
     let held = match ops.take(key) {
         Ok(Some(h)) => h,
         Ok(None) => return "That choice is too old or was already used. Send the message again.".to_string().into(),
-        Err(e) => return format!("Couldn't: {e}").into(),
+        Err(e) => return Err::<String, String>(format!("Couldn't: {e}")).into(),
     };
     match (choice, held.task, held.product.as_deref()) {
         ("no", ..) => "OK. Nothing was sent.".to_string().into(),
@@ -765,6 +781,11 @@ impl Ops for Machine {
         super::limits_report(&super::open()?, &limits::plan().profile(), &limits::caps(), crate::now()).map(|s| s.trim_end().to_string())
     }
 
+    fn messages(&self, id: Option<i64>) -> anyhow::Result<String> {
+        let store = super::open()?;
+        super::ledger::show(&store, id, None, Some(10))
+    }
+
     fn plan(&self, plan: Option<&str>) -> anyhow::Result<String> {
         super::plan(plan)
     }
@@ -862,7 +883,9 @@ pub(crate) mod tests {
         assert_eq!(p("/plan MAX5"), Command::Plan(Some("max5".into())));
         assert_eq!(p("/report 12"), Command::Report(12));
         assert_eq!(p("/exit"), Command::Quit);
-        for bad in ["/answer 12", "/approve x", "/new notes", "/use", "/use a b", "/forget", "/report", "/frobnicate", ""] {
+        assert_eq!(p("/messages"), Command::Messages(None));
+        assert_eq!(p("/messages M41"), Command::Messages(Some(41)));
+        for bad in ["/answer 12", "/approve x", "/new notes", "/use", "/use a b", "/forget", "/report", "/messages x", "/frobnicate", ""] {
             assert!(matches!(p(bad), Command::Unknown(_)), "{bad}");
         }
     }
@@ -992,6 +1015,9 @@ pub(crate) mod tests {
         }
         fn limits(&self) -> anyhow::Result<String> {
             Ok("limits".into())
+        }
+        fn messages(&self, id: Option<i64>) -> anyhow::Result<String> {
+            self.note(format!("messages {id:?}"))
         }
         fn plan(&self, p: Option<&str>) -> anyhow::Result<String> {
             self.note(format!("plan {p:?}"))
