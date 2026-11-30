@@ -578,7 +578,7 @@ const PLAIN: &str = "You can also write a normal message. jazari records feedbac
 const GUIDE_NEW: &str = "Start a new product:
 1. Send /new notes A private, end-to-end encrypted notes app.
 2. jazari makes a git repo for notes and queues a planning task for the Chief of Staff.
-3. The Chief of Staff writes the vision, the roadmap, the architecture decision and the threat model in the product's company/ folder. Then it queues the first tasks.
+3. The Chief of Staff writes the vision, the roadmap, the architecture decision and the threat model in the product's team/ folder. Then it queues the first tasks.
 4. The tasks run one after the other. A task that builds on another one starts after that task is merged.
 5. jazari writes to you only when it needs a decision. Send /status to see the progress.
 6. To keep improving the product after your tasks are done, send /mode autonomous.";

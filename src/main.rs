@@ -63,7 +63,7 @@ mod watch;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
-/// jazari runs an AI software company on your Claude subscription, and watches every Claude Code
+/// jazari runs an AI software team on your Claude subscription, and watches every Claude Code
 /// session on this machine. `jazari` alone opens the dashboard.
 #[derive(Parser)]
 #[command(version, about)]

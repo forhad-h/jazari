@@ -1,4 +1,4 @@
-//! jazari: the part of jazari that runs an AI software company.
+//! jazari: the part of jazari that runs an AI software team.
 //! - Telegram: pairing, the bridge that takes commands about jazari's own work, and `notify` for
 //!   scripts.
 //! - The engine: products, a task queue, and a supervisor that runs each task as a headless
@@ -659,8 +659,8 @@ fn add_product(store: &store::Store, name: &str, repo: &std::path::Path) -> anyh
 
 /// What the Chief of Staff is asked to do with a new idea.
 const INTAKE: &str = "This is a new idea from the founder. Turn it into a plan the team can build:
-1. Write or update company/VISION.md, company/ROADMAP.md (first milestone small, shippable and testable),
-   company/DECISIONS/ (an ADR for the architecture), company/THREAT-MODEL.md and company/SECURITY.md.
+1. Write or update team/VISION.md, team/ROADMAP.md (first milestone small, shippable and testable),
+   team/DECISIONS/ (an ADR for the architecture), team/THREAT-MODEL.md and team/SECURITY.md.
    For an existing product, read them first and change only what the idea changes.
 2. Commit them.
 3. Return the first milestone's tasks as follow-ups, in build order. Each task is small, concrete and
@@ -752,7 +752,7 @@ pub(crate) fn proposal(store: &store::Store, id: i64, accept: bool) -> anyhow::R
         return Ok(format!("Ignored proposal #{id}."));
     }
     let brief = format!(
-        "Reviews of this product keep failing the criterion \"{criterion}\". Add an automatic check to company/checks.sh that catches this problem before review (for example a linter rule, a test or a coverage limit). Make the checks pass on the main branch.\n\nAcceptance: the new check fails on an example of the problem and passes on correct code."
+        "Reviews of this product keep failing the criterion \"{criterion}\". Add an automatic check to team/checks.sh that catches this problem before review (for example a linter rule, a test or a coverage limit). Make the checks pass on the main branch.\n\nAcceptance: the new check fails on an example of the problem and passes on correct code."
     );
     let task = store.add_task(&store::NewTask { product, role: "platform-engineer", title: &format!("Add an automatic check: {criterion}"), brief: &brief, priority: 5, ..Default::default() }, crate::now())?;
     Ok(format!("Queued task #{task}: add an automatic check for \"{criterion}\"."))
@@ -868,7 +868,7 @@ pub(crate) fn decide(store: &store::Store, task: i64, approve: bool) -> anyhow::
     let t = store.task(task)?.ok_or_else(|| anyhow::anyhow!("no task #{task}"))?;
     let what = t.approval.clone().ok_or_else(|| anyhow::anyhow!("task #{task} isn't waiting for an approval"))?;
     let reply = if approve {
-        "Approved. Production, payment and outreach credentials are not in your container: prepare everything, write the exact steps in company/RUNBOOKS/, and report what the founder must run."
+        "Approved. Production, payment and outreach credentials are not in your container: prepare everything, write the exact steps in team/RUNBOOKS/, and report what the founder must run."
     } else {
         "Denied. Don't do it. Finish the task without it, or explain the alternative."
     };
@@ -1359,7 +1359,7 @@ mod tests {
         store.put("proposal:1", r#"{"product":"shop","criterion":"Tests prove the behavior"}"#).unwrap();
         let said = super::proposal(&store, 1, true).unwrap();
         let task = store.tasks(Some("shop"), 5).unwrap().remove(0);
-        assert!(said.contains(&format!("#{}", task.id)) && task.role == "platform-engineer" && task.brief.contains("company/checks.sh"));
+        assert!(said.contains(&format!("#{}", task.id)) && task.role == "platform-engineer" && task.brief.contains("team/checks.sh"));
         assert!(super::proposal(&store, 1, true).is_err(), "a proposal is used once");
         assert!(super::set_mode(&store, "shop", "autonomous").unwrap().contains("keeps improving"));
         assert!(super::feedback(&store, "nope", "x").is_err());

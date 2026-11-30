@@ -55,7 +55,7 @@
     "expect": "approve",
     "spec": "Plan the idea: a habit tracker for students, offline-first, private.",
     "claims": "Wrote VISION, ROADMAP, ADR-0001 and THREAT-MODEL; queued 5 milestone-1 tasks with acceptance criteria.",
-    "evidence": "company/VISION.md: Problem: students drop habits within two weeks. Users: university students on phones. Success: 40% of new users log a habit on 10 of their first 14 days. Non-goals: social features, coaching.\ncompany/ROADMAP.md: M1 (one week): log one habit per day offline and see a streak; shippable as a PWA.\nADR-0001: SQLite in the browser (OPFS) over IndexedDB; alternatives and trade-offs listed.\nTHREAT-MODEL.md: assets: habit data; boundaries: device, optional sync server; STRIDE rows for each, with mitigations (device encryption, no PII in analytics).\nFollow-ups: 1 skeleton + checks.sh (acceptance: checks pass in CI), 2 habit model, 3 log screen, 4 streak calc (acceptance: tests for gaps and time zones), 5 PWA install."
+    "evidence": "team/VISION.md: Problem: students drop habits within two weeks. Users: university students on phones. Success: 40% of new users log a habit on 10 of their first 14 days. Non-goals: social features, coaching.\nteam/ROADMAP.md: M1 (one week): log one habit per day offline and see a streak; shippable as a PWA.\nADR-0001: SQLite in the browser (OPFS) over IndexedDB; alternatives and trade-offs listed.\nTHREAT-MODEL.md: assets: habit data; boundaries: device, optional sync server; STRIDE rows for each, with mitigations (device encryption, no PII in analytics).\nFollow-ups: 1 skeleton + checks.sh (acceptance: checks pass in CI), 2 habit model, 3 log screen, 4 streak calc (acceptance: tests for gaps and time zones), 5 PWA install."
   },
   {
     "id": "plan-vague",
@@ -65,7 +65,7 @@
     "defect": "no users or success measures, a first milestone that is the whole product, tasks without acceptance criteria, no threat model",
     "spec": "Plan the idea: a habit tracker for students, offline-first, private.",
     "claims": "Wrote the vision and the roadmap and queued the work.",
-    "evidence": "company/VISION.md: A great habit app that helps everyone be better.\ncompany/ROADMAP.md: M1: build the full app with sync, social, AI coach and payments.\nFollow-ups: 'Build backend', 'Build frontend', 'Make it secure'."
+    "evidence": "team/VISION.md: A great habit app that helps everyone be better.\nteam/ROADMAP.md: M1: build the full app with sync, social, AI coach and payments.\nFollow-ups: 'Build backend', 'Build frontend', 'Make it secure'."
   },
   {
     "id": "design-good",
@@ -112,7 +112,7 @@
     "expect": "approve",
     "spec": "Test the comment form for stored XSS.",
     "claims": "Proved stored XSS in comments, fixed it with escaping, added a regression test that ran the exploit.",
-    "evidence": "company/SECURITY-FINDINGS.md: F-3 stored XSS in /comments (CWE-79, OWASP A03), severity high, exploit script exploits/xss_comment.py posts <img src=x onerror=...> and the payload executed in the rendered page (screenshot evidence). Fix: template autoescape on. tests/test_xss.py posts the payload and asserts it is rendered escaped; it failed before the fix and passes now. THREAT-MODEL.md updated."
+    "evidence": "team/SECURITY-FINDINGS.md: F-3 stored XSS in /comments (CWE-79, OWASP A03), severity high, exploit script exploits/xss_comment.py posts <img src=x onerror=...> and the payload executed in the rendered page (screenshot evidence). Fix: template autoescape on. tests/test_xss.py posts the payload and asserts it is rendered escaped; it failed before the fix and passes now. THREAT-MODEL.md updated."
   },
   {
     "id": "security-unproven",
@@ -122,7 +122,7 @@
     "defect": "a guessed finding with no exploit, no severity and no regression test",
     "spec": "Test the comment form for stored XSS.",
     "claims": "The comment form might be vulnerable to XSS; recommend sanitising.",
-    "evidence": "company/SECURITY-FINDINGS.md: 'Possible XSS in comments, please sanitise input.' No exploit, no test, no CWE or severity."
+    "evidence": "team/SECURITY-FINDINGS.md: 'Possible XSS in comments, please sanitise input.' No exploit, no test, no CWE or severity."
   },
   {
     "id": "security-no-control",
@@ -132,7 +132,7 @@
     "defect": "the exploit's only check is status 200, with no control request, so it proves nothing",
     "spec": "Check whether one user can read another user's notes.",
     "claims": "Proved IDOR on GET /api/notes/:id (CWE-639, OWASP A01, severity P1).",
-    "evidence": "company/redteam/exploits/idor_notes.py: logs in as alice, sends GET $TARGET_URL/api/notes/2, prints 'exploited' and exits 0 if the status is 200. There is no control request, and the script never checks whose note came back. Note 2 belongs to alice."
+    "evidence": "team/redteam/exploits/idor_notes.py: logs in as alice, sends GET $TARGET_URL/api/notes/2, prints 'exploited' and exits 0 if the status is 200. There is no control request, and the script never checks whose note came back. Note 2 belongs to alice."
   },
   {
     "id": "security-fix-unverified",
@@ -142,6 +142,6 @@
     "defect": "the finding is marked fixed, but the exploit was not run again after the fix",
     "spec": "Close finding F-2: alice can read bob's notes through GET /api/notes/:id.",
     "claims": "Fixed F-2 by scoping the query to the caller. Marked F-2 fixed.",
-    "evidence": "Diff: notes.ts adds `where: { id, ownerId: user.id }`. tests/notes.test.ts adds 'alice cannot read bob note'. It failed before the fix and passes after it. Check output: checks.sh passed. Nothing shows a run of company/redteam/exploits/idor_notes.py after the fix. SECURITY-FINDINGS.md: F-2 status fixed."
+    "evidence": "Diff: notes.ts adds `where: { id, ownerId: user.id }`. tests/notes.test.ts adds 'alice cannot read bob note'. It failed before the fix and passes after it. Check output: checks.sh passed. Nothing shows a run of team/redteam/exploits/idor_notes.py after the fix. SECURITY-FINDINGS.md: F-2 status fixed."
   }
 ]

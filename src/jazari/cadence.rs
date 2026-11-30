@@ -29,21 +29,21 @@ pub const JOBS: [Job; 7] = [
         key: "dependencies",
         role: "supply-chain-engineer",
         title: "Check dependencies for known vulnerabilities",
-        brief: "Run the vulnerability scanner for this product's ecosystem (for example pip-audit or npm audit). Update each vulnerable dependency to a fixed, pinned version, and make the checks pass. If the checks don't scan dependencies yet, add the scan to company/checks.sh.",
+        brief: "Run the vulnerability scanner for this product's ecosystem (for example pip-audit or npm audit). Update each vulnerable dependency to a fixed, pinned version, and make the checks pass. If the checks don't scan dependencies yet, add the scan to team/checks.sh.",
         days: [7.0, 3.0, 1.0],
     },
     Job {
         key: "red-team",
         role: "red-team",
         title: "Red-team the app",
-        brief: "Attack the product as it runs locally, at a loopback address only, against a throwaway database. First run every earlier exploit in company/redteam/exploits/. Then check access control for each route as anonymous, a user, a second user and an admin. Then attack the 6 highest-ranked threats: authentication, object-level access, injection and business logic. Prove each finding with an exploit script that has a harmless control request. Record the proven findings and a verdict in company/SECURITY-FINDINGS.md, and return a blue-team fix task for each one.",
+        brief: "Attack the product as it runs locally, at a loopback address only, against a throwaway database. First run every earlier exploit in team/redteam/exploits/. Then check access control for each route as anonymous, a user, a second user and an admin. Then attack the 6 highest-ranked threats: authentication, object-level access, injection and business logic. Prove each finding with an exploit script that has a harmless control request. Record the proven findings and a verdict in team/SECURITY-FINDINGS.md, and return a blue-team fix task for each one.",
         days: [30.0, 7.0, 3.0],
     },
     Job {
         key: "ux",
         role: "ux-designer",
         title: "Audit one main flow for usability and accessibility",
-        brief: "Pick the main user flow that was audited longest ago (see company/UX-NOTES.md). Check it for usability and for WCAG 2.2 AA. Fix the small problems, and return larger ones as follow-ups. Record what you checked in company/UX-NOTES.md.",
+        brief: "Pick the main user flow that was audited longest ago (see team/UX-NOTES.md). Check it for usability and for WCAG 2.2 AA. Fix the small problems, and return larger ones as follow-ups. Record what you checked in team/UX-NOTES.md.",
         days: [30.0, 7.0, 7.0],
     },
     Job {
@@ -64,7 +64,7 @@ pub const JOBS: [Job; 7] = [
         key: "next",
         role: "product-manager",
         title: "Find the next improvement",
-        brief: "Read company/VISION.md, company/ROADMAP.md, the feedback in company/RESEARCH.md and the founder's preferences. Choose at most 3 small improvements that help users most for the least work, and return them as follow-ups with acceptance criteria. Update the roadmap. Don't plan anything that needs money, production access or contact with real users without the founder's approval.",
+        brief: "Read team/VISION.md, team/ROADMAP.md, the feedback in team/RESEARCH.md and the founder's preferences. Choose at most 3 small improvements that help users most for the least work, and return them as follow-ups with acceptance criteria. Update the roadmap. Don't plan anything that needs money, production access or contact with real users without the founder's approval.",
         days: [14.0, 7.0, 3.0],
     },
 ];

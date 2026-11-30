@@ -128,6 +128,18 @@ pub fn show(repo: &Path, rev: &str, path: &str) -> Option<String> {
     run(repo, &["show", &format!("{rev}:{path}")]).ok()
 }
 
+/// The folder in a product repo that holds the team's memory: the vision, the roadmap, the
+/// decisions, the lessons, `checks.sh` and `EGRESS`.
+pub const TEAM: &str = "team";
+/// The team folder's earlier name. Products made with it keep working.
+pub const OLD_TEAM: &str = "company";
+
+/// A repo's team folder, given a test for whether a folder exists: `team` when it exists, else
+/// `company` when that exists, else `team` for a new product.
+pub fn team_folder(exists: impl Fn(&str) -> bool) -> &'static str {
+    if !exists(TEAM) && exists(OLD_TEAM) { OLD_TEAM } else { TEAM }
+}
+
 /// Whether a change is only documentation (`*.md`), which skips code and security review.
 pub fn docs_only(files: &[String]) -> bool {
     !files.is_empty() && files.iter().all(|f| f.ends_with(".md"))
@@ -409,9 +421,24 @@ pub mod tests {
         let Stage::Ready(staged) = stage(&r, "main", &head(&r, "refs/heads/jazari/task-4").unwrap(), "m").unwrap() else { panic!() };
         advance(&r, "main", &staged).unwrap();
         assert_eq!(commits_ahead(&r, "elsewhere", "main"), 2);
-        assert!(docs_only(&["company/VISION.md".into(), "README.md".into()]) && !docs_only(&["company/checks.sh".into()]) && !docs_only(&[]));
+        assert!(docs_only(&["team/VISION.md".into(), "README.md".into()]) && !docs_only(&["team/checks.sh".into()]) && !docs_only(&[]));
         assert_eq!(show(&r, "main", "b.txt").as_deref(), Some("b"));
         std::fs::remove_dir_all(r.with_extension("work")).ok();
+        std::fs::remove_dir_all(r).ok();
+    }
+
+    #[test]
+    fn the_team_folder_is_team_then_the_old_company_folder() {
+        let has = |dirs: &'static [&'static str]| move |d: &str| dirs.contains(&d);
+        assert_eq!(team_folder(has(&["team"])), "team");
+        assert_eq!(team_folder(has(&["company"])), "company", "an older product keeps its folder");
+        assert_eq!(team_folder(has(&["team", "company"])), "team");
+        assert_eq!(team_folder(has(&[])), "team", "a new product gets team/");
+        // The supervisor tests for a folder with `show`, which finds folders as well as files.
+        let r = repo("team");
+        std::fs::create_dir_all(r.join("company")).unwrap();
+        commit(&r, "company/EGRESS", "api.stripe.com\n");
+        assert_eq!(team_folder(|d| show(&r, "main", d).is_some()), "company");
         std::fs::remove_dir_all(r).ok();
     }
 

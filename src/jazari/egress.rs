@@ -8,15 +8,16 @@
 //! it can't resolve outside names or send data out in DNS queries. Container names still resolve
 //! through Docker's own DNS.
 //!
-//! The allow list is [`BASE_HOSTS`] plus the hosts in the base branch's `company/EGRESS`, so a
+//! The allow list is [`BASE_HOSTS`] plus the hosts in the base branch's `team/EGRESS`, so a
 //! worker's branch can't add a host before it is reviewed. The proxy logs each host it refuses;
 //! the supervisor reads them after a run.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// The product's own list of extra hosts, one per line; `*.example.com` allows its subdomains.
-pub const FILE: &str = "company/EGRESS";
+/// The product's own list of extra hosts in its team folder, one per line; `*.example.com` allows
+/// its subdomains.
+pub const FILE: &str = "EGRESS";
 pub const IMAGE: &str = "jazari-egress:1";
 const DOCKERFILE: &str = include_str!("../../assets/jazari/egress.Dockerfile");
 const PORT: u16 = 8888;
@@ -56,7 +57,7 @@ fn valid_host(host: &str) -> bool {
         })
 }
 
-/// The allow list: the base hosts and the valid lines of `company/EGRESS`, without duplicates.
+/// The allow list: the base hosts and the valid lines of `team/EGRESS`, without duplicates.
 pub fn hosts(file: Option<&str>) -> Vec<String> {
     let extra = file.unwrap_or("").lines().map(|l| l.split('#').next().unwrap_or("").trim().to_ascii_lowercase());
     let mut all: Vec<String> = BASE_HOSTS.iter().map(|h| h.to_string()).chain(extra.filter(|h| valid_host(h))).collect();

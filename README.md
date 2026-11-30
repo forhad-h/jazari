@@ -1,6 +1,6 @@
 # jazari
 
-jazari is a small AI software company that runs on your Claude subscription, and a live dashboard
+jazari is a small AI software team that runs on your Claude subscription, and a live dashboard
 for every Claude Code session on your machine. It has two parts:
 
 - **`jazari build`** builds products. You bring an idea, on the command line or from Telegram. A team of
@@ -652,7 +652,7 @@ Only the supervisor writes the audit record. It copies each change of a message'
 
 ### Building products
 
-jazari runs a small AI software company on your Claude subscription. You bring the ideas, and it plans, builds,
+jazari runs a small AI software team on your Claude subscription. You bring the ideas, and it plans, builds,
 reviews and merges them. It asks you only for decisions and approvals.
 
 ```sh
@@ -726,7 +726,7 @@ Elsewhere, set `JAZARI_CLAUDE_TOKEN`. Docker must be running. New products' repo
 `~/.jazari/build/products/` (under `JAZARI_HOME` when it is set), or in the folder set by `jazari.products_dir`
 in `settings.json`.
 
-**The company.** Each task names a role from `jazari build personas`. There are 36 roles:
+**The team.** Each task names a role from `jazari build personas`. There are 36 roles:
 - **Leadership and planning:** Chief of Staff, Product Manager, Architect, Security Architect, CISO, Tech Lead.
 - **Engineering:** backend, frontend, mobile, data, ML, edge/offline, platform/SRE, database.
 - **Design:** UX, UI, accessibility, technical writing.
@@ -736,12 +736,12 @@ in `settings.json`.
 **Red team and blue team.** A security finding counts only when a script proves it.
 1. The red team starts the product inside its container, at a loopback address, against a throwaway database. It
    attacks nothing else.
-2. It first runs every earlier exploit in `company/redteam/exploits/` again, so an old hole that comes back is found.
+2. It first runs every earlier exploit in `team/redteam/exploits/` again, so an old hole that comes back is found.
 3. It calls every route as anonymous, a user, a second user and an admin, and then attacks the 6 highest-ranked
-   threats from `company/THREAT-MODEL.md`.
+   threats from `team/THREAT-MODEL.md`.
 4. Each exploit sends the attack and a harmless control request. It prints `exploited` only when the attack works
    and the control does not. Ideas that no exploit proves are listed as tried, never as findings.
-5. Each proven finding goes to `company/SECURITY-FINDINGS.md` with a verdict, a severity and OWASP, CWE and WSTG
+5. Each proven finding goes to `team/SECURITY-FINDINGS.md` with a verdict, a severity and OWASP, CWE and WSTG
    tags, and becomes a blue-team task.
 6. The blue team writes a regression test that fails first, makes the smallest fix, and runs the exploit again.
    The finding is fixed only when the exploit prints `safe`. Otherwise the blue team marks it "fix unverified", and
@@ -751,9 +751,12 @@ This red-team process is strong automated testing, but it does not replace a hum
 - **Growth:** market, research, growth, communications, support.
 
 Planning roles use the plan's lead model (Opus on Max), building roles use Sonnet, and support uses Haiku. A new idea
-goes to the Chief of Staff. It writes `company/VISION.md`, the roadmap, an architecture ADR, the threat model and
+goes to the Chief of Staff. It writes `team/VISION.md`, the roadmap, an architecture ADR, the threat model and
 `SECURITY.md`, and then queues the first milestone's tasks. They run in order: each starts once the one before it
-is merged. These files in the product's repo are the team's memory.
+is merged. These files are in the `team/` folder of the product's repo, and they are the team's memory. A product
+that has a `company/` folder from an earlier version keeps it. jazari reads the same files there, and it
+tells the workers to use that folder. A branch can't add a second folder: it can only move all of `company/` to
+`team/` in one change.
 
 **The pipeline: nothing a worker claims is trusted until it is verified.** Every task runs as a fresh
 headless Claude session, in the product's container, inside a fresh clone that jazari makes in
@@ -763,7 +766,7 @@ never switched. The worker's commits come back as a git bundle, which jazari fet
 worker writes can run there. A branch with new commits passes these gates in order:
 
 1. **Harness checks.** These are deterministic and cost no tokens:
-   - jazari runs `company/checks.sh` (build, tests, linters, type checks) in the container, on a fresh clone of
+   - jazari runs `team/checks.sh` (build, tests, linters, type checks) in the container, on a fresh clone of
      the branch. The script comes from `main`, not from the branch, so a worker can't weaken the gate it is
      judged by. Until `main` has a script, the branch's new one is used once; jazari tells you, and that
      change gets full code and security review;
@@ -782,8 +785,8 @@ worker writes can run there. A branch with new commits passes these gates in ord
    - at least 80% of all criteria must pass;
    - the overall score must be 4 or 5.
 3. **Code review, then security review.** Both reviewers are read-only. Changes to `*.md` files only skip both
-   reviews; any other change, `company/checks.sh` included, gets both.
-4. **The merge queue.** The merge commit is built aside, `company/checks.sh` runs again on the merged result, and
+   reviews; any other change, `team/checks.sh` included, gets both.
+4. **The merge queue.** The merge commit is built aside, `team/checks.sh` runs again on the merged result, and
    only then does `main` move.
 
 A failed gate sends a fix task back to the role that built the branch. The fix carries the findings, the failed
@@ -891,8 +894,8 @@ messages that are sorted as feedback. A small batched call turns the signals int
 
 **It learns from its own rework.** When a branch needed fixes before it merged, jazari draws a one-line lesson
 from what the gates found. The next workers get it, and every 5 lessons a task writes them into the product's
-`company/LEARNINGS/`. When the same review criterion fails 3 times in two weeks, jazari proposes an automatic check
-in `company/checks.sh`, which is the cheapest lasting fix. You accept it with one tap.
+`team/LEARNINGS/`. When the same review criterion fails 3 times in two weeks, jazari proposes an automatic check
+in `team/checks.sh`, which is the cheapest lasting fix. You accept it with one tap.
 
 **It improves the team itself.** From time to time, jazari holds a team retro. It looks at which review
 criteria failed, and it proposes changes to the roles and the rubrics:
@@ -936,14 +939,14 @@ out. Its worker container is only on that network. Its one way out is the produc
 - the package registries: `registry.npmjs.org`, `pypi.org`, `files.pythonhosted.org`, `crates.io`,
   `index.crates.io` and `static.crates.io`
 - GitHub: `github.com`, `codeload.github.com` and `objects.githubusercontent.com`
-- the hosts in the product's `company/EGRESS`, one per line. `*.example.com` allows the subdomains of
+- the hosts in the product's `team/EGRESS`, one per line. `*.example.com` allows the subdomains of
   `example.com`.
 
-jazari reads `company/EGRESS` from the default branch, so a worker's branch can't add a host before it is
+jazari reads `team/EGRESS` from the default branch, so a worker's branch can't add a host before it is
 reviewed. A change to the file gets the full code review and security review. The proxy tunnels only to port
 443. The container's DNS server is set to an address where nothing answers. So it can't look up outside
 names, or send data out inside DNS queries. Each host that the proxy refuses goes in the audit record as
-`egress.denied`. Telegram asks you once per product and host whether to add it to `company/EGRESS`.
+`egress.denied`. Telegram asks you once per product and host whether to add it to `team/EGRESS`.
 
 Workers run with permissions bypassed, which applies only inside that container. Only the Claude runs get the
 login token; the checks and git commands don't. A run is stopped after 45 minutes.
@@ -969,7 +972,7 @@ and jazari says so when it builds that image.
   prompt, an issue or a file of the repo opens that way out. Keep tokens out of what the workers read.
 - **The rule to ask first.** The workers must ask you before a deploy, a spend or contact with users. That is
   still a rule that they follow. But the proxy makes it hard to break. Production APIs, payment providers and
-  mail services are not on the allow list unless you add them to `company/EGRESS`.
+  mail services are not on the allow list unless you add them to `team/EGRESS`.
 - **The audit record's check stays on your Mac.** Someone with access to your Mac can rewrite the record and its
   saved head together, and `jazari build audit` won't notice. A copy that this machine can't change would fix
   that, and it is planned.

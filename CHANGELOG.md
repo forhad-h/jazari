@@ -6,6 +6,7 @@ GitHub release. Keep each bullet to one short line.
 ## Unreleased
 
 - Every plan now keeps 30% of the 5-hour and 25% of the 7-day window for you (Max plans kept 10%–15%)
+- Each product's team folder is now `team/`. Products with a `company/` folder keep working
 - The worker image has Rust with clippy and rustfmt, so products whose checks run cargo can build
 - A task that asks about the same thing after 2 of your answers gets a "still blocked" card that lists them
 - That card has no buttons, so the same answer is not sent again; jazari does not answer it by itself
