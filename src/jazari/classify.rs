@@ -155,6 +155,15 @@ pub fn bare_command(text: &str) -> Option<String> {
     super::commands::find(&word).filter(|_| !word.contains(char::is_whitespace)).map(|s| format!("Did you mean /{}? Send it with the slash, or /help for the commands.", s.name))
 }
 
+/// A plain message that replies to a task's card is the answer to that task, with no model call.
+/// `replied_task` is the task of the card that the message replies to, when that is known.
+pub fn reply_to_card(cmd: super::commands::Command, replied_task: Option<i64>) -> super::commands::Command {
+    match (cmd, replied_task) {
+        (super::commands::Command::Plain(text), Some(task)) => super::commands::Command::Answer { task, text },
+        (cmd, _) => cmd,
+    }
+}
+
 /// A message that waits for the founder's tap, stored under a short key.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Held {
@@ -278,5 +287,13 @@ mod tests {
         let k = hold(&s, &h).unwrap();
         assert_eq!(take(&s, &k, 100.0 + HOLD_SECS + 1.0).unwrap(), None, "too old");
         assert_eq!(take(&s, "nope", 0.0).unwrap(), None);
+    }
+
+    #[test]
+    fn a_reply_to_a_card_is_the_answer_without_a_model_call() {
+        use super::super::commands::Command;
+        assert_eq!(reply_to_card(Command::Plain("Stripe".into()), Some(39)), Command::Answer { task: 39, text: "Stripe".into() });
+        assert_eq!(reply_to_card(Command::Plain("Stripe".into()), None), Command::Plain("Stripe".into()));
+        assert_eq!(reply_to_card(Command::Status, Some(39)), Command::Status, "a command stays a command");
     }
 }

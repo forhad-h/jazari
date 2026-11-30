@@ -27,9 +27,11 @@ pub trait Ops: commands::Ops {
 }
 
 /// The reply to one message from the paired chat; `tapped` says it came from a button rather
-/// than from the founder's typing.
-pub fn handle_from(text: &str, ops: &dyn Ops, tapped: bool) -> commands::Reply {
-    commands::reply(commands::parse(text, &ops.context()), Surface::Telegram, ops, tapped)
+/// than from the founder's typing. `replied_task` is the task of the card that the message replies
+/// to, when that is known: then the message is the answer to that task.
+pub fn handle_from(text: &str, ops: &dyn Ops, tapped: bool, replied_task: Option<i64>) -> commands::Reply {
+    let cmd = super::classify::reply_to_card(commands::parse(text, &ops.context()), replied_task);
+    commands::reply(cmd, Surface::Telegram, ops, tapped)
 }
 
 impl Ops for Machine {
@@ -199,7 +201,8 @@ pub fn serve_once<T: Transport>(bot: &Bot<T>, chat: i64, offset: Option<i64>, op
             // A plain message waits for a model call: Telegram shows "typing" meanwhile.
             let _ = bot.transport.call("sendChatAction", &[("chat_id", chat.to_string()), ("action", "typing".into())], 0);
         }
-        let reply = handle_from(&u.text, ops, u.callback.is_some());
+        // The task of a replied-to card is not known yet, so a reply is sorted like any message.
+        let reply = handle_from(&u.text, ops, u.callback.is_some(), None);
         bot.send_with_buttons(chat, &reply.text, &reply.buttons)?; // push: a reply to the founder's command
     }
     Ok(next.or(offset))
@@ -553,14 +556,14 @@ mod tests {
                 continue;
             }
             let before = ops.log.borrow().len();
-            handle_from(text, &ops, false);
+            handle_from(text, &ops, false, None);
             if reach(&cmd) == Reach::Reply {
                 assert_eq!(ops.log.borrow().len(), before, "{text} only replies in Telegram");
             }
         }
         // /tell and /stop do nothing and say where to go instead.
         for text in ["/tell abcd1234 use staging", "/stop abcd1234"] {
-            assert_eq!(handle_from(text, &ops, false).text, HOST_ONLY);
+            assert_eq!(handle_from(text, &ops, false, None).text, HOST_ONLY);
         }
         let help = crate::jazari::commands::help(Some("all"), crate::jazari::commands::Surface::Telegram);
         assert!(!help.contains("/tell") && !help.contains("/stop"));
