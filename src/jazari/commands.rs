@@ -370,6 +370,8 @@ fn run_job(rest: &str, ctx: &Ctx) -> Command {
     let words: Vec<&str> = rest.split_whitespace().collect();
     let (job, product) = match words.as_slice() {
         [] => return Command::Jobs,
+        // The documented order first: `/run next docs` is the `next` job on product `docs`.
+        [j, p] if cadence::find(j).is_some() && ctx.is_product(p) => (*j, Some(*p)),
         [p, j] if ctx.is_product(p) && cadence::find(j).is_some() => (*j, Some(*p)),
         [j] => (*j, None),
         [j, p] => (*j, Some(*p)),
@@ -787,8 +789,10 @@ impl Ops for Machine {
         let p = store.product(product)?.ok_or_else(|| anyhow::anyhow!("no product called {product}. /products lists them"))?;
         let repo = std::path::Path::new(&p.repo);
         let head = super::git::default_branch(repo).ok().and_then(|b| super::git::head(repo, &b)).unwrap_or_default();
-        let id = cadence::queue_now(&store, product, job, &head, crate::now())?;
-        Ok(format!("Queued task #{id}: {} (role {}). The schedule counts it as run now.", job.title, job.role))
+        Ok(match cadence::queue_now(&store, product, job, &head, crate::now())? {
+            cadence::Queued::New(id) => format!("Queued task #{id}: {} (role {}). The schedule counts it as run now.", job.title, job.role),
+            cadence::Queued::Already(id) => format!("Task #{id} already does this job for {product}: {}. Nothing new was queued.", job.title),
+        })
     }
 
     fn tasks(&self, product: Option<&str>) -> anyhow::Result<String> {
@@ -1233,6 +1237,8 @@ pub(crate) mod tests {
         assert_eq!(p("/run RED-TEAM notes"), Command::RunJob { product: "notes".into(), job: "red-team".into() });
         assert_eq!(p("/run notes bugs"), Command::RunJob { product: "notes".into(), job: "bugs".into() }, "the product may come first");
         assert_eq!(p("/run"), Command::Jobs);
+        let clash = ctx(&["next", "docs"], None);
+        assert_eq!(parse("/run next docs", &clash), Command::RunJob { product: "docs".into(), job: "next".into() }, "job then product wins when both readings fit");
         let send = |t: &str| reply(p(t), Surface::Telegram, &ops, false);
         assert_eq!(send("/run red-team").text, "[shop] ok");
         assert_eq!(*ops.log.borrow(), ["run_job shop red-team"]);

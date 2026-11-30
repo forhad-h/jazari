@@ -119,12 +119,26 @@ pub fn list() -> String {
 /// Queues a job now as a normal task for a product, and records it as run, so the schedule
 /// doesn't queue it again before its interval has passed. `head` is the head of the product's
 /// main branch, or empty when it can't be read.
-pub fn queue_now(store: &Store, product: &str, job: &Job, head: &str, now: f64) -> anyhow::Result<i64> {
+/// What `/run` did: queued a new task, or found one that already does the job.
+#[derive(Debug, PartialEq)]
+pub enum Queued {
+    New(i64),
+    Already(i64),
+}
+
+pub fn queue_now(store: &Store, product: &str, job: &Job, head: &str, now: f64) -> anyhow::Result<Queued> {
     anyhow::ensure!(store.product(product)?.is_some(), "no product called {product}");
-    let brief = format!("{}\n\nThe founder asked for this scheduled job now, with /run {}.", job.brief, job.key);
-    let id = store.add_task(&super::store::NewTask { product, role: job.role, title: job.title, brief: &brief, ..Default::default() }, now)?;
+    // A job that is already queued, running or waiting for the founder is not queued twice,
+    // because a second copy would spend the usage window again for the same work.
+    let open = store.tasks(Some(product), usize::MAX)?.into_iter().find(|t| t.role == job.role && t.title == job.title && ["queued", "running", "blocked"].contains(&t.status.as_str()));
+    if let Some(t) = open {
+        return Ok(Queued::Already(t.id));
+    }
+    // The mark goes first: if the task can't be added, the job only waits for its next turn, and
+    // a retry can't queue it twice.
     mark(store, product, job, head, now)?;
-    Ok(id)
+    let brief = format!("{}\n\nThe founder asked for this scheduled job now, with /run {}.", job.brief, job.key);
+    Ok(Queued::New(store.add_task(&super::store::NewTask { product, role: job.role, title: job.title, brief: &brief, ..Default::default() }, now)?))
 }
 
 #[cfg(test)]
@@ -153,7 +167,8 @@ mod tests {
         let store = Store::memory();
         store.add_product("shop", "/r", 0.0).unwrap();
         let red = find(" Red-Team").unwrap();
-        let id = queue_now(&store, "shop", red, "a1", 0.0).unwrap();
+        let Queued::New(id) = queue_now(&store, "shop", red, "a1", 0.0).unwrap() else { panic!("a new task") };
+        assert_eq!(queue_now(&store, "shop", red, "a1", 0.0).unwrap(), Queued::Already(id), "an open job is not queued twice");
         let task = store.tasks(Some("shop"), 10).unwrap().into_iter().find(|t| t.id == id).unwrap();
         assert_eq!((task.role.as_str(), task.title.as_str(), task.status.as_str()), ("red-team", "Red-team the app", "queued"));
         assert!(task.brief.starts_with(red.brief) && task.brief.contains("/run red-team"), "{}", task.brief);

@@ -1084,9 +1084,10 @@ jazari makes this text from the tables that its code runs on, so the names in it
 
 Two parts of jazari send the manifest to Claude:
 
-- The prompt and skill generator (`n` in the dashboard) gets the whole manifest. An idea can be about
-  jazari itself, such as "a prompt about jazari's red-teaming". Then the draft uses the exact names, such
-  as the `red-team` role and `/run red-team`. The generator does not ask you for a name that the manifest gives.
+- The prompt and skill generator (`n` in the dashboard) gets the whole manifest when your idea, its name or
+  your feedback says "jazari", such as "a prompt about jazari's red-teaming". Then the draft uses the exact
+  names, such as the `red-team` role and `/run red-team`, and the generator does not ask you for them. Other
+  ideas don't get the manifest.
 - A plain message to jazari, in Telegram or in the build shell, gets the commands and the jobs. So a
   question such as "how do I start red-teaming?" gets an answer that names `/run red-team`.
 
