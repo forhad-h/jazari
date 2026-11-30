@@ -120,6 +120,8 @@ enum Top {
     },
     /// Remove jazari's hooks from ~/.claude/settings.json.
     Uninstall,
+    /// Print what jazari has: the build commands, roles, scheduled jobs and team/ files (--format json for tools).
+    Manifest(jazari::manifest::ManifestArgs),
     /// Update jazari to the latest release (or turn automatic updates on/off with --auto).
     Update(update::UpdateArgs),
     /// Hook entrypoint called by Claude Code (reads hook JSON on stdin).
@@ -146,6 +148,7 @@ impl Top {
             Top::Claude(a) => Some(Cmd::Claude(a)),
             Top::Install { no_statusline, refresh, exe } => Some(Cmd::Install { no_statusline, refresh, exe }),
             Top::Uninstall => Some(Cmd::Uninstall),
+            Top::Manifest(a) => Some(Cmd::Manifest(a)),
             Top::Update(a) => Some(Cmd::Update(a)),
             Top::Hook => Some(Cmd::Hook),
             Top::Statusline => Some(Cmd::Statusline),
@@ -172,6 +175,8 @@ enum Cmd {
     },
     #[command(hide = true)]
     Uninstall,
+    #[command(hide = true)]
+    Manifest(jazari::manifest::ManifestArgs),
     /// Index new transcript data into the usage history.
     Sync,
     /// Show or set how many days of usage history are kept (default 30).
@@ -313,6 +318,7 @@ fn dispatch(cmd: Option<Cmd>) -> anyhow::Result<()> {
             act::run(&act::Action::new(act::Kind::Install, "~/.claude/settings.json").detail("install"), || install::install(!no_statusline))
         }
         Some(Cmd::Uninstall) => act::run(&act::Action::new(act::Kind::Install, "~/.claude/settings.json").detail("uninstall"), install::uninstall),
+        Some(Cmd::Manifest(args)) => jazari::manifest::run(args),
         Some(Cmd::Sync) => report::sync_now(),
         Some(Cmd::Retention(args)) => report::retention(args),
         Some(Cmd::Total(args)) => report::total(args),

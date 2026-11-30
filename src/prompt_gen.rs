@@ -181,7 +181,12 @@ pub fn stdin_text(req: &Request) -> String {
     if !req.other_files.is_empty() {
         out += &format!("<other_files>\n{}\n</other_files>\n", req.other_files.join("\n"));
     }
-    out
+    out + &manifest_tag()
+}
+
+/// What jazari has, with exact names, for an idea about jazari itself.
+fn manifest_tag() -> String {
+    format!("<jazari_manifest>\n{}\n</jazari_manifest>\n", crate::jazari::manifest::render().trim())
 }
 
 /// The generator's system prompt: its instructions for a prompt or a skill, then the output
@@ -906,7 +911,8 @@ mod tests {
     #[test]
     fn the_idea_and_the_revision_go_in_their_own_tags() {
         let first = stdin_text(&Request { idea: "  stop over-explaining in PRs \n".into(), ..Request::default() });
-        assert_eq!(first, "<rough_idea>\nstop over-explaining in PRs\n</rough_idea>\n");
+        assert_eq!(first, format!("<rough_idea>\nstop over-explaining in PRs\n</rough_idea>\n{}", manifest_tag()));
+        assert!(first.contains("<jazari_manifest>\n# jazari manifest") && first.contains("`/run [job] [product]`") && first.contains("`red-team`: Red-team the app"));
         let again = stdin_text(&Request {
             idea: "idea".into(),
             name: "Short PRs".into(),
@@ -916,10 +922,10 @@ mod tests {
         });
         assert_eq!(
             again,
-            "<rough_idea>\nidea\n</rough_idea>\n<preferred_name>\nShort PRs\n</preferred_name>\n<previous_draft>\n# Old\n</previous_draft>\n<feedback>\ncommits too\n</feedback>\n"
+            format!("<rough_idea>\nidea\n</rough_idea>\n<preferred_name>\nShort PRs\n</preferred_name>\n<previous_draft>\n# Old\n</previous_draft>\n<feedback>\ncommits too\n</feedback>\n{}", manifest_tag())
         );
         let no_previous = stdin_text(&Request { idea: "x".into(), feedback: "ignored".into(), ..Request::default() });
-        assert!(!no_previous.contains("feedback"), "feedback only revises a draft");
+        assert!(!no_previous.contains("<feedback>"), "feedback only revises a draft");
     }
 
     #[test]
@@ -1016,6 +1022,7 @@ mod tests {
         let text = stdin_text(&req);
         assert!(text.contains("<skill_file path=\"scripts/a.py\">\nprint(1)\n</skill_file>\n"), "{text}");
         assert!(text.contains("<other_files>\ndata/big.csv\n</other_files>"));
+        assert!(text.contains("<jazari_manifest>"), "the skill generator gets the manifest too");
     }
 
     #[test]

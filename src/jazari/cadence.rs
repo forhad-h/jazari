@@ -98,6 +98,35 @@ pub fn mark(store: &Store, product: &str, job: &Job, head: &str, now: f64) -> an
     store.put(&format!("cadence:{product}:{}", job.key), &format!("{now}|{head}"))
 }
 
+/// The job with this key.
+pub fn find(key: &str) -> Option<&'static Job> {
+    JOBS.iter().find(|j| j.key == key.trim().to_ascii_lowercase())
+}
+
+/// How often a job runs on each plan: "every 30, 7 or 3 days on Pro, Max 5x or Max 20x".
+pub fn every(job: &Job) -> String {
+    let [pro, max5, max20] = job.days;
+    format!("every {pro}, {max5} or {max20} days on Pro, Max 5x or Max 20x")
+}
+
+/// The jobs, one per line, and how to run one now.
+pub fn list() -> String {
+    let mut out = vec!["The scheduled jobs. A product in autonomous mode runs them on its own. To run one now: /run <job> [product].".to_string()];
+    out.extend(JOBS.iter().map(|j| format!("{} – {} (role {}, {})", j.key, j.title, j.role, every(j))));
+    out.join("\n")
+}
+
+/// Queues a job now as a normal task for a product, and records it as run, so the schedule
+/// doesn't queue it again before its interval has passed. `head` is the head of the product's
+/// main branch, or empty when it can't be read.
+pub fn queue_now(store: &Store, product: &str, job: &Job, head: &str, now: f64) -> anyhow::Result<i64> {
+    anyhow::ensure!(store.product(product)?.is_some(), "no product called {product}");
+    let brief = format!("{}\n\nThe founder asked for this scheduled job now, with /run {}.", job.brief, job.key);
+    let id = store.add_task(&super::store::NewTask { product, role: job.role, title: job.title, brief: &brief, ..Default::default() }, now)?;
+    mark(store, product, job, head, now)?;
+    Ok(id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,5 +146,25 @@ mod tests {
         assert_eq!(due(&store, "shop", "a1", Plan::Max5, 4.0 * 86_400.0).unwrap().key, "bugs", "after twice the interval it runs anyway");
         assert!(due(&store, "shop", "b2", Plan::Pro, three_days).is_none(), "Pro runs less often");
         assert!(JOBS.iter().all(|j| crate::jazari::personas::all().iter().any(|p| p.key == j.role)), "every job's role is in the roster");
+    }
+
+    #[test]
+    fn a_job_run_now_is_a_task_with_its_brief_and_is_not_queued_again_at_once() {
+        let store = Store::memory();
+        store.add_product("shop", "/r", 0.0).unwrap();
+        let red = find(" Red-Team").unwrap();
+        let id = queue_now(&store, "shop", red, "a1", 0.0).unwrap();
+        let task = store.tasks(Some("shop"), 10).unwrap().into_iter().find(|t| t.id == id).unwrap();
+        assert_eq!((task.role.as_str(), task.title.as_str(), task.status.as_str()), ("red-team", "Red-team the app", "queued"));
+        assert!(task.brief.starts_with(red.brief) && task.brief.contains("/run red-team"), "{}", task.brief);
+        for j in JOBS.iter().filter(|j| j.key != "red-team") {
+            mark(&store, "shop", j, "a1", 0.0).unwrap();
+        }
+        assert!(due(&store, "shop", "b2", Plan::Max20, 43_200.0).is_none(), "red-team ran now, so it is not due half a day later");
+        assert_eq!(due(&store, "shop", "b2", Plan::Max20, 3.0 * 86_400.0).unwrap().key, "bugs", "the other jobs come first again");
+        assert!(queue_now(&store, "nope", red, "", 0.0).is_err());
+        assert!(find("pentest").is_none());
+        assert!(JOBS.iter().all(|j| list().contains(&format!("{} – {}", j.key, j.title))));
+        assert_eq!(every(red), "every 30, 7 or 3 days on Pro, Max 5x or Max 20x");
     }
 }
