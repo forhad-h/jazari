@@ -10,6 +10,7 @@ GitHub release. Keep each bullet to one short line.
 - That card has no buttons, so the same answer is not sent again; jazari does not answer it by itself
 - A blocked run that names no question (for example only "placeholder") counts as a failed run
 - `jazari build run` shows a spinner with the running task and its time, so you can see that it works
+- `jazari build limits --max-5h 40 --max-7d 30` caps jazari's usage; `--max-tokens-5h` caps its own tokens
 
 ## 1.0.17 - 2026-11-29
 

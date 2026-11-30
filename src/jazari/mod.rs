@@ -90,8 +90,25 @@ pub enum JazariCmd {
     },
     /// Show or set your Claude plan (pro, max5, max20); it sets how hard jazari works and what it keeps for you.
     Plan { plan: Option<String> },
-    /// The last usage reading, and whether jazari would start a task now.
-    Limits,
+    /// The last usage reading, your caps, and whether jazari would start a task now. With options,
+    /// sets the caps; "off" removes one cap.
+    Limits {
+        /// Stop when the whole account has used this percent of the 5-hour window (1-100).
+        #[arg(long = "max-5h", value_name = "PCT")]
+        max_5h: Option<String>,
+        /// Stop when the whole account has used this percent of the 7-day window (1-100).
+        #[arg(long = "max-7d", value_name = "PCT")]
+        max_7d: Option<String>,
+        /// Stop when jazari's own runs have used this many tokens in the 5-hour window (500k, 2M).
+        #[arg(long = "max-tokens-5h", value_name = "TOKENS")]
+        max_tokens_5h: Option<String>,
+        /// Stop when jazari's own runs have used this many tokens in the 7-day window.
+        #[arg(long = "max-tokens-7d", value_name = "TOKENS")]
+        max_tokens_7d: Option<String>,
+        /// Remove all caps; the plan's reserve applies again.
+        #[arg(long, conflicts_with_all = ["max_5h", "max_7d", "max_tokens_5h", "max_tokens_7d"])]
+        clear: bool,
+    },
     /// Run the supervisor: take queued tasks one at a time until stopped (--once: at most one task).
     Run {
         #[arg(long)]
@@ -340,6 +357,10 @@ pub fn run(cmd: JazariCmd) -> anyhow::Result<()> {
             let p = limits::plan();
             let prof = p.profile();
             println!("Plan: {} — keeps {:.0}% of the 5-hour and {:.0}% of the 7-day window for you, up to {} turns per task.", p.label(), prof.reserve_5h, prof.reserve_7d, prof.max_turns);
+            let caps = limits::caps();
+            if !caps.is_empty() {
+                println!("Caps: {} (`jazari build limits`). A percent cap replaces the reserve for its window.", caps.describe());
+            }
             Ok(())
         }
         JazariCmd::Plan { plan: Some(p) } => {
@@ -348,19 +369,24 @@ pub fn run(cmd: JazariCmd) -> anyhow::Result<()> {
             println!("Plan set to {}.", plan.label());
             Ok(())
         }
-        JazariCmd::Limits => {
+        JazariCmd::Limits { clear: true, .. } => {
+            limits::set_caps(&limits::Caps::default())?;
+            println!("Caps removed. jazari keeps the {} plan's reserve for you.", limits::plan().label());
+            Ok(())
+        }
+        JazariCmd::Limits { max_5h: None, max_7d: None, max_tokens_5h: None, max_tokens_7d: None, .. } => {
             let store = open()?;
-            let l: limits::Limits = store.get("limits")?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-            let show = |name: &str, w: Option<limits::Window>| match w {
-                Some(w) => println!("{name}: {:.0}% used{}", w.used_pct, if w.allowed { "" } else { " (refused)" }),
-                None => println!("{name}: no reading yet"),
-            };
-            show("5-hour", l.five_hour);
-            show("7-day ", l.seven_day);
-            match limits::decide(&l, &limits::plan().profile(), crate::now()) {
-                limits::Decision::Go => println!("jazari would start a task now."),
-                limits::Decision::Sleep { reason, .. } => println!("jazari would wait: {reason}."),
-            }
+            print!("{}", limits_report(&store, &limits::plan().profile(), &limits::caps(), crate::now())?);
+            Ok(())
+        }
+        JazariCmd::Limits { max_5h, max_7d, max_tokens_5h, max_tokens_7d, .. } => {
+            let mut caps = limits::caps();
+            set_cap(&mut caps.max_5h_pct, max_5h, limits::parse_pct)?;
+            set_cap(&mut caps.max_7d_pct, max_7d, limits::parse_pct)?;
+            set_cap(&mut caps.max_tokens_5h, max_tokens_5h, limits::parse_tokens)?;
+            set_cap(&mut caps.max_tokens_7d, max_tokens_7d, limits::parse_tokens)?;
+            limits::set_caps(&caps)?;
+            println!("Caps: {}.", caps.describe());
             Ok(())
         }
         JazariCmd::Run { once, skip_evals } => run_supervisor(once, skip_evals),
@@ -806,6 +832,45 @@ pub(crate) fn supervisor_paused() -> bool {
     crate::act::paused_in(&dir())
 }
 
+/// Sets one cap from a command-line value; "off" removes it.
+fn set_cap<T>(cap: &mut Option<T>, value: Option<String>, parse: fn(&str) -> anyhow::Result<T>) -> anyhow::Result<()> {
+    match value.as_deref().map(str::trim) {
+        None => {}
+        Some(v) if v.eq_ignore_ascii_case("off") => *cap = None,
+        Some(v) => *cap = Some(parse(v)?),
+    }
+    Ok(())
+}
+
+/// What `jazari build limits` prints: each window's use and its cap, jazari's own tokens, and
+/// whether jazari would start a task now.
+fn limits_report(store: &store::Store, profile: &limits::Profile, caps: &limits::Caps, now: f64) -> anyhow::Result<String> {
+    let l = limits::reading(store);
+    let spent = limits::spent(store, &l, now)?;
+    let mut out = String::new();
+    let rows = [
+        ("5-hour", l.five_hour, caps.max_5h_pct, profile.reserve_5h, spent.tokens_5h, caps.max_tokens_5h),
+        ("7-day ", l.seven_day, caps.max_7d_pct, profile.reserve_7d, spent.tokens_7d, caps.max_tokens_7d),
+    ];
+    for (name, w, cap, reserve, used, max) in rows {
+        let usage = match w {
+            Some(w) if w.resets_at <= now => "reset since the last reading".into(),
+            Some(w) => format!("{:.0}% used{}", w.used_pct, if w.allowed { "" } else { " (refused)" }),
+            None => "no reading yet".into(),
+        };
+        let stop = cap.map_or(format!("stops at {:.0}% (plan reserve)", 100.0 - reserve), |c| format!("stops at {c}% (your cap)"));
+        let own = max.map_or(format!("jazari {} tokens, no cap", crate::model::fmt_count(used)), |m| {
+            format!("jazari {} of {} tokens", crate::model::fmt_count(used), crate::model::fmt_count(m))
+        });
+        out.push_str(&format!("{name}: {usage}, {stop} · {own}\n"));
+    }
+    match limits::check(store, profile, caps, now)? {
+        limits::Decision::Go => out.push_str("jazari would start a task now.\n"),
+        limits::Decision::Sleep { reason, .. } => out.push_str(&format!("jazari would wait: {reason}.\n")),
+    }
+    Ok(out)
+}
+
 fn open() -> anyhow::Result<store::Store> {
     store::Store::open(&dir().join("jazari.db"))
 }
@@ -1076,6 +1141,25 @@ fn supervise(deps: &supervisor::Deps, once: bool, replaced: &dyn Fn() -> bool) -
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_limits_report_shows_each_cap_and_jazaris_own_tokens() {
+        use super::limits::{Caps, Limits, Plan, Window};
+        let store = super::store::Store::memory();
+        let l = Limits {
+            five_hour: Some(Window { used_pct: 35.0, resets_at: 500.0, allowed: true }),
+            seven_day: Some(Window { used_pct: 20.0, resets_at: 50_000.0, allowed: true }),
+        };
+        store.put("limits", &serde_json::to_string(&l).unwrap()).unwrap();
+        let caps = Caps { max_5h_pct: Some(40), max_tokens_7d: Some(1_000_000), ..Default::default() };
+        let text = super::limits_report(&store, &Plan::Pro.profile(), &caps, 1000.0).unwrap();
+        assert_eq!(
+            text,
+            "5-hour: reset since the last reading, stops at 40% (your cap) · jazari 0 tokens, no cap\n\
+             7-day : 20% used, stops at 75% (plan reserve) · jazari 0 of 1M tokens\n\
+             jazari would start a task now.\n"
+        );
+    }
+
     #[test]
     fn telegram_status_shows_only_jazaris_own_work_and_the_machine() {
         let store = super::store::Store::memory();
