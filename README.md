@@ -616,6 +616,30 @@ In a terminal, `jazari build run` shows a status line under its messages. The li
 the task that runs now. When no task runs, it says why the supervisor waits. It also shows how long
 that has taken. The background
 service writes to a log, so it shows no status line.
+**The build shell.** `jazari build` with no command opens the build shell in the terminal. It works
+like Claude Code: the messages scroll, and the input line stays at the bottom.
+
+```text
+⏸ #39 shop waits for you: Which payment provider? (/answer 39 …)
+› /answer 39 Stripe
+Thanks. Task #39 is back in the queue with your answer.
+jazari build · shop (normal) · supervisor running · #42 qa-engineer: Test the search box · 5h 23% · 7d 41%
+› _
+```
+
+- The shell starts the supervisor, the same as `jazari build run`, and prints its messages over the
+  input line. If a supervisor already runs (the background service or another terminal), the shell
+  starts no second one. Your commands still reach that supervisor, and the shell prints each task
+  that starts to wait for you.
+- The status line sits over the input line. It shows the current product, the supervisor, the
+  running task and the number of tasks that wait for you. It also shows the usage at the last run.
+- Type the same commands as in Telegram. `/help` lists them. A normal message counts as feedback.
+- Before an answer, an approval, an accepted proposal or new work, the shell asks for Touch ID or the
+  Mac password. The Build view in the dashboard does the same. A deny needs no check.
+- `/quit` or Ctrl-D leaves after the running task finishes. Press Ctrl-D again to stop at once: the
+  task then goes back in the queue. Ctrl-C clears the input line.
+- When the input is not a terminal, the shell runs each line as a command and starts no supervisor:
+  `echo /status | jazari build`.
 
 **Before the first run:** save a long-lived Claude login token for the workers. Run `claude setup-token`,
 then on macOS save the token with `security add-generic-password -a "$USER" -s jazari-claude-token -w`.

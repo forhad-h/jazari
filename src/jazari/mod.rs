@@ -25,6 +25,7 @@ mod sandbox;
 pub mod secrets;
 mod service;
 mod spinner;
+mod shell;
 mod store;
 mod supervisor;
 pub mod telegram;
@@ -284,7 +285,9 @@ fn chat() -> anyhow::Result<i64> {
         .ok_or_else(|| anyhow::anyhow!("no Telegram chat is paired; run `jazari build telegram pair`"))
 }
 
-pub fn run(cmd: JazariCmd) -> anyhow::Result<()> {
+/// `jazari build` alone opens the build shell.
+pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
+    let Some(cmd) = cmd else { return shell::run() };
     match cmd {
         JazariCmd::Handoff(a) => crate::handoff::run(a),
         JazariCmd::Rules(a) => crate::rules::run(a),

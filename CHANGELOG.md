@@ -24,6 +24,8 @@ GitHub release. Keep each bullet to one short line.
 - Telegram has `/task`, `/tasks <product>`, `/autoanswer`, `/limits` and `/plan`; each reply names the product
 - `jazari build products`, `use`, `status`, `pause` and `resume` do the same at the computer
 - `jazari build --help` lists the commands in groups, with the first steps
+- `jazari build` alone opens the build shell: it starts the supervisor and takes the same commands as Telegram
+- The shell shows a status line, asks for Touch ID before answers and approvals, and `/quit` waits for the running task
 
 ## 1.0.17 - 2026-11-29
 

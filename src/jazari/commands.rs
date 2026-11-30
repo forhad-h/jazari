@@ -185,6 +185,38 @@ impl Command {
             _ => self.spec().map_or(Scope::Both, |s| s.scope),
         }
     }
+
+    /// Whether the shell asks for Touch ID or the Mac password first, like the Build view: every
+    /// command that approves, answers or starts work for the founder. A deny only stops something.
+    pub fn needs_presence(&self) -> bool {
+        matches!(
+            self,
+            Command::New { .. }
+                | Command::Add { .. }
+                | Command::Idea { .. }
+                | Command::Task { .. }
+                | Command::Answer { .. }
+                | Command::Decide { approve: true, .. }
+                | Command::Proposal { accept: true, .. }
+                | Command::Mode { .. }
+                | Command::AutoAnswer { .. }
+        )
+    }
+
+    /// The reason that the Touch ID or password dialog shows: "jazari is trying to <reason>".
+    pub fn reason(&self) -> String {
+        match self {
+            Command::New { name, .. } | Command::Add { name, .. } => format!("start the product {name}"),
+            Command::Idea { product, .. } => format!("give {product} a new idea"),
+            Command::Task { product, .. } => format!("queue a task for {product}"),
+            Command::Answer { task, .. } => format!("answer build task #{task}"),
+            Command::Decide { task, .. } => format!("approve the request of build task #{task}"),
+            Command::Proposal { id, .. } => format!("accept proposal #{id}"),
+            Command::Mode { product, mode } => format!("set {product} to {mode} mode"),
+            Command::AutoAnswer { product, .. } => format!("change who answers the questions for {product}"),
+            _ => "run a build command".into(),
+        }
+    }
 }
 
 /// The usage line of a command, from the table.
@@ -839,5 +871,16 @@ pub(crate) mod tests {
         assert_eq!(ops.log.borrow()[3], "feedback shop make the buttons green");
         assert!(run("/resume", Surface::Telegram).starts_with("Couldn't: nothing to resume"));
         assert!(run("/answer 4 yes", Surface::Terminal).contains("ok"));
+    }
+
+    #[test]
+    fn approvals_answers_and_new_work_need_presence_in_the_shell() {
+        let c = ctx(&["shop"], Some("shop"));
+        for t in ["/answer 3 yes", "/approve 3", "/idea x", "/task x", "/new a b", "/add a b", "/mode normal", "/autoanswer on", "/accept 1"] {
+            assert!(parse(t, &c).needs_presence(), "{t}");
+        }
+        for t in ["/deny 3", "/ignore 1", "/status", "/feedback x", "/pause", "/use shop"] {
+            assert!(!parse(t, &c).needs_presence(), "{t}");
+        }
     }
 }
