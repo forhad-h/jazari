@@ -19,10 +19,10 @@ Mechanical Devices* describes machines that work on their own.
 ```
  jazari   3 sessions · 1 active · 2 need you                      today 23.0M · all-time 16.1B 
 ╭ Sessions ───────────────────────────────────────────────────────────────────────────────────╮
-│ SESSION                            PROJECT        CONTEXT LEFT  TIME  TOKENS         STATUS │
-│ Fix the flaky login test           jazari         ▰▱▱▱▱ 801.0k   37s    2.0M      APPROVE ● │
-│ Pick a database for reports        notes          ▰▱▱▱▱ 920.4k   37s    8.1k     QUESTION ? │
-│ Dark mode settings              +2 web            ▰▰▱▱▱ 552.6k   12s  414.8k       ACTIVE ◐ │
+│ SESSION                     TYPE   PROJECT        CONTEXT LEFT  TIME  TOKENS         STATUS │
+│ Fix the flaky login test    you    jazari         ▰▱▱▱▱ 801.0k   37s    2.0M      APPROVE ● │
+│ #8 Pick an SMS provider     jazari notes          ▰▱▱▱▱ 920.4k   37s    8.1k     QUESTION ? │
+│ Dark mode settings       +2 you    web            ▰▰▱▱▱ 552.6k   12s  414.8k       ACTIVE ◐ │
 ╰─────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭ Dark mode settings · web ───────────────────╮╭ System ──────────────────────────────────────╮
 │now      › add dark mode to the settings page││cpu      ▰▱▱▱▱▱▱▱▱▱  10%  7.2 of 8 cores idle │
@@ -70,7 +70,7 @@ jazari watch focus       # free memory: choose apps to close (macOS; see "Free m
 
 Restart running Claude Code sessions after `install` so they pick up the hooks.
 
-Keys: `↑↓`/`jk` select · `enter` session details (with its subagents) · `o` read the session's last reply on the whole screen (`y` copies it, `t` sends the session a message) · `y` copy the session name in quotes and its id (`"fix login" (1234…)`) · `t` send the session a message (`ctrl+v` in the box pastes an image) · `x` stop it before its next tool call · `X` interrupt it now · `r` answer the session's permission prompt, question or plan, with an option or your own text (`e`); a question opens full screen with its tabs, option descriptions and previews (after `jazari watch answer --on`) · `u` usage history · `B` Build view: products, tasks and what jazari's workers ask you (see "Build view") · `,` settings: see every setting and change it (see "Settings view") · `D` disk cleanup (`enter` remove, `A` all tier A, `J` ask Claude, `o` auto-clean on/off, `r` rescan) · `p` badges and share to LinkedIn · `P` pin a status window on top of other apps (macOS) · `b` agent board · `c` copy a launch command with your choice of prompts and skills, for a session or an agent team, or only the prompts' file path to paste into a running session; the selected session's project set is ticked, and `s` saves the ticks as that project's set; write your own (`n` new prompt or skill, `e` edit, `d` delete, `v` versions, `u` undo a delete) · `n` write a new prompt from a rough idea · `a` show/hide ended sessions · `m` alerts on/off · `s` cycle sort column (status → project → context → time → tokens) · `S` reverse sort · `?` all keys of the current view · `q` quit.
+Keys: `↑↓`/`jk` select · `enter` session details (with its subagents) · `o` read the session's last reply on the whole screen (`y` copies it, `t` sends the session a message) · `y` copy the session name in quotes and its id (`"fix login" (1234…)`) · `t` send the session a message (`ctrl+v` in the box pastes an image) · `x` stop it before its next tool call · `X` interrupt it now · `r` answer the session's permission prompt, question or plan, with an option or your own text (`e`); a question opens full screen with its tabs, option descriptions and previews (after `jazari watch answer --on`) · for a jazari worker (TYPE `jazari`), `r` opens its task's question in the Build view and `x` stops it (see "Worker sessions in the session list") · `u` usage history · `B` Build view: products, tasks and what jazari's workers ask you (see "Build view") · `,` settings: see every setting and change it (see "Settings view") · `D` disk cleanup (`enter` remove, `A` all tier A, `J` ask Claude, `o` auto-clean on/off, `r` rescan) · `p` badges and share to LinkedIn · `P` pin a status window on top of other apps (macOS) · `b` agent board · `c` copy a launch command with your choice of prompts and skills, for a session or an agent team, or only the prompts' file path to paste into a running session; the selected session's project set is ticked, and `s` saves the ticks as that project's set; write your own (`n` new prompt or skill, `e` edit, `d` delete, `v` versions, `u` undo a delete) · `n` write a new prompt from a rough idea · `a` show/hide ended sessions · `m` alerts on/off · `s` cycle sort column (status → project → context → time → tokens) · `S` reverse sort · `?` all keys of the current view · `q` quit.
 When the window is too narrow for every key hint, the footer ends with `? more`. `?` opens a box with every key of the current view and what each key does. `esc` or `?` closes the box. In a text box, `?` is text, the same as any other letter.
 The mouse wheel works like `↑↓` in every list and pane; to select text with the mouse, hold `Shift` (`Option` in macOS Terminal and iTerm2) while you drag.
 After `kill -9`, the dashboard cannot restore the terminal. Then mouse moves appear in the shell as text such as `35;32;21M`. Run `reset` to fix the terminal.
@@ -933,7 +933,8 @@ jazari build reports --product shop # list the reports
 ### Build view
 
 `B` in the dashboard opens the Build view. It shows jazari's own work: products, tasks and the
-questions that workers ask you. Sessions that you start yourself stay in the session list.
+questions that workers ask you. The workers' runs also show in the session list (see "Worker
+sessions in the session list").
 
 - **Needs you:** every blocked task with a question or an approval, oldest first.
 - **Products:** each product's mode, and how many tasks run, wait for you or wait in the queue.
@@ -952,6 +953,36 @@ needs no check. On Linux and Windows the Build view can only deny. Use `jazari b
 terminal for the rest. The view uses the same code as the `jazari build` commands, and it sends
 nothing to Telegram. When build questions wait, the session list's footer shows their count next
 to `B`.
+
+### Worker sessions in the session list
+
+Each run of a jazari worker shows in the session list next to the sessions that you started. The
+TYPE column says who runs the session: `you`, or `jazari` for a worker. A wide window also shows
+the worker's role, for example `jazari · backend engineer`. The session's name is its task, for
+example `#7 Add rate limiting`, and the project is the product.
+
+A worker runs `claude -p` in the product's container, so its transcript stays in the container.
+For this reason, `jazari build run` saves the output of each run on your computer, in
+`~/.jazari/build/sessions/<product>/task-<id>-<session>.jsonl`. The dashboard reads this file
+as the session's transcript. So `enter` shows the history and the tokens, and `o` shows the last
+reply. When a new run of the product starts, jazari removes the files that are older than 30 days.
+
+The status comes from the task. A worker is `ACTIVE` while its task runs. It is `QUESTION` or
+`APPROVE` while the task waits for you, and it is ended after that. Only the latest run of a task can be active
+or waiting.
+
+A worker can't take a message while it runs, so the keys do different things for a worker:
+
+- `r` opens the Build view on the task's question or approval. You answer it there, with the same
+  Touch ID or password check as everywhere else.
+- `x` (and `X`) stops a running worker. jazari restarts the product's container, which ends the
+  run at once. The task then waits for your reply, so jazari does not run it again until you
+  answer. `x` works only while Claude works on the task. After the run's result, jazari checks
+  the work, and that step can't be stopped. While one stop is in progress, `x` waits for it.
+- `t` says that a worker takes no messages.
+
+A worker's question does not play the dashboard's alert sound. It reaches you through the count
+next to `B` and through Telegram, when the bridge runs.
 
 ### Disk cleanup
 
