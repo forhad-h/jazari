@@ -48,6 +48,10 @@ impl Plan {
     }
 
     pub fn profile(self) -> Profile {
+        // Every plan keeps 30% of the 5-hour and 25% of the 7-day window for the founder's own
+        // sessions. A founder's own week often reaches 60% to 75% of the 7-day window, so a
+        // smaller share would let jazari's work stop the founder's work. Bigger plans get more
+        // turns per task and the lead model, not a smaller share.
         let p = |reserve_5h, reserve_7d, max_turns, lead_model| Profile {
             plan: self,
             reserve_5h,
@@ -58,8 +62,8 @@ impl Plan {
         };
         match self {
             Plan::Pro => p(30.0, 25.0, 15, "claude-sonnet-5-5"),
-            Plan::Max5 => p(15.0, 15.0, 30, "claude-opus-5-5"),
-            Plan::Max20 => p(10.0, 10.0, 50, "claude-opus-5-5"),
+            Plan::Max5 => p(30.0, 25.0, 30, "claude-opus-5-5"),
+            Plan::Max20 => p(30.0, 25.0, 50, "claude-opus-5-5"),
         }
     }
 }
@@ -381,11 +385,14 @@ mod tests {
     }
 
     #[test]
-    fn plans_parse_and_cheaper_plans_keep_more_back() {
+    fn plans_parse_and_every_plan_keeps_the_same_share_back() {
         assert_eq!(Plan::parse(" MAX20 "), Some(Plan::Max20));
         assert_eq!(Plan::parse("auto"), None);
-        let (pro, max) = (Plan::Pro.profile(), Plan::Max20.profile());
-        assert!(pro.reserve_7d > max.reserve_7d && pro.max_turns < max.max_turns);
+        for plan in Plan::ALL {
+            let p = plan.profile();
+            assert_eq!((p.reserve_5h, p.reserve_7d), (30.0, 25.0), "{plan:?}");
+        }
+        assert!(Plan::Pro.profile().max_turns < Plan::Max20.profile().max_turns);
     }
 
     fn limits(five: f64, seven: f64, seven_resets: f64) -> Limits {
