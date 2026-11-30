@@ -374,6 +374,9 @@ pub fn run_checks(d: &Deps, container: &str, dir: &str, script: Option<&str>) ->
         shell(script).into(),
         "-c".into(),
         format!("exec 2>&1\n{script}"),
+        // The script's own path as `$0`, as if it ran as a file from the clone's root. A script
+        // that finds the project from `$(dirname "$0")` then finds it.
+        CHECKS.into(),
     ];
     let mut lines: Vec<String> = Vec::new();
     let code = d.runner.run(container, dir, &command, false, &mut |l| lines.push(l.to_string()));
@@ -1667,7 +1670,9 @@ mod tests {
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].dir, "/work/check-1", "the checks run in the container, on a fresh clone");
         assert!(!checks[0].with_token, "the checks never see the login token");
-        assert!(checks[0].command.last().unwrap().ends_with("make test"), "the base branch's checks script runs");
+        let n = checks[0].command.len();
+        assert!(checks[0].command[n - 2].ends_with("make test"), "the base branch's checks script runs");
+        assert_eq!(checks[0].command[n - 1], CHECKS, "the script gets its own path as $0");
         assert!(w.resets.get() >= 2, "the container restarts before the worker and before the checks");
         let setup = w.runner.of("setup");
         assert!(setup[0].command[2].contains("ln -sfn /work/.skills"), "the skills are linked into the worker's Claude folder");
@@ -1818,7 +1823,8 @@ mod tests {
         *w.repo.files.borrow_mut() = vec!["team/checks.sh".into(), "README.md".into()];
         w.add("Skeleton");
         w.tick();
-        assert!(w.runner.of("checks")[0].command.last().unwrap().ends_with("pytest"), "with no base script, the branch's first one runs");
+        let c = &w.runner.of("checks")[0].command;
+        assert!(c[c.len() - 2].ends_with("pytest"), "with no base script, the branch's first one runs");
         assert!(!w.said("🛡"), "the full review of new checks is automatic, so it isn't pushed: {:?}", w.sent.borrow());
         assert!(w.next().brief.contains("the branch's own new script"));
         w.tick();
@@ -2260,6 +2266,21 @@ mod tests {
         assert_eq!(w.store.task(id).unwrap().unwrap().status, "queued");
         w.caps.set(limits::Caps::default());
         assert!(matches!(w.tick(), Tick::Ran { .. }), "without the cap, the plan keeps 30% back, so work goes on at 45%");
+    }
+
+    /// The harness runs the script's text with `bash -c`, so only the extra argument tells the
+    /// script where it is. A script that moves to its project root from `$0` must end up there.
+    #[cfg(unix)]
+    #[test]
+    fn a_checks_script_that_finds_the_project_from_its_own_path_finds_it() {
+        let dir = std::env::temp_dir().join(format!("jazari-checks-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("team")).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "").unwrap();
+        let script = "cd \"$(dirname \"$0\")/..\"\ntest -f Cargo.toml && echo found";
+        let out = std::process::Command::new("bash").arg("-c").arg(format!("exec 2>&1\n{script}")).arg(CHECKS).current_dir(&dir).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "found");
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
