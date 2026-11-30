@@ -464,7 +464,7 @@ you through jazari.
   `rm -rf build` in session marsad". A typed answer, a plan's file and first line, and a note for a plan are in the dialog too. A note
   for a plan asks too, because Claude follows it like a message from you. So a program that types into the dashboard or imitates it
   cannot approve a tool call. If a dialog names an action you did not choose, cancel it. A deny needs no
-  confirmation, and neither does `n` for a plan. On Linux, where there is no such check, the dashboard can only deny. The box shows
+  confirmation, and neither does `n` for a plan. On Linux, where there is no such check, the dashboard can only deny a tool call. The Build view's command line still runs the commands that only read, such as `/status`. The box shows
   the full command, a file's new content or the change, and the rule that `A` adds.
 
   As defence in depth, the hook talks only to a dashboard that runs as your user, from the same
@@ -1076,28 +1076,35 @@ line · `esc` close the box, the details or the view.
 
 `1`–`4`, `y` and `d` need a second press of the same key, so one wrong key sends nothing.
 Every write that approves or speaks for you asks for Touch ID or your Mac password first. A deny
-needs no check. On Linux and Windows the Build view can only deny. Use `jazari build ...` in a
-terminal for the rest.
+needs no check. On Linux and Windows there is no such check. There the Build view can deny, and its
+command line runs the commands that only read, such as `/status`, `/help` and `/messages`. Use
+`jazari build ...` in a terminal for the rest.
 
 **Command line.** `/` opens a command line at the bottom of the view. It runs the same commands as
 the build shell (`jazari build`) and Telegram, for example `/idea`, `/task`, `/new`, `/mode`,
 `/feedback`, `/messages`, `/status` and `/help`.
 
-- The prompt shows the current product, for example `[shop] /`. A command that names no product
-  uses this product. `/use <product>` changes it.
+- The prompt shows the product that is selected when the line opens: the selected task's product,
+  or the selected product. For example `[shop] /`. A command on this line that names no product
+  uses this product. The view does not change the current product. Only `/use <product>` changes
+  it.
 - When the selected task has a question, the line starts with `/answer <task> `.
 - `enter` runs the line, `esc` closes it, and `↑`/`↓` bring back the lines that you ran before. The
   view keeps these lines only until it closes.
 - A short reply shows in the status line. A long reply, such as the reply to `/help` or
   `/messages`, opens a box over the panes. `↑↓`/`jk` and `pgup`/`pgdn` scroll the box, and `esc`
   closes it. When a reply offers choices, such as "Queue it" for a normal message, `1`–`9` picks one.
+  While the box is open, `a`, `y`, `d` and the digits do not act on the task behind it.
 - jazari sorts a normal message without `/` as in Telegram. The sorting can take up to 30 seconds,
-  and you can go on using the view in that time.
+  and you can go on using the view in that time. Until the reply comes back, `esc` and `B` do not
+  close the view, so the reply is not lost.
 - Some commands ask for Touch ID or the Mac password in the shell, and they ask for it here too.
   These are answers, approvals, accepted proposals, new products, ideas, tasks, `/mode` and
   `/autoanswer`. Without
   Touch ID, the view refuses them with the same message as the keys.
-- When a command fails, its line comes back in the command line, so that you can change it. The view uses the same code as the `jazari build` commands, and it sends
+- When a command fails, the line that you typed comes back in the command line, so that you can
+  change it. When the failed command was a choice, the choices stay, so the same number picks it
+  again. The view uses the same code as the `jazari build` commands, and it sends
 nothing to Telegram. When build questions wait, the session list's footer shows their count next
 to `B`.
 

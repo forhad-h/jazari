@@ -239,8 +239,8 @@ fn draw_reply(f: &mut Frame, area: Rect, r: &crate::build_view::ReplyBox) {
     let style = if r.failed { Style::new().fg(Color::Red) } else { Style::new() };
     let choices: Vec<Line> = r.buttons.iter().enumerate().map(|(i, (label, _))| Line::from(vec![Span::styled(format!("{} ", i + 1), Style::new().fg(ACCENT).bold()), Span::raw(label.clone())])).collect();
     let [text_area, choice_area] = Layout::vertical([Constraint::Min(1), Constraint::Length(choices.len() as u16)]).areas(inner);
-    let lines: Vec<Line> = r.text.lines().map(|l| Line::from(Span::styled(l.to_string(), style))).collect();
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((r.scroll, 0)), text_area);
+    r.width.set(text_area.width);
+    f.render_widget(r.paragraph().style(style).scroll((r.scroll.min(r.last_row()), 0)), text_area);
     f.render_widget(Paragraph::new(choices), choice_area);
 }
 

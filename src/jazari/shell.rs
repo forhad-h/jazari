@@ -465,7 +465,7 @@ const INTRO: &str = "jazari build shell. Type /help for the commands. /quit or C
 pub fn run() -> anyhow::Result<()> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         for line in std::io::stdin().lock().lines() {
-            match run_piped_line(&line?, &commands::Machine, &super::dashboard::presence) {
+            match run_piped_line(&line?, &commands::Machine::default(), &super::dashboard::presence) {
                 Outcome::Reply(r) => println!("{}", show(&r)),
                 Outcome::Quit => break,
             }
@@ -591,7 +591,7 @@ fn shell_loop(tx: &Sender<Msg>, rx: &Receiver<Msg>, child: &mut Option<std::proc
                             busy = true;
                             let tx = tx.clone();
                             std::thread::spawn(move || {
-                                let _ = tx.send(Msg::Done(run_line(&line, &commands::Machine, &super::dashboard::presence)));
+                                let _ = tx.send(Msg::Done(run_line(&line, &commands::Machine::default(), &super::dashboard::presence)));
                             });
                             false
                         }
