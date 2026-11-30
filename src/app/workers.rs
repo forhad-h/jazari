@@ -321,8 +321,8 @@ mod tests {
         assert_eq!(later["before"].status, Status::Ended, "the run before the task started again doesn't work");
         assert!(stop_refusal(&later["before"], false).is_some(), "so x can't stop the new run through it");
         let a = &sessions["a"];
-        assert_eq!((a.project(), a.name(), a.origin.label(20)), ("shop".to_string(), "#7 Add rate limiting".to_string(), "jazari · backend en…".to_string()));
-        assert_eq!(a.origin.label(6), "jazari");
+        assert_eq!((a.project(), a.name()), ("shop".to_string(), "#7 Add rate limiting".to_string()));
+        assert_eq!((crate::model::Group::of(a), a.worker().map(|w| w.role.as_str())), (crate::model::Group::Jazari, Some("backend engineer")));
         assert_eq!(a.transcript_path.as_deref(), Some(Path::new("/x/task-7-a.jsonl")));
         // A manual session is never touched.
         let mut mine = Session::new("mine", 0.0);

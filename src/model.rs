@@ -413,15 +413,23 @@ pub struct Worker {
     pub title: String,
 }
 
-impl Origin {
-    /// The session list's TYPE column: `you`, or `jazari` with the worker's role when there is room.
-    pub fn label(&self, width: usize) -> String {
+/// A group of the session list: the user's own sessions come first, then jazari's workers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Group {
+    You,
+    Jazari,
+}
+
+impl Group {
+    pub fn of(s: &Session) -> Group {
+        if s.worker().is_some() { Group::Jazari } else { Group::You }
+    }
+
+    /// The group header's name.
+    pub fn name(self) -> &'static str {
         match self {
-            Origin::You => "you".into(),
-            Origin::Worker(w) if !w.role.is_empty() && width > "jazari · ".len() => {
-                crate::hook::truncate(&format!("jazari · {}", w.role), width)
-            }
-            Origin::Worker(_) => "jazari".into(),
+            Group::You => "Your sessions",
+            Group::Jazari => "jazari",
         }
     }
 }
@@ -763,6 +771,12 @@ pub fn sort_sessions(list: &mut [&Session], key: SortKey, reversed: bool, compac
         let ord = if reversed && !unknown_last { ord.reverse() } else { ord };
         ord.then(a.started.total_cmp(&b.started)).then_with(|| a.id.cmp(&b.id))
     });
+}
+
+/// Puts the user's own sessions before jazari's workers. The sort is stable, so each group keeps
+/// the order [`sort_sessions`] gave it.
+pub fn group_sessions(list: &mut [&Session]) {
+    list.sort_by_key(|s| Group::of(s));
 }
 
 #[cfg(test)]
