@@ -15,9 +15,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// The product's own list of extra hosts in its team folder, one per line; `*.example.com` allows
-/// its subdomains.
-pub const FILE: &str = "EGRESS";
+/// The product's own list of extra hosts, one per line; `*.example.com` allows its subdomains.
+pub const FILE: &str = "team/EGRESS";
 pub const IMAGE: &str = "jazari-egress:1";
 const DOCKERFILE: &str = include_str!("../../assets/jazari/egress.Dockerfile");
 const PORT: u16 = 8888;

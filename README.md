@@ -753,10 +753,7 @@ This red-team process is strong automated testing, but it does not replace a hum
 Planning roles use the plan's lead model (Opus on Max), building roles use Sonnet, and support uses Haiku. A new idea
 goes to the Chief of Staff. It writes `team/VISION.md`, the roadmap, an architecture ADR, the threat model and
 `SECURITY.md`, and then queues the first milestone's tasks. They run in order: each starts once the one before it
-is merged. These files are in the `team/` folder of the product's repo, and they are the team's memory. A product
-that has a `company/` folder from an earlier version keeps it. jazari reads the same files there, and it
-tells the workers to use that folder. A branch can't add a second folder: it can only move all of `company/` to
-`team/` in one change.
+is merged. These files are in the `team/` folder of the product's repo, and they are the team's memory.
 
 **The pipeline: nothing a worker claims is trusted until it is verified.** Every task runs as a fresh
 headless Claude session, in the product's container, inside a fresh clone that jazari makes in

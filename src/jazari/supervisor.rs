@@ -51,8 +51,8 @@ const BACKOFF_SECS: f64 = 900.0;
 const HOLD_SECS: f64 = 600.0;
 /// Evaluations looked at to decide whether a role needs a stronger model.
 const UPGRADE_WINDOW: usize = 8;
-/// The product's own checks in its team folder: build, tests, lint, type checks.
-pub const CHECKS: &str = "checks.sh";
+/// The product's own checks: build, tests, lint, type checks.
+pub const CHECKS: &str = "team/checks.sh";
 /// The longest the checks may run, in seconds.
 const CHECKS_TIMEOUT_SECS: u64 = 15 * 60;
 /// Where the harness asks the container to write a worker's branch.
@@ -305,38 +305,20 @@ fn announce_sleep(d: &Deps, until: f64, reason: &str, key: &str) {
     }
 }
 
-// ---------- the team folder ----------
-
-/// The team folder at `rev`: `team`, or `company` in a product made before that name.
-fn team(d: &Deps, repo: &Path, rev: &str) -> &'static str {
-    super::git::team_folder(|dir| d.repo.show(repo, rev, dir).is_some())
-}
-
-/// The path of `file` in the team folder at `rev`.
-fn team_file(d: &Deps, repo: &Path, rev: &str, file: &str) -> String {
-    format!("{}/{file}", team(d, repo, rev))
-}
-
-/// Whether `path` is `file` in the team folder under either name. A branch can add `team/` to a
-/// product that still uses `company/`, and after the merge jazari reads the new folder.
-fn is_team_file(path: &str, file: &str) -> bool {
-    [super::git::TEAM, super::git::OLD_TEAM].iter().any(|dir| path == format!("{dir}/{file}"))
-}
-
 // ---------- network ----------
 
 /// The hosts the product's workers can reach: the base hosts and the base branch's
 /// `team/EGRESS`. The base branch, so that a worker's own branch can't add a host before review.
 fn allowed(d: &Deps, repo: &Path, base: &str) -> Vec<String> {
-    super::egress::hosts(d.repo.show(repo, base, &team_file(d, repo, base, super::egress::FILE)).as_deref())
+    super::egress::hosts(d.repo.show(repo, base, super::egress::FILE).as_deref())
 }
 
 /// Records each host the proxy refused during the run, and asks the founder once per product and
-/// host whether to allow it in `file`, the base branch's list of allowed hosts.
-fn refused_hosts(d: &Deps, task: &Task, since: f64, file: &str) {
+/// host whether to allow it.
+fn refused_hosts(d: &Deps, task: &Task, since: f64) {
     for host in (d.denied)(&task.product, since) {
         (d.audit)("egress.denied", json!({ "task": task.id, "product": task.product, "role": task.role, "host": host }));
-        let card = Card::new("🌐", format!("Task #{} tried to reach {host}", task.id), format!("The proxy refused it. To allow it for {}, add `{host}` to `{file}`.", task.product))
+        let card = Card::new("🌐", format!("Task #{} tried to reach {host}", task.id), format!("The proxy refused it. To allow it for {}, add `{host}` to `{}`.", task.product, super::egress::FILE))
             .why("Each allowed host is a way for code and data to leave the container, so only you add one.");
         once(d, &format!("egress:{}:{host}", task.product), &card); // push: a worker needs a host that only the founder can allow
     }
@@ -358,9 +340,9 @@ pub struct Checks {
 /// it is judged by. While the base has none, the change's own copy is used once; such a change
 /// always gets full review. Returns the script and whether it is that first copy.
 fn checks_script(d: &Deps, repo: &Path, base: &str, rev: &str) -> (Option<String>, bool) {
-    match d.repo.show(repo, base, &team_file(d, repo, base, CHECKS)) {
+    match d.repo.show(repo, base, CHECKS) {
         Some(s) => (Some(s), false),
-        None => (d.repo.show(repo, rev, &team_file(d, repo, rev, CHECKS)), true),
+        None => (d.repo.show(repo, rev, CHECKS), true),
     }
 }
 
@@ -455,43 +437,32 @@ fn gates(d: &Deps, task: &Task, container: &str, repo: &Path, work: &Path, base:
     let docs = super::git::docs_only(&files);
     let secrets = d.repo.secrets(repo, base, &rev);
     let (script, first) = checks_script(d, repo, base, &rev);
-    let folder = team(d, repo, base);
-    let checks_file = format!("{folder}/{CHECKS}");
-    if let Some(f) = files.iter().find(|f| is_team_file(f, CHECKS)) {
+    if files.iter().any(|f| f == CHECKS) {
         let what = if first { "adds" } else { "changes" };
-        let card = Card::new("🛡", format!("Task #{} {what} the quality checks", task.id), format!("`{f}` decides what every branch must pass."))
+        let card = Card::new("🛡", format!("Task #{} {what} the quality checks", task.id), format!("`{CHECKS}` decides what every branch must pass."))
             .why("A change to the checks changes the rules for all later work. So it gets a full code review and security review before it counts.");
         note(&card);
     }
-    if let Some(f) = files.iter().find(|f| is_team_file(f, super::egress::FILE)) {
-        let card = Card::new("🌐", format!("Task #{} changes the allowed hosts", task.id), format!("`{f}` decides which hosts the workers can reach."))
+    if files.iter().any(|f| f == super::egress::FILE) {
+        let card = Card::new("🌐", format!("Task #{} changes the allowed hosts", task.id), format!("`{}` decides which hosts the workers can reach.", super::egress::FILE))
             .why("A new host is a way for code and data to leave the container. So the change gets a full code review and security review before it counts.");
         note(&card);
     }
-    // A product keeps one team folder: a branch may move `company/` to `team/`, never add a second.
-    let second = folder == super::git::OLD_TEAM
-        && files.iter().any(|f| f.starts_with(&format!("{}/", super::git::TEAM)))
-        && d.repo.show(repo, &rev, super::git::OLD_TEAM).is_some();
     let docs_changed: Vec<String> = files.iter().filter(|f| f.ends_with(".md")).cloned().collect();
     let (checks, plain) = checks_on(d, container, work, &format!("check-{}", task.id), |dir| d.repo.clone_for_task(repo, dir, branch, base), script.as_deref(), &docs_changed);
-    let failure = if second {
-        Some(format!(
-            "This product keeps its team files in `{0}/`, but the branch adds a second folder, `{1}/`. Move the new files into `{0}/`. To rename the folder, move all of `{0}/` with `git mv {0} {1}` in one commit.",
-            super::git::OLD_TEAM, super::git::TEAM
-        ))
-    } else if !secrets.is_empty() {
+    let failure = if !secrets.is_empty() {
         Some(format!(
             "The secret scan found credentials in: {}. Remove them and read them from the environment instead. This branch isn't merged, so rewrite its own commits so the secret is gone from its history.",
             secrets.join(", ")
         ))
     } else if checks.missing && !docs {
-        Some(format!("This repo has no `{checks_file}`. Add it: one script that runs the build, every test suite, the linters and the type checks, and exits non-zero on any failure. Then make it pass."))
+        Some(format!("This repo has no `{CHECKS}`. Add it: one script that runs the build, every test suite, the linters and the type checks, and exits non-zero on any failure. Then make it pass."))
     } else if !checks.passed && !checks.missing {
-        Some(format!("The harness ran `{checks_file}` on your branch and it failed:\n```\n{}\n```\nMake it pass.", checks.log))
+        Some(format!("The harness ran `{CHECKS}` on your branch and it failed:\n```\n{}\n```\nMake it pass.", checks.log))
     } else {
         None
     };
-    let stage = if secrets.is_empty() || second { "checks" } else { "secrets" };
+    let stage = if secrets.is_empty() { "checks" } else { "secrets" };
     let why = failure.as_deref().map(|f| crate::hook::truncate(f, 200)).unwrap_or_default();
     let _ = judged(d, task, stage, failure.is_none(), None, &why);
     let status = if checks.missing {
@@ -507,7 +478,7 @@ fn gates(d: &Deps, task: &Task, container: &str, repo: &Path, work: &Path, base:
         format!("\n\nAdvice, not evidence: the Easy English checker's hints on the changed docs. Judge the meaning yourself.\n```\n{plain}\n```")
     };
     let report = format!(
-        "Evidence the harness gathered itself (trust this over the worker's claims):\n- `{checks_file}`: {status}\n- secret scan: {}\n- changed files: {}\n```\n{}\n```{plain}",
+        "Evidence the harness gathered itself (trust this over the worker's claims):\n- `{CHECKS}`: {status}\n- secret scan: {}\n- changed files: {}\n```\n{}\n```{plain}",
         if secrets.is_empty() { "clean" } else { "credentials found" },
         crate::hook::truncate(&files.join(", "), 600),
         checks.log
@@ -602,14 +573,13 @@ fn merge(d: &Deps, task: &Task, branch: &str, head: &str, title: &str) -> anyhow
         Stage::Ready(staged) => {
             let work = (d.work)(&product.name);
             let container = (d.ensure)(&product.name, &work.to_string_lossy(), &allowed(d, &repo, &base))?;
-            let checks_file = team_file(d, &repo, &base, CHECKS);
-            let script = d.repo.show(&repo, &base, &checks_file).or_else(|| d.repo.show(&repo, &staged.new, &team_file(d, &repo, &staged.new, CHECKS)));
+            let script = d.repo.show(&repo, &base, CHECKS).or_else(|| d.repo.show(&repo, &staged.new, CHECKS));
             let (checks, _) = checks_on(d, &container, &work, "merge", |dir| d.repo.clone_at(&repo, dir, &staged.new), script.as_deref(), &[]);
             if !checks.passed && !checks.missing {
                 d.repo.discard(&repo, &staged);
                 judged(d, task, "merge", false, None, "checks fail on the merged result")?;
                 let findings = format!(
-                    "The branch passes on its own, but `{checks_file}` fails once `{base}` is merged into it:\n```\n{}\n```\nMerge `{base}` into the branch and make the checks pass.",
+                    "The branch passes on its own, but `{CHECKS}` fails once `{base}` is merged into it:\n```\n{}\n```\nMerge `{base}` into the branch and make the checks pass.",
                     checks.log
                 );
                 fix(d, task, branch, title, &findings)?;
@@ -696,7 +666,7 @@ fn stuck_card(task: &Task, o: &Outcome, ask: &worker::Ask, answers: &[String]) -
     let n = answers.len();
     let mut card = Card::new("⚠️", format!("#{} is still blocked after your {n} answers", task.id), format!("The worker cannot go on, so it asks again: {}", ask.question))
         .why(format!(
-            "Each answer reached the task, but the task cannot carry it out from inside its container. Something outside the task must change, for example the worker image, the product's list of allowed hosts (EGRESS), or the plan. The worker said: {}",
+            "Each answer reached the task, but the task cannot carry it out from inside its container. Something outside the task must change, for example the worker image, the allowed hosts in team/EGRESS, or the plan. The worker said: {}",
             o.summary
         ))
         .detail(format!("Task: {}", task.title))
@@ -883,12 +853,6 @@ fn run_task(d: &Deps, task: &Task, now: f64) -> anyhow::Result<Tick> {
         let lessons = if judge { String::new() } else { super::profile::lessons_section(d.store, &task.product, &persona.rubric)? };
         format!("{}{taught}{lessons}", persona.system_prompt())
     };
-    let folder = team(d, &repo, &base);
-    let system_prompt = if folder == super::git::TEAM {
-        system_prompt
-    } else {
-        format!("{system_prompt}\n\n# This product's team folder\n\nThis product keeps its team files in `{folder}/`, not `team/`. Wherever these instructions or the task say `team/`, use `{folder}/`. Don't add a `team/` folder.\n")
-    };
     let workdir = super::sandbox::inside(&item);
     let setup = Setup {
         container: &container,
@@ -902,7 +866,7 @@ fn run_task(d: &Deps, task: &Task, now: f64) -> anyhow::Result<Tick> {
     };
     let started = (d.now)();
     let outcome = worker::run(d.runner, task, &setup);
-    refused_hosts(d, task, started, &format!("{folder}/{}", super::egress::FILE));
+    refused_hosts(d, task, started);
     // The worker's commits come back as a bundle the container writes; judges change nothing.
     let mut built = false;
     if !judge && outcome.kind == Kind::Done && !since.is_empty() {
@@ -1528,7 +1492,7 @@ mod tests {
         fn show(&self, _r: &Path, rev: &str, path: &str) -> Option<String> {
             let key = format!("{rev}:{path}");
             let shown = self.shown.borrow();
-            shown.get(&key).cloned().or_else(|| (rev == "main" && path.ends_with(CHECKS) && !shown.contains_key("main:none")).then(|| "make test".to_string()))
+            shown.get(&key).cloned().or_else(|| (rev == "main" && path == CHECKS && !shown.contains_key("main:none")).then(|| "make test".to_string()))
         }
         fn stage(&self, _r: &Path, _b: &str, commit: &str, _m: &str) -> anyhow::Result<Stage> {
             self.staged_commits.borrow_mut().push(commit.into());
@@ -2107,40 +2071,6 @@ mod tests {
         w.tick();
         assert_eq!(pushes(&w), 1, "the same host is pushed once per product");
         assert_eq!(w.audit.borrow().iter().filter(|k| *k == "egress.denied").count(), 2);
-    }
-
-    #[test]
-    fn an_older_product_keeps_its_company_folder_for_egress_checks_and_workers() {
-        let blocked = || vec![result_line(json!({"status": "blocked", "summary": "Can't reach the payments API.", "needs_founder": "May I use api.stripe.com?"}))];
-        let w = World::new(vec![blocked()]);
-        w.repo.shown.borrow_mut().insert("main:company".into(), "tree main:company".into());
-        w.repo.shown.borrow_mut().insert("main:company/EGRESS".into(), "api.stripe.com\n".into());
-        *w.refused.borrow_mut() = vec!["paste.ee".into()];
-        w.add("Pay");
-        w.tick();
-        assert!(w.allowed.borrow()[0].contains(&"api.stripe.com".to_string()), "company/EGRESS still reaches the proxy");
-        assert!(w.said("add `paste.ee` to `company/EGRESS`"), "{:?}", w.sent.borrow());
-        let run = &w.runner.of("claude")[0].command;
-        let system = &run[run.iter().position(|a| a == "--append-system-prompt").unwrap() + 1];
-        assert!(system.contains("keeps its team files in `company/`, not `team/`"));
-    }
-
-    #[test]
-    fn a_branch_cant_add_team_beside_company_but_can_move_it() {
-        let w = World::new(vec![done(json!({}))]);
-        w.repo.shown.borrow_mut().insert("main:company".into(), "tree main:company".into());
-        w.repo.shown.borrow_mut().insert("sha1:company".into(), "tree sha1:company".into());
-        *w.repo.files.borrow_mut() = vec!["team/VISION.md".into()];
-        w.add("Write the vision");
-        w.tick();
-        let fix = w.next();
-        assert!(fix.title.starts_with("Fix: ") && fix.brief.contains("adds a second folder, `team/`"), "{}", fix.brief);
-        let w = World::new(vec![done(json!({})), approve()]);
-        w.repo.shown.borrow_mut().insert("main:company".into(), "tree main:company".into());
-        *w.repo.files.borrow_mut() = vec!["company/VISION.md".into(), "team/VISION.md".into()];
-        w.add("Rename the team folder");
-        w.tick();
-        assert_eq!(w.next().kind, "eval", "moving all of company/ to team/ passes the gate");
     }
 
     fn naming_question(effect: &str) -> String {
