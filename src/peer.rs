@@ -147,9 +147,27 @@ mod tests {
             if at <= 1 {
                 return;
             }
-            at = super::parent(&mut sys, at).unwrap_or_else(|| panic!("no parent for pid {at}"));
+            match super::parent(&mut sys, at) {
+                Some(p) => at = p,
+                // A sandbox or container can hide the real parent, and the kernel then reports 0.
+                None if reports_parent_zero(at) => return,
+                None => panic!("no parent for pid {at}"),
+            }
         }
         panic!("the chain didn't end");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn reports_parent_zero(_pid: u32) -> bool {
+        false
+    }
+
+    /// True when Linux reports parent 0 for `pid`, as for the first process of a container.
+    #[cfg(target_os = "linux")]
+    fn reports_parent_zero(pid: u32) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return false };
+        let after_name = stat.rsplit_once(')').map_or("", |(_, rest)| rest);
+        after_name.split_whitespace().nth(1) == Some("0")
     }
 
     #[cfg(target_os = "macos")]
