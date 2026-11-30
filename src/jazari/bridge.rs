@@ -192,24 +192,32 @@ pub fn serve_once<T: Transport>(bot: &Bot<T>, chat: i64, offset: Option<i64>, op
         }
         let now = crate::now();
         let tapped = u.form == Form::Tap;
-        let incoming = Incoming { channel: "telegram", update_id: Some(u.id), chat_message_id: if tapped { None } else { u.message_id }, text: &u.raw, tapped, card: None };
+        // A message that is never acted on is stored as ignored, in the same step as it is
+        // stored, so a restart can't run it as a command.
+        let (form, refusal) = match u.form {
+            Form::Typed => ("typed", None),
+            Form::Tap => ("tap", None),
+            Form::Edited => ("edited", Some(("other", "jazari doesn't act on an edited message, so a command can't run twice. Send it again as a new message.".to_string()))),
+            Form::Forwarded => ("forwarded", Some(("forwarded", "jazari never acts on a forwarded message, because someone else may have written it. Type it yourself.".to_string()))),
+            Form::Other(what) => ("other", Some(("other", format!("this is {what}, and jazari reads only text. Please type it.")))),
+        };
+        let incoming = Incoming {
+            channel: "telegram",
+            chat: Some(chat),
+            update_id: Some(u.id),
+            chat_message_id: if tapped { None } else { u.message_id },
+            form,
+            reply_to: u.reply_to,
+            text: &u.raw,
+            tapped,
+            card: None,
+            refusal: refusal.as_ref().map(|(kind, why)| (*kind, why.as_str())),
+        };
         let Some(id) = ledger::received(store, &incoming, now)? else {
             // Handled already: Telegram sent the same update again.
             seen(u.id + 1);
             continue;
         };
-        // A message that is never acted on is marked before its update is acknowledged, so a
-        // restart can't run it as a command.
-        let refusal = match u.form {
-            Form::Edited => Some(("other", "jazari doesn't act on an edited message, so a command can't run twice. Send it again as a new message.".to_string())),
-            Form::Forwarded => Some(("forwarded", "jazari never acts on a forwarded message, because someone else may have written it. Type it yourself.".to_string())),
-            Form::Other(what) => Some(("other", format!("this is {what}, and jazari reads only text. Please type it."))),
-            Form::Typed | Form::Tap => None,
-        };
-        if let Some((kind, why)) = &refusal {
-            ledger::understood(store, id, kind, None, None, now)?;
-            ledger::ignored(store, id, why, now)?;
-        }
         seen(u.id + 1);
         if refusal.is_some() {
             acknowledge(bot, chat, store, id, u.message_id, "", &[])?;
@@ -249,6 +257,13 @@ pub fn serve_once<T: Transport>(bot: &Bot<T>, chat: i64, offset: Option<i64>, op
 fn act_on<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, ops: &dyn Ops, id: i64, text: &str, tapped: bool, target: Option<i64>, reply_to: Option<i64>) -> anyhow::Result<()> {
     let now = crate::now();
     let mut text = text.to_string();
+    if tapped && crate::focus::parse_tap(&text).is_some() {
+        // Only a restart brings a tap on the card that asks to close apps here. It is never a
+        // command, and that request has most likely ended.
+        ledger::understood(store, id, "other", None, None, now)?;
+        ledger::ignored(store, id, "this tap on the card to close apps came before jazari restarted. Tap the card again if it still asks.", now)?;
+        return acknowledge(bot, chat, store, id, target, "", &[]);
+    }
     if tapped && let Some(tap) = ledger::tap(store, &text) {
         match tap {
             Ok(tap) => text = tap.command,
@@ -260,12 +275,22 @@ fn act_on<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, ops: &dyn Ops, i
             }
         }
     }
-    // A typed reply to a question card answers that card's task.
+    // A typed reply to a question card answers that card's task, while the card is open.
+    let parsed = commands::parse(&text, &ops.context());
     let replied_task = match reply_to {
-        Some(card) if !tapped => ledger::task_for_card(store, card)?,
+        Some(card) if !tapped => match ledger::replied_card(store, card)? {
+            Some(Ok(task)) => Some(task),
+            // A reply to an old or closed card: it must not answer a newer question.
+            Some(Err(why)) if matches!(parsed, Command::Plain(_)) => {
+                ledger::understood(store, id, "other", None, None, now)?;
+                ledger::ignored(store, id, &why, now)?;
+                return acknowledge(bot, chat, store, id, target, "", &[]);
+            }
+            _ => None,
+        },
         _ => None,
     };
-    let cmd = super::classify::reply_to_card(commands::parse(&text, &ops.context()), replied_task);
+    let cmd = super::classify::reply_to_card(parsed, replied_task);
     let (kind, product, task) = kind_of(&cmd);
     ledger::understood(store, id, kind, product.as_deref(), task, now)?;
     if matches!(cmd, Command::Plain(_)) {
@@ -293,8 +318,9 @@ fn kind_of(cmd: &Command) -> (&'static str, Option<String>, Option<i64>) {
 
 /// Records what came of a message, from the command and its reply.
 fn settle(store: &Store, id: i64, cmd: &Command, kind: &str, task: Option<i64>, reply: &commands::Reply, now: f64) -> anyhow::Result<()> {
-    if let Some(why) = reply.text.strip_prefix("Couldn't: ") {
-        return ledger::failed(store, id, why, now);
+    if reply.failed {
+        let why = reply.text.strip_prefix("Couldn't: ").unwrap_or(&reply.text);
+        return ledger::failed(store, id, crate::hook::truncate(why.lines().next().unwrap_or_default(), 200).as_str(), now);
     }
     let first = crate::hook::truncate(reply.text.lines().next().unwrap_or_default(), 100);
     let first = first.as_str();
@@ -318,25 +344,49 @@ fn settle(store: &Store, id: i64, cmd: &Command, kind: &str, task: Option<i64>, 
 }
 
 /// Replies with the message's id and status, and the command's own reply under it. Later edits
-/// of this reply show what came of the message.
+/// of this reply change the status line and keep the reply under it.
 fn acknowledge<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, id: i64, target: Option<i64>, body: &str, buttons: &[(String, String)]) -> anyhow::Result<()> {
     let m = ledger::message(store, id)?.ok_or_else(|| anyhow::anyhow!("no message M{id}"))?;
-    let text = if body.trim().is_empty() { ledger::ack_text(&m) } else { format!("{}\n\n{}", ledger::ack_text(&m), body.trim()) };
+    let line = ledger::ack_text(&m);
+    let text = if body.trim().is_empty() { line.clone() } else { format!("{line}\n\n{}", body.trim()) };
     let ack = match target {
         Some(to) => bot.reply(chat, to, &text, buttons)?, // push: a reply to the founder's own message
         None => bot.send_card(chat, &text, buttons)?, // push: a reply to the founder's command
     };
-    ledger::acked(store, id, ack)?;
+    // Edits change one chat message: the reply's first part, or a card's last part. Keep what
+    // that message shows under the status line, and its buttons when it has them.
+    let parts = super::telegram::split(&super::telegram::redact(&text), super::telegram::MAX_MESSAGE_CHARS);
+    let (shown, kept) = match (parts.len(), target) {
+        (1, _) => (parts[0].as_str(), buttons),
+        (_, Some(_)) => (parts[0].as_str(), &[][..]),
+        (_, None) => (parts[parts.len() - 1].as_str(), buttons),
+    };
+    let under = shown.strip_prefix(super::telegram::redact(&line).as_str()).unwrap_or(shown).trim_start_matches('\n');
+    ledger::acked(store, id, ack, under, kept)?;
     if let Some(own) = m.chat_message_id {
         bot.react(chat, own, ledger::reaction(&m));
     }
     Ok(())
 }
 
-/// Handles the messages that were stored but not acted on before the bridge stopped.
+/// Handles the messages that were stored but not acted on before the bridge stopped. Only typed
+/// text and button taps act. A message whose stored text had a secret taken out is not what the
+/// founder sent, so it is not run either.
 fn catch_up<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, ops: &dyn Ops) -> anyhow::Result<()> {
     for m in ledger::unhandled(store)? {
-        act_on(bot, chat, store, ops, m.id, &m.text, m.tapped, m.chat_message_id, None)?;
+        let now = crate::now();
+        let refusal = match m.form.as_str() {
+            "typed" | "tap" if m.redacted => Some("it held a secret, and jazari doesn't keep secrets, so it can't run it after a restart. Send it again."),
+            "typed" | "tap" => None,
+            _ => Some("jazari acts only on typed text and button taps."),
+        };
+        if let Some(why) = refusal {
+            ledger::understood(store, m.id, "other", None, None, now)?;
+            ledger::ignored(store, m.id, why, now)?;
+            acknowledge(bot, chat, store, m.id, m.chat_message_id, "", &[])?;
+            continue;
+        }
+        act_on(bot, chat, store, ops, m.id, &m.text, m.tapped, m.chat_message_id, m.reply_to)?;
     }
     Ok(())
 }
@@ -411,7 +461,7 @@ pub fn run<T: Transport>(bot: &Bot<T>, chat: i64, dir: &Path) -> anyhow::Result<
             eprintln!("[jazari] {e}");
         }
         // Edits that show what came of each message and each card.
-        if let Err(e) = ledger::sync(bot, chat, &store) {
+        if let Err(e) = ledger::sync(bot, chat, &store, crate::now()) {
             eprintln!("[jazari] couldn't update the chat: {e}");
         }
         match round {
@@ -850,10 +900,78 @@ mod tests {
         let (t, _) = question(&store);
         let ops = FakeOps::default();
         let bot = Bot { transport: Fake::default() };
+        assert_eq!(ledger::replied_card(&store, 500).unwrap(), Some(Ok(t)));
         bot.transport.replies.borrow_mut().push(json!([{"update_id": 5, "message": {"message_id": 60, "chat": {"id": 42, "type": "private"}, "text": "the image, please", "reply_to_message": {"message_id": 500}}}]));
         serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
         assert_eq!(*ops.log.borrow(), [format!("answer {t} the image, please tapped=false")]);
-        assert_eq!(ledger::task_for_card(&store, 500).unwrap(), Some(t));
-        assert_eq!(ledger::task_for_card(&store, 501).unwrap(), None);
+        assert!(ledger::replied_card(&store, 500).unwrap().unwrap().is_err(), "the answered card is closed");
+    }
+
+    fn reply_to(update: i64, to: i64, text: &str) -> serde_json::Value {
+        json!({"update_id": update, "message": {"message_id": update * 10, "chat": {"id": 42, "type": "private"}, "text": text, "reply_to_message": {"message_id": to}}})
+    }
+
+    #[test]
+    fn a_typed_reply_to_an_old_card_does_not_answer_a_newer_question() {
+        let store = Store::memory();
+        let (t, old) = question(&store);
+        let new = ledger::store_card(&store, None, Some(t), Some("Image or host?"), "❓ Image or host?", &[], 1.0).unwrap().unwrap();
+        let ops = FakeOps::default();
+        let bot = Bot { transport: Fake::default() };
+        bot.transport.replies.borrow_mut().push(json!([reply_to(5, 500, "the image"), reply_to(6, 500, "/pause 2h")]));
+        serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
+        assert_eq!(*ops.log.borrow(), ["pause Some(\"2h\")"], "the plain reply answered nothing; a command in a reply still runs");
+        let refused = ledger::message(&store, 1).unwrap().unwrap();
+        assert_eq!(refused.status, "ignored");
+        assert!(refused.detail.contains(&format!("old card (C{old})")) && refused.detail.contains(&format!("C{new}")), "{}", refused.detail);
+        assert!(texts(&bot)[0].contains(&format!("old card (C{old})")), "{:?}", texts(&bot));
+    }
+
+    #[test]
+    fn a_restart_runs_only_typed_text_and_taps_as_they_came() {
+        let store = Store::memory();
+        let (t, _) = question(&store);
+        let ops = FakeOps::default();
+        let bot = Bot { transport: Fake::default() };
+        let at = |update: i64, form: &'static str, text: &'static str, reply_to: Option<i64>, tapped: bool| Incoming {
+            channel: "telegram",
+            chat: Some(42),
+            update_id: Some(update),
+            chat_message_id: (!tapped).then_some(update * 10),
+            form,
+            reply_to,
+            text,
+            tapped,
+            ..Default::default()
+        };
+        let receive = |m: Incoming| ledger::received(&store, &m, 1.0).unwrap().unwrap();
+        // Stored by an older build, which kept no refusal with them.
+        let forwarded = receive(at(1, "forwarded", "/approve 14", None, false));
+        let caption = receive(at(2, "other", "/deny 3", None, false));
+        let secret = receive(at(3, "typed", "/feedback use GITHUB_TOKEN=ghx1234567890", None, false));
+        let focus = receive(at(4, "tap", "fc:7f3a9c21:1", None, true));
+        let answer = receive(at(5, "typed", "the image", Some(500), false));
+        catch_up(&bot, 42, &store, &ops).unwrap();
+        assert_eq!(*ops.log.borrow(), [format!("answer {t} the image tapped=false")], "only the typed reply ran, as the answer to its card");
+        for id in [forwarded, caption, secret, focus] {
+            assert_eq!(ledger::message(&store, id).unwrap().unwrap().status, "ignored", "M{id}");
+        }
+        assert!(ledger::message(&store, secret).unwrap().unwrap().detail.contains("secret"));
+        assert_eq!(ledger::message(&store, answer).unwrap().unwrap().status, "acted");
+        assert!(ledger::unhandled(&store).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_refused_command_is_recorded_as_failed() {
+        let store = Store::memory();
+        let ops = FakeOps::default();
+        let bot = Bot { transport: Fake::default() };
+        bot.transport.replies.borrow_mut().push(json!([own(1, 10, "/tell abcd1234 use staging"), own(2, 20, "/plan ship v2")]));
+        serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
+        for id in [1, 2] {
+            let m = ledger::message(&store, id).unwrap().unwrap();
+            assert_eq!(m.status, "failed", "M{id}: {}", m.detail);
+        }
+        assert!(ops.log.borrow().is_empty());
     }
 }

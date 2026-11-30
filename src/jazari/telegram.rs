@@ -6,7 +6,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 /// Telegram refuses longer messages.
-const MAX_MESSAGE_CHARS: usize = 4000;
+pub(crate) const MAX_MESSAGE_CHARS: usize = 4000;
 
 /// One Bot API call: the method, its form fields and how long the server may hold it.
 pub trait Transport {
@@ -288,7 +288,7 @@ fn markup(buttons: &[(String, String)]) -> String {
 }
 
 /// Splits on line breaks where it can, so no part is longer than `max` characters.
-fn split(text: &str, max: usize) -> Vec<String> {
+pub(crate) fn split(text: &str, max: usize) -> Vec<String> {
     let mut parts = vec![String::new()];
     for line in text.split_inclusive('\n') {
         let mut line = line.to_string();

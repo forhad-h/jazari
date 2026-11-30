@@ -107,6 +107,7 @@ CREATE TABLE IF NOT EXISTS cards (
     tries INTEGER NOT NULL DEFAULT 0,
     next_try REAL NOT NULL DEFAULT 0,
     error TEXT,
+    parts_sent INTEGER NOT NULL DEFAULT 0,
     open INTEGER NOT NULL DEFAULT 1,
     note TEXT NOT NULL DEFAULT '',
     shown TEXT NOT NULL DEFAULT '',
@@ -116,9 +117,15 @@ CREATE INDEX IF NOT EXISTS cards_outbox ON cards(sent, next_try);
 CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY,
     channel TEXT NOT NULL,
-    update_id INTEGER UNIQUE,
+    chat INTEGER,
+    update_id INTEGER,
     chat_message_id INTEGER,
+    form TEXT NOT NULL DEFAULT 'typed',
+    reply_to INTEGER,
+    redacted INTEGER NOT NULL DEFAULT 0,
     ack_message_id INTEGER,
+    ack_body TEXT NOT NULL DEFAULT '',
+    ack_buttons TEXT NOT NULL DEFAULT '[]',
     card INTEGER REFERENCES cards(id),
     received REAL NOT NULL,
     text TEXT NOT NULL,
@@ -131,6 +138,8 @@ CREATE TABLE IF NOT EXISTS messages (
     effect TEXT,
     detail TEXT NOT NULL DEFAULT '',
     shown TEXT NOT NULL DEFAULT '',
+    version INTEGER NOT NULL DEFAULT 0,
+    synced INTEGER NOT NULL DEFAULT 0,
     updated REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS messages_open ON messages(status, task);
@@ -145,12 +154,22 @@ CREATE TABLE IF NOT EXISTS message_events (
 ";
 
 /// Columns added to other tables after their first schema: (table, column, definition).
-const LATER_COLUMNS: [(&str, &str, &str); 3] = [
+const LATER_COLUMNS: [(&str, &str, &str); 12] = [
     // The run that used a founder's reply, and what came of it: `changed` or `no_effect`.
     ("replies", "run", "INTEGER"),
     ("replies", "effect", "TEXT"),
     // The ledger message a signal came from, when it came through the bridge.
     ("signals", "message", "INTEGER"),
+    // Databases made by a build from before these ledger columns.
+    ("cards", "parts_sent", "INTEGER NOT NULL DEFAULT 0"),
+    ("messages", "chat", "INTEGER"),
+    ("messages", "form", "TEXT NOT NULL DEFAULT 'typed'"),
+    ("messages", "reply_to", "INTEGER"),
+    ("messages", "redacted", "INTEGER NOT NULL DEFAULT 0"),
+    ("messages", "ack_body", "TEXT NOT NULL DEFAULT ''"),
+    ("messages", "ack_buttons", "TEXT NOT NULL DEFAULT '[]'"),
+    ("messages", "version", "INTEGER NOT NULL DEFAULT 0"),
+    ("messages", "synced", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 /// Columns added after the first schema, so older databases gain them.
@@ -468,6 +487,7 @@ impl Store {
                 conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {ddl}"))?;
             }
         }
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS messages_update ON messages(chat, update_id)")?;
         Ok(Store { conn })
     }
 

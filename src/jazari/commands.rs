@@ -408,18 +408,23 @@ pub trait Ops {
 pub struct Reply {
     pub text: String,
     pub buttons: Vec<(String, String)>,
+    /// The command was refused or failed. The text says why.
+    pub failed: bool,
 }
 
 impl From<String> for Reply {
     fn from(text: String) -> Self {
-        Reply { text, buttons: Vec::new() }
+        Reply { text, ..Default::default() }
     }
 }
 
-/// A failed command's reply is shown like any other.
+/// A failed command's reply is shown like any other, and marked as failed.
 impl From<Result<String, String>> for Reply {
     fn from(r: Result<String, String>) -> Self {
-        r.unwrap_or_else(|e| e).into()
+        match r {
+            Ok(text) => text.into(),
+            Err(text) => Reply { text, failed: true, ..Default::default() },
+        }
     }
 }
 
@@ -517,8 +522,8 @@ fn plain(text: &str, ops: &dyn Ops) -> Reply {
     let product = v.product.clone().or(current);
     let held = |task: Option<i64>| ops.hold(&Held { text: text.into(), product: product.clone(), task, at: crate::now() });
     let ask = |question: String, buttons: [(&str, &str); 2]| match held(v.task) {
-        Ok(key) => Reply { text: question, buttons: buttons.iter().map(|(label, choice)| (label.to_string(), format!("/confirm {key} {choice}"))).collect() },
-        Err(e) => format!("Couldn't: {e}").into(),
+        Ok(key) => Reply { text: question, buttons: buttons.iter().map(|(label, choice)| (label.to_string(), format!("/confirm {key} {choice}"))).collect(), failed: false },
+        Err(e) => Err::<String, String>(format!("Couldn't: {e}")).into(),
     };
     match (v.kind, &product, v.task) {
         (Kind::Feedback, p, _) => {
@@ -538,7 +543,7 @@ fn confirm(key: &str, choice: &str, ops: &dyn Ops) -> Reply {
     let held = match ops.take(key) {
         Ok(Some(h)) => h,
         Ok(None) => return "That choice is too old or was already used. Send the message again.".to_string().into(),
-        Err(e) => return format!("Couldn't: {e}").into(),
+        Err(e) => return Err::<String, String>(format!("Couldn't: {e}")).into(),
     };
     match (choice, held.task, held.product.as_deref()) {
         ("no", ..) => "OK. Nothing was sent.".to_string().into(),

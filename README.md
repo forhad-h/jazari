@@ -629,10 +629,16 @@ jazari stores and answers these messages, but it never runs them:
 - A forwarded message, because someone else might have written it. Type it yourself.
 - An edited message, so a command can't run twice. Send it again as a new message.
 - A photo, a voice note, a file or a sticker. jazari reads only text.
-- A tap on a button of an old card. A newer question waits on a newer card, and the reply names it.
+- A tap on a button of an old card, or a typed reply to an old card. A newer question waits on a
+  newer card, and the reply names it.
 
 To answer a question card, tap a button, or use Telegram's reply on the card and type your answer.
-A reply to a card answers that card's task.
+A reply to an open card answers that card's task. A command that you send as a reply still runs
+as a command.
+
+After a restart, jazari runs only the typed messages and taps that it stored but did not handle.
+A stored message that had a secret in it does not run. jazari keeps that text without the secret,
+so it is not what you sent. Send it again.
 
 `/messages` lists your recent messages. Messages with no effect, ignored or failed come first.
 `/messages 41` shows each step of `M41` with its time, task, run and card. At the computer,

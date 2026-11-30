@@ -31,9 +31,18 @@ pub struct Message {
     pub id: i64,
     /// `telegram`, `terminal` or `dashboard`.
     pub channel: String,
+    /// The Telegram chat it came from.
+    pub chat: Option<i64>,
     pub update_id: Option<i64>,
     /// The founder's message in the Telegram chat.
     pub chat_message_id: Option<i64>,
+    /// How it came: `typed`, `tap`, `edited`, `forwarded` or `other` (a photo, a file, ...).
+    pub form: String,
+    /// The chat message it replies to, such as a question card.
+    pub reply_to: Option<i64>,
+    /// A secret was taken out of the text before it was stored, so the text is not what the
+    /// founder sent.
+    pub redacted: bool,
     /// jazari's reply to it, which later edits change.
     pub ack_message_id: Option<i64>,
     /// The card it answers.
@@ -55,7 +64,9 @@ pub struct Message {
     pub updated: f64,
 }
 
-const MESSAGE_COLUMNS: &str = "id, channel, update_id, chat_message_id, ack_message_id, card, received, text, kind, tapped, product, task, run, status, effect, detail, updated";
+const MESSAGE_COLUMNS: &str = "id, channel, update_id, chat_message_id, ack_message_id, card, received, text, kind, tapped, product, task, run, status, effect, detail, updated, chat, form, reply_to, redacted";
+/// How many columns [`MESSAGE_COLUMNS`] has.
+const MESSAGE_COLUMN_COUNT: usize = 21;
 
 fn message_from(r: &rusqlite::Row) -> rusqlite::Result<Message> {
     Ok(Message {
@@ -76,6 +87,10 @@ fn message_from(r: &rusqlite::Row) -> rusqlite::Result<Message> {
         effect: r.get(14)?,
         detail: r.get(15)?,
         updated: r.get(16)?,
+        chat: r.get(17)?,
+        form: r.get(18)?,
+        reply_to: r.get(19)?,
+        redacted: r.get(20)?,
     })
 }
 
@@ -93,11 +108,17 @@ pub struct Event {
 #[derive(Clone, Debug, Default)]
 pub struct Incoming<'a> {
     pub channel: &'a str,
+    pub chat: Option<i64>,
     pub update_id: Option<i64>,
     pub chat_message_id: Option<i64>,
+    /// One of the forms of [`Message::form`]; empty means `typed`.
+    pub form: &'a str,
+    pub reply_to: Option<i64>,
     pub text: &'a str,
     pub tapped: bool,
     pub card: Option<i64>,
+    /// jazari never acts on this message: (kind, reason). It is stored as ignored at once.
+    pub refusal: Option<(&'a str, &'a str)>,
 }
 
 fn clock(ts: f64) -> String {
@@ -106,25 +127,44 @@ fn clock(ts: f64) -> String {
 
 /// Stores a message before anything acts on it. Returns its id while it still needs handling:
 /// when it is new, or when it was stored but a stop came before it was acted on. A Telegram
-/// update that was already handled returns None, so it never acts twice.
+/// update that was already handled returns None, so it never acts twice. A message with a
+/// `refusal` is stored as ignored in the same transaction, so nothing can act on it later.
 pub fn received(store: &Store, m: &Incoming, now: f64) -> anyhow::Result<Option<i64>> {
     let c = store.conn();
-    let n = c.execute(
-        "INSERT INTO messages (channel, update_id, chat_message_id, card, received, text, tapped, updated)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?5) ON CONFLICT(update_id) DO NOTHING",
-        params![m.channel, m.update_id, m.chat_message_id, m.card, now, telegram::redact(m.text.trim()), m.tapped],
-    )?;
-    if n == 1 {
+    let text = telegram::redact(m.text.trim());
+    if let Some(u) = m.update_id {
+        // Telegram counts update ids per bot and starts again after a week with no updates. So
+        // the same update id is a repeat only when it brings the same message from the same chat.
+        let repeat: Option<(i64, String)> = c
+            .query_row(
+                "SELECT id, status FROM messages WHERE chat IS ?1 AND update_id = ?2 AND chat_message_id IS ?3 AND text = ?4 ORDER BY id DESC LIMIT 1",
+                params![m.chat, u, m.chat_message_id, text],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((id, status)) = repeat {
+            return Ok((status == "received").then_some(id));
+        }
+    }
+    let form = if m.form.is_empty() { "typed" } else { m.form };
+    store.atomically(|| {
+        c.execute(
+            "INSERT INTO messages (channel, chat, update_id, chat_message_id, form, reply_to, redacted, card, received, text, tapped, updated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?9)",
+            params![m.channel, m.chat, m.update_id, m.chat_message_id, form, m.reply_to, text != m.text.trim(), m.card, now, text, m.tapped],
+        )?;
         let id = c.last_insert_rowid();
         let detail = match m.update_id {
             Some(u) => format!("Telegram update {u}"),
             None => format!("from the {}", m.channel),
         };
         step(store, id, "received", &detail, now)?;
-        return Ok(Some(id));
-    }
-    let (id, status): (i64, String) = c.query_row("SELECT id, status FROM messages WHERE update_id = ?1", [m.update_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    Ok((status == "received").then_some(id))
+        if let Some((kind, why)) = m.refusal {
+            understood(store, id, kind, None, None, now)?;
+            ignored(store, id, why, now)?;
+        }
+        Ok(Some(id))
+    })
 }
 
 /// Messages that were stored but never acted on, oldest first. The bridge handles them when it
@@ -148,7 +188,7 @@ fn step(store: &Store, id: i64, status: &str, detail: &str, now: f64) -> anyhow:
     anyhow::ensure!(STATES.contains(&status), "not a message status: {status}");
     let c = store.conn();
     let detail = telegram::redact(detail.trim());
-    let n = c.execute("UPDATE messages SET status = ?2, detail = ?3, updated = ?4 WHERE id = ?1", params![id, status, detail, now])?;
+    let n = c.execute("UPDATE messages SET status = ?2, detail = ?3, updated = ?4, version = version + 1 WHERE id = ?1", params![id, status, detail, now])?;
     anyhow::ensure!(n == 1, "no message M{id}");
     c.execute("INSERT INTO message_events (message, at, status, detail) VALUES (?1, ?2, ?3, ?4)", params![id, now, status, detail])?;
     Ok(())
@@ -184,10 +224,14 @@ pub fn result(store: &Store, id: i64, effect: &str, detail: &str, now: f64) -> a
     step(store, id, "result", detail, now)
 }
 
-/// jazari's reply to the message was sent: later edits change that reply.
-pub fn acked(store: &Store, id: i64, ack_message_id: Option<i64>) -> anyhow::Result<()> {
+/// jazari's reply to the message was sent: later edits change that reply. `body` and `buttons`
+/// are what that chat message showed under the status line, so an edit keeps them.
+pub fn acked(store: &Store, id: i64, ack_message_id: Option<i64>, body: &str, buttons: &[(String, String)]) -> anyhow::Result<()> {
     let m = message(store, id)?.ok_or_else(|| anyhow::anyhow!("no message M{id}"))?;
-    store.conn().execute("UPDATE messages SET ack_message_id = ?2, shown = ?3 WHERE id = ?1", params![id, ack_message_id, ack_text(&m)])?;
+    store.conn().execute(
+        "UPDATE messages SET ack_message_id = ?2, shown = ?3, ack_body = ?4, ack_buttons = ?5, synced = version WHERE id = ?1",
+        params![id, ack_message_id, ack_text(&m), body, serde_json::to_string(buttons)?],
+    )?;
     Ok(())
 }
 
@@ -261,12 +305,15 @@ pub fn needs_a_look(m: &Message) -> bool {
     m.effect.as_deref() == Some("no_effect") || m.status == "ignored" || m.status == "failed"
 }
 
-/// The newest messages, at most `limit` (all with None), the ones that need a look first.
+/// The messages that need a look first, then the newest; at most `limit` (all with None). The
+/// order is the same as [`needs_a_look`].
 pub fn list(store: &Store, product: Option<&str>, limit: Option<usize>) -> anyhow::Result<Vec<Message>> {
     let limit = limit.map_or(-1, |l| l as i64);
-    let mut out = query(store, "?1 IS NULL OR product = ?1 ORDER BY id DESC LIMIT ?2", params![product, limit])?;
-    out.sort_by_key(|m| (!needs_a_look(m), std::cmp::Reverse(m.id)));
-    Ok(out)
+    query(
+        store,
+        "?1 IS NULL OR product = ?1 ORDER BY (COALESCE(effect, '') = 'no_effect' OR status IN ('ignored', 'failed')) DESC, id DESC LIMIT ?2",
+        params![product, limit],
+    )
 }
 
 /// A message and each change of its status, oldest first.
@@ -506,10 +553,24 @@ pub fn card_in_chat(store: &Store, chat_message_id: i64) -> anyhow::Result<Optio
     Ok(store.conn().query_row(&format!("SELECT {CARD_COLUMNS} FROM cards WHERE chat_message_id = ?1"), [chat_message_id], card_from).optional()?)
 }
 
-/// The task of the card whose Telegram message is `chat_message_id`. A typed reply to that card
-/// answers this task.
-pub fn task_for_card(store: &Store, chat_message_id: i64) -> anyhow::Result<Option<i64>> {
-    Ok(card_in_chat(store, chat_message_id)?.and_then(|c| c.task))
+/// What a typed reply to the chat message `chat_message_id` answers. None when that message is
+/// not a task's card. Otherwise the card's task, or the reason the reply is refused when the card
+/// is closed, so a reply to an old card never answers a newer question.
+pub fn replied_card(store: &Store, chat_message_id: i64) -> anyhow::Result<Option<Result<i64, String>>> {
+    let Some(c) = card_in_chat(store, chat_message_id)? else { return Ok(None) };
+    let Some(task) = c.task else { return Ok(None) };
+    Ok(Some(if c.open { Ok(task) } else { Err(closed_reason(store, &c, "This reply is to")) }))
+}
+
+/// Why a closed card can't act. `lead` names what was used: "This button is on", "This reply
+/// is to".
+fn closed_reason(store: &Store, c: &Outgoing, lead: &str) -> String {
+    let newer = c.task.and_then(|t| store.conn().query_row("SELECT MAX(id) FROM cards WHERE task = ?1", [t], |r| r.get::<_, Option<i64>>(0)).ok().flatten()).filter(|n| *n != c.id);
+    match (c.task, newer) {
+        (Some(t), Some(n)) => format!("{lead} an old card (C{}), so it did nothing. Task #{t} asks a newer question in C{n}. Answer there.", c.id),
+        (Some(t), None) => format!("{lead} a closed card (C{}), so it did nothing. Task #{t} doesn't wait for this answer now.", c.id),
+        _ => format!("{lead} a closed card (C{}), so it did nothing.", c.id),
+    }
 }
 
 /// The button data Telegram sends back for button `i` of card `card`. Only the card's id and the
@@ -528,6 +589,18 @@ pub fn outbox(store: &Store, now: f64) -> anyhow::Result<Vec<Outgoing>> {
     let mut st = store.conn().prepare(&format!("SELECT {CARD_COLUMNS} FROM cards WHERE sent IS NULL AND next_try <= ?1 ORDER BY id"))?;
     let rows = st.query_map([now], card_from)?;
     Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Telegram took part `part` (from 0) of a card that is sent in several parts, and that part is
+/// `chat_message_id`. A next try starts at the part after it, so no part is sent twice.
+pub fn card_part_sent(store: &Store, id: i64, part: usize, chat_message_id: Option<i64>) -> anyhow::Result<()> {
+    store.conn().execute("UPDATE cards SET parts_sent = ?2, chat_message_id = ?3 WHERE id = ?1", params![id, part as i64 + 1, chat_message_id])?;
+    Ok(())
+}
+
+/// How many parts of the card Telegram took already.
+pub fn parts_sent(store: &Store, id: i64) -> anyhow::Result<usize> {
+    Ok(store.conn().query_row("SELECT parts_sent FROM cards WHERE id = ?1", [id], |r| r.get::<_, i64>(0))? as usize)
 }
 
 /// Telegram took the card. `chat_message_id` lets later edits change it.
@@ -596,49 +669,78 @@ pub fn tap(store: &Store, data: &str) -> Option<Result<Tap, String>> {
     let Ok(Some(c)) = card(store, card_id) else { return Some(unknown()) };
     let Some((label, command)) = c.buttons.get(i).cloned() else { return Some(unknown()) };
     if !c.open {
-        let newer = c.task.and_then(|t| store.conn().query_row("SELECT MAX(id) FROM cards WHERE task = ?1", [t], |r| r.get::<_, Option<i64>>(0)).ok().flatten()).filter(|n| *n != c.id);
-        return Some(Err(match (c.task, newer) {
-            (Some(t), Some(n)) => format!("This button is on an old card (C{}), so it did nothing. Task #{t} asks a newer question in C{n}. Use the buttons there.", c.id),
-            (Some(t), None) => format!("This button is on a closed card (C{}), so it did nothing. Task #{t} doesn't wait for this answer now.", c.id),
-            _ => format!("This button is on a closed card (C{}), so it did nothing.", c.id),
-        }));
+        return Some(Err(closed_reason(store, &c, "This button is on")));
     }
     Some(Ok(Tap { card: c.id, task: c.task, command, label }))
 }
 
 // ---------- edits in the chat ----------
 
+/// Whether Telegram refused an edit for good: the chat message is gone or too old to change.
+/// Trying again would fail the same way.
+fn never_editable(e: &anyhow::Error) -> bool {
+    let e = e.to_string();
+    ["message to edit not found", "message can't be edited", "MESSAGE_ID_INVALID"].iter().any(|w| e.contains(w))
+}
+
 /// Brings the chat up to date with the ledger, with edits only, which don't notify the phone:
-/// each acknowledgement shows its message's status, and each card shows its note (answered,
-/// closed, the result) and loses its buttons once it is closed. An edit that fails is tried
-/// again in the next round.
-pub fn sync<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store) -> anyhow::Result<usize> {
+/// each acknowledgement shows its message's status above jazari's reply, and each card shows its
+/// note (answered, closed, the result) and loses its buttons once it is closed. Only messages
+/// that changed since the last round are read. A failed edit doesn't stop the others: it is tried
+/// again in the next round, or given up when the chat message can never be edited.
+pub fn sync<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, now: f64) -> anyhow::Result<usize> {
     let mut edits = 0;
     let c = store.conn();
-    let acks = query(store, "ack_message_id IS NOT NULL AND status != 'received' ORDER BY id", [])?;
-    let mut shown_st = c.prepare("SELECT shown FROM messages WHERE id = ?1")?;
-    for m in acks {
-        let text = ack_text(&m);
-        let shown: String = shown_st.query_row([m.id], |r| r.get(0))?;
-        if shown == text {
+    let mut st = c.prepare(&format!(
+        "SELECT {MESSAGE_COLUMNS}, shown, ack_body, ack_buttons, version FROM messages
+         WHERE ack_message_id IS NOT NULL AND status != 'received' AND version != synced ORDER BY id"
+    ))?;
+    let n = MESSAGE_COLUMN_COUNT;
+    let acks = st
+        .query_map([], |r| Ok((message_from(r)?, r.get::<_, String>(n)?, r.get::<_, String>(n + 1)?, r.get::<_, String>(n + 2)?, r.get::<_, i64>(n + 3)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let done = |id: i64, shown: &str, version: i64| c.execute("UPDATE messages SET shown = ?2, synced = ?3 WHERE id = ?1", params![id, shown, version]);
+    for (m, shown, body, buttons, version) in acks {
+        let Some(ack) = m.ack_message_id else { continue };
+        let line = ack_text(&m);
+        if shown == line {
+            done(m.id, &line, version)?;
             continue;
         }
-        let Some(ack) = m.ack_message_id else { continue };
-        bot.edit(chat, ack, &text, &[])?;
-        if let Some(own) = m.chat_message_id {
-            bot.react(chat, own, reaction(&m));
+        let text = if body.is_empty() { line.clone() } else { format!("{line}\n\n{body}") };
+        // The reply's buttons are a held choice, which ends after its hold time.
+        let buttons: Vec<(String, String)> = if now - m.received <= crate::jazari::classify::HOLD_SECS { serde_json::from_str(&buttons).unwrap_or_default() } else { Vec::new() };
+        match bot.edit(chat, ack, &text, &buttons) {
+            Ok(()) => {
+                if let Some(own) = m.chat_message_id {
+                    bot.react(chat, own, reaction(&m));
+                }
+                done(m.id, &line, version)?;
+                edits += 1;
+            }
+            Err(e) if never_editable(&e) => {
+                eprintln!("[jazari] M{}'s reply can't be edited any more, so it keeps its old status: {e}", m.id);
+                done(m.id, &line, version)?;
+            }
+            Err(e) => eprintln!("[jazari] couldn't update M{}'s reply; the next round tries again: {e}", m.id),
         }
-        c.execute("UPDATE messages SET shown = ?2 WHERE id = ?1", params![m.id, text])?;
-        edits += 1;
     }
     let mut st = c.prepare(&format!("SELECT {CARD_COLUMNS}, note FROM cards WHERE chat_message_id IS NOT NULL AND note != shown ORDER BY id"))?;
     let cards = st.query_map([], |r| Ok((card_from(r)?, r.get::<_, String>(10)?)))?.collect::<Result<Vec<_>, _>>()?;
     for (card, note) in cards {
         let Some(id) = card.chat_message_id else { continue };
         let buttons = if card.open { button_data(&card) } else { Vec::new() };
-        bot.edit(chat, id, &format!("{}\n\n{note}", card.text), &buttons)?;
+        // A long card went out in parts, and `chat_message_id` is the last one.
+        let last = telegram::split(&card.text, telegram::MAX_MESSAGE_CHARS).pop().unwrap_or_default();
+        match bot.edit(chat, id, &format!("{last}\n\n{note}"), &buttons) {
+            Ok(()) => edits += 1,
+            Err(e) if never_editable(&e) => eprintln!("[jazari] card C{} can't be edited any more: {e}", card.id),
+            Err(e) => {
+                eprintln!("[jazari] couldn't update card C{}; the next round tries again: {e}", card.id);
+                continue;
+            }
+        }
         c.execute("UPDATE cards SET shown = ?2 WHERE id = ?1", params![card.id, note])?;
-        edits += 1;
     }
     Ok(edits)
 }
@@ -820,10 +922,10 @@ mod tests {
         let m = received(&s, &tg(9, "Image please"), 2.0).unwrap().unwrap();
         understood(&s, m, "answer", Some("shop"), Some(t), 2.0).unwrap();
         acted(&s, m, "back in the queue", 2.0).unwrap();
-        acked(&s, m, Some(901)).unwrap();
+        acked(&s, m, Some(901), "", &[]).unwrap();
         answered(&s, m, t, 2.0).unwrap();
         let bot = Bot { transport: Fake::default() };
-        assert_eq!(sync(&bot, 42, &s).unwrap(), 1, "only the card changed");
+        assert_eq!(sync(&bot, 42, &s, 5.0).unwrap(), 1, "only the card changed");
         {
             let calls = bot.transport.calls.borrow();
             let edit = &calls[0];
@@ -835,13 +937,122 @@ mod tests {
         }
         bot.transport.calls.borrow_mut().clear();
         used(&s, t, 3.0).unwrap();
-        assert_eq!(sync(&bot, 42, &s).unwrap(), 1);
+        assert_eq!(sync(&bot, 42, &s, 5.0).unwrap(), 1);
         let calls = bot.transport.calls.borrow().clone();
         assert_eq!(calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["editMessageText", "setMessageReaction"]);
         assert!(calls[0].1.contains(&("message_id".into(), "901".into())));
         assert!(calls[1].1.contains(&("message_id".into(), "90".into())), "the reaction goes on the founder's own message");
         bot.transport.calls.borrow_mut().clear();
-        assert_eq!(sync(&bot, 42, &s).unwrap(), 0, "nothing changed, nothing is edited");
+        assert_eq!(sync(&bot, 42, &s, 5.0).unwrap(), 0, "nothing changed, nothing is edited");
         let _ = json!(null);
+    }
+
+    #[test]
+    fn an_update_id_is_a_repeat_only_for_the_same_message_in_the_same_chat() {
+        let s = Store::memory();
+        let at = |chat: i64, update: i64, own: i64, text: &'static str| Incoming { chat: Some(chat), chat_message_id: Some(own), ..tg(update, text) };
+        let first = received(&s, &at(42, 5, 50, "/status"), 1.0).unwrap().unwrap();
+        understood(&s, first, "command", None, None, 1.0).unwrap();
+        result(&s, first, "changed", "done", 1.0).unwrap();
+        assert_eq!(received(&s, &at(42, 5, 50, "/status"), 2.0).unwrap(), None, "Telegram sent the same update again");
+        // Telegram counts update ids again from the start after a week with no updates, and a
+        // new bot has its own: the same id with another message is a new message.
+        let later = received(&s, &at(42, 5, 812, "/pause 2h"), 3.0).unwrap().expect("a new message, not a repeat");
+        let other_chat = received(&s, &at(43, 5, 50, "/status"), 4.0).unwrap().expect("a new message from another chat");
+        assert!(later != first && other_chat != first && other_chat != later);
+        assert_eq!(unhandled(&s).unwrap().iter().map(|m| m.id).collect::<Vec<_>>(), vec![later, other_chat]);
+    }
+
+    #[test]
+    fn a_refused_message_is_stored_as_ignored_at_once() {
+        let s = Store::memory();
+        let m = Incoming { form: "forwarded", refusal: Some(("forwarded", "it is forwarded")), reply_to: Some(500), ..tg(1, "/approve 3") };
+        let id = received(&s, &m, 1.0).unwrap().unwrap();
+        assert!(unhandled(&s).unwrap().is_empty(), "a restart can't run it");
+        let got = message(&s, id).unwrap().unwrap();
+        assert_eq!((got.form.as_str(), got.reply_to, got.status.as_str(), got.kind.as_str()), ("forwarded", Some(500), "ignored", "forwarded"));
+        assert_eq!(statuses(&s, id), ["received", "understood", "ignored"]);
+        let secret = received(&s, &tg(2, "use GITHUB_TOKEN=ghx1234567890"), 2.0).unwrap().unwrap();
+        assert!(message(&s, secret).unwrap().unwrap().redacted && !message(&s, id).unwrap().unwrap().redacted);
+    }
+
+    #[test]
+    fn a_typed_reply_to_a_closed_card_answers_nothing() {
+        let s = Store::memory();
+        let t = blocked_task(&s);
+        let old = store_card(&s, None, Some(t), Some("How?"), "❓ How?", &[], 1.0).unwrap().unwrap();
+        card_sent(&s, old, Some(500), 1.0).unwrap();
+        assert_eq!(replied_card(&s, 500).unwrap(), Some(Ok(t)));
+        let new = store_card(&s, None, Some(t), Some("Image or host?"), "❓ Image or host?", &[], 2.0).unwrap().unwrap();
+        let why = replied_card(&s, 500).unwrap().unwrap().unwrap_err();
+        assert!(why.starts_with(&format!("This reply is to an old card (C{old})")) && why.contains(&format!("C{new}")), "{why}");
+        assert_eq!(replied_card(&s, 999).unwrap(), None, "not a card");
+    }
+
+    /// Fails the edits of some chat messages with a given error.
+    #[derive(Default)]
+    struct FailingEdits {
+        calls: std::cell::RefCell<Vec<crate::jazari::telegram::tests::Call>>,
+        fail: std::cell::RefCell<std::collections::HashMap<i64, &'static str>>,
+    }
+
+    impl Transport for FailingEdits {
+        fn call(&self, method: &str, params: &[(&str, String)], _wait: u64) -> anyhow::Result<serde_json::Value> {
+            self.calls.borrow_mut().push((method.into(), params.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()));
+            let id: i64 = params.iter().find(|(k, _)| *k == "message_id").and_then(|(_, v)| v.parse().ok()).unwrap_or_default();
+            if method == "editMessageText"
+                && let Some(e) = self.fail.borrow().get(&id)
+            {
+                anyhow::bail!("Bad Request: {e}");
+            }
+            Ok(json!(true))
+        }
+    }
+
+    fn edited(bot: &Bot<FailingEdits>) -> Vec<(i64, String, String)> {
+        let get = |c: &Vec<(String, String)>, k: &str| c.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone()).unwrap_or_default();
+        bot.transport.calls.borrow().iter().filter(|c| c.0 == "editMessageText").map(|c| (get(&c.1, "message_id").parse().unwrap(), get(&c.1, "text"), get(&c.1, "reply_markup"))).collect()
+    }
+
+    #[test]
+    fn a_failed_edit_does_not_stop_the_others_and_a_lost_message_is_given_up() {
+        let s = Store::memory();
+        let ids: Vec<i64> = (1..=3).map(|u| received(&s, &tg(u, "/pause"), 1.0).unwrap().unwrap()).collect();
+        for (i, id) in ids.iter().enumerate() {
+            acked(&s, *id, Some(900 + i as i64), "", &[]).unwrap();
+            understood(&s, *id, "command", None, None, 2.0).unwrap();
+        }
+        let bot = Bot { transport: FailingEdits::default() };
+        bot.transport.fail.borrow_mut().extend([(900, "message to edit not found"), (901, "Too Many Requests: retry after 5")]);
+        assert_eq!(sync(&bot, 42, &s, 2.0).unwrap(), 1, "the third reply is edited after two failures");
+        assert_eq!(edited(&bot).iter().map(|e| e.0).collect::<Vec<_>>(), [900, 901, 902]);
+        bot.transport.calls.borrow_mut().clear();
+        bot.transport.fail.borrow_mut().clear();
+        assert_eq!(sync(&bot, 42, &s, 3.0).unwrap(), 1, "only the edit that may work later is tried again");
+        assert_eq!(edited(&bot).iter().map(|e| e.0).collect::<Vec<_>>(), [901]);
+        bot.transport.calls.borrow_mut().clear();
+        assert_eq!(sync(&bot, 42, &s, 4.0).unwrap(), 0, "messages that did not change are not read again");
+    }
+
+    #[test]
+    fn an_edit_keeps_jazari_s_reply_and_its_buttons_while_they_hold() {
+        let s = Store::memory();
+        let t = blocked_task(&s);
+        let buttons = vec![("Queue it".to_string(), "/confirm k1 idea".to_string())];
+        let held = received(&s, &tg(1, "/answer 1 Image"), 100.0).unwrap().unwrap();
+        understood(&s, held, "answer", Some("shop"), Some(t), 100.0).unwrap();
+        acked(&s, held, Some(901), "ok\nTask #1 is back in the queue.", &buttons).unwrap();
+        acted(&s, held, "back in the queue", 100.0).unwrap();
+        let bot = Bot { transport: FailingEdits::default() };
+        sync(&bot, 42, &s, 200.0).unwrap();
+        let (_, text, markup) = edited(&bot).remove(0);
+        assert_eq!(text, format!("M{held} · answer to #{t} · back in the queue\n\nok\nTask #1 is back in the queue."));
+        assert!(markup.contains("/confirm k1 idea"), "the buttons stay while the choice is held: {markup}");
+        bot.transport.calls.borrow_mut().clear();
+        used(&s, t, 100.0 + crate::jazari::classify::HOLD_SECS + 1.0).unwrap();
+        sync(&bot, 42, &s, 100.0 + crate::jazari::classify::HOLD_SECS + 1.0).unwrap();
+        let (_, text, markup) = edited(&bot).remove(0);
+        assert!(text.ends_with("\n\nok\nTask #1 is back in the queue."), "{text}");
+        assert!(!markup.contains("callback_data"), "an ended choice loses its buttons: {markup}");
     }
 }

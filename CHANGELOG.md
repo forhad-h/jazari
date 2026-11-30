@@ -37,8 +37,9 @@ GitHub release. Keep each bullet to one short line.
 - jazari replies to your message with that id and status, and edits the reply as a run uses it
 - A question card shows which message answered it, and says when your answer had no effect
 - `/messages` and `jazari build messages` list your messages and what came of each; with an id, the full trail
-- Forwarded and edited messages, photos and taps on old cards are answered with the reason, and never run
-- A Telegram reply to a question card answers that card's task
+- Forwarded and edited messages, photos, and taps or replies on old cards get the reason, and never run
+- A Telegram reply to an open question card answers that card's task
+- A command that Telegram refuses is listed as failed in `/messages`
 - A card that Telegram did not take waits and is sent again, up to every 30 minutes
 - Task reports list your messages about the task, with the run that used each one and its effect
 - Secrets in feedback are redacted before they are stored

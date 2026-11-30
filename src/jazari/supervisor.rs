@@ -242,11 +242,29 @@ fn post(d: &Deps, key: Option<&str>, card: &Card) {
 }
 
 /// Sends one card from the outbox. Only a send that Telegram took marks it sent; after a failed
-/// send it waits in the outbox for the next try.
+/// send it waits in the outbox for the next try. A long card goes out in parts, the buttons under
+/// the last one. Each part is recorded as Telegram takes it, and a next try starts at the first
+/// part not taken, so no part is sent twice.
 fn deliver(d: &Deps, id: i64) {
     let Ok(Some(c)) = ledger::card(d.store, id) else { return };
     let now = (d.now)();
-    match d.notify.send(&c.text, &ledger::button_data(&c)) { // push: helper; each caller gives its reason
+    let parts = super::telegram::split(&c.text, super::telegram::MAX_MESSAGE_CHARS);
+    let last = parts.len() - 1;
+    let mut sent = Ok(c.chat_message_id);
+    for (i, part) in parts.iter().enumerate().skip(ledger::parts_sent(d.store, id).unwrap_or(0)) {
+        let buttons = if i == last { ledger::button_data(&c) } else { Vec::new() };
+        sent = d.notify.send(part, &buttons); // push: helper; each caller gives its reason
+        match &sent {
+            Ok(message) if i < last => {
+                if let Err(e) = ledger::card_part_sent(d.store, id, i, *message) {
+                    eprintln!("[jazari] couldn't record part {} of card C{id} as sent: {e}", i + 1);
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    match sent {
         Ok(message) => {
             if let Err(e) = ledger::card_sent(d.store, id, message, now) {
                 eprintln!("[jazari] couldn't mark card C{id} as sent: {e}");
@@ -1159,6 +1177,8 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
                 let card = Card::new("🔐", format!("#{} needs your approval", task.id), format!("It wants to {kind}: {detail}"))
                     .why(o.summary.clone())
                     .detail(format!("Task: {}", task.title))
+                    .task(task.id)
+                    .question(format!("{kind}: {detail}"))
                     .actions(vec![("✅ Approve".into(), format!("/approve {}", task.id)), ("❌ Deny".into(), format!("/deny {}", task.id))]);
                 say(d, &card); // push: a deploy, spend or contact waits for the founder's approval
             } else {
@@ -1505,6 +1525,8 @@ mod tests {
         caps: Cell<limits::Caps>,
         /// Telegram can't be reached: every send fails.
         down: Cell<bool>,
+        /// Telegram takes this many sends, then refuses the rest.
+        takes: Cell<Option<usize>>,
         /// The button data of each card that went out.
         buttons: RefCell<Vec<Vec<String>>>,
     }
@@ -1532,6 +1554,7 @@ mod tests {
                 build_dir: None,
                 caps: Cell::default(),
                 down: Cell::new(false),
+                takes: Cell::new(None),
                 buttons: RefCell::default(),
             }
         }
@@ -1555,7 +1578,7 @@ mod tests {
             let calibrate = || Ok(None);
             let profile_file = |_t: &str| {};
             let notify = |t: &str, b: &[Button]| -> anyhow::Result<Option<i64>> {
-                anyhow::ensure!(!self.down.get(), "Telegram couldn't be reached");
+                anyhow::ensure!(!self.down.get() && self.takes.get().is_none_or(|n| self.sent.borrow().len() < n), "Telegram couldn't be reached");
                 self.sent.borrow_mut().push((t.to_string(), b.len()));
                 self.buttons.borrow_mut().push(b.iter().map(|(_, data)| data.clone()).collect());
                 Ok(Some(500 + self.sent.borrow().len() as i64))
@@ -1979,6 +2002,44 @@ mod tests {
         let (text, buttons) = w.sent.borrow().last().unwrap().clone();
         assert!(text.starts_with(&format!("🔐 #{a} needs your approval\nIt wants to deploy: Deploy v1 to fly.io")) && buttons == 2, "{text}");
         assert_eq!(w.tick(), Tick::Idle);
+    }
+
+    #[test]
+    fn an_old_approval_card_s_button_does_not_decide_a_newer_request() {
+        let approval = |detail: &str| vec![result_line(json!({"status": "blocked", "summary": "Ready.", "approval_needed": {"kind": "deploy", "detail": detail}}))];
+        let w = World::new(vec![approval("Deploy v1 to fly.io"), approval("Deploy v2 to fly.io")]);
+        let a = w.add("Ship");
+        w.tick();
+        let old = w.buttons.borrow().last().unwrap().clone();
+        let tap = ledger::tap(&w.store, &old[0]).unwrap().unwrap();
+        assert_eq!((tap.task, tap.command), (Some(a), format!("/approve {a}")), "the approval card belongs to its task");
+        assert_eq!(ledger::last_question(&w.store, a).unwrap().map(|q| q.1), Some("deploy: Deploy v1 to fly.io".into()));
+        w.store.reply(a, "approved", w.now.get()).unwrap();
+        w.now.set(w.now.get() + 60.0);
+        w.tick();
+        let new = w.buttons.borrow().last().unwrap().clone();
+        assert_ne!(old, new);
+        let refused = ledger::tap(&w.store, &old[0]).unwrap().unwrap_err();
+        assert!(refused.contains("old card"), "{refused}");
+        assert!(ledger::tap(&w.store, &new[0]).unwrap().is_ok());
+    }
+
+    #[test]
+    fn a_long_card_goes_on_from_the_first_part_telegram_did_not_take() {
+        let w = World::new(vec![]);
+        let text = (0..3).map(|i| format!("part {i}\n{}\n", "x".repeat(3990))).collect::<String>();
+        ledger::store_card(&w.store, Some("long"), None, None, &text, &[("OK".into(), "/status".into())], 0.0).unwrap();
+        w.paused.set(true);
+        w.takes.set(Some(2));
+        w.tick();
+        assert_eq!(w.sent.borrow().iter().map(|(t, _)| t.lines().next().unwrap().to_string()).collect::<Vec<_>>(), ["part 0", "part 1"]);
+        w.takes.set(None);
+        w.now.set(w.now.get() + 3600.0);
+        w.tick();
+        let sent = w.sent.borrow();
+        assert_eq!(sent.iter().map(|(t, _)| t.lines().next().unwrap().to_string()).collect::<Vec<_>>(), ["part 0", "part 1", "part 2"], "no part went twice");
+        assert_eq!(sent.iter().map(|(_, b)| *b).collect::<Vec<_>>(), [0, 0, 1], "the buttons are under the last part");
+        assert!(ledger::outbox(&w.store, 1e12).unwrap().is_empty());
     }
 
     #[test]
