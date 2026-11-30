@@ -74,7 +74,7 @@ struct Cli {
 
 /// The groups and the first steps after the list of `jazari build --help`.
 const BUILD_HELP: &str = "Commands by group:
-  Start:        new, products, use, product add, idea, task
+  Start:        new, products, use, product add, idea, task, run-job
   Decide:       answer, approve, deny, accept, ignore
   Follow:       status, tasks, limits, report, reports
   Preferences:  feedback, prefer, prefs, forget
