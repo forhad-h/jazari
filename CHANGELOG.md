@@ -3,7 +3,7 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## Unreleased
+## 1.1.1 - 2026-11-30
 
 - In the Build view, `/` opens a command line for the same commands as `jazari build` and Telegram
 - The command line acts on the selected product and shows it in the prompt. Only `/use` changes the current product
