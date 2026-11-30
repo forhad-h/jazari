@@ -3,8 +3,9 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## Unreleased
+## 1.1.0 - 2026-11-30
 
+- The first `jazari build run` after this update checks the judges again, because the role files changed
 - Every plan now keeps 30% of the 5-hour and 25% of the 7-day window for you (Max plans kept 10%–15%)
 - A product with a `develop` branch gets jazari's work on `develop`, so `main` keeps only releases
 - Each product's team folder is now `team/` (it was `company/`); move an existing folder with `git mv company team`
