@@ -13,7 +13,7 @@
 //!   - A request that would weaken quality or security ("skip the tests") is never learned.
 //! - **Lessons.** When a branch needed fix rounds before it merged, a lesson is drawn from what the
 //!   gates found. Recent lessons go to the next workers, and batches of them are written into the
-//!   product's `company/LEARNINGS/` through the normal pipeline.
+//!   product's `team/LEARNINGS/` through the normal pipeline.
 //! - **Proposals.** A criterion that keeps failing is proposed as an automatic check, the cheapest
 //!   lasting fix, for the founder to accept with one tap.
 //!
@@ -339,7 +339,7 @@ pub fn lessons_to_record(store: &Store, product: &str) -> anyhow::Result<Option<
     }
     let list = lessons.iter().map(|l| format!("- ({}) {}", l.area, l.lesson)).collect::<Vec<_>>().join("\n");
     let brief = format!(
-        "Add these lessons, which the team drew from rework, to `company/LEARNINGS/` (one file per area, newest first). Merge them with the lessons already there, without repeating any. Keep each lesson to one or two plain sentences.\n\n{list}\n\nAcceptance: every lesson is recorded once, and `company/LEARNINGS/README.md` lists the files."
+        "Add these lessons, which the team drew from rework, to `team/LEARNINGS/` (one file per area, newest first). Merge them with the lessons already there, without repeating any. Keep each lesson to one or two plain sentences.\n\n{list}\n\nAcceptance: every lesson is recorded once, and `team/LEARNINGS/README.md` lists the files."
     );
     Ok(Some((brief, lessons.iter().map(|l| l.id).collect())))
 }
@@ -602,7 +602,7 @@ mod tests {
             store.add_lesson("shop", "code", &format!("Lesson {i}"), None, 2.0).unwrap();
         }
         let (brief, ids) = lessons_to_record(&store, "shop").unwrap().unwrap();
-        assert!(brief.contains("company/LEARNINGS/") && brief.contains("Lesson 3") && ids.len() == 5);
+        assert!(brief.contains("team/LEARNINGS/") && brief.contains("Lesson 3") && ids.len() == 5);
         store.add_product("shop", "/r", 0.0).unwrap();
         for i in 0..3 {
             let t = store.add_task(&super::super::store::NewTask { product: "shop", role: "e", title: &format!("T{i}"), ..Default::default() }, 0.0).unwrap();

@@ -409,7 +409,7 @@ pub mod tests {
         let Stage::Ready(staged) = stage(&r, "main", &head(&r, "refs/heads/jazari/task-4").unwrap(), "m").unwrap() else { panic!() };
         advance(&r, "main", &staged).unwrap();
         assert_eq!(commits_ahead(&r, "elsewhere", "main"), 2);
-        assert!(docs_only(&["company/VISION.md".into(), "README.md".into()]) && !docs_only(&["company/checks.sh".into()]) && !docs_only(&[]));
+        assert!(docs_only(&["team/VISION.md".into(), "README.md".into()]) && !docs_only(&["team/checks.sh".into()]) && !docs_only(&[]));
         assert_eq!(show(&r, "main", "b.txt").as_deref(), Some("b"));
         std::fs::remove_dir_all(r.with_extension("work")).ok();
         std::fs::remove_dir_all(r).ok();

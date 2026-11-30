@@ -7,7 +7,7 @@
 //!
 //! A branch with new commits goes through these gates in order:
 //! 1. **Harness checks.** Deterministic and free:
-//!    - the base branch's `company/checks.sh`, run in the container on a fresh clone of the
+//!    - the base branch's `team/checks.sh`, run in the container on a fresh clone of the
 //!      branch, so a worker can't weaken the gate it is judged by;
 //!    - a secret scan of the diff.
 //! 2. **The evaluator.** A fresh, read-only judge scores the work against the builder's role
@@ -52,7 +52,7 @@ const HOLD_SECS: f64 = 600.0;
 /// Evaluations looked at to decide whether a role needs a stronger model.
 const UPGRADE_WINDOW: usize = 8;
 /// The product's own checks: build, tests, lint, type checks.
-pub const CHECKS: &str = "company/checks.sh";
+pub const CHECKS: &str = "team/checks.sh";
 /// The longest the checks may run, in seconds.
 const CHECKS_TIMEOUT_SECS: u64 = 15 * 60;
 /// Where the harness asks the container to write a worker's branch.
@@ -308,7 +308,7 @@ fn announce_sleep(d: &Deps, until: f64, reason: &str, key: &str) {
 // ---------- network ----------
 
 /// The hosts the product's workers can reach: the base hosts and the base branch's
-/// `company/EGRESS`. The base branch, so that a worker's own branch can't add a host before review.
+/// `team/EGRESS`. The base branch, so that a worker's own branch can't add a host before review.
 fn allowed(d: &Deps, repo: &Path, base: &str) -> Vec<String> {
     super::egress::hosts(d.repo.show(repo, base, super::egress::FILE).as_deref())
 }
@@ -330,7 +330,7 @@ fn refused_hosts(d: &Deps, task: &Task, since: f64) {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Checks {
     pub passed: bool,
-    /// Neither the base nor the branch has a `company/checks.sh`.
+    /// Neither the base nor the branch has a `team/checks.sh`.
     pub missing: bool,
     /// The end of the output, for the evaluator and for fixes.
     pub log: String,
@@ -666,7 +666,7 @@ fn stuck_card(task: &Task, o: &Outcome, ask: &worker::Ask, answers: &[String]) -
     let n = answers.len();
     let mut card = Card::new("⚠️", format!("#{} is still blocked after your {n} answers", task.id), format!("The worker cannot go on, so it asks again: {}", ask.question))
         .why(format!(
-            "Each answer reached the task, but the task cannot carry it out from inside its container. Something outside the task must change, for example the worker image, the allowed hosts in company/EGRESS, or the plan. The worker said: {}",
+            "Each answer reached the task, but the task cannot carry it out from inside its container. Something outside the task must change, for example the worker image, the allowed hosts in team/EGRESS, or the plan. The worker said: {}",
             o.summary
         ))
         .detail(format!("Task: {}", task.title))
@@ -968,7 +968,7 @@ fn propose_check(d: &Deps, product: &str) -> anyhow::Result<()> {
     let id = super::retro::next_id(d.store)?;
     d.store.put(&format!("proposal:{id}"), &serde_json::to_string(&json!({ "product": product, "criterion": criterion }))?)?;
     let card = Card::new("🔁", format!("\"{criterion}\" keeps failing"), format!("Reviews of {product} failed it {n} times in two weeks."))
-        .why("An automatic check in company/checks.sh would catch it before review. Then the team stops repeating it, and reviews cost less.")
+        .why("An automatic check in the product's checks.sh would catch it before review. Then the team stops repeating it, and reviews cost less.")
         .actions(vec![("✅ Add a check".into(), format!("/accept {id}")), ("Ignore".into(), format!("/ignore {id}"))]);
     say(d, &card); // push: a proposal the founder accepts or ignores
     Ok(())
@@ -1423,7 +1423,7 @@ mod tests {
                 "bundle" => Ok(if self.no_bundle.get() { 128 } else { 0 }),
                 "setup" => {
                     if command.get(4).is_some_and(|c| c.contains("check.py")) {
-                        line("company/VISION.md: 4 sentences, average 12.0 words, 0 findings");
+                        line("team/VISION.md: 4 sentences, average 12.0 words, 0 findings");
                     }
                     Ok(0)
                 }
@@ -1674,7 +1674,7 @@ mod tests {
         assert!(!setup[0].with_token);
         let eval = w.next();
         assert_eq!((eval.kind.as_str(), eval.role.as_str(), eval.head.as_deref()), ("eval", "evaluator", Some("sha1")), "the checked commit is pinned");
-        assert!(eval.brief.contains("Accept: 5 tries a minute.") && eval.brief.contains("`company/checks.sh`: passed (the base branch's script)"));
+        assert!(eval.brief.contains("Accept: 5 tries a minute.") && eval.brief.contains("`team/checks.sh`: passed (the base branch's script)"));
         w.tick();
         assert!(w.runner.of("claude").last().unwrap().command.contains(&"--allowedTools".to_string()), "the evaluator can't write");
         assert_eq!(w.runner.of("bundle").len(), 1, "a judge's clone is never read back");
@@ -1740,7 +1740,7 @@ mod tests {
     fn rework_leaves_a_lesson_and_a_recurring_failure_is_proposed_as_a_check() {
         let w = World::new(vec![approve()]);
         w.repo.heads.borrow_mut().insert("jazari/task-1".into(), "h".into());
-        *w.repo.files.borrow_mut() = vec!["company/VISION.md".into()];
+        *w.repo.files.borrow_mut() = vec!["team/VISION.md".into()];
         let fix = NewTask { product: "shop", role: "engineer", title: "Fix: Login", brief: "The evaluator asked for changes:\nNo test.\n\nThe original spec:\nS", branch: Some("jazari/task-1"), ..Default::default() };
         w.store.add_task(&fix, 0.0).unwrap();
         let mut t = judge_task("eval", "Evaluate: Login", "h");
@@ -1814,8 +1814,8 @@ mod tests {
     fn the_base_checks_script_judges_a_branch_and_a_new_script_is_announced_and_fully_reviewed() {
         let w = World::new(vec![done(json!({})), approve(), approve(), approve()]);
         w.repo.shown.borrow_mut().insert("main:none".into(), String::new());
-        w.repo.shown.borrow_mut().insert("sha1:company/checks.sh".into(), "pytest".into());
-        *w.repo.files.borrow_mut() = vec!["company/checks.sh".into(), "README.md".into()];
+        w.repo.shown.borrow_mut().insert("sha1:team/checks.sh".into(), "pytest".into());
+        *w.repo.files.borrow_mut() = vec!["team/checks.sh".into(), "README.md".into()];
         w.add("Skeleton");
         w.tick();
         assert!(w.runner.of("checks")[0].command.last().unwrap().ends_with("pytest"), "with no base script, the branch's first one runs");
@@ -1849,16 +1849,16 @@ mod tests {
         w.repo.shown.borrow_mut().insert("main:none".into(), String::new());
         w.add("Build login");
         w.tick();
-        assert!(w.next().brief.contains("This repo has no `company/checks.sh`"));
+        assert!(w.next().brief.contains("This repo has no `team/checks.sh`"));
         let w = World::new(vec![done(json!({})), approve()]);
         w.repo.shown.borrow_mut().insert("main:none".into(), String::new());
-        *w.repo.files.borrow_mut() = vec!["company/VISION.md".into()];
+        *w.repo.files.borrow_mut() = vec!["team/VISION.md".into()];
         w.add("Write the vision");
         w.tick();
         let eval = w.next();
         assert!(eval.brief.contains("not set up") && eval.brief.contains("documentation only"));
         let plain = w.runner.of("setup").into_iter().find(|e| e.command.get(4).is_some_and(|c| c.contains("check.py"))).expect("the Easy English checker ran");
-        assert!(plain.command.contains(&"company/VISION.md".to_string()) && plain.dir == "/work/check-1" && !plain.with_token);
+        assert!(plain.command.contains(&"team/VISION.md".to_string()) && plain.dir == "/work/check-1" && !plain.with_token);
         assert!(eval.brief.contains("Advice, not evidence: the Easy English checker's hints"));
         w.tick();
         assert_eq!(w.repo.merged.borrow().len(), 1, "docs merge after the evaluator alone");
@@ -1956,7 +1956,7 @@ mod tests {
     fn a_plan_s_tasks_run_one_after_another_as_each_lands() {
         let plan = json!({"follow_ups": [{"role": "engineer", "title": "Skeleton"}, {"role": "engineer", "title": "Engine"}]});
         let w = World::new(vec![done(plan), approve(), done(json!({}))]);
-        *w.repo.files.borrow_mut() = vec!["company/VISION.md".into()];
+        *w.repo.files.borrow_mut() = vec!["team/VISION.md".into()];
         w.store.add_task(&NewTask { product: "shop", role: "chief-of-staff", title: "Plan: notes", priority: 100, ..Default::default() }, 0.0).unwrap();
         w.tick();
         assert_eq!(w.next().title, "Evaluate: Plan: notes", "the plan's tasks wait for it to merge");
@@ -2059,7 +2059,7 @@ mod tests {
     fn a_refused_host_is_audited_every_time_and_pushed_once() {
         let blocked = || vec![result_line(json!({"status": "blocked", "summary": "Can't reach the payments API.", "needs_founder": "May I use api.stripe.com?"}))];
         let w = World::new(vec![blocked(), blocked()]);
-        w.repo.shown.borrow_mut().insert("main:company/EGRESS".into(), "api.stripe.com\n".into());
+        w.repo.shown.borrow_mut().insert("main:team/EGRESS".into(), "api.stripe.com\n".into());
         *w.refused.borrow_mut() = vec!["paste.ee".into()];
         let first = w.add("Pay");
         w.tick();

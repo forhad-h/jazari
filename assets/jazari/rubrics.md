@@ -24,7 +24,7 @@ Overall score anchors:
 - [critical] Scope: the change does the task, and nothing unrelated was changed.
 - [critical] No secrets, credentials or personal data were committed.
 - Not a stub: no placeholder, TODO or fake data is passed off as finished work.
-- Memory kept: decisions that others need are written where the team reads them (an ADR, the README, `company/`).
+- Memory kept: decisions that others need are written where the team reads them (an ADR, the README, `team/`).
 
 ## code
 - [critical] Tests prove the behavior: new or changed behavior has tests that would fail without the change, and the harness checks pass.
@@ -52,7 +52,7 @@ Overall score anchors:
 - [critical] Accurate: it describes the product as it is now, and every command and example works.
 - Plain language, for the stated reader.
 - Claims from outside sources are cited.
-- Findable: it is linked from the README or the relevant `company/` index.
+- Findable: it is linked from the README or the relevant `team/` index.
 
 ## security
 - [critical] Findings are proven or evidenced (an exploit, a test or a code reference), not guessed.
@@ -61,5 +61,5 @@ Overall score anchors:
 - [critical] Each fix has a regression test that fails before the fix.
 - [critical] A finding is marked fixed only when its exploit, run again after the fix, prints `safe`. Otherwise it is marked "fix unverified". (Passes when the work fixes no finding.)
 - Severity is rated and mapped to OWASP or CWE.
-- A red-team run first ran every earlier exploit in `company/redteam/exploits/`, and reported any that works again.
+- A red-team run first ran every earlier exploit in `team/redteam/exploits/`, and reported any that works again.
 - The threat model and risk register are updated.

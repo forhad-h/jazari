@@ -2,7 +2,7 @@
 name = "jazari"
 version = "1.0.17"
 edition = "2024"
-description = "An AI software company on your Claude subscription, and a live dashboard for every Claude Code session"
+description = "An AI software team on your Claude subscription, and a live dashboard for every Claude Code session"
 license = "MIT"
 repository = "https://github.com/forhad-h/jazari"
 homepage = "https://github.com/forhad-h/jazari"
