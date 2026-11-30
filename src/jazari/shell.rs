@@ -63,6 +63,12 @@ impl Editor {
         self.cursor = self.text.len();
     }
 
+    /// Starts a new line with `line` in it, after the last history line.
+    pub fn reset(&mut self, line: &str) {
+        self.back = None;
+        self.set(line);
+    }
+
     pub fn key(&mut self, k: KeyEvent) -> Key {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         match k.code {
@@ -147,10 +153,15 @@ impl Editor {
 
     /// The part of the line that fits in `width` columns, and the cursor's column in it.
     pub fn view(&self, width: usize) -> (String, usize) {
-        let room = width.saturating_sub(PROMPT.chars().count() + 1).max(1);
+        self.view_with(PROMPT, width)
+    }
+
+    /// [`Editor::view`] with another prompt.
+    pub fn view_with(&self, prompt: &str, width: usize) -> (String, usize) {
+        let room = width.saturating_sub(prompt.chars().count() + 1).max(1);
         let start = self.cursor.saturating_sub(room);
         let shown: String = self.text[start..].iter().take(room).collect();
-        (format!("{PROMPT}{shown}"), PROMPT.chars().count() + self.cursor - start)
+        (format!("{prompt}{shown}"), prompt.chars().count() + self.cursor - start)
     }
 }
 
@@ -166,15 +177,22 @@ pub enum Outcome {
 /// Runs one line through the shared commands. A command that approves, answers or starts work
 /// asks for Touch ID or the Mac password first, like the Build view.
 pub fn run_line(line: &str, ops: &dyn Ops, presence: &dyn Fn(&str) -> Presence) -> Outcome {
+    run_typed(line, ops, presence, NO_CHECK)
+}
+
+/// [`run_line`] for a typed line, with the reply for a computer that can't ask for Touch ID or
+/// the Mac password. The dashboard's Build view runs its command line through it.
+pub fn run_typed(line: &str, ops: &dyn Ops, presence: &dyn Fn(&str) -> Presence, no_check: &str) -> Outcome {
     let cmd = commands::parse(line, &ops.context());
     if cmd == Command::Quit {
         return Outcome::Quit;
     }
     if cmd.needs_presence() {
+        let refused = |why: &str| Outcome::Reply(Err::<String, String>(why.to_string()).into());
         match presence(&cmd.reason()) {
             Presence::Confirmed => {}
-            Presence::Failed => return Outcome::Reply(super::dashboard::NOT_CONFIRMED.to_string().into()),
-            Presence::Unavailable => return Outcome::Reply(NO_CHECK.to_string().into()),
+            Presence::Failed => return refused(super::dashboard::NOT_CONFIRMED),
+            Presence::Unavailable => return refused(no_check),
         }
     }
     Outcome::Reply(commands::reply(cmd, Surface::Terminal, ops, false))
@@ -662,11 +680,11 @@ mod tests {
             Presence::Failed
         };
         for line in ["/approve 3", "/answer 3 Stripe", "/idea Add search", "/task Fix login", "/new notes An app", "/mode autonomous", "/autoanswer on", "/accept 1"] {
-            assert_eq!(run_line(line, &ops, &failing), Outcome::Reply(crate::jazari::dashboard::NOT_CONFIRMED.to_string().into()), "{line}");
+            assert_eq!(run_line(line, &ops, &failing), Outcome::Reply(Err::<String, String>(crate::jazari::dashboard::NOT_CONFIRMED.into()).into()), "{line}");
         }
         assert!(ops.log.borrow().is_empty(), "nothing ran without the check: {:?}", ops.log.borrow());
         assert_eq!(asked.borrow()[0], "approve the request of build task #3");
-        assert_eq!(run_line("/answer 3 Stripe", &ops, &|_| Presence::Unavailable), Outcome::Reply(NO_CHECK.to_string().into()));
+        assert_eq!(run_line("/answer 3 Stripe", &ops, &|_| Presence::Unavailable), Outcome::Reply(Err::<String, String>(NO_CHECK.into()).into()));
         for line in ["/deny 3", "/ignore 1", "/status", "/feedback shorter", "/use shop", "/pause 2h"] {
             run_line(line, &ops, &|_| panic!("{line} needs no check"));
         }

@@ -1,5 +1,5 @@
 //! Draws the Build view: Needs you, the products, the selected product's tasks or a task's
-//! details, the input box and the status lines. The footer keys come from `BuildView::keys()`.
+//! details, the reply box, the input box or the command line, and the status lines. The footer keys come from `BuildView::keys()`.
 
 use crate::build_view::{BuildView, Pane};
 use crate::jazari::dashboard::TaskRow;
@@ -7,7 +7,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 
 // The same colors as `ui.rs`.
 const ACCENT: Color = Color::Cyan;
@@ -53,14 +53,14 @@ pub fn draw(f: &mut Frame, area: Rect, v: &BuildView) {
     } else if let Some(e) = &v.error {
         Some(format!("Couldn't read jazari's store: {e}"))
     } else if v.snap.products.is_empty() {
-        Some("No products yet. Press N to start one from an idea, or run `jazari build new`.".to_string())
+        Some("No products yet. Type /new <name> <idea> to start one, or /help for the commands.".to_string())
     } else {
         None
     };
 
     let needs = v.snap.needs_you();
     let needs_h = if first.is_some() { 0 } else { needs.len().clamp(1, NEEDS_ROWS) as u16 + 1 };
-    let input_h = if v.input.is_some() { 3 } else { 0 };
+    let input_h = if v.input.is_some() || v.line_open { 3 } else { 0 };
     let [needs_area, panes, input_area, status_area] =
         Layout::vertical([Constraint::Length(needs_h), Constraint::Min(3), Constraint::Length(input_h), Constraint::Length(2)]).areas(inner);
 
@@ -75,7 +75,12 @@ pub fn draw(f: &mut Frame, area: Rect, v: &BuildView) {
             None => draw_tasks(f, right, v),
         }
     }
-    if let Some(input) = &v.input {
+    if let Some(r) = &v.reply {
+        draw_reply(f, panes, r);
+    }
+    if v.line_open {
+        draw_line(f, input_area, v);
+    } else if let Some(input) = &v.input {
         draw_input(f, input_area, input);
     }
     draw_status(f, status_area, v);
@@ -145,7 +150,7 @@ fn draw_tasks(f: &mut Frame, area: Rect, v: &BuildView) {
     f.render_widget(b, area);
     let tasks = v.product_tasks();
     if tasks.is_empty() {
-        f.render_widget(Paragraph::new(Line::from(dim(" No tasks. Press i for an idea or t for a task."))), inner);
+        f.render_widget(Paragraph::new(Line::from(dim(" No tasks. Type /idea or /task to add work."))), inner);
         return;
     }
     let w = inner.width as usize;
@@ -225,12 +230,40 @@ fn draw_input(f: &mut Frame, area: Rect, input: &crate::build_view::Input) {
     f.render_widget(Paragraph::new(line), inner);
 }
 
+/// A command's reply over the panes, scrolled, with its buttons as numbered choices.
+fn draw_reply(f: &mut Frame, area: Rect, r: &crate::build_view::ReplyBox) {
+    f.render_widget(Clear, area);
+    let b = block(&cut(&r.line, area.width.saturating_sub(6) as usize), true).padding(ratatui::widgets::Padding::horizontal(1));
+    let inner = b.inner(area);
+    f.render_widget(b, area);
+    let style = if r.failed { Style::new().fg(Color::Red) } else { Style::new() };
+    let choices: Vec<Line> = r.buttons.iter().enumerate().map(|(i, (label, _))| Line::from(vec![Span::styled(format!("{} ", i + 1), Style::new().fg(ACCENT).bold()), Span::raw(label.clone())])).collect();
+    let [text_area, choice_area] = Layout::vertical([Constraint::Min(1), Constraint::Length(choices.len() as u16)]).areas(inner);
+    let lines: Vec<Line> = r.text.lines().map(|l| Line::from(Span::styled(l.to_string(), style))).collect();
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((r.scroll, 0)), text_area);
+    f.render_widget(Paragraph::new(choices), choice_area);
+}
+
+/// The command line: the current product, then the text with the cursor.
+fn draw_line(f: &mut Frame, area: Rect, v: &BuildView) {
+    let b = block("Command · /help lists them", true);
+    let inner = b.inner(area);
+    f.render_widget(b, area);
+    let (shown, col) = v.line.view_with(&format!(" {}", v.prompt()), inner.width as usize);
+    let chars: Vec<char> = shown.chars().collect();
+    let before: String = chars[..col.min(chars.len())].iter().collect();
+    let at: String = chars.get(col).map(|c| c.to_string()).unwrap_or_else(|| " ".into());
+    let after: String = chars.iter().skip(col + 1).collect();
+    let line = Line::from(vec![Span::raw(before), Span::styled(at, Style::new().add_modifier(Modifier::REVERSED)), Span::raw(after)]);
+    f.render_widget(Paragraph::new(line), inner);
+}
+
 fn draw_status(f: &mut Frame, area: Rect, v: &BuildView) {
     let mut lines = Vec::new();
     lines.push(match v.status() {
         Some((t, true)) => Line::from(Span::styled(format!(" {t}"), Style::new().fg(Color::Red))),
         Some((t, false)) => Line::from(Span::styled(format!(" {t}"), Style::new().fg(ACCENT))),
-        None if !v.checks => Line::from(dim(" Read-only here: approvals, answers and new work need Touch ID or the Mac password. d denies.")),
+        None if !v.checks => Line::from(dim(" Read-only here: approvals, answers and new work need Touch ID or the Mac password. d denies, and / runs the commands that read.")),
         None => Line::default(),
     });
     if !v.snap.limits.is_empty() {

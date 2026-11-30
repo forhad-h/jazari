@@ -70,7 +70,7 @@ jazari watch focus       # free memory: choose apps to close (macOS; see "Free m
 
 Restart running Claude Code sessions after `install` so they pick up the hooks.
 
-Keys: `↑↓`/`jk` select · `enter` session details (with its subagents) · `o` read the session's last reply on the whole screen (`y` copies it, `t` sends the session a message) · `y` copy the session name in quotes and its id (`"fix login" (1234…)`) · `t` send the session a message (`ctrl+v` in the box pastes an image) · `x` stop it before its next tool call · `X` interrupt it now · `r` answer the session's permission prompt, question or plan, with an option or your own text (`e`); a question opens full screen with its tabs, option descriptions and previews (after `jazari watch answer --on`) · for a jazari worker (TYPE `jazari`), `r` opens its task's question in the Build view and `x` stops it (see "Worker sessions in the session list") · `u` usage history · `B` Build view: products, tasks and what jazari's workers ask you (see "Build view") · `,` settings: see every setting and change it (see "Settings view") · `D` disk cleanup (`enter` remove, `A` all tier A, `J` ask Claude, `o` auto-clean on/off, `r` rescan) · `p` badges and share to LinkedIn · `P` pin a status window on top of other apps (macOS) · `b` agent board · `c` copy a launch command with your choice of prompts and skills, for a session or an agent team, or only the prompts' file path to paste into a running session; the selected session's project set is ticked, and `s` saves the ticks as that project's set; write your own (`n` new prompt or skill, `e` edit, `d` delete, `v` versions, `u` undo a delete) · `n` write a new prompt from a rough idea · `a` show/hide ended sessions · `m` alerts on/off · `s` cycle sort column (status → project → context → time → tokens) · `S` reverse sort · `?` all keys of the current view · `q` quit.
+Keys: `↑↓`/`jk` select · `enter` session details (with its subagents) · `o` read the session's last reply on the whole screen (`y` copies it, `t` sends the session a message) · `y` copy the session name in quotes and its id (`"fix login" (1234…)`) · `t` send the session a message (`ctrl+v` in the box pastes an image) · `x` stop it before its next tool call · `X` interrupt it now · `r` answer the session's permission prompt, question or plan, with an option or your own text (`e`); a question opens full screen with its tabs, option descriptions and previews (after `jazari watch answer --on`) · for a jazari worker (TYPE `jazari`), `r` opens its task's question in the Build view and `x` stops it (see "Worker sessions in the session list") · `u` usage history · `B` Build view: products, tasks, what jazari's workers ask you, and a `/` command line for the build commands (see "Build view") · `,` settings: see every setting and change it (see "Settings view") · `D` disk cleanup (`enter` remove, `A` all tier A, `J` ask Claude, `o` auto-clean on/off, `r` rescan) · `p` badges and share to LinkedIn · `P` pin a status window on top of other apps (macOS) · `b` agent board · `c` copy a launch command with your choice of prompts and skills, for a session or an agent team, or only the prompts' file path to paste into a running session; the selected session's project set is ticked, and `s` saves the ticks as that project's set; write your own (`n` new prompt or skill, `e` edit, `d` delete, `v` versions, `u` undo a delete) · `n` write a new prompt from a rough idea · `a` show/hide ended sessions · `m` alerts on/off · `s` cycle sort column (status → project → context → time → tokens) · `S` reverse sort · `?` all keys of the current view · `q` quit.
 When the window is too narrow for every key hint, the footer ends with `? more`. `?` opens a box with every key of the current view and what each key does. `esc` or `?` closes the box. In a text box, `?` is text, the same as any other letter.
 The mouse wheel works like `↑↓` in every list and pane; to select text with the mouse, hold `Shift` (`Option` in macOS Terminal and iTerm2) while you drag.
 After `kill -9`, the dashboard cannot restore the terminal. Then mouse moves appear in the shell as text such as `35;32;21M`. Run `reset` to fix the terminal.
@@ -711,7 +711,8 @@ jazari build · shop (normal) · supervisor running · #42 qa-engineer: Test the
 - Type the same commands as in Telegram. `/help` lists them. A normal message is sorted as in
   Telegram, and you type the number of a choice, such as `1` for "Queue it".
 - Before an answer, an approval, an accepted proposal or new work, the shell asks for Touch ID or the
-  Mac password. The Build view in the dashboard does the same. A deny needs no check.
+  Mac password. The Build view in the dashboard does the same, for its keys and its command line. A deny needs no
+  check.
 - `/quit` or Ctrl-D leaves after the running task finishes. Press Ctrl-D again to stop at once: the
   task then goes back in the queue. Ctrl-C clears the input line.
 - When the input is not a terminal, the shell runs each line as a command and starts no supervisor:
@@ -1070,14 +1071,33 @@ sessions in the session list").
 - **Status line:** whether the supervisor runs, and the 5-hour and 7-day usage.
 
 Keys: `↑↓`/`jk` select · `tab` switch between Needs you, Products and Tasks · `enter` task details ·
-`a` type an answer · `1`–`4` pick an offered option · `y` approve · `d` deny · `i` an idea for the
-product · `t` a task for the `engineer` role · `N` a new product (its name, then its idea) · `m` switch
-the mode between `normal` and `autonomous` · `esc` close the box, the details or the view.
+`a` type an answer · `1`–`4` pick an offered option · `y` approve · `d` deny · `/` open the command
+line · `esc` close the box, the details or the view.
 
-`1`–`4`, `y`, `d` and `m` need a second press of the same key, so one wrong key sends nothing.
+`1`–`4`, `y` and `d` need a second press of the same key, so one wrong key sends nothing.
 Every write that approves or speaks for you asks for Touch ID or your Mac password first. A deny
 needs no check. On Linux and Windows the Build view can only deny. Use `jazari build ...` in a
-terminal for the rest. The view uses the same code as the `jazari build` commands, and it sends
+terminal for the rest.
+
+**Command line.** `/` opens a command line at the bottom of the view. It runs the same commands as
+the build shell (`jazari build`) and Telegram, for example `/idea`, `/task`, `/new`, `/mode`,
+`/feedback`, `/messages`, `/status` and `/help`.
+
+- The prompt shows the current product, for example `[shop] /`. A command that names no product
+  uses this product. `/use <product>` changes it.
+- When the selected task has a question, the line starts with `/answer <task> `.
+- `enter` runs the line, `esc` closes it, and `↑`/`↓` bring back the lines that you ran before. The
+  view keeps these lines only until it closes.
+- A short reply shows in the status line. A long reply, such as the reply to `/help` or
+  `/messages`, opens a box over the panes. `↑↓`/`jk` and `pgup`/`pgdn` scroll the box, and `esc`
+  closes it. When a reply offers choices, such as "Queue it" for a normal message, `1`–`9` picks one.
+- jazari sorts a normal message without `/` as in Telegram. The sorting can take up to 30 seconds,
+  and you can go on using the view in that time.
+- Some commands ask for Touch ID or the Mac password in the shell, and they ask for it here too.
+  These are answers, approvals, accepted proposals, new products, ideas, tasks, `/mode` and
+  `/autoanswer`. Without
+  Touch ID, the view refuses them with the same message as the keys.
+- When a command fails, its line comes back in the command line, so that you can change it. The view uses the same code as the `jazari build` commands, and it sends
 nothing to Telegram. When build questions wait, the session list's footer shows their count next
 to `B`.
 

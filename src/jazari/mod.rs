@@ -27,7 +27,7 @@ mod sandbox;
 pub mod secrets;
 mod service;
 mod spinner;
-mod shell;
+pub(crate) mod shell;
 mod store;
 mod supervisor;
 pub mod telegram;

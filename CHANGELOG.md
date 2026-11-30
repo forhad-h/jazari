@@ -3,6 +3,15 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- In the Build view, `/` opens a command line for the same commands as `jazari build` and Telegram
+- The prompt shows the current product, and a selected question starts the line with `/answer <task>`
+- Long replies such as `/help` open a box that scrolls; `1`–`9` picks a choice that a reply offers
+- `↑` and `↓` in the command line bring back the lines that you ran before
+- Answers, approvals and new work from the command line ask for Touch ID, as the keys do
+- The Build view keys `i`, `t`, `N` and `m` are gone: use `/idea`, `/task`, `/new` and `/mode`
+
 ## 1.1.0 - 2026-11-30
 
 - The first `jazari build run` after this update checks the judges again, because the role files changed
