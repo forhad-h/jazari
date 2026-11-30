@@ -11,6 +11,7 @@ GitHub release. Keep each bullet to one short line.
 - A blocked run that names no question (for example only "placeholder") counts as a failed run
 - `jazari build run` shows a spinner with the running task and its time, so you can see that it works
 - `jazari build limits --max-5h 40 --max-7d 30` caps jazari's usage; `--max-tokens-5h` caps its own tokens
+- A token cap counts only jazari's task runs, and jazari checks it before each task starts
 
 ## 1.0.17 - 2026-11-29
 

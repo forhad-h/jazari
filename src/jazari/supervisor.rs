@@ -620,7 +620,7 @@ pub fn tick(d: &Deps) -> anyhow::Result<Tick> {
         announce_sleep(d, until, "a usage limit refused the last run", &format!("backoff:{until:.0}"));
         return Ok(Tick::Sleeping { until });
     }
-    if let Decision::Sleep { until, reason, key } = limits::check(d.store, &d.profile, &(d.caps)(), now)? {
+    if let Decision::Sleep { until, reason, key } = limits::check(d.store, &d.profile, &(d.caps)(), now) {
         announce_sleep(d, until, &reason, &key);
         return Ok(Tick::Sleeping { until });
     }

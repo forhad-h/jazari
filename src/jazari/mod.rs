@@ -858,13 +858,21 @@ fn limits_report(store: &store::Store, profile: &limits::Profile, caps: &limits:
             Some(w) => format!("{:.0}% used{}", w.used_pct, if w.allowed { "" } else { " (refused)" }),
             None => "no reading yet".into(),
         };
-        let stop = cap.map_or(format!("stops at {:.0}% (plan reserve)", 100.0 - reserve), |c| format!("stops at {c}% (your cap)"));
+        let limit = cap.map_or(100.0 - reserve, f64::from);
+        let mut stop = cap.map_or(format!("stops at {limit:.0}% (plan reserve)"), |c| format!("stops at {c}% (your cap)"));
+        // The weekly pace stops work earlier in the week.
+        if let Some(pace) = limits::pace(&l, profile, caps, now).filter(|pace| name.starts_with("7-day") && *pace < limit) {
+            stop.push_str(&format!(", {pace:.0}% for now (weekly pace)"));
+        }
         let own = max.map_or(format!("jazari {} tokens, no cap", crate::model::fmt_count(used)), |m| {
             format!("jazari {} of {} tokens", crate::model::fmt_count(used), crate::model::fmt_count(m))
         });
         out.push_str(&format!("{name}: {usage}, {stop} · {own}\n"));
     }
-    match limits::check(store, profile, caps, now)? {
+    if caps.max_tokens_5h.is_some() || caps.max_tokens_7d.is_some() {
+        out.push_str("Token caps count only jazari's task runs. jazari checks them before each task starts.\n");
+    }
+    match limits::check(store, profile, caps, now) {
         limits::Decision::Go => out.push_str("jazari would start a task now.\n"),
         limits::Decision::Sleep { reason, .. } => out.push_str(&format!("jazari would wait: {reason}.\n")),
     }
@@ -1157,8 +1165,14 @@ mod tests {
             text,
             "5-hour: reset since the last reading, stops at 40% (your cap) · jazari 0 tokens, no cap\n\
              7-day : 20% used, stops at 75% (plan reserve) · jazari 0 of 1M tokens\n\
+             Token caps count only jazari's task runs. jazari checks them before each task starts.\n\
              jazari would start a task now.\n"
         );
+        // Early in the week the pace stops work before the cap.
+        let early = Limits { seven_day: Some(Window { used_pct: 5.0, resets_at: 1000.0 + 6.0 * 86_400.0, allowed: true }), ..l };
+        store.put("limits", &serde_json::to_string(&early).unwrap()).unwrap();
+        let text = super::limits_report(&store, &Plan::Pro.profile(), &Caps { max_7d_pct: Some(30), ..Default::default() }, 1000.0).unwrap();
+        assert!(text.contains("7-day : 5% used, stops at 30% (your cap), 14% for now (weekly pace)"), "{text}");
     }
 
     #[test]

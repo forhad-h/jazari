@@ -253,6 +253,7 @@ fn limits_line(s: &store::Store, profile: &limits::Profile, caps: &limits::Caps,
     let show = |name: &str, w: Option<limits::Window>, cap: Option<u32>| {
         let cap = cap.map(|c| format!(" (cap {c}%)")).unwrap_or_default();
         match w {
+            Some(w) if w.resets_at <= now => format!("{name}: reset since the last reading{cap}"),
             Some(w) => format!("{name} {:.0}% used{}{cap}", w.used_pct, if w.allowed { "" } else { " (refused)" }),
             None => format!("{name}: no reading yet{cap}"),
         }
@@ -372,6 +373,15 @@ mod tests {
         let caps = limits::Caps { max_5h_pct: Some(40), max_tokens_7d: Some(2_000_000), ..Default::default() };
         let s = snapshot_with(&d.store, &limits::Plan::Max5.profile(), &caps, 1000.0).unwrap();
         assert_eq!(s.limits, "5-hour 45% used (cap 40%) · 7-day: no reading yet · jazari tokens 7d 0 of 2M · jazari would wait: 5-hour usage is 45%, and your 5-hour cap is 40%");
+    }
+
+    #[test]
+    fn the_limits_line_does_not_show_a_reading_from_before_its_reset_as_current() {
+        let d = db();
+        let l = limits::Limits { five_hour: Some(limits::Window { used_pct: 95.0, resets_at: 5000.0, allowed: false }), seven_day: None };
+        d.store.put("limits", &serde_json::to_string(&l).unwrap()).unwrap();
+        let s = snapshot_with(&d.store, &limits::Plan::Max5.profile(), &limits::Caps::default(), 6000.0).unwrap();
+        assert_eq!(s.limits, "5-hour: reset since the last reading · 7-day: no reading yet · jazari would start a task now");
     }
 
     #[test]

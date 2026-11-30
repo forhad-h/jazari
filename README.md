@@ -875,9 +875,12 @@ jazari build limits --clear                    # remove all caps
 
 - The window percentages count the whole account: your own sessions and jazari's runs together. So a percent cap
   limits the total. It replaces the plan's share for that window, and the weekly pace spreads that cap over the week.
-- A token cap counts only jazari: the input and output tokens of its runs that ended in the current window.
-  Cached reads are not counted. jazari cannot measure its own share as a percentage, because Claude reports
-  only the total for the account.
+- A token cap counts only jazari's task runs. It adds up the input and output tokens of the runs that ended in
+  the current window. Cached reads are not counted. jazari's other small model calls are not counted either:
+  learning your preferences, lessons from rework and the team retro. jazari cannot measure its own share as a percentage,
+  because Claude reports only the total for the account.
+- jazari checks the caps before it starts each task. It does not stop a task that is running. So a long task
+  can go past a token cap, and the next task waits.
 - When a cap stops work, the sleep reason names that cap. For example: "5-hour usage is 41%, and your 5-hour cap
   is 40%".
 

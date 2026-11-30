@@ -519,6 +519,12 @@ impl Store {
 
     /// The queued task to run next: highest priority first, then oldest, among those whose
     /// `after_task` has landed.
+    /// Runs raw SQL, so a test can break the database on purpose.
+    #[cfg(test)]
+    pub fn execute_for_tests(&self, sql: &str) {
+        self.conn.execute_batch(sql).unwrap();
+    }
+
     #[cfg(test)]
     pub fn next_task(&self) -> anyhow::Result<Option<Task>> {
         self.next_task_except(&[])
