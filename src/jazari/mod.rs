@@ -27,7 +27,7 @@ mod sandbox;
 pub mod secrets;
 mod service;
 mod spinner;
-mod shell;
+pub(crate) mod shell;
 mod store;
 mod supervisor;
 pub mod telegram;
@@ -578,7 +578,7 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
 /// Runs a shared command as `jazari build <command>` and prints its reply. A refused or failed
 /// command prints its reply on stderr and exits with status 1.
 fn run_command(cmd: commands::Command) -> anyhow::Result<()> {
-    match commands::execute_checked(cmd, &commands::Machine) {
+    match commands::execute_checked(cmd, &commands::Machine::default()) {
         Ok(text) => println!("{text}"),
         Err(text) => {
             eprintln!("{text}");
@@ -843,15 +843,15 @@ pub(crate) fn create_product(store: &store::Store, name: &str, idea: &str) -> an
     std::fs::write(repo.join("README.md"), format!("# {name}\n\n{}\n", idea.trim()))?;
     std::fs::write(repo.join(".gitignore"), ".jazari/\n.env\n.env.*\n")?;
     let git = |args: &[&str]| -> anyhow::Result<()> {
-        let ok = std::process::Command::new("git")
+        // The dashboard draws on this terminal, so git's output goes into the error, not to it.
+        let out = std::process::Command::new("git")
             .arg("-C")
             .arg(&repo)
             .args(["-c", "user.name=jazari", "-c", "user.email=jazari@localhost", "-c", "commit.gpgsign=false"])
             .args(args)
-            .stdout(std::process::Stdio::null())
-            .status()?
-            .success();
-        anyhow::ensure!(ok, "git {} failed", args.join(" "));
+            .stdin(std::process::Stdio::null())
+            .output()?;
+        anyhow::ensure!(out.status.success(), "git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
         Ok(())
     };
     git(&["init", "-q", "-b", "main"])?;
