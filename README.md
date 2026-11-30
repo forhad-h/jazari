@@ -1731,7 +1731,17 @@ statements.
 ```sh
 cargo test
 JAZARI_HOME=/tmp/jazari-dev cargo run          # use a separate event log
+bash team/checks.sh                            # the full quality gate
 ```
+
+`team/checks.sh` is the single quality gate, and CI runs it on Linux, macOS and Windows. It
+needs `bash`, `cargo` and `python3`. It runs these steps and exits non-zero if one fails:
+
+1. `cargo build --locked`
+2. `cargo test --locked`
+3. `cargo clippy --locked --all-targets -- -D warnings`
+4. A check that every relative link in the Markdown files points to a file that exists
+   (`team/check_links.py`), and its test (`team/test_check_links.sh`).
 
 ## Releasing
 
