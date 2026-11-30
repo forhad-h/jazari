@@ -3,7 +3,7 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## Unreleased
+## 1.1.4 - 2026-11-30
 
 - `jazari manifest` prints jazari's commands, roles, scheduled jobs and team/ files (`--format json` for tools)
 - `/run <job> [product]` runs a scheduled job now, such as `/run red-team`. `/run` alone lists the jobs
