@@ -1,7 +1,7 @@
 use crate::app::{App, FooterNote, HistoryFilter, View};
 use crate::update::Notice;
 use crate::usage::{Pane, Usage};
-use crate::model::{ContextInfo, DAY_FMT, EventKind, Group, Level, fmt_tokens, MAIN_AGENT, MessageState, Session, SortKey, Status, TimelineEntry, TokenUsage, Via};
+use crate::model::{ContextInfo, DAY_FMT, EventKind, Group, Level, fmt_tokens, MAIN_AGENT, MessageState, Session, SortKey, Status, Team, TeamTask, TimelineEntry, TokenUsage, Via, role_name};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -1718,8 +1718,8 @@ fn heading(lines: &mut Vec<Line<'static>>, name: &str, count: usize) {
 
 /// A row of the session table.
 enum TableItem<'a> {
-    /// A group's header: the group, its session count, how many of them are active and how many
-    /// wait for the founder's answer or approval.
+    /// A group's header: the group, its session count, how many of them work and how many wait
+    /// for the founder's answer or approval. A team that works and waits counts for both.
     Header { group: Group, count: usize, active: usize, waiting: usize, folded: bool },
     Session(&'a Session),
 }
@@ -1734,7 +1734,7 @@ fn table_items<'a>(listed: &[&'a Session], workers_folded: bool) -> Vec<TableIte
             continue;
         }
         let folded = group == Group::Jazari && workers_folded;
-        let active = members.iter().filter(|s| s.status == Status::Active).count();
+        let active = members.iter().filter(|s| s.working()).count();
         let waiting = members.iter().filter(|s| matches!(s.status, Status::Question | Status::Approve)).count();
         items.push(TableItem::Header { group, count: members.len(), active, waiting, folded });
         if !folded {
@@ -1784,14 +1784,23 @@ fn session_row<'a>(app: &App, s: &'a Session, now: f64) -> Row<'a> {
     if let Some(w) = s.worker().filter(|w| !w.role.is_empty()) {
         name.push(dim(format!(" · {}", w.role)));
     }
+    // A team shows the work that waits; with no run now, it has no context, time or tokens.
+    let mut run = true;
+    if let Some(t) = s.team() {
+        let waiting: Vec<String> = [(t.queued.len(), "queued"), (t.blocked.len(), "blocked")].into_iter().filter(|(n, _)| *n > 0).map(|(n, what)| format!("{n} {what}")).collect();
+        if !waiting.is_empty() {
+            name.push(dim(format!(" · {}", waiting.join(" · "))));
+        }
+        run = t.lead.is_some();
+    }
     // Status sits at the right edge so it stays visible when another window covers the left side.
     let row = Row::new(vec![
         Cell::from(Line::from(name)),
         Cell::from(Span::styled(agents, Style::new().fg(ACCENT))),
         Cell::from(Span::styled(s.project(), Style::new().fg(ACCENT))),
         Cell::from(context),
-        right_cell(fmt_duration(s.running_secs(now))),
-        right_cell(fmt_tokens(s.total_tokens().total())),
+        right_cell(if run { fmt_duration(s.running_secs(now)) } else { String::new() }),
+        right_cell(if run { fmt_tokens(s.total_tokens().total()) } else { String::new() }),
         Cell::from(Line::from(vec![
             Span::styled(label, style),
             Span::styled(format!(" {} ", status_glyph(s.status, app.tick)), style),
@@ -1805,8 +1814,9 @@ fn draw_table(f: &mut Frame, area: Rect, app: &App, listed: &[&Session]) {
     let now = crate::now();
     let items = table_items(listed, app.workers_folded);
     let selected = item_row(&items, app.selected_session().map(|s| s.id.as_str()));
-    let rows = items.into_iter().map(|item| match item {
-        TableItem::Header { group, count, active, waiting, folded } => group_header(group, count, active, waiting, folded),
+    let rows = items.into_iter().enumerate().map(|(i, item)| match item {
+        // A blank line above every group but the first keeps the groups apart.
+        TableItem::Header { group, count, active, waiting, folded } => group_header(group, count, active, waiting, folded).top_margin(u16::from(i > 0)),
         TableItem::Session(s) => session_row(app, s, now),
     });
     let widths = [
@@ -1891,7 +1901,12 @@ fn context_line(s: &Session, app: &App) -> Line<'static> {
 fn draw_details(f: &mut Frame, area: Rect, s: &Session) {
     let width = area.width.saturating_sub(2) as usize;
     let now = now_line(s, width);
-    let id = vec![label("id"), Span::styled(s.id.clone(), Style::new().fg(Color::Yellow))];
+    // A team's row has the id of the run it shows, which `y` copies.
+    let id = match s.team() {
+        Some(Team { lead: Some(run), .. }) => vec![label("run"), Span::styled(run.clone(), Style::new().fg(Color::Yellow))],
+        Some(_) => vec![label("run"), dim("no worker runs now")],
+        None => vec![label("id"), Span::styled(s.id.clone(), Style::new().fg(Color::Yellow))],
+    };
     let model = s.snapshot.as_ref().and_then(|x| x.model.clone()).or(s.model.clone());
     let model = vec![label("model"), model.map_or_else(|| dim("not known yet"), Span::raw)];
     let mut lines = vec![now, reply_line(s, width), type_line(s), Line::from(id), Line::from(model)];
@@ -1908,6 +1923,18 @@ fn draw_details(f: &mut Frame, area: Rect, s: &Session) {
 /// Who runs the session. For a jazari worker: its role, task and product, and the keys that act
 /// on it.
 fn type_line(s: &Session) -> Line<'static> {
+    if let Some(t) = s.team() {
+        let mut spans = vec![label("type"), Span::styled("jazari team", Style::new().fg(Color::Cyan))];
+        if t.waiting().is_some() {
+            spans.extend([Span::raw("  "), "r".bold(), dim(" answer")]);
+        }
+        if t.working() {
+            spans.extend([Span::raw("  "), "x".bold(), dim(" stop")]);
+        }
+        spans.extend([Span::raw("  "), "enter".bold(), dim(" roles")]);
+        spans.push(Span::raw(format!(" · {}", team_counts(t))));
+        return Line::from(spans);
+    }
     let Some(w) = s.worker() else { return Line::from(vec![label("type"), Span::raw("you"), dim(" · Claude Code that you started")]) };
     // The keys come before the role, so a narrow pane still shows them.
     let mut spans = vec![label("type"), Span::styled("jazari worker", Style::new().fg(Color::Cyan)), dim(format!(" · task #{}", w.task))];
@@ -1948,8 +1975,79 @@ fn reply_line(s: &Session, width: usize) -> Line<'static> {
     Line::from(vec![label("reply"), Span::raw(crate::hook::truncate(first, room)), dim(when), Span::raw("  "), "o".bold(), dim(" read")])
 }
 
-/// Model, permission mode and folder, then the agents by type and the skills the session ran.
+/// How many of a team's roles work, and how many tasks wait.
+fn team_counts(t: &Team) -> String {
+    let active = t.roles.iter().filter(|r| r.active).count();
+    format!("{active} of {} roles active · {} queued · {} blocked", t.roles.len(), t.queued.len(), t.blocked.len())
+}
+
+/// The most tasks of a kind that a team's details list; the Build view (`B`) lists every one.
+const TEAM_TASKS: usize = 3;
+
+/// A team's roles, each with its status and its current or last task, then its queued and blocked
+/// tasks.
+fn team_lines(t: &Team) -> Vec<Line<'static>> {
+    let indent = || Span::raw(" ".repeat(9));
+    let mut lines = vec![Line::from(vec![label("team"), Span::raw(format!("{}  ", team_counts(t))), "B".bold(), dim(" every task")])];
+    let width = t.roles.iter().map(|r| role_name(&r.name).chars().count()).max().unwrap_or(0);
+    for (i, r) in t.roles.iter().enumerate() {
+        let (style, state) = status_style(if r.active { Status::Active } else { Status::Idle });
+        let task = match &r.task {
+            Some(task) if r.active => Span::raw(format!("#{} {}", task.id, task.title)),
+            Some(task) => dim(format!("last #{} {} · {}", task.id, task.title, task.status)),
+            None => Span::raw(""),
+        };
+        let head = if i == 0 { label("roles") } else { indent() };
+        lines.push(Line::from(vec![head, Span::raw(format!("{:<width$}  ", role_name(&r.name))), Span::styled(format!("{state:<6}  "), style), task]));
+    }
+    if t.roles.is_empty() {
+        lines.push(Line::from(vec![label("roles"), dim("no worker has run yet")]));
+    }
+    for (name, tasks) in [("queued", &t.queued), ("blocked", &t.blocked)] {
+        lines.extend(task_lines(name, tasks));
+    }
+    lines
+}
+
+/// A team's tasks of one kind, the first [`TEAM_TASKS`] of them.
+fn task_lines(name: &'static str, tasks: &[TeamTask]) -> Vec<Line<'static>> {
+    if tasks.is_empty() {
+        return vec![Line::from(vec![label(name), dim("none")])];
+    }
+    let mut lines: Vec<Line> = tasks
+        .iter()
+        .take(TEAM_TASKS)
+        .enumerate()
+        .map(|(i, t)| {
+            let mut spans = vec![if i == 0 { label(name) } else { Span::raw(" ".repeat(9)) }, Span::raw(format!("#{} {}", t.id, t.title))];
+            if !t.role.is_empty() {
+                spans.push(dim(format!(" · {}", t.role)));
+            }
+            if !t.note.is_empty() {
+                let style = if t.waits { Style::new().fg(Color::Magenta) } else { Style::new().fg(MUTED) };
+                spans.push(Span::styled(format!(" · {}", t.note), style));
+            }
+            Line::from(spans)
+        })
+        .collect();
+    if tasks.len() > TEAM_TASKS {
+        lines.push(Line::from(vec![Span::raw(" ".repeat(9)), dim(format!("+{} more", tasks.len() - TEAM_TASKS))]));
+    }
+    lines
+}
+
+/// Model, permission mode and folder, then the agents by type and the skills the session ran. A
+/// team's roles and tasks come first; a team with no run now has only those.
 fn session_lines(s: &Session, tick: u64, project: Option<&crate::app::ProjectSet>) -> Vec<Line<'static>> {
+    let mut lines = s.team().map(team_lines).unwrap_or_default();
+    if s.team().is_some_and(|t| t.lead.is_none()) {
+        return lines;
+    }
+    lines.extend(run_lines(s, tick, project));
+    lines
+}
+
+fn run_lines(s: &Session, tick: u64, project: Option<&crate::app::ProjectSet>) -> Vec<Line<'static>> {
     let sep = || dim("   ·   ");
     let mut about = vec![label("session")];
     if let Some(w) = s.worker() {
@@ -2213,8 +2311,10 @@ fn draw_history(f: &mut Frame, area: Rect, app: &App, s: &Session) {
     let events = app.history(s);
     let total = s.total_tokens();
     let about = session_lines(s, app.tick, app.project_sets.get(&s.cwd));
+    // A team with no run now has no context, tokens or history to show.
+    let run = s.team().is_none_or(|t| t.lead.is_some());
     let [summary, agents, list, detail] = Layout::vertical([
-        Constraint::Length(6 + about.len() as u16),
+        Constraint::Length(if run { 6 } else { 3 } + about.len() as u16),
         Constraint::Length(subagents_height(s, area.height)),
         Constraint::Min(6),
         Constraint::Percentage(40),
@@ -2245,9 +2345,14 @@ fn draw_history(f: &mut Frame, area: Rect, app: &App, s: &Session) {
         .border_style(FRAME).title_style(TITLE)
         .title(session_heading(s))
         .title(Line::from(" Details ").fg(ACCENT).alignment(Alignment::Right));
-    let mut lines = vec![now_line(s, summary.width.saturating_sub(2) as usize), context_line(s, app), Line::from(tokens)];
+    let mut lines = vec![now_line(s, summary.width.saturating_sub(2) as usize)];
+    if run {
+        lines.extend([context_line(s, app), Line::from(tokens)]);
+    }
     lines.extend(about);
-    lines.push(Line::from(counts));
+    if run {
+        lines.push(Line::from(counts));
+    }
     f.render_widget(Paragraph::new(lines).block(block), summary);
 
     let block = Block::bordered()
@@ -2257,7 +2362,11 @@ fn draw_history(f: &mut Frame, area: Rect, app: &App, s: &Session) {
         .title(Line::from(dim(format!(" showing {} · {} events ", app.history_filter.label(), events.len()))).alignment(Alignment::Right));
     let detail_block = Block::bordered().border_type(BorderType::Rounded).border_style(FRAME).title_style(TITLE);
     if events.is_empty() {
-        let msg = if all.is_empty() { "Nothing in this session yet." } else { "No events of this kind. Press f to change the filter." };
+        let msg = if s.team().is_some_and(|t| t.lead.is_none()) {
+            "No worker of this team runs now. Press B to see every task."
+        } else if all.is_empty() {
+            "Nothing in this session yet."
+        } else { "No events of this kind. Press f to change the filter." };
         f.render_widget(Paragraph::new(dim(msg)).alignment(Alignment::Center).block(block), list);
         f.render_widget(detail_block, detail);
         return;
@@ -2692,13 +2801,15 @@ fn draw_drill(f: &mut Frame, area: Rect, u: &Usage) {
 mod tests {
     use super::*;
 
-    /// A session in folder `/x/<project>`; a `role` makes it a jazari worker of that product.
+    /// A session in folder `/x/<project>`; a `role` makes it jazari's team row of that product,
+    /// with that role working while the row is active.
     fn listed_session(id: &str, project: &str, status: Status, started: f64, role: Option<&str>) -> Session {
         let mut s = Session::new(id, started);
         s.cwd = format!("/x/{project}");
         s.status = status;
         if let Some(role) = role {
-            s.origin = crate::model::Origin::Worker(crate::model::Worker { product: project.into(), task: 1, role: role.into(), title: id.into() });
+            let roles = vec![crate::model::Role { name: role.into(), active: status == Status::Active, task: None }];
+            s.origin = crate::model::Origin::Team(Team { product: project.into(), roles, ..Default::default() });
         }
         s
     }
@@ -2770,6 +2881,45 @@ mod tests {
 
     fn text(rows: &[Line]) -> Vec<String> {
         rows.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect()
+    }
+
+    #[test]
+    fn a_teams_details_list_its_roles_and_the_tasks_that_wait() {
+        let task = |id: i64, role: &str, status: &str, note: &str, waits: bool| TeamTask { id, role: role.into(), title: format!("task {id}"), status: status.into(), note: note.into(), waits };
+        let team = Team {
+            product: "shop".into(),
+            lead: Some("run-1".into()),
+            roles: vec![
+                crate::model::Role { name: "backend engineer".into(), active: true, task: Some(task(7, "backend engineer", "running", "", false)) },
+                crate::model::Role { name: "tester".into(), active: false, task: Some(task(6, "tester", "done", "", false)) },
+            ],
+            queued: (10..15).map(|id| task(id, "", "queued", "", false)).collect(),
+            blocked: vec![task(8, "tester", "blocked", "asks: Which SMS provider?", true)],
+        };
+        assert_eq!(text(&team_lines(&team)), [
+            "team     1 of 2 roles active · 5 queued · 1 blocked  B every task",
+            "roles    backend engineer  ACTIVE  #7 task 7",
+            "         tester            IDLE    last #6 task 6 · done",
+            "queued   #10 task 10",
+            "         #11 task 11",
+            "         #12 task 12",
+            "         +2 more",
+            "blocked  #8 task 8 · tester · asks: Which SMS provider?",
+        ]);
+        let mut s = Session::new("team:shop", 0.0);
+        s.origin = crate::model::Origin::Team(team);
+        assert_eq!(text(&[type_line(&s)]), ["type     jazari team  r answer  x stop  enter roles · 1 of 2 roles active · 5 queued · 1 blocked"]);
+
+        // With no run now, the details have only the team; it has no role yet.
+        let idle = Team { product: "blog".into(), ..Default::default() };
+        let mut s = Session::new("team:blog", 0.0);
+        s.origin = crate::model::Origin::Team(idle);
+        assert_eq!(text(&session_lines(&s, 0, None)), [
+            "team     0 of 0 roles active · 0 queued · 0 blocked  B every task",
+            "roles    no worker has run yet",
+            "queued   none",
+            "blocked  none",
+        ]);
     }
 
     #[test]

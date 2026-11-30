@@ -72,7 +72,7 @@ jazari watch focus       # free memory: choose apps to close (macOS; see "Free m
 
 Restart running Claude Code sessions after `install` so they pick up the hooks.
 
-Keys: `↑↓`/`jk` select · `enter` session details (with its subagents) · `o` read the session's last reply on the whole screen (`y` copies it, `t` sends the session a message) · `y` copy the session name in quotes and its id (`"fix login" (1234…)`) · `t` send the session a message (`ctrl+v` in the box pastes an image) · `x` stop it before its next tool call · `X` interrupt it now · `r` answer the session's permission prompt, question or plan, with an option or your own text (`e`); a question opens full screen with its tabs, option descriptions and previews (after `jazari watch answer --on`) · for a jazari worker (in the `jazari` group), `r` opens its task's question in the Build view and `x` stops it (see "Worker sessions in the session list") · `u` usage history · `B` Build view: products, tasks, what jazari's workers ask you, and a `/` command line for the build commands (see "Build view") · `,` settings: see every setting and change it (see "Settings view") · `D` disk cleanup (`enter` remove, `A` all tier A, `J` ask Claude, `o` auto-clean on/off, `r` rescan) · `p` badges and share to LinkedIn · `P` pin a status window on top of other apps (macOS) · `b` agent board · `c` copy a launch command with your choice of prompts and skills, for a session or an agent team, or only the prompts' file path to paste into a running session; the selected session's project set is ticked, and `s` saves the ticks as that project's set; write your own (`n` new prompt or skill, `e` edit, `d` delete, `v` versions, `u` undo a delete) · `n` write a new prompt from a rough idea · `a` show/hide ended sessions · `w` show/hide jazari's worker sessions · `m` alerts on/off · `s` cycle sort column (status → project → context → time → tokens) · `S` reverse sort · `?` all keys of the current view · `q` quit.
+Keys: `↑↓`/`jk` select · `enter` session details (with its subagents) · `o` read the session's last reply on the whole screen (`y` copies it, `t` sends the session a message) · `y` copy the session name in quotes and its id (`"fix login" (1234…)`) · `t` send the session a message (`ctrl+v` in the box pastes an image) · `x` stop it before its next tool call · `X` interrupt it now · `r` answer the session's permission prompt, question or plan, with an option or your own text (`e`); a question opens full screen with its tabs, option descriptions and previews (after `jazari watch answer --on`) · for a jazari team row (in the `jazari` group), `r` opens its oldest waiting question in the Build view and `x` stops the run that works now (see "jazari's teams in the session list") · `u` usage history · `B` Build view: products, tasks, what jazari's workers ask you, and a `/` command line for the build commands (see "Build view") · `,` settings: see every setting and change it (see "Settings view") · `D` disk cleanup (`enter` remove, `A` all tier A, `J` ask Claude, `o` auto-clean on/off, `r` rescan) · `p` badges and share to LinkedIn · `P` pin a status window on top of other apps (macOS) · `b` agent board · `c` copy a launch command with your choice of prompts and skills, for a session or an agent team, or only the prompts' file path to paste into a running session; the selected session's project set is ticked, and `s` saves the ticks as that project's set; write your own (`n` new prompt or skill, `e` edit, `d` delete, `v` versions, `u` undo a delete) · `n` write a new prompt from a rough idea · `a` show/hide ended sessions · `w` show/hide jazari's team rows · `m` alerts on/off · `s` cycle sort column (status → project → context → time → tokens) · `S` reverse sort · `?` all keys of the current view · `q` quit.
 When the window is too narrow for every key hint, the footer ends with `? more`. `?` opens a box with every key of the current view and what each key does. `esc` or `?` closes the box. In a text box, `?` is text, the same as any other letter.
 The mouse wheel works like `↑↓` in every list and pane; to select text with the mouse, hold `Shift` (`Option` in macOS Terminal and iTerm2) while you drag.
 After `kill -9`, the dashboard cannot restore the terminal. Then mouse moves appear in the shell as text such as `35;32;21M`. Run `reset` to fix the terminal.
@@ -827,7 +827,8 @@ tells you.
 
 **Two modes, set per product.**
 - **Normal (the default):** jazari does the tasks from your ideas and answers, then stops.
-- **Autonomous:** when your tasks are done, jazari keeps improving the product. The jobs are a bug hunt, a dependency
+- **Autonomous:** when none of your tasks can start, jazari keeps improving the product. This includes the time when
+  your tasks wait for your answer, or wait for another task to be merged. The jobs are a bug hunt, a dependency
   vulnerability check, a red-team attack on the local app, a usability and accessibility audit, a performance check,
   a docs refresh, and finding the next improvement. Each job runs only when it is due and the code changed since it
   last ran, so an idle product costs no tokens. Cheaper plans run the jobs less often: for example, the bug hunt runs
@@ -1094,8 +1095,8 @@ Two parts of jazari send the manifest to Claude:
 ### Build view
 
 `B` in the dashboard opens the Build view. It shows jazari's own work: products, tasks and the
-questions that workers ask you. The workers' runs also show in the session list (see "Worker
-sessions in the session list").
+questions that workers ask you. Each product's team also shows in the session list. See
+"jazari's teams in the session list".
 
 - **Needs you:** every blocked task with a question or an approval, oldest first.
 - **Products:** each product's mode, and how many tasks run, wait for you or wait in the queue.
@@ -1141,40 +1142,62 @@ the build shell (`jazari build`) and Telegram, for example `/idea`, `/task`, `/n
 nothing to Telegram. When build questions wait, the session list's footer shows their count next
 to `B`.
 
-### Worker sessions in the session list
+### jazari's teams in the session list
 
 The session list has two groups. The sessions that you started come first, under
-`Your sessions`. Each run of a jazari worker comes after them, under `jazari`. Each group's header
-shows how many sessions it has and how many of them are active, for example
-`Your sessions · 5 · 1 active`. Inside each group, the list uses the sort column that you chose
-with `s`. A group with no sessions has no header.
+`Your sessions`. jazari's work comes after them, under `jazari`, with one row for each product
+in jazari's build store. Each group's header shows how many rows it has and how many of them are
+active, for example `Your sessions · 5 · 1 active`. Inside each group, the list uses the sort
+column that you chose with `s`. A group with no rows has no header.
 
-A worker session's name is its task, for example `#7 Add rate limiting`. The worker's role follows
-the name in grey when there is room, and the details pane always shows it. The project is the
-product.
+A product's row is its team, for example `shop team`. The project is the product. The row stays
+in the list while the product is in the store. This is also true when no worker ran for days. So the row
+never shows `ENDED`. Its status is one of these:
 
-`w` hides the worker sessions, and `w` again shows them. While they are hidden, the `jazari`
-header stays in the list with its counts. `↑↓` then moves only through your own sessions. When a
-worker waits for your answer or approval, its group's header says so, for example `1 need you`.
+| Status | When |
+|---|---|
+| `QUESTION` or `APPROVE` | A task of the product waits for your answer or approval. |
+| `ACTIVE` | A worker of the product works now, and no task waits for you. |
+| `IDLE` | No worker works now. |
+
+When a task waits for you and a worker works at the same time, the row shows the question. The
+header still counts the team as active. When a worker waits for your answer or approval, the
+header also says so, for example `1 need you`.
+
+After the name, the row shows in grey how many tasks are queued and blocked. CONTEXT LEFT, TIME
+and TOKENS come from the run that the row shows. This run is the newest run that works now. If no
+run works, it is the newest run that waits for you. When the team has no such run, these columns are empty.
+
+`enter` opens the team's details:
+
+- each role that ran or runs now, with `ACTIVE` or `IDLE`, and its current task or its last task
+  with that task's status
+- the queued tasks and the blocked tasks, the first 3 of each, with what a blocked task waits for
+- the context, tokens and history of the run that the row shows, if there is one
+
+`B` shows every task.
+
+`w` hides the team rows, and `w` again shows them. While they are hidden, the `jazari` header
+stays in the list with its counts. `↑↓` then moves only through your own sessions.
 
 A worker runs `claude -p` in the product's container, so its transcript stays in the container.
 For this reason, `jazari build run` saves the output of each run on your computer, in
 `~/.jazari/build/sessions/<product>/task-<id>-<session>.jsonl`. The dashboard reads this file
-as the session's transcript. So `enter` shows the history and the tokens, and `o` shows the last
-reply. When a new run of the product starts, jazari removes the files that are older than 30 days.
+as the run's transcript. So the team's details show the history and the tokens of its run, and
+`o` shows the run's last reply. When a new run of the product starts, jazari removes the files
+that are older than 30 days.
 
-The status comes from the task. A worker is `ACTIVE` while its task runs. It is `QUESTION` or
-`APPROVE` while the task waits for you, and it is ended after that. Only the latest run of a task can be active
-or waiting.
+A worker can't take a message while it runs, so the keys do different things on a team row:
 
-A worker can't take a message while it runs, so the keys do different things for a worker:
-
-- `r` opens the Build view on the task's question or approval. You answer it there, with the same
-  Touch ID or password check as everywhere else.
-- `x` (and `X`) stops a running worker. jazari restarts the product's container, which ends the
-  run at once. The task then waits for your reply, so jazari does not run it again until you
-  answer. `x` works only while Claude works on the task. After the run's result, jazari checks
-  the work, and that step can't be stopped. While one stop is in progress, `x` waits for it.
+- `r` opens the Build view on the team's oldest question or approval. You answer it there, with
+  the same Touch ID or password check as everywhere else.
+- `x` (and `X`) stops the run that works now. jazari restarts the product's container, which
+  ends the run at once. The task then waits for your reply, so jazari does not run it again until
+  you answer. `x` works only while Claude works on the task. After the run's result, jazari checks
+  the work, and that step can't be stopped. While one stop is in progress, `x` waits for it. When
+  no worker of the team runs, `x` says so.
+- `o` and `y` act on the run that the row shows: `o` shows its last reply, and `y` copies its name
+  and id.
 - `t` says that a worker takes no messages.
 
 A worker's question does not play the dashboard's alert sound. It reaches you through the count
