@@ -1,4 +1,4 @@
-//! jazari: the part of jazari that runs an AI software company.
+//! jazari: the part of jazari that runs an AI software team.
 //! - Telegram: pairing, the bridge that takes commands about jazari's own work, and `notify` for
 //!   scripts.
 //! - The engine: products, a task queue, and a supervisor that runs each task as a headless
@@ -9,10 +9,13 @@ mod audit;
 mod bridge;
 mod cadence;
 mod card;
+mod classify;
+pub mod commands;
 pub mod dashboard;
 mod egress;
 mod evals;
 mod git;
+mod ledger;
 mod limits;
 mod llm;
 mod personas;
@@ -23,6 +26,8 @@ mod routine;
 mod sandbox;
 pub mod secrets;
 mod service;
+mod spinner;
+mod shell;
 mod store;
 mod supervisor;
 pub mod telegram;
@@ -34,37 +39,24 @@ use telegram::{Bot, Curl};
 
 #[derive(Subcommand)]
 pub enum JazariCmd {
-    /// Save a handoff prompt (stdin or --file) and open a new terminal where a fresh session starts from it.
-    Handoff(crate::handoff::HandoffArgs),
-    /// List the rules a Claude Code session can start with, or print the command that loads a chosen set.
-    Rules(crate::rules::RulesArgs),
-    /// Write, edit, copy or delete your own prompts: `new` drafts one from a rough idea with Claude.
-    #[command(subcommand)]
-    Prompt(crate::prompt_gen::PromptCmd),
-    /// List, write, edit, copy, delete or install skills: `new` writes one from a rough idea with Claude.
-    #[command(subcommand)]
-    Skill(crate::prompt_gen::SkillCmd),
-    /// The prompts and skills saved for this folder's project: show, edit, add, remove, clear, list.
-    Project(crate::project::ProjectArgs),
-    /// Print the `claude` command that starts a session with the coordination rules.
-    Coordination(crate::rules::CoordinationArgs),
-    /// Connect your Telegram bot: pair a chat, send a test message, check or remove the pairing.
-    #[command(subcommand)]
-    Telegram(TelegramCmd),
-    /// Take commands about jazari's own work from the paired Telegram chat (runs until stopped).
-    Bridge,
-    /// Run the bridge or the supervisor in the background on macOS: it starts at login and again
-    /// after a crash. Nothing runs this way until you install it.
-    #[command(subcommand)]
-    Service(ServiceCmd),
-    /// Send a message to the paired Telegram chat (credentials in it are redacted).
-    Notify {
-        /// The message; read from stdin when left out.
-        message: Vec<String>,
+    /// Start a product from an idea: a new git repo, and a task for the Chief of Staff to plan it.
+    New {
+        name: String,
+        /// The idea, in your own words.
+        idea: Vec<String>,
+        /// Keep improving it after your tasks are done (see `mode`).
+        #[arg(long)]
+        autonomous: bool,
     },
+    /// List the products, and show which one is current.
+    Products,
+    /// Choose the current product: the shell and Telegram use it when a command names no product.
+    Use { product: String },
     /// Add or list the products jazari works on (each gets its own container).
     #[command(subcommand)]
     Product(ProductCmd),
+    /// Give an existing product a new idea for the Chief of Staff to plan.
+    Idea { product: String, idea: Vec<String> },
     /// Queue a task for a product's workers.
     Task {
         product: String,
@@ -80,6 +72,18 @@ pub enum JazariCmd {
         #[arg(long, default_value = "")]
         brief: String,
     },
+    /// Answer a blocked task's question; it goes back in the queue with your answer.
+    Answer { task: i64, answer: Vec<String> },
+    /// Approve a task's deploy, spend or contact request.
+    Approve { task: i64 },
+    /// Deny a task's deploy, spend or contact request.
+    Deny { task: i64 },
+    /// Accept a proposal from jazari (an automatic check for a recurring problem).
+    Accept { id: i64 },
+    /// Ignore a proposal from jazari.
+    Ignore { id: i64 },
+    /// Products, tasks, the usage at the last run, and the machine's disk and memory.
+    Status,
     /// List tasks: running and blocked first, then queued, then finished.
     Tasks {
         #[arg(long)]
@@ -87,32 +91,25 @@ pub enum JazariCmd {
         #[arg(short = 'n', long, default_value_t = 30)]
         limit: usize,
     },
-    /// Show or set your Claude plan (pro, max5, max20); it sets how hard jazari works and what it keeps for you.
-    Plan { plan: Option<String> },
-    /// The last usage reading, and whether jazari would start a task now.
-    Limits,
-    /// Run the supervisor: take queued tasks one at a time until stopped (--once: at most one task).
-    Run {
-        #[arg(long)]
-        once: bool,
-        /// Start even if the persona checks (`jazari build evals`) block.
-        #[arg(long)]
-        skip_evals: bool,
+    /// The last usage reading, your caps, and whether jazari would start a task now. With options,
+    /// sets the caps; "off" removes one cap.
+    Limits {
+        /// Stop when the whole account has used this percent of the 5-hour window (1-100).
+        #[arg(long = "max-5h", value_name = "PCT")]
+        max_5h: Option<String>,
+        /// Stop when the whole account has used this percent of the 7-day window (1-100).
+        #[arg(long = "max-7d", value_name = "PCT")]
+        max_7d: Option<String>,
+        /// Stop when jazari's own runs have used this many tokens in the 5-hour window (500k, 2M).
+        #[arg(long = "max-tokens-5h", value_name = "TOKENS")]
+        max_tokens_5h: Option<String>,
+        /// Stop when jazari's own runs have used this many tokens in the 7-day window.
+        #[arg(long = "max-tokens-7d", value_name = "TOKENS")]
+        max_tokens_7d: Option<String>,
+        /// Remove all caps; the plan's reserve applies again.
+        #[arg(long, conflicts_with_all = ["max_5h", "max_7d", "max_tokens_5h", "max_tokens_7d"])]
+        clear: bool,
     },
-    /// Check the team after a change to personas, rubrics or the evaluator: lint for free, then
-    /// calibrate the judges with known-good and known-bad cases, with effort matched to the change.
-    Evals {
-        /// Check everything at full effort, as if nothing had been checked before.
-        #[arg(long)]
-        all: bool,
-        /// Show what changed and what would run, without running it.
-        #[arg(long)]
-        dry_run: bool,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Check that the audit record is whole.
-    Audit,
     /// Print a task's report: what jazari did and why, for a person (default) or an AI session (--ai).
     Report {
         task: i64,
@@ -133,49 +130,48 @@ pub enum JazariCmd {
         #[arg(short = 'n', long, default_value_t = 30)]
         limit: usize,
     },
-    /// Start a product from an idea: a new git repo, and a task for the Chief of Staff to plan it.
-    New {
-        name: String,
-        /// The idea, in your own words.
-        idea: Vec<String>,
-        /// Keep improving it after your tasks are done (see `mode`).
+    /// Your messages to jazari and what came of each, the ones that need a look first. With an id,
+    /// the full trail of that message.
+    Messages {
+        /// A message id, such as 41 or M41.
+        id: Option<String>,
         #[arg(long)]
-        autonomous: bool,
-    },
-    /// Set how a product works: `normal` stops when your tasks are done; `autonomous` keeps
-    /// improving it (bugs, security, UX, performance, docs, next improvements).
-    Mode { product: String, mode: String },
-    /// Let jazari answer a worker's routine question with the worker's recommended option (`on`,
-    /// the default), or send every question to you (`off`).
-    AutoAnswer {
-        product: String,
-        #[arg(value_parser = ["on", "off"])]
-        state: String,
+        product: Option<String>,
+        /// Every message, not only the newest 20.
+        #[arg(long)]
+        all: bool,
+        #[arg(long, value_enum, default_value = "table")]
+        format: crate::act::Format,
     },
     /// Tell the team something about how you like the work done; jazari learns it after a few times.
     Feedback { product: String, text: Vec<String> },
     /// Set a preference now: a product (or `all`), an area (design, copy, code, product, process,
     /// communication) and the rule.
     Prefer { product: String, area: String, rule: Vec<String> },
-    /// Drop a preference (it stays in the history).
-    Forget { id: i64 },
     /// List what jazari has learned about how you like the work done.
     Prefs {
         #[arg(long)]
         product: Option<String>,
     },
-    /// Accept a proposal from jazari (an automatic check for a recurring problem).
-    Accept { id: i64 },
-    /// Ignore a proposal from jazari.
-    Ignore { id: i64 },
-    /// Give an existing product a new idea for the Chief of Staff to plan.
-    Idea { product: String, idea: Vec<String> },
-    /// Answer a blocked task's question; it goes back in the queue with your answer.
-    Answer { task: i64, answer: Vec<String> },
-    /// Approve a task's deploy, spend or contact request.
-    Approve { task: i64 },
-    /// Deny a task's deploy, spend or contact request.
-    Deny { task: i64 },
+    /// Drop a preference (it stays in the history).
+    Forget { id: i64 },
+    /// Set how a product works: `normal` stops when your tasks are done; `autonomous` keeps
+    /// improving it (bugs, security, UX, performance, docs, next improvements).
+    Mode { product: String, mode: String },
+    /// Let jazari answer a worker's routine question with the worker's recommended option (`on`,
+    /// the default), or send every question to you (`off`).
+    #[command(alias = "autoanswer")]
+    AutoAnswer {
+        product: String,
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
+    /// Show or set your Claude plan (pro, max5, max20); it sets how hard jazari works and what it keeps for you.
+    Plan { plan: Option<String> },
+    /// Start no new task for a while (30m, 2h, 1d) or until `resume`; a running task finishes.
+    Pause { duration: Option<String> },
+    /// Start tasks again after `pause`.
+    Resume,
     /// List the roles workers can take, with their model tier and rubric.
     Personas {
         /// Copy the built-in personas.md and rubrics.md to ~/.jazari/build/ to edit; jazari uses those copies.
@@ -190,6 +186,62 @@ pub enum JazariCmd {
         #[arg(long)]
         now: bool,
     },
+    /// Check the team after a change to personas, rubrics or the evaluator: lint for free, then
+    /// calibrate the judges with known-good and known-bad cases, with effort matched to the change.
+    Evals {
+        /// Check everything at full effort, as if nothing had been checked before.
+        #[arg(long)]
+        all: bool,
+        /// Show what changed and what would run, without running it.
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check that the audit record is whole.
+    Audit,
+    /// Connect your Telegram bot: pair a chat, send a test message, check or remove the pairing.
+    #[command(subcommand)]
+    Telegram(TelegramCmd),
+    /// Take commands about jazari's own work from the paired Telegram chat (runs until stopped).
+    Bridge,
+    /// Run the bridge or the supervisor in the background on macOS: it starts at login and again
+    /// after a crash. Nothing runs this way until you install it.
+    #[command(subcommand)]
+    Service(ServiceCmd),
+    /// Send a message to the paired Telegram chat (credentials in it are redacted).
+    Notify {
+        /// The message; read from stdin when left out.
+        message: Vec<String>,
+    },
+    /// Run the supervisor: take queued tasks one at a time until stopped (--once: at most one task).
+    Run {
+        #[arg(long)]
+        once: bool,
+        /// Start even if the persona checks (`jazari build evals`) block.
+        #[arg(long)]
+        skip_evals: bool,
+    },
+    /// Save a handoff prompt (stdin or --file) and open a new terminal where a fresh session starts from it.
+    #[command(hide = true)]
+    Handoff(crate::handoff::HandoffArgs),
+    /// List the rules a Claude Code session can start with, or print the command that loads a chosen set.
+    #[command(hide = true)]
+    Rules(crate::rules::RulesArgs),
+    /// Write, edit, copy or delete your own prompts: `new` drafts one from a rough idea with Claude.
+    #[command(hide = true)]
+    #[command(subcommand)]
+    Prompt(crate::prompt_gen::PromptCmd),
+    /// List, write, edit, copy, delete or install skills: `new` writes one from a rough idea with Claude.
+    #[command(hide = true)]
+    #[command(subcommand)]
+    Skill(crate::prompt_gen::SkillCmd),
+    /// The prompts and skills saved for this folder's project: show, edit, add, remove, clear, list.
+    #[command(hide = true)]
+    Project(crate::project::ProjectArgs),
+    /// Print the `claude` command that starts a session with the coordination rules.
+    #[command(hide = true)]
+    Coordination(crate::rules::CoordinationArgs),
 }
 
 #[derive(Subcommand)]
@@ -248,7 +300,9 @@ fn chat() -> anyhow::Result<i64> {
         .ok_or_else(|| anyhow::anyhow!("no Telegram chat is paired; run `jazari build telegram pair`"))
 }
 
-pub fn run(cmd: JazariCmd) -> anyhow::Result<()> {
+/// `jazari build` alone opens the build shell.
+pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
+    let Some(cmd) = cmd else { return shell::run() };
     match cmd {
         JazariCmd::Handoff(a) => crate::handoff::run(a),
         JazariCmd::Rules(a) => crate::rules::run(a),
@@ -303,12 +357,14 @@ pub fn run(cmd: JazariCmd) -> anyhow::Result<()> {
             bot()?.send(chat()?, text.trim())
         }
         JazariCmd::Product(ProductCmd::Add { name, repo }) => {
-            let repo = std::fs::canonicalize(&repo).map_err(|e| anyhow::anyhow!("{}: {e}", repo.display()))?;
-            anyhow::ensure!(repo.join(".git").exists(), "{} isn't a git repo", repo.display());
-            open()?.add_product(&name, &repo.to_string_lossy(), crate::now())?;
-            println!("Added {name} ({}). Its container is created at its first task.", repo.display());
+            println!("{}", add_product(&open()?, &name, &repo)?);
             Ok(())
         }
+        JazariCmd::Products => run_command(commands::Command::Products),
+        JazariCmd::Use { product } => run_command(commands::Command::Use(product)),
+        JazariCmd::Status => run_command(commands::Command::Status),
+        JazariCmd::Pause { duration } => run_command(commands::Command::Pause(duration)),
+        JazariCmd::Resume => run_command(commands::Command::Resume),
         JazariCmd::Product(ProductCmd::List) => {
             for p in open()?.products()? {
                 println!("{:<20} {}", p.name, p.repo);
@@ -316,10 +372,7 @@ pub fn run(cmd: JazariCmd) -> anyhow::Result<()> {
             Ok(())
         }
         JazariCmd::Task { product, title, role, priority, brief } => {
-            let title = title.join(" ");
-            let role = personas::resolve(&role);
-            let task = store::NewTask { product: &product, role: &role, title: &title, brief: &brief, priority, ..Default::default() };
-            let id = open()?.add_task(&task, crate::now())?;
+            let id = queue_task(&open()?, &product, &title.join(" "), &role, priority, &brief)?;
             println!("Queued task #{id} for {product}.");
             Ok(())
         }
@@ -335,31 +388,28 @@ pub fn run(cmd: JazariCmd) -> anyhow::Result<()> {
             println!("{}", if counts.is_empty() { "No tasks yet.".to_string() } else { counts.join(" · ") });
             Ok(())
         }
-        JazariCmd::Plan { plan: None } => {
-            let p = limits::plan();
-            let prof = p.profile();
-            println!("Plan: {} — keeps {:.0}% of the 5-hour and {:.0}% of the 7-day window for you, up to {} turns per task.", p.label(), prof.reserve_5h, prof.reserve_7d, prof.max_turns);
+        JazariCmd::Plan { plan: p } => {
+            println!("{}", plan(p.as_deref())?);
             Ok(())
         }
-        JazariCmd::Plan { plan: Some(p) } => {
-            let plan = limits::Plan::parse(&p).ok_or_else(|| anyhow::anyhow!("expected pro, max5 or max20"))?;
-            limits::set_plan(plan)?;
-            println!("Plan set to {}.", plan.label());
+        JazariCmd::Limits { clear: true, .. } => {
+            limits::set_caps(&limits::Caps::default())?;
+            println!("Caps removed. jazari keeps the {} plan's reserve for you.", limits::plan().label());
             Ok(())
         }
-        JazariCmd::Limits => {
+        JazariCmd::Limits { max_5h: None, max_7d: None, max_tokens_5h: None, max_tokens_7d: None, .. } => {
             let store = open()?;
-            let l: limits::Limits = store.get("limits")?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-            let show = |name: &str, w: Option<limits::Window>| match w {
-                Some(w) => println!("{name}: {:.0}% used{}", w.used_pct, if w.allowed { "" } else { " (refused)" }),
-                None => println!("{name}: no reading yet"),
-            };
-            show("5-hour", l.five_hour);
-            show("7-day ", l.seven_day);
-            match limits::decide(&l, &limits::plan().profile(), crate::now()) {
-                limits::Decision::Go => println!("jazari would start a task now."),
-                limits::Decision::Sleep { reason, .. } => println!("jazari would wait: {reason}."),
-            }
+            print!("{}", limits_report(&store, &limits::plan().profile(), &limits::caps(), crate::now())?);
+            Ok(())
+        }
+        JazariCmd::Limits { max_5h, max_7d, max_tokens_5h, max_tokens_7d, .. } => {
+            let mut caps = limits::caps();
+            set_cap(&mut caps.max_5h_pct, max_5h, limits::parse_pct)?;
+            set_cap(&mut caps.max_7d_pct, max_7d, limits::parse_pct)?;
+            set_cap(&mut caps.max_tokens_5h, max_tokens_5h, limits::parse_tokens)?;
+            set_cap(&mut caps.max_tokens_7d, max_tokens_7d, limits::parse_tokens)?;
+            limits::set_caps(&caps)?;
+            println!("Caps: {}.", caps.describe());
             Ok(())
         }
         JazariCmd::Run { once, skip_evals } => run_supervisor(once, skip_evals),
@@ -403,6 +453,18 @@ pub fn run(cmd: JazariCmd) -> anyhow::Result<()> {
             println!("{}", report::show(&open()?, &supervisor::Git, &dir(), task, ai, path, refresh, crate::now())?.trim_end());
             Ok(())
         }
+        JazariCmd::Messages { id, product, all, format } => {
+            let store = open()?;
+            let id = match id {
+                Some(i) => Some(i.trim_start_matches(['M', 'm']).parse::<i64>().map_err(|_| anyhow::anyhow!("a message id is a number, such as 41 or M41"))?),
+                None => None,
+            };
+            match format {
+                crate::act::Format::Table => println!("{}", ledger::show(&store, id, product.as_deref(), if all { None } else { Some(20) })?),
+                crate::act::Format::Json => println!("{}", serde_json::to_string_pretty(&ledger::json(&store, id, product.as_deref(), if all { None } else { Some(20) })?)?),
+            }
+            Ok(())
+        }
         JazariCmd::Reports { product, limit } => {
             println!("{}", report::list(&open()?, &dir(), product.as_deref(), limit)?);
             Ok(())
@@ -421,8 +483,7 @@ pub fn run(cmd: JazariCmd) -> anyhow::Result<()> {
             Ok(())
         }
         JazariCmd::AutoAnswer { product, state } => {
-            open()?.set_auto_answers(&product, state == "on")?;
-            println!("{}", if state == "on" { format!("jazari answers routine questions for {product} with the worker's recommended option.") } else { format!("Every question for {product} now comes to you.") });
+            println!("{}", set_auto_answers(&open()?, &product, state == "on")?);
             Ok(())
         }
         JazariCmd::Feedback { product, text } => {
@@ -468,18 +529,7 @@ pub fn run(cmd: JazariCmd) -> anyhow::Result<()> {
             Ok(())
         }
         JazariCmd::Quality => {
-            let store = open()?;
-            let rows = store.quality()?;
-            if rows.is_empty() {
-                println!("No judgments yet.");
-            }
-            println!("{:<26} {:<9} {:>6} {:>7} {:>6}", "ROLE", "GATE", "TIMES", "PASSED", "SCORE");
-            for (role, stage, n, passed, score) in rows {
-                let pct = if n > 0 { passed * 100 / n } else { 0 };
-                let score = score.map(|s| format!("{s:.1}")).unwrap_or_else(|| "-".into());
-                let up = if stage == "eval" && store.get(&format!("upgrade:{role}"))?.is_some() { "  ↑ moved to the lead model" } else { "" };
-                println!("{role:<26} {stage:<9} {n:>6} {pct:>6}% {score:>6}{up}");
-            }
+            println!("{}", quality_text(&open()?)?);
             Ok(())
         }
         JazariCmd::Retro { now } => {
@@ -519,18 +569,98 @@ pub fn run(cmd: JazariCmd) -> anyhow::Result<()> {
                 println!("jazari now uses these copies. `jazari build evals` checks your changes, with effort matched to their size.");
                 return Ok(());
             }
-            for p in personas::all() {
-                println!("{:<26} {:<6} {:<9} {}", p.key, format!("{:?}", p.tier).to_lowercase(), p.rubric, p.title);
-            }
+            println!("{}", personas_text());
             Ok(())
         }
     }
 }
 
+/// Runs a shared command as `jazari build <command>` and prints its reply. A refused or failed
+/// command prints its reply on stderr and exits with status 1.
+fn run_command(cmd: commands::Command) -> anyhow::Result<()> {
+    match commands::execute_checked(cmd, &commands::Machine) {
+        Ok(text) => println!("{text}"),
+        Err(text) => {
+            eprintln!("{text}");
+            std::process::exit(1);
+        }
+    }
+    Ok(())
+}
+
+/// The roles workers can take, one per line.
+fn personas_text() -> String {
+    personas::all().iter().map(|p| format!("{:<26} {:<6} {:<9} {}", p.key, format!("{:?}", p.tier).to_lowercase(), p.rubric, p.title)).collect::<Vec<_>>().join("\n")
+}
+
+/// How each role's work fares at each gate.
+fn quality_text(store: &store::Store) -> anyhow::Result<String> {
+    let rows = store.quality()?;
+    let mut out = Vec::new();
+    if rows.is_empty() {
+        out.push("No judgments yet.".to_string());
+    }
+    out.push(format!("{:<26} {:<9} {:>6} {:>7} {:>6}", "ROLE", "GATE", "TIMES", "PASSED", "SCORE"));
+    for (role, stage, n, passed, score) in rows {
+        let pct = if n > 0 { passed * 100 / n } else { 0 };
+        let score = score.map(|s| format!("{s:.1}")).unwrap_or_else(|| "-".into());
+        let up = if stage == "eval" && store.get(&format!("upgrade:{role}"))?.is_some() { "  ↑ moved to the lead model" } else { "" };
+        out.push(format!("{role:<26} {stage:<9} {n:>6} {pct:>6}% {score:>6}{up}"));
+    }
+    Ok(out.join("\n"))
+}
+
+/// Shows the Claude plan and the caps, or sets the plan.
+fn plan(set: Option<&str>) -> anyhow::Result<String> {
+    if let Some(p) = set {
+        let plan = limits::Plan::parse(p).ok_or_else(|| anyhow::anyhow!("expected pro, max5 or max20"))?;
+        limits::set_plan(plan)?;
+        return Ok(format!("Plan set to {}.", plan.label()));
+    }
+    let p = limits::plan();
+    let prof = p.profile();
+    let mut out = format!("Plan: {} — keeps {:.0}% of the 5-hour and {:.0}% of the 7-day window for you, up to {} turns per task.", p.label(), prof.reserve_5h, prof.reserve_7d, prof.max_turns);
+    let caps = limits::caps();
+    if !caps.is_empty() {
+        out.push_str(&format!("\nCaps: {} (`jazari build limits`). A percent cap replaces the reserve for its window.", caps.describe()));
+    }
+    Ok(out)
+}
+
+fn set_auto_answers(store: &store::Store, product: &str, on: bool) -> anyhow::Result<String> {
+    store.set_auto_answers(product, on)?;
+    Ok(if on { format!("jazari answers routine questions for {product} with the worker's recommended option.") } else { format!("Every question for {product} now comes to you.") })
+}
+
+/// Queues one task for a role.
+fn queue_task(store: &store::Store, product: &str, title: &str, role: &str, priority: i64, brief: &str) -> anyhow::Result<i64> {
+    anyhow::ensure!(!title.trim().is_empty(), "say what the task is");
+    anyhow::ensure!(store.product(product)?.is_some(), "no product called {product}");
+    let role = personas::resolve(role);
+    store.add_task(&store::NewTask { product, role: &role, title: title.trim(), brief, priority, ..Default::default() }, crate::now())
+}
+
+/// `~/code/shop` → the folder in the home folder.
+fn expand_home(path: &str) -> PathBuf {
+    match path.strip_prefix("~/") {
+        Some(rest) => std::env::var_os("HOME").map(|h| PathBuf::from(h).join(rest)).unwrap_or_else(|| PathBuf::from(path)),
+        None => PathBuf::from(path),
+    }
+}
+
+/// Adds a git repo as a product and makes it the current product.
+fn add_product(store: &store::Store, name: &str, repo: &std::path::Path) -> anyhow::Result<String> {
+    let repo = std::fs::canonicalize(repo).map_err(|e| anyhow::anyhow!("{}: {e}", repo.display()))?;
+    anyhow::ensure!(repo.join(".git").exists(), "{} isn't a git repo", repo.display());
+    store.add_product(name, &repo.to_string_lossy(), crate::now())?;
+    store.put(commands::CURRENT, name)?;
+    Ok(format!("Added {name} ({}). Its container is created at its first task.", repo.display()))
+}
+
 /// What the Chief of Staff is asked to do with a new idea.
 const INTAKE: &str = "This is a new idea from the founder. Turn it into a plan the team can build:
-1. Write or update company/VISION.md, company/ROADMAP.md (first milestone small, shippable and testable),
-   company/DECISIONS/ (an ADR for the architecture), company/THREAT-MODEL.md and company/SECURITY.md.
+1. Write or update team/VISION.md, team/ROADMAP.md (first milestone small, shippable and testable),
+   team/DECISIONS/ (an ADR for the architecture), team/THREAT-MODEL.md and team/SECURITY.md.
    For an existing product, read them first and change only what the idea changes.
 2. Commit them.
 3. Return the first milestone's tasks as follow-ups, in build order. Each task is small, concrete and
@@ -583,7 +713,6 @@ pub(crate) fn feedback(store: &store::Store, product: &str, text: &str) -> anyho
     anyhow::ensure!(!text.trim().is_empty(), "say what you'd like");
     anyhow::ensure!(product == "all" || store.product(product)?.is_some(), "no product called {product}");
     store.add_signal(if product == "all" { "*" } else { product }, "feedback", text, crate::now())?;
-    store.put("last_product", product)?;
     Ok("Noted. jazari learns it as a preference once you have said it a few times. To make it a rule now, use /prefer.".into())
 }
 
@@ -623,7 +752,7 @@ pub(crate) fn proposal(store: &store::Store, id: i64, accept: bool) -> anyhow::R
         return Ok(format!("Ignored proposal #{id}."));
     }
     let brief = format!(
-        "Reviews of this product keep failing the criterion \"{criterion}\". Add an automatic check to company/checks.sh that catches this problem before review (for example a linter rule, a test or a coverage limit). Make the checks pass on the main branch.\n\nAcceptance: the new check fails on an example of the problem and passes on correct code."
+        "Reviews of this product keep failing the criterion \"{criterion}\". Add an automatic check to team/checks.sh that catches this problem before review (for example a linter rule, a test or a coverage limit). Make the checks pass on the main branch.\n\nAcceptance: the new check fails on an example of the problem and passes on correct code."
     );
     let task = store.add_task(&store::NewTask { product, role: "platform-engineer", title: &format!("Add an automatic check: {criterion}"), brief: &brief, priority: 5, ..Default::default() }, crate::now())?;
     Ok(format!("Queued task #{task}: add an automatic check for \"{criterion}\"."))
@@ -730,6 +859,7 @@ pub(crate) fn create_product(store: &store::Store, name: &str, idea: &str) -> an
     git(&["commit", "-q", "-m", "chore: start the product"])?;
     let repo = std::fs::canonicalize(&repo)?;
     store.add_product(name, &repo.to_string_lossy(), crate::now())?;
+    store.put(commands::CURRENT, name)?;
     Ok((repo.clone(), queue_idea(store, name, idea)?))
 }
 
@@ -738,7 +868,7 @@ pub(crate) fn decide(store: &store::Store, task: i64, approve: bool) -> anyhow::
     let t = store.task(task)?.ok_or_else(|| anyhow::anyhow!("no task #{task}"))?;
     let what = t.approval.clone().ok_or_else(|| anyhow::anyhow!("task #{task} isn't waiting for an approval"))?;
     let reply = if approve {
-        "Approved. Production, payment and outreach credentials are not in your container: prepare everything, write the exact steps in company/RUNBOOKS/, and report what the founder must run."
+        "Approved. Production, payment and outreach credentials are not in your container: prepare everything, write the exact steps in team/RUNBOOKS/, and report what the founder must run."
     } else {
         "Denied. Don't do it. Finish the task without it, or explain the alternative."
     };
@@ -749,8 +879,11 @@ pub(crate) fn decide(store: &store::Store, task: i64, approve: bool) -> anyhow::
 }
 
 /// The tasks running, waiting for the founder, and queued next, for Telegram.
-pub(crate) fn task_summary(store: &store::Store) -> anyhow::Result<String> {
-    let tasks = store.tasks(None, 200)?;
+pub(crate) fn task_summary(store: &store::Store, product: Option<&str>) -> anyhow::Result<String> {
+    if let Some(p) = product {
+        anyhow::ensure!(store.product(p)?.is_some(), "no product called {p}. /products lists them");
+    }
+    let tasks = store.tasks(product, 200)?;
     let mut out = Vec::new();
     let line = |t: &store::Task| format!("#{} {} · {} · {}", t.id, t.product, t.role, crate::hook::truncate(&t.title, 70));
     let running: Vec<_> = tasks.iter().filter(|t| t.status == "running").map(line).collect();
@@ -805,17 +938,71 @@ pub(crate) fn supervisor_paused() -> bool {
     crate::act::paused_in(&dir())
 }
 
+/// Sets one cap from a command-line value; "off" removes it.
+fn set_cap<T>(cap: &mut Option<T>, value: Option<String>, parse: fn(&str) -> anyhow::Result<T>) -> anyhow::Result<()> {
+    match value.as_deref().map(str::trim) {
+        None => {}
+        Some(v) if v.eq_ignore_ascii_case("off") => *cap = None,
+        Some(v) => *cap = Some(parse(v)?),
+    }
+    Ok(())
+}
+
+/// What `jazari build limits` prints: each window's use and its cap, jazari's own tokens, and
+/// whether jazari would start a task now.
+fn limits_report(store: &store::Store, profile: &limits::Profile, caps: &limits::Caps, now: f64) -> anyhow::Result<String> {
+    let l = limits::reading(store);
+    let spent = limits::spent(store, &l, now)?;
+    let mut out = String::new();
+    let rows = [
+        ("5-hour", l.five_hour, caps.max_5h_pct, profile.reserve_5h, spent.tokens_5h, caps.max_tokens_5h),
+        ("7-day ", l.seven_day, caps.max_7d_pct, profile.reserve_7d, spent.tokens_7d, caps.max_tokens_7d),
+    ];
+    for (name, w, cap, reserve, used, max) in rows {
+        let usage = match w {
+            Some(w) if w.resets_at <= now => "reset since the last reading".into(),
+            Some(w) => format!("{:.0}% used{}", w.used_pct, if w.allowed { "" } else { " (refused)" }),
+            None => "no reading yet".into(),
+        };
+        let limit = cap.map_or(100.0 - reserve, f64::from);
+        let mut stop = cap.map_or(format!("stops at {limit:.0}% (plan reserve)"), |c| format!("stops at {c}% (your cap)"));
+        // The weekly pace stops work earlier in the week.
+        if let Some(pace) = limits::pace(&l, profile, caps, now).filter(|pace| name.starts_with("7-day") && *pace < limit) {
+            stop.push_str(&format!(", {pace:.0}% for now (weekly pace)"));
+        }
+        let own = max.map_or(format!("jazari {} tokens, no cap", crate::model::fmt_count(used)), |m| {
+            format!("jazari {} of {} tokens", crate::model::fmt_count(used), crate::model::fmt_count(m))
+        });
+        out.push_str(&format!("{name}: {usage}, {stop} · {own}\n"));
+    }
+    if caps.max_tokens_5h.is_some() || caps.max_tokens_7d.is_some() {
+        out.push_str("Token caps count only jazari's task runs. jazari checks them before each task starts.\n");
+    }
+    match limits::check(store, profile, caps, now) {
+        limits::Decision::Go => out.push_str("jazari would start a task now.\n"),
+        limits::Decision::Sleep { reason, .. } => out.push_str(&format!("jazari would wait: {reason}.\n")),
+    }
+    Ok(out)
+}
+
 fn open() -> anyhow::Result<store::Store> {
     store::Store::open(&dir().join("jazari.db"))
 }
 
-/// Tells the founder on Telegram when it is set up, and always prints it.
+/// Prints a card, and sends it to the founder on Telegram when Telegram is set up. Returns the
+/// Telegram message id, or the error when Telegram did not take the card, so the supervisor keeps
+/// it in its outbox and tries again.
+fn send_to_founder(text: &str, buttons: &[supervisor::Button]) -> anyhow::Result<Option<i64>> {
+    spinner::line(text);
+    let (Ok(bot), Ok(chat)) = (bot(), chat()) else { return Ok(None) };
+    bot.send_card(chat, text, buttons) // push: helper; each caller gives its reason
+}
+
+/// Tells the founder on Telegram when it is set up, and always prints it. One try only: for
+/// messages from the supervisor's start and its failures, which have no outbox.
 fn tell_founder(text: &str, buttons: &[supervisor::Button]) {
-    println!("{text}");
-    if let (Ok(bot), Ok(chat)) = (bot(), chat())
-        && let Err(e) = bot.send_with_buttons(chat, text, buttons) // push: helper; each caller gives its reason
-    {
-        eprintln!("[jazari] couldn't reach Telegram: {e}");
+    if let Err(e) = send_to_founder(text, buttons) {
+        spinner::eline(&format!("[jazari] couldn't reach Telegram: {e}"));
     }
 }
 
@@ -880,15 +1067,19 @@ fn run_supervisor(once: bool, skip_evals: bool) -> anyhow::Result<()> {
     // Read once: the supervisor is the only writer (its lock is held), so it carries the count and head.
     let audit_tail = std::cell::RefCell::new(audit::tail(&audit_path));
     let audit = |kind: &str, data: serde_json::Value| {
+        if kind == "task.start" {
+            let title = crate::hook::truncate(data["title"].as_str().unwrap_or(""), 50);
+            spinner::set(&format!("task #{} ({}): {title}", data["task"], data["role"].as_str().unwrap_or("worker")));
+        }
         let mut t = audit_tail.borrow_mut();
         match audit::append(&audit_path, &mut t, crate::now(), kind, data) {
             Ok(()) if t.count.is_multiple_of(audit::EVERY) => {
                 if let Err(e) = audit::save_head(&audit_path, t.count, &t.head) {
-                    eprintln!("[jazari] couldn't save the audit head: {e}");
+                    spinner::eline(&format!("[jazari] couldn't save the audit head: {e}"));
                 }
             }
             Ok(()) => {}
-            Err(e) => eprintln!("[jazari] couldn't write the audit record: {e}"),
+            Err(e) => spinner::eline(&format!("[jazari] couldn't write the audit record: {e}")),
         }
     };
     let profile = limits::plan().profile();
@@ -897,6 +1088,7 @@ fn run_supervisor(once: bool, skip_evals: bool) -> anyhow::Result<()> {
         runner: &runner,
         repo: &supervisor::Git,
         profile,
+        caps: &limits::caps,
         now: &now,
         paused: &paused,
         work: &work,
@@ -908,7 +1100,7 @@ fn run_supervisor(once: bool, skip_evals: bool) -> anyhow::Result<()> {
         retro_llm: &strong,
         calibrate: &calibrate,
         profile_file: &profile_file,
-        notify: &tell_founder,
+        notify: &send_to_founder,
         audit: &audit,
         build_dir: Some(&dir),
     };
@@ -917,7 +1109,9 @@ fn run_supervisor(once: bool, skip_evals: bool) -> anyhow::Result<()> {
     stop_signal::catch();
     let started_as = binary_stamp();
     let heartbeat = dashboard::Heartbeat::start();
+    spinner::start("starting…");
     let result = supervise(&deps, once, &|| !once && started_as.is_some() && binary_stamp() != started_as);
+    spinner::stop();
     // Before the exit below, which skips destructors.
     heartbeat.stop();
     save_audit_head(&audit_path);
@@ -958,7 +1152,7 @@ fn save_audit_head(record: &std::path::Path) {
     match audit::check(record) {
         Ok(w) => {
             if let Err(e) = audit::save_head(record, w.count, &w.head) {
-                eprintln!("[jazari] couldn't save the audit head: {e}");
+                spinner::eline(&format!("[jazari] couldn't save the audit head: {e}"));
             }
         }
         Err(e) => tell_founder(&format!("⚠️ The audit record was changed: {e}. Run `jazari build audit`."), &[]), // push: the audit record was changed, and the founder must check it
@@ -1015,14 +1209,23 @@ fn supervise(deps: &supervisor::Deps, once: bool, replaced: &dyn Fn() -> bool) -
     let mut errors = 0u32;
     loop {
         if stop_signal::ASKED.load(std::sync::atomic::Ordering::SeqCst) {
-            println!("Stopping: the audit head is saved, and a task left running goes back in the queue next start.");
+            spinner::line("Stopping: the audit head is saved, and a task left running goes back in the queue next start.");
             return Ok(Stopped::Done);
         }
         if replaced() {
-            println!("The jazari binary was updated: restarting on the new version.");
+            spinner::line("The jazari binary was updated: restarting on the new version.");
             return Ok(Stopped::NewBinary);
         }
-        let wait = match supervisor::tick(deps) {
+        // A task's start sets its own label, through the audit record.
+        let tick = supervisor::tick(deps);
+        spinner::set(&match &tick {
+            Ok(supervisor::Tick::Ran { .. }) => "checking the queue…".to_string(),
+            Ok(supervisor::Tick::Idle) => "waiting for a task".to_string(),
+            Ok(supervisor::Tick::Paused) => "paused (`jazari watch resume` turns it back on)".to_string(),
+            Ok(supervisor::Tick::Sleeping { until }) => format!("waiting for usage to free up, until {}", supervisor::clock(*until)),
+            Err(_) => "retrying after an error".to_string(),
+        });
+        let wait = match tick {
             Ok(supervisor::Tick::Ran { .. }) => {
                 errors = 0;
                 if once {
@@ -1031,15 +1234,15 @@ fn supervise(deps: &supervisor::Deps, once: bool, replaced: &dyn Fn() -> bool) -
                 0.0
             }
             Ok(supervisor::Tick::Idle) if once => {
-                println!("No queued tasks.");
+                spinner::line("No queued tasks.");
                 return Ok(Stopped::Done);
             }
             Ok(supervisor::Tick::Sleeping { until }) if once => {
-                println!("Waiting for usage to free up until {until:.0}.");
+                spinner::line(&format!("Waiting for usage to free up until {until:.0}."));
                 return Ok(Stopped::Done);
             }
             Ok(supervisor::Tick::Paused) if once => {
-                println!("jazari is paused (`jazari watch resume` turns it back on).");
+                spinner::line("jazari is paused (`jazari watch resume` turns it back on).");
                 return Ok(Stopped::Done);
             }
             Ok(supervisor::Tick::Idle | supervisor::Tick::Paused) => 60.0,
@@ -1050,7 +1253,7 @@ fn supervise(deps: &supervisor::Deps, once: bool, replaced: &dyn Fn() -> bool) -
                     tell_founder(&format!("⚠️ jazari supervisor keeps failing: {e}"), &[]); // push: the supervisor keeps failing, and the founder must act
                 }
                 anyhow::ensure!(!once, "{e}");
-                eprintln!("[jazari] {e}");
+                spinner::eline(&format!("[jazari] {e}"));
                 (30.0 * f64::from(errors)).min(600.0)
             }
         };
@@ -1060,6 +1263,31 @@ fn supervise(deps: &supervisor::Deps, once: bool, replaced: &dyn Fn() -> bool) -
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_limits_report_shows_each_cap_and_jazaris_own_tokens() {
+        use super::limits::{Caps, Limits, Plan, Window};
+        let store = super::store::Store::memory();
+        let l = Limits {
+            five_hour: Some(Window { used_pct: 35.0, resets_at: 500.0, allowed: true }),
+            seven_day: Some(Window { used_pct: 20.0, resets_at: 50_000.0, allowed: true }),
+        };
+        store.put("limits", &serde_json::to_string(&l).unwrap()).unwrap();
+        let caps = Caps { max_5h_pct: Some(40), max_tokens_7d: Some(1_000_000), ..Default::default() };
+        let text = super::limits_report(&store, &Plan::Pro.profile(), &caps, 1000.0).unwrap();
+        assert_eq!(
+            text,
+            "5-hour: reset since the last reading, stops at 40% (your cap) · jazari 0 tokens, no cap\n\
+             7-day : 20% used, stops at 75% (plan reserve) · jazari 0 of 1M tokens\n\
+             Token caps count only jazari's task runs. jazari checks them before each task starts.\n\
+             jazari would start a task now.\n"
+        );
+        // Early in the week the pace stops work before the cap.
+        let early = Limits { seven_day: Some(Window { used_pct: 5.0, resets_at: 1000.0 + 6.0 * 86_400.0, allowed: true }), ..l };
+        store.put("limits", &serde_json::to_string(&early).unwrap()).unwrap();
+        let text = super::limits_report(&store, &Plan::Pro.profile(), &Caps { max_7d_pct: Some(30), ..Default::default() }, 1000.0).unwrap();
+        assert!(text.contains("7-day : 5% used, stops at 30% (your cap), 14% for now (weekly pace)"), "{text}");
+    }
+
     #[test]
     fn telegram_status_shows_only_jazaris_own_work_and_the_machine() {
         let store = super::store::Store::memory();
@@ -1131,7 +1359,7 @@ mod tests {
         store.put("proposal:1", r#"{"product":"shop","criterion":"Tests prove the behavior"}"#).unwrap();
         let said = super::proposal(&store, 1, true).unwrap();
         let task = store.tasks(Some("shop"), 5).unwrap().remove(0);
-        assert!(said.contains(&format!("#{}", task.id)) && task.role == "platform-engineer" && task.brief.contains("company/checks.sh"));
+        assert!(said.contains(&format!("#{}", task.id)) && task.role == "platform-engineer" && task.brief.contains("team/checks.sh"));
         assert!(super::proposal(&store, 1, true).is_err(), "a proposal is used once");
         assert!(super::set_mode(&store, "shop", "autonomous").unwrap().contains("keeps improving"));
         assert!(super::feedback(&store, "nope", "x").is_err());

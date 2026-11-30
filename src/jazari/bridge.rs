@@ -3,7 +3,10 @@
 //! hand are neither controlled from Telegram nor reported to it: they need the founder at the
 //! computer.
 
-use super::telegram::{Bot, Transport};
+use super::commands::{self, Command, Machine, Surface};
+use super::ledger::{self, Incoming};
+use super::store::Store;
+use super::telegram::{Bot, Form, Transport};
 use crate::focus::{Request, Tap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -15,124 +18,9 @@ const PAIR_SECS: f64 = 600.0;
 /// Wrong codes, one per chat, accepted before pairing gives up.
 const PAIR_TRIES: u32 = 5;
 
-#[derive(Debug, PartialEq)]
-pub enum Command {
-    Help,
-    Status,
-    Pause(Option<String>),
-    Resume,
-    /// `/tell` or `/stop`: they would reach a session the founder started, which Telegram may not.
-    HostOnly,
-    Idea { product: String, text: String },
-    New { name: String, idea: String },
-    Tasks,
-    Answer { task: i64, text: String },
-    Decide { task: i64, approve: bool },
-    Feedback { product: Option<String>, text: String },
-    Prefer { product: String, area: String, rule: String },
-    Forget(i64),
-    Prefs,
-    Mode { product: String, mode: String },
-    Proposal { id: i64, accept: bool },
-    Unknown(String),
-}
-
-/// `/idea@MyBot shop add search` → `Idea { product: "shop", text: "add search" }`.
-pub fn parse(text: &str) -> Command {
-    let text = text.trim();
-    // A plain message, not a command, is feedback on the product the founder last talked about.
-    if !text.starts_with('/') {
-        return if text.is_empty() { Command::Unknown("Send /help for the commands.".into()) } else { Command::Feedback { product: None, text: text.into() } };
-    }
-    let (head, rest) = text.split_once(char::is_whitespace).map_or((text, ""), |(h, r)| (h, r.trim()));
-    let name = head.trim_start_matches('/').split('@').next().unwrap_or("").to_ascii_lowercase();
-    let arg = |s: &str| Some(s.to_string()).filter(|s| !s.is_empty());
-    match name.as_str() {
-        "start" | "help" => Command::Help,
-        "status" => Command::Status,
-        "pause" => Command::Pause(arg(rest)),
-        "resume" => Command::Resume,
-        "tell" | "stop" => Command::HostOnly,
-        "idea" => match rest.split_once(char::is_whitespace) {
-            Some((p, t)) if !t.trim().is_empty() => Command::Idea { product: p.into(), text: t.trim().into() },
-            _ => Command::Unknown("usage: /idea <product> <the idea>".into()),
-        },
-        "new" => match rest.split_once(char::is_whitespace) {
-            Some((n, t)) if !t.trim().is_empty() => Command::New { name: n.into(), idea: t.trim().into() },
-            _ => Command::Unknown("usage: /new <name> <the idea>".into()),
-        },
-        "tasks" => Command::Tasks,
-        "answer" => match rest.split_once(char::is_whitespace).and_then(|(id, t)| Some((id.trim_start_matches('#').parse().ok()?, t.trim()))) {
-            Some((task, t)) if !t.is_empty() => Command::Answer { task, text: t.into() },
-            _ => Command::Unknown("usage: /answer <task> <your answer>".into()),
-        },
-        "approve" | "deny" => match rest.trim_start_matches('#').parse() {
-            Ok(task) => Command::Decide { task, approve: name == "approve" },
-            Err(_) => Command::Unknown(format!("usage: /{name} <task>")),
-        },
-        "feedback" => match rest.split_once(char::is_whitespace) {
-            Some((p, t)) if !t.trim().is_empty() => Command::Feedback { product: Some(p.into()), text: t.trim().into() },
-            _ => Command::Unknown("usage: /feedback <product|all> <what you'd like>".into()),
-        },
-        "prefer" => {
-            let mut parts = rest.splitn(3, char::is_whitespace);
-            match (parts.next(), parts.next(), parts.next().map(str::trim)) {
-                (Some(p), Some(a), Some(r)) if !r.is_empty() => Command::Prefer { product: p.into(), area: a.to_ascii_lowercase(), rule: r.into() },
-                _ => Command::Unknown("usage: /prefer <product|all> <design|copy|code|product|process|communication> <rule>".into()),
-            }
-        }
-        "forget" => match rest.trim_start_matches('#').parse() {
-            Ok(id) => Command::Forget(id),
-            Err(_) => Command::Unknown("usage: /forget <preference id>".into()),
-        },
-        "prefs" => Command::Prefs,
-        "mode" => match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
-            [p, m] => Command::Mode { product: p.to_string(), mode: m.to_ascii_lowercase() },
-            _ => Command::Unknown("usage: /mode <product> normal|autonomous".into()),
-        },
-        "accept" | "ignore" => match rest.trim_start_matches('#').parse() {
-            Ok(id) => Command::Proposal { id, accept: name == "accept" },
-            Err(_) => Command::Unknown(format!("usage: /{name} <proposal>")),
-        },
-        _ => Command::Unknown(format!("I don't know {head:?}.")),
-    }
-}
-
-pub const HELP: &str = "jazari commands:
-/new <name> <idea> – start a product from an idea
-/idea <product> <idea> – give a product a new idea
-/tasks – what the team is doing and what waits for you
-/answer <task> <answer> – answer a task's question
-/approve <task>, /deny <task> – decide on a deploy, spend or contact
-/mode <product> normal|autonomous – stop after your tasks, or keep improving
-/feedback <product|all> <text> – how you like the work (a plain message works too)
-/prefer <product|all> <area> <rule> – set a preference now
-/prefs, /forget <id> – see or drop what jazari learned about you
-/status – products, tasks, usage and the machine's disk and memory
-/pause [30m|2h|1d] – pause product work
-/resume – turn product work back on
-Sessions you started yourself can only be controlled at your computer, from the jazari dashboard.";
-
-/// The reply to `/tell` and `/stop`.
-pub const HOST_ONLY: &str = "Sessions you started yourself can only be controlled at your computer, from the jazari dashboard.";
-
-/// What the bridge does to the machine, so tests run without one.
-pub trait Ops {
-    fn status(&self) -> String;
-    fn pause(&self, duration: Option<&str>) -> anyhow::Result<String>;
-    fn resume(&self) -> anyhow::Result<String>;
-    fn idea(&self, product: &str, text: &str) -> anyhow::Result<String>;
-    fn new_product(&self, name: &str, idea: &str) -> anyhow::Result<String>;
-    fn tasks(&self) -> anyhow::Result<String>;
-    /// `tapped`: the answer came from a button, so its words are an option a worker wrote.
-    fn answer(&self, task: i64, text: &str, tapped: bool) -> anyhow::Result<String>;
-    fn decide(&self, task: i64, approve: bool) -> anyhow::Result<String>;
-    fn feedback(&self, product: Option<&str>, text: &str) -> anyhow::Result<String>;
-    fn prefer(&self, product: &str, area: &str, rule: &str) -> anyhow::Result<String>;
-    fn forget(&self, id: i64) -> anyhow::Result<String>;
-    fn prefs(&self) -> anyhow::Result<String>;
-    fn mode(&self, product: &str, mode: &str) -> anyhow::Result<String>;
-    fn proposal(&self, id: i64, accept: bool) -> anyhow::Result<String>;
+/// What the bridge does to the machine, so tests run without one: the shared build commands, and
+/// the card that asks to close apps.
+pub trait Ops: commands::Ops {
     /// The latest request to close apps, waiting or not.
     fn focus(&self) -> Option<Request>;
     fn save_focus(&self, r: &Request);
@@ -140,100 +28,15 @@ pub trait Ops {
     fn focus_tap(&self, r: &mut Request, code: &str, tap: Tap) -> bool;
 }
 
-/// The reply to one command.
-/// Handles a command; `tapped` says it came from a button rather than from the founder's typing.
-pub fn handle_from(cmd: Command, ops: &dyn Ops, tapped: bool) -> String {
-    let done = |r: anyhow::Result<String>| r.unwrap_or_else(|e| format!("Couldn't: {e}"));
-    match cmd {
-        Command::Help => HELP.into(),
-        Command::Status => ops.status(),
-        Command::Pause(d) => done(ops.pause(d.as_deref())),
-        Command::Resume => done(ops.resume()),
-        Command::HostOnly => HOST_ONLY.into(),
-        Command::Idea { product, text } => done(ops.idea(&product, &text)),
-        Command::New { name, idea } => done(ops.new_product(&name, &idea)),
-        Command::Tasks => done(ops.tasks()),
-        Command::Answer { task, text } => done(ops.answer(task, &text, tapped)),
-        Command::Decide { task, approve } => done(ops.decide(task, approve)),
-        Command::Feedback { product, text } => done(ops.feedback(product.as_deref(), &text)),
-        Command::Prefer { product, area, rule } => done(ops.prefer(&product, &area, &rule)),
-        Command::Forget(id) => done(ops.forget(id)),
-        Command::Prefs => done(ops.prefs()),
-        Command::Mode { product, mode } => done(ops.mode(&product, &mode)),
-        Command::Proposal { id, accept } => done(ops.proposal(id, accept)),
-        Command::Unknown(why) => format!("{why}\n\n{HELP}"),
-    }
+/// The reply to one message from the paired chat; `tapped` says it came from a button rather
+/// than from the founder's typing. `replied_task` is the task of the card that the message replies
+/// to, when that is known: then the message is the answer to that task.
+pub fn handle_from(text: &str, ops: &dyn Ops, tapped: bool, replied_task: Option<i64>) -> commands::Reply {
+    let cmd = super::classify::reply_to_card(commands::parse(text, &ops.context()), replied_task);
+    commands::reply(cmd, Surface::Telegram, ops, tapped)
 }
 
-/// The real machine: jazari's products and tasks, its pause, and the machine's health.
-pub struct Machine;
-
 impl Ops for Machine {
-    fn status(&self) -> String {
-        super::open().and_then(|s| super::sandbox_status(&s)).unwrap_or_else(|e| format!("Couldn't: {e}"))
-    }
-
-    fn pause(&self, duration: Option<&str>) -> anyhow::Result<String> {
-        let label = crate::act::pause_in(&super::dir(), "jazari.paused", duration)?;
-        Ok(format!("Paused product work{label}: the supervisor starts no new task. A task that is running finishes."))
-    }
-
-    fn resume(&self) -> anyhow::Result<String> {
-        Ok(if crate::act::resume_in(&super::dir(), "jazari.paused")? { "Product work is back on." } else { "Product work wasn't paused." }.into())
-    }
-
-    fn idea(&self, product: &str, text: &str) -> anyhow::Result<String> {
-        let id = super::queue_idea(&super::open()?, product, text)?;
-        Ok(format!("Idea queued as task #{id}: the Chief of Staff turns it into a plan and the first tasks."))
-    }
-
-    fn new_product(&self, name: &str, idea: &str) -> anyhow::Result<String> {
-        let (repo, id) = super::create_product(&super::open()?, name, idea)?;
-        Ok(format!("Created {name} in {}. Task #{id}: the Chief of Staff turns the idea into a plan. Run `jazari build run` if the supervisor isn't running.", repo.display()))
-    }
-
-    fn tasks(&self) -> anyhow::Result<String> {
-        super::task_summary(&super::open()?)
-    }
-
-    fn answer(&self, task: i64, text: &str, tapped: bool) -> anyhow::Result<String> {
-        super::answer_task(&super::open()?, task, text, !tapped)?;
-        Ok(format!("Thanks. Task #{task} is back in the queue with your answer."))
-    }
-
-    fn decide(&self, task: i64, approve: bool) -> anyhow::Result<String> {
-        super::decide(&super::open()?, task, approve)
-    }
-
-    fn feedback(&self, product: Option<&str>, text: &str) -> anyhow::Result<String> {
-        let store = super::open()?;
-        let product = match product {
-            Some(p) => p.to_string(),
-            None => store.get("last_product")?.or_else(|| store.products().ok().filter(|p| p.len() == 1).map(|p| p[0].name.clone())).unwrap_or_else(|| "all".into()),
-        };
-        super::feedback(&store, &product, text)
-    }
-
-    fn prefer(&self, product: &str, area: &str, rule: &str) -> anyhow::Result<String> {
-        super::prefer(&super::open()?, product, area, rule)
-    }
-
-    fn forget(&self, id: i64) -> anyhow::Result<String> {
-        super::forget(&super::open()?, id)
-    }
-
-    fn prefs(&self) -> anyhow::Result<String> {
-        super::profile::summary(&super::open()?, None)
-    }
-
-    fn mode(&self, product: &str, mode: &str) -> anyhow::Result<String> {
-        super::set_mode(&super::open()?, product, mode)
-    }
-
-    fn proposal(&self, id: i64, accept: bool) -> anyhow::Result<String> {
-        super::proposal(&super::open()?, id, accept)
-    }
-
     fn focus(&self) -> Option<Request> {
         crate::focus::load_request()
     }
@@ -276,7 +79,7 @@ const CODE_LEN: usize = 10;
 
 /// Random bytes from the system: /dev/urandom, or the keys that the standard library takes from
 /// the system's random source for each `RandomState`.
-fn random_bytes(buf: &mut [u8]) {
+pub(crate) fn random_bytes(buf: &mut [u8]) {
     if std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, buf)).is_ok() {
         return;
     }
@@ -372,15 +175,52 @@ pub fn pair<T: Transport>(bot: &Bot<T>, dir: &Path) -> anyhow::Result<()> {
 
 // ---------- the bridge loop ----------
 
-/// One round: answer the paired chat's commands, drop everything else. Returns the next offset.
-/// Each update is acknowledged (`seen`) before it is acted on, so a reply that fails to send never
-/// makes a command run twice.
-pub fn serve_once<T: Transport>(bot: &Bot<T>, chat: i64, offset: Option<i64>, ops: &dyn Ops, seen: &mut dyn FnMut(i64)) -> anyhow::Result<Option<i64>> {
+/// One round: answer the paired chat's messages, drop everything else. Returns the next offset.
+///
+/// Each message from the paired chat is stored in the ledger first. Only then is its update
+/// acknowledged (`seen`), so a stop between the two never loses it: Telegram sends it again, or
+/// the ledger keeps it for the next start. A message is acknowledged before it is acted on, so a
+/// reply that fails to send never makes a command run twice.
+pub fn serve_once<T: Transport>(bot: &Bot<T>, chat: i64, offset: Option<i64>, ops: &dyn Ops, store: &Store, seen: &mut dyn FnMut(i64)) -> anyhow::Result<Option<i64>> {
     let (updates, next) = bot.updates(offset, POLL_SECS)?;
+    let mut carded = false;
     for u in updates {
-        seen(u.id + 1);
         if u.chat_id != chat || !u.private {
+            seen(u.id + 1);
             eprintln!("[jazari] ignored a message from an unpaired chat");
+            continue;
+        }
+        let now = crate::now();
+        let tapped = u.form == Form::Tap;
+        // A message that is never acted on is stored as ignored, in the same step as it is
+        // stored, so a restart can't run it as a command.
+        let (form, refusal) = match u.form {
+            Form::Typed => ("typed", None),
+            Form::Tap => ("tap", None),
+            Form::Edited => ("edited", Some(("other", "jazari doesn't act on an edited message, so a command can't run twice. Send it again as a new message.".to_string()))),
+            Form::Forwarded => ("forwarded", Some(("forwarded", "jazari never acts on a forwarded message, because someone else may have written it. Type it yourself.".to_string()))),
+            Form::Other(what) => ("other", Some(("other", format!("this is {what}, and jazari reads only text. Please type it.")))),
+        };
+        let incoming = Incoming {
+            channel: "telegram",
+            chat: Some(chat),
+            update_id: Some(u.id),
+            chat_message_id: if tapped { None } else { u.message_id },
+            form,
+            reply_to: u.reply_to,
+            text: &u.raw,
+            tapped,
+            card: None,
+            refusal: refusal.as_ref().map(|(kind, why)| (*kind, why.as_str())),
+        };
+        let Some(id) = ledger::received(store, &incoming, now)? else {
+            // Handled already: Telegram sent the same update again.
+            seen(u.id + 1);
+            continue;
+        };
+        seen(u.id + 1);
+        if refusal.is_some() {
+            acknowledge(bot, chat, store, id, u.message_id, "", &[])?;
             continue;
         }
         if let Some(cb) = &u.callback {
@@ -393,12 +233,162 @@ pub fn serve_once<T: Transport>(bot: &Bot<T>, chat: i64, offset: Option<i64>, op
                     ops.save_focus(&r);
                     edit_card(bot, chat, &r);
                 }
+                ledger::understood(store, id, "command", None, None, now)?;
+                ledger::result(store, id, "changed", "the card to close apps shows the result", now)?;
                 continue;
             }
         }
-        bot.send(chat, &handle_from(parse(&u.text), ops, u.callback.is_some()))?; // push: a reply to the founder's command
+        if !tapped && !u.text.trim_start().starts_with('/') && !carded {
+            // A plain message waits for a model call, which can take up to 30 seconds. A new card
+            // that asks to close apps goes out first, because memory can't wait that long.
+            carded = true;
+            if let Err(e) = focus_round(bot, chat, ops, crate::now()) {
+                eprintln!("[jazari] {e}");
+            }
+        }
+        act_on(bot, chat, store, ops, id, &u.text, tapped, u.message_id, u.reply_to)?;
     }
     Ok(next.or(offset))
+}
+
+/// Acts on a stored message and replies. `target` is the chat message to reply to: the
+/// founder's own message, or the card that was tapped.
+#[allow(clippy::too_many_arguments)]
+fn act_on<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, ops: &dyn Ops, id: i64, text: &str, tapped: bool, target: Option<i64>, reply_to: Option<i64>) -> anyhow::Result<()> {
+    let now = crate::now();
+    let mut text = text.to_string();
+    if tapped && crate::focus::parse_tap(&text).is_some() {
+        // Only a restart brings a tap on the card that asks to close apps here. It is never a
+        // command, and that request has most likely ended.
+        ledger::understood(store, id, "other", None, None, now)?;
+        ledger::ignored(store, id, "this tap on the card to close apps came before jazari restarted. Tap the card again if it still asks.", now)?;
+        return acknowledge(bot, chat, store, id, target, "", &[]);
+    }
+    if tapped && let Some(tap) = ledger::tap(store, &text) {
+        match tap {
+            Ok(tap) => text = tap.command,
+            Err(why) => {
+                // A button on an old or closed card: it must not answer a newer question.
+                ledger::understood(store, id, "other", None, None, now)?;
+                ledger::ignored(store, id, &why, now)?;
+                return acknowledge(bot, chat, store, id, target, "", &[]);
+            }
+        }
+    }
+    // A typed reply to a question card answers that card's task, while the card is open.
+    let parsed = commands::parse(&text, &ops.context());
+    let replied_task = match reply_to {
+        Some(card) if !tapped => match ledger::replied_card(store, card)? {
+            Some(Ok(task)) => Some(task),
+            // A reply to an old or closed card: it must not answer a newer question.
+            Some(Err(why)) if matches!(parsed, Command::Plain(_)) => {
+                ledger::understood(store, id, "other", None, None, now)?;
+                ledger::ignored(store, id, &why, now)?;
+                return acknowledge(bot, chat, store, id, target, "", &[]);
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let cmd = super::classify::reply_to_card(parsed, replied_task);
+    let (kind, product, task) = kind_of(&cmd);
+    ledger::understood(store, id, kind, product.as_deref(), task, now)?;
+    if matches!(cmd, Command::Plain(_)) {
+        // A plain message waits for a model call: Telegram shows "typing" meanwhile.
+        let _ = bot.transport.call("sendChatAction", &[("chat_id", chat.to_string()), ("action", "typing".into())], 0);
+    }
+    let reply = handle_from(&text, ops, tapped, replied_task);
+    settle(store, id, &cmd, kind, task, &reply, now)?;
+    acknowledge(bot, chat, store, id, target, &reply.text, &reply.buttons)
+}
+
+/// What a command is, for the ledger: its kind, product and task.
+fn kind_of(cmd: &Command) -> (&'static str, Option<String>, Option<i64>) {
+    match cmd {
+        Command::Answer { task, .. } => ("answer", None, Some(*task)),
+        Command::Decide { task, .. } => ("approval", None, Some(*task)),
+        Command::Idea { product, .. } => ("idea", Some(product.clone()), None),
+        Command::New { name, .. } => ("idea", Some(name.clone()), None),
+        Command::Feedback { product, .. } => ("feedback", Some(product.clone()), None),
+        // classify.rs sorts a plain message; the reply says how.
+        Command::Plain(_) | Command::Unknown(_) => ("other", None, None),
+        _ => ("command", None, None),
+    }
+}
+
+/// Records what came of a message, from the command and its reply.
+fn settle(store: &Store, id: i64, cmd: &Command, kind: &str, task: Option<i64>, reply: &commands::Reply, now: f64) -> anyhow::Result<()> {
+    if reply.failed {
+        let why = reply.text.strip_prefix("Couldn't: ").unwrap_or(&reply.text);
+        return ledger::failed(store, id, crate::hook::truncate(why.lines().next().unwrap_or_default(), 200).as_str(), now);
+    }
+    let first = crate::hook::truncate(reply.text.lines().next().unwrap_or_default(), 100);
+    let first = first.as_str();
+    match (cmd, kind) {
+        (Command::Unknown(_), _) => ledger::failed(store, id, "not a command that jazari knows", now),
+        // An answer or an idea that waits for the founder's tap on the reply's buttons.
+        (Command::Plain(_), _) if !reply.buttons.is_empty() => ledger::result(store, id, "recorded", "held for 10 minutes until you choose", now),
+        (Command::Plain(_), _) => ledger::result(store, id, "recorded", first, now),
+        (Command::Decide { approve: false, .. }, _) => {
+            ledger::answered(store, id, task.unwrap_or_default(), now)?;
+            ledger::result(store, id, "changed", "denied", now)
+        }
+        (_, "answer" | "approval") => {
+            ledger::answered(store, id, task.unwrap_or_default(), now)?;
+            ledger::acted(store, id, "back in the queue, waiting for a run", now)
+        }
+        (_, "feedback") => ledger::result(store, id, "recorded", "saved as feedback. It becomes a rule after you say it a few times", now),
+        (_, "idea") => ledger::result(store, id, "changed", first, now),
+        _ => ledger::result(store, id, "changed", "done", now),
+    }
+}
+
+/// Replies with the message's id and status, and the command's own reply under it. Later edits
+/// of this reply change the status line and keep the reply under it.
+fn acknowledge<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, id: i64, target: Option<i64>, body: &str, buttons: &[(String, String)]) -> anyhow::Result<()> {
+    let m = ledger::message(store, id)?.ok_or_else(|| anyhow::anyhow!("no message M{id}"))?;
+    let line = ledger::ack_text(&m);
+    let text = if body.trim().is_empty() { line.clone() } else { format!("{line}\n\n{}", body.trim()) };
+    let ack = match target {
+        Some(to) => bot.reply(chat, to, &text, buttons)?, // push: a reply to the founder's own message
+        None => bot.send_card(chat, &text, buttons)?, // push: a reply to the founder's command
+    };
+    // Edits change one chat message: the reply's first part, or a card's last part. Keep what
+    // that message shows under the status line, and its buttons when it has them.
+    let parts = super::telegram::split(&super::telegram::redact(&text), super::telegram::MAX_MESSAGE_CHARS);
+    let (shown, kept) = match (parts.len(), target) {
+        (1, _) => (parts[0].as_str(), buttons),
+        (_, Some(_)) => (parts[0].as_str(), &[][..]),
+        (_, None) => (parts[parts.len() - 1].as_str(), buttons),
+    };
+    let under = shown.strip_prefix(super::telegram::redact(&line).as_str()).unwrap_or(shown).trim_start_matches('\n');
+    ledger::acked(store, id, ack, under, kept)?;
+    if let Some(own) = m.chat_message_id {
+        bot.react(chat, own, ledger::reaction(&m));
+    }
+    Ok(())
+}
+
+/// Handles the messages that were stored but not acted on before the bridge stopped. Only typed
+/// text and button taps act. A message whose stored text had a secret taken out is not what the
+/// founder sent, so it is not run either.
+fn catch_up<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, ops: &dyn Ops) -> anyhow::Result<()> {
+    for m in ledger::unhandled(store)? {
+        let now = crate::now();
+        let refusal = match m.form.as_str() {
+            "typed" | "tap" if m.redacted => Some("it held a secret, and jazari doesn't keep secrets, so it can't run it after a restart. Send it again."),
+            "typed" | "tap" => None,
+            _ => Some("jazari acts only on typed text and button taps."),
+        };
+        if let Some(why) = refusal {
+            ledger::understood(store, m.id, "other", None, None, now)?;
+            ledger::ignored(store, m.id, why, now)?;
+            acknowledge(bot, chat, store, m.id, m.chat_message_id, "", &[])?;
+            continue;
+        }
+        act_on(bot, chat, store, ops, m.id, &m.text, m.tapped, m.chat_message_id, m.reply_to)?;
+    }
+    Ok(())
 }
 
 /// Sends the card of a new request to close apps, and ends a request that got no answer in
@@ -449,18 +439,30 @@ fn try_lock(dir: &Path) -> anyhow::Result<std::fs::File> {
 pub fn run<T: Transport>(bot: &Bot<T>, chat: i64, dir: &Path) -> anyhow::Result<()> {
     let _lock = try_lock(dir)?;
     crate::act::set_origin(crate::act::Origin::Telegram);
+    // The menu that Telegram shows when the founder types "/". A failure only loses the menu.
+    if let Err(e) = bot.set_commands(&commands::telegram_menu()) {
+        eprintln!("[jazari] couldn't set the Telegram command menu: {e}");
+    }
+    let store = super::open()?;
+    if let Err(e) = catch_up(bot, chat, &store, &Machine) {
+        eprintln!("[jazari] couldn't handle the messages left from the last run: {e}");
+    }
     let mut offset = load_offset(dir);
     println!("Listening for commands from the paired chat. Ctrl-C stops the bridge.");
     let mut failures = 0u32;
     loop {
         let mut seen = offset;
-        let round = serve_once(bot, chat, offset, &Machine, &mut |o| {
+        let round = serve_once(bot, chat, offset, &Machine, &store, &mut |o| {
             save_offset(dir, Some(o));
             seen = Some(o);
         });
         offset = seen;
         if let Err(e) = focus_round(bot, chat, &Machine, crate::now()) {
             eprintln!("[jazari] {e}");
+        }
+        // Edits that show what came of each message and each card.
+        if let Err(e) = ledger::sync(bot, chat, &store, crate::now()) {
+            eprintln!("[jazari] couldn't update the chat: {e}");
         }
         match round {
             Ok(next) => {
@@ -487,27 +489,35 @@ mod tests {
     use serde_json::json;
     use std::cell::RefCell;
 
+    use crate::jazari::commands::tests::FakeOps;
+    use crate::jazari::commands::{Command, HOST_ONLY};
+
     /// What a Telegram command may reach. Only jazari's own work: the founder's rule is that sessions
     /// they started by hand are controlled only at the computer.
     #[derive(Debug, PartialEq, Clone, Copy)]
-    enum Scope {
+    enum Reach {
         /// jazari's products, tasks, preferences and supervisor.
         Sandbox,
         /// Only reads: help, or a reply that says what Telegram can't do.
         Reply,
     }
 
-    /// The scope of each command. The match has no catch-all, so a new command must say what it
-    /// reaches, and there is no scope for the founder's own sessions.
-    fn scope(cmd: &Command) -> Scope {
+    /// What each command reaches from Telegram. The match has no catch-all, so a new command must
+    /// say what it reaches, and there is no value for the founder's own sessions.
+    fn reach(cmd: &Command) -> Reach {
         match cmd {
-            Command::Help | Command::HostOnly | Command::Unknown(_) => Scope::Reply,
+            Command::Help(_) | Command::HostOnly | Command::Unknown(_) | Command::Quit => Reach::Reply,
+            // Refused in Telegram: they run only at the computer.
+            Command::Add { .. } | Command::Report(_) | Command::Reports(_) | Command::Team => Reach::Reply,
             Command::Status
+            | Command::Products
+            | Command::Use(_)
             | Command::Pause(_)
             | Command::Resume
             | Command::Idea { .. }
             | Command::New { .. }
-            | Command::Tasks
+            | Command::Task { .. }
+            | Command::Tasks(_)
             | Command::Answer { .. }
             | Command::Decide { .. }
             | Command::Feedback { .. }
@@ -515,93 +525,18 @@ mod tests {
             | Command::Forget(_)
             | Command::Prefs
             | Command::Mode { .. }
-            | Command::Proposal { .. } => Scope::Sandbox,
+            | Command::AutoAnswer { .. }
+            | Command::Limits
+            | Command::Messages(_)
+            | Command::Plan(_)
+            | Command::Proposal { .. }
+            | Command::Ask(_)
+            | Command::Confirm { .. }
+            | Command::Plain(_) => Reach::Sandbox,
         }
-    }
-
-
-    #[test]
-    fn commands_parse_with_bot_names_and_arguments() {
-        assert_eq!(parse("/start"), Command::Help);
-        assert_eq!(parse("/Status@ForhadJazariBot"), Command::Status);
-        assert_eq!(parse("/pause 2h"), Command::Pause(Some("2h".into())));
-        assert_eq!(parse("/pause"), Command::Pause(None));
-        assert_eq!(parse("/tell 1fe6ab run the tests\nthen push"), Command::HostOnly);
-        assert_eq!(parse("/stop 1fe6ab now"), Command::HostOnly);
-        assert_eq!(parse("/stop"), Command::HostOnly);
-        assert_eq!(parse("rm -rf /"), Command::Feedback { product: None, text: "rm -rf /".into() }, "plain text is feedback, never a command");
-        assert_eq!(parse("make the buttons green"), Command::Feedback { product: None, text: "make the buttons green".into() });
-        assert_eq!(parse("/feedback shop shorter sentences"), Command::Feedback { product: Some("shop".into()), text: "shorter sentences".into() });
-        assert_eq!(parse("/prefer all Copy Keep UI sentences short"), Command::Prefer { product: "all".into(), area: "copy".into(), rule: "Keep UI sentences short".into() });
-        assert_eq!(parse("/forget #4"), Command::Forget(4));
-        assert_eq!(parse("/mode shop Autonomous"), Command::Mode { product: "shop".into(), mode: "autonomous".into() });
-        assert_eq!(parse("/accept 2"), Command::Proposal { id: 2, accept: true });
-        assert!(matches!(parse("/mode shop"), Command::Unknown(_)) && matches!(parse("/frobnicate"), Command::Unknown(_)));
-        assert_eq!(parse("/new notes-app A private notes app"), Command::New { name: "notes-app".into(), idea: "A private notes app".into() });
-        assert_eq!(parse("/idea shop Add gift cards"), Command::Idea { product: "shop".into(), text: "Add gift cards".into() });
-        assert_eq!(parse("/answer #12 Use Twilio"), Command::Answer { task: 12, text: "Use Twilio".into() });
-        assert!(matches!(parse("/answer 12"), Command::Unknown(_)) && matches!(parse("/approve x"), Command::Unknown(_)));
-        assert_eq!(parse("/deny 7"), Command::Decide { task: 7, approve: false });
-        assert_eq!(parse("/tasks"), Command::Tasks);
-    }
-
-    #[derive(Default)]
-    struct FakeOps {
-        log: RefCell<Vec<String>>,
-        focus: RefCell<Option<Request>>,
-        /// The machine that a tap on the card acts on.
-        machine: RefCell<Option<crate::focus::tests::Fake>>,
     }
 
     impl Ops for FakeOps {
-        fn status(&self) -> String {
-            "2 live sessions".into()
-        }
-        fn pause(&self, d: Option<&str>) -> anyhow::Result<String> {
-            self.log.borrow_mut().push(format!("pause {d:?}"));
-            Ok("paused".into())
-        }
-        fn resume(&self) -> anyhow::Result<String> {
-            anyhow::bail!("nothing to resume")
-        }
-        fn idea(&self, p: &str, t: &str) -> anyhow::Result<String> {
-            self.log.borrow_mut().push(format!("idea {p} {t}"));
-            Ok("queued".into())
-        }
-        fn new_product(&self, n: &str, i: &str) -> anyhow::Result<String> {
-            self.log.borrow_mut().push(format!("new {n} {i}"));
-            Ok("created".into())
-        }
-        fn tasks(&self) -> anyhow::Result<String> {
-            Ok("no tasks".into())
-        }
-        fn answer(&self, t: i64, a: &str, tapped: bool) -> anyhow::Result<String> {
-            self.log.borrow_mut().push(format!("answer {t} {a} tapped={tapped}"));
-            Ok("thanks".into())
-        }
-        fn decide(&self, t: i64, yes: bool) -> anyhow::Result<String> {
-            self.log.borrow_mut().push(format!("decide {t} {yes}"));
-            Ok("decided".into())
-        }
-        fn feedback(&self, p: Option<&str>, t: &str) -> anyhow::Result<String> {
-            self.log.borrow_mut().push(format!("feedback {p:?} {t}"));
-            Ok("noted".into())
-        }
-        fn prefer(&self, _p: &str, _a: &str, _r: &str) -> anyhow::Result<String> {
-            Ok("set".into())
-        }
-        fn forget(&self, _id: i64) -> anyhow::Result<String> {
-            Ok("forgot".into())
-        }
-        fn prefs(&self) -> anyhow::Result<String> {
-            Ok("none".into())
-        }
-        fn mode(&self, _p: &str, _m: &str) -> anyhow::Result<String> {
-            Ok("mode".into())
-        }
-        fn proposal(&self, _id: i64, _a: bool) -> anyhow::Result<String> {
-            Ok("ok".into())
-        }
         fn focus(&self) -> Option<Request> {
             self.focus.borrow().clone()
         }
@@ -650,7 +585,7 @@ mod tests {
         // A tap from another chat, an old card's code, then Spotify's button twice.
         bot.transport.calls.borrow_mut().clear();
         bot.transport.replies.borrow_mut().push(json!([tap(1, 999, "fc:7f3a9c21:1"), tap(2, 42, "fc:00000000:1"), tap(3, 42, "fc:7f3a9c21:1"), tap(4, 42, "fc:7f3a9c21:1")]));
-        serve_once(&bot, 42, None, &ops, &mut |_| {}).unwrap();
+        serve_once(&bot, 42, None, &ops, &Store::memory(), &mut |_| {}).unwrap();
         assert_eq!(ops.machine.borrow().as_ref().unwrap().quits, ["com.spotify.client"], "only Spotify, once");
         let calls = bot.transport.calls.borrow().clone();
         assert!(!calls.iter().any(|c| c.0 == "sendMessage"), "a tap sends no new message");
@@ -701,7 +636,7 @@ mod tests {
         let bot = Bot { transport: fake };
         let ops = FakeOps::default();
         let mut seen = Vec::new();
-        assert_eq!(serve_once(&bot, 42, Some(5), &ops, &mut |o| seen.push(o)).unwrap(), Some(12));
+        assert_eq!(serve_once(&bot, 42, Some(5), &ops, &Store::memory(), &mut |o| seen.push(o)).unwrap(), Some(12));
         assert_eq!(seen, vec![6, 7, 8, 9, 10, 11, 12], "each update is acknowledged before it is acted on");
         assert_eq!(
             *ops.log.borrow(),
@@ -713,7 +648,7 @@ mod tests {
         let sent: Vec<_> = calls.iter().filter(|c| c.0 == "sendMessage").collect();
         assert_eq!(sent.len(), 5);
         assert!(sent.iter().all(|c| c.1.contains(&("chat_id".into(), "42".into()))));
-        assert!(sent[1].1.iter().any(|(k, v)| k == "text" && v.starts_with("Couldn't: nothing to resume")));
+        assert!(sent[1].1.iter().any(|(k, v)| k == "text" && v.starts_with("M2 · command · failed: nothing to resume\n\nCouldn't: nothing to resume")), "{:?}", sent[1]);
         assert!(calls[0].1.contains(&("offset".into(), "5".into())));
     }
 
@@ -732,12 +667,14 @@ mod tests {
     fn a_reply_that_fails_to_send_does_not_run_the_command_again() {
         let bot = Bot { transport: NoSend(RefCell::new(vec![json!([msg(7, 42, "private", "/approve 3")])])) };
         let ops = FakeOps::default();
+        let store = Store::memory();
         let mut offset = Some(7);
         let mut seen = offset;
-        assert!(serve_once(&bot, 42, offset, &ops, &mut |o| seen = Some(o)).is_err());
+        assert!(serve_once(&bot, 42, offset, &ops, &store, &mut |o| seen = Some(o)).is_err());
         offset = seen;
         assert_eq!(offset, Some(8), "the update was acknowledged before the reply failed");
-        serve_once(&bot, 42, offset, &ops, &mut |_| {}).unwrap();
+        serve_once(&bot, 42, offset, &ops, &store, &mut |_| {}).unwrap();
+        assert!(ledger::unhandled(&store).unwrap().is_empty(), "the message was acted on, so a restart doesn't run it again");
         assert_eq!(*ops.log.borrow(), vec!["decide 3 true"], "it ran once");
     }
 
@@ -803,45 +740,238 @@ mod tests {
 
     #[test]
     fn no_telegram_command_reaches_a_session_the_founder_started() {
-        // Every command word the bridge knows, and what it may reach.
-        let table = [
-            ("/help", Scope::Reply),
-            ("/start", Scope::Reply),
-            ("/tell abcd1234 run the tests", Scope::Reply),
-            ("/stop abcd1234", Scope::Reply),
-            ("/status", Scope::Sandbox),
-            ("/pause 2h", Scope::Sandbox),
-            ("/resume", Scope::Sandbox),
-            ("/new notes A notes app", Scope::Sandbox),
-            ("/idea shop Add search", Scope::Sandbox),
-            ("/tasks", Scope::Sandbox),
-            ("/answer 4 Use Twilio", Scope::Sandbox),
-            ("/approve 3", Scope::Sandbox),
-            ("/deny 3", Scope::Sandbox),
-            ("/feedback shop shorter", Scope::Sandbox),
-            ("/prefer all copy Keep it short", Scope::Sandbox),
-            ("/forget 2", Scope::Sandbox),
-            ("/prefs", Scope::Sandbox),
-            ("/mode shop normal", Scope::Sandbox),
-            ("/accept 1", Scope::Sandbox),
-            ("/ignore 1", Scope::Sandbox),
-            ("plain text", Scope::Sandbox),
-            ("/frobnicate", Scope::Reply),
-        ];
-        for (text, want) in table {
-            assert_eq!(scope(&parse(text)), want, "{text}");
+        let ops = FakeOps { ctx: crate::jazari::commands::tests::ctx(&["shop"], Some("shop")), ..FakeOps::default() };
+        // Every command in the table, from its example, plus the words that reach sessions.
+        let mut lines: Vec<&str> = crate::jazari::commands::SPECS.iter().map(|s| s.example).collect();
+        lines.extend(["/start", "/tell abcd1234 run the tests", "/stop abcd1234", "plain text", "/frobnicate"]);
+        for text in &lines {
+            let cmd = crate::jazari::commands::parse(text, &ops.ctx);
+            if matches!(cmd, Command::Plain(_)) {
+                continue;
+            }
+            let before = ops.log.borrow().len();
+            handle_from(text, &ops, false, None);
+            if reach(&cmd) == Reach::Reply {
+                assert_eq!(ops.log.borrow().len(), before, "{text} only replies in Telegram");
+            }
         }
         // /tell and /stop do nothing and say where to go instead.
-        let ops = FakeOps::default();
         for text in ["/tell abcd1234 use staging", "/stop abcd1234"] {
-            assert_eq!(handle_from(parse(text), &ops, false), HOST_ONLY);
+            assert_eq!(handle_from(text, &ops, false, None).text, HOST_ONLY);
+        }
+        let help = crate::jazari::commands::help(Some("all"), crate::jazari::commands::Surface::Telegram);
+        assert!(!help.contains("/tell") && !help.contains("/stop"));
+        // Outbound: the bridge reads nothing about those sessions, so their notes never reach the chat.
+        for (file, code) in [("bridge.rs", include_str!("bridge.rs")), ("commands.rs", include_str!("commands.rs"))] {
+            let code = code.split("#[cfg(test)]").next().unwrap();
+            for host in ["events.jsonl", "load_sessions", "attention", "crate::channel"] {
+                assert!(!code.contains(host), "{file} must not read or reach the founder's own sessions: {host}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_bridge_sets_the_command_menu_from_the_table() {
+        let bot = Bot { transport: Fake::default() };
+        bot.set_commands(&crate::jazari::commands::telegram_menu()).unwrap();
+        let calls = bot.transport.calls.borrow();
+        assert_eq!(calls[0].0, "setMyCommands");
+        let get = |k: &str| calls[0].1.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone()).unwrap();
+        let list: serde_json::Value = serde_json::from_str(&get("commands")).unwrap();
+        let names: Vec<&str> = list.as_array().unwrap().iter().map(|c| c["command"].as_str().unwrap()).collect();
+        assert!(names.contains(&"accept") && names.contains(&"autoanswer") && names.contains(&"use"));
+        assert!(!names.contains(&"report") && !names.contains(&"quit"), "{names:?}");
+        assert!(get("scope").contains("all_private_chats"));
+    }
+
+    #[test]
+    fn a_plain_message_shows_typing_and_its_reply_has_buttons() {
+        use crate::jazari::classify::{Kind, Verdict};
+        let ops = FakeOps { ctx: crate::jazari::commands::tests::ctx(&["shop"], Some("shop")), ..FakeOps::default() };
+        *ops.verdict.borrow_mut() = Some(Verdict { kind: Kind::Idea, answer: String::new(), task: None, product: None });
+        let fake = Fake::default();
+        fake.replies.borrow_mut().push(json!([msg(1, 42, "private", "add gift cards")]));
+        let bot = Bot { transport: fake };
+        let store = Store::memory();
+        serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
+        let calls = bot.transport.calls.borrow();
+        assert_eq!(calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["getUpdates", "sendChatAction", "sendMessage"]);
+        let (text, data) = card_of(&calls[2]);
+        assert_eq!(text, "M1 · message · held for 10 minutes until you choose\n\n[shop] Queue this as an idea for shop?");
+        assert_eq!(data, ["/confirm k1 idea", "/confirm k1 no"]);
+        assert!(!ops.log.borrow().iter().any(|l| l.starts_with("idea")), "nothing is queued before the tap");
+    }
+
+    fn own(id: i64, message_id: i64, text: &str) -> serde_json::Value {
+        json!({"update_id": id, "message": {"message_id": message_id, "chat": {"id": 42, "type": "private"}, "text": text}})
+    }
+
+    fn texts(bot: &Bot<Fake>) -> Vec<String> {
+        bot.transport.calls.borrow().iter().filter(|c| c.0 == "sendMessage").map(|c| c.1.iter().find(|(k, _)| k == "text").unwrap().1.clone()).collect()
+    }
+
+    #[test]
+    fn each_message_gets_an_id_a_reply_to_itself_and_runs_once() {
+        let store = Store::memory();
+        let ops = FakeOps::default();
+        let bot = Bot { transport: Fake::default() };
+        bot.transport.replies.borrow_mut().extend([json!([own(20, 300, "/approve 3")]), json!({"message_id": 900})]);
+        serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
+        // Telegram sends the same update again, as after a stop before the offset was saved.
+        bot.transport.replies.borrow_mut().push(json!([own(20, 300, "/approve 3")]));
+        serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
+        assert_eq!(*ops.log.borrow(), ["decide 3 true"], "one update, one action");
+        let calls = bot.transport.calls.borrow();
+        let reply = calls.iter().find(|c| c.0 == "sendMessage").unwrap();
+        assert!(reply.1.contains(&("reply_parameters".into(), r#"{"message_id":300,"allow_sending_without_reply":true}"#.into())), "{reply:?}");
+        let text = &reply.1.iter().find(|(k, _)| k == "text").unwrap().1;
+        assert!(text.starts_with("M1 · decision on #3 · back in the queue, waiting for a run\n\nok"), "{text}");
+        assert!(calls.iter().any(|c| c.0 == "setMessageReaction" && c.1.contains(&("message_id".into(), "300".into()))));
+        let m = ledger::message(&store, 1).unwrap().unwrap();
+        assert_eq!((m.kind.as_str(), m.task, m.ack_message_id, m.status.as_str()), ("approval", Some(3), Some(900), "acted"));
+    }
+
+    #[test]
+    fn a_message_stored_before_a_stop_is_handled_at_the_next_start() {
+        let store = Store::memory();
+        let ops = FakeOps::default();
+        let bot = Bot { transport: Fake::default() };
+        ledger::received(&store, &Incoming { channel: "telegram", update_id: Some(7), chat_message_id: Some(70), text: "/pause 2h", ..Default::default() }, 1.0).unwrap();
+        catch_up(&bot, 42, &store, &ops).unwrap();
+        assert_eq!(*ops.log.borrow(), ["pause Some(\"2h\")"]);
+        assert!(ledger::unhandled(&store).unwrap().is_empty());
+        catch_up(&bot, 42, &store, &ops).unwrap();
+        assert_eq!(ops.log.borrow().len(), 1);
+    }
+
+    #[test]
+    fn edits_forwards_and_photos_are_kept_and_answered_but_never_run() {
+        let store = Store::memory();
+        let ops = FakeOps::default();
+        let bot = Bot { transport: Fake::default() };
+        bot.transport.replies.borrow_mut().push(json!([
+            {"update_id": 1, "edited_message": {"message_id": 10, "chat": {"id": 42, "type": "private"}, "text": "/approve 3"}},
+            {"update_id": 2, "message": {"message_id": 11, "chat": {"id": 42, "type": "private"}, "text": "/approve 14", "forward_origin": {"type": "user"}}},
+            {"update_id": 3, "message": {"message_id": 12, "chat": {"id": 42, "type": "private"}, "photo": [], "caption": "/deny 3"}},
+        ]));
+        let mut seen = Vec::new();
+        serve_once(&bot, 42, None, &ops, &store, &mut |o| seen.push(o)).unwrap();
+        assert!(ops.log.borrow().is_empty(), "nothing ran: {:?}", ops.log.borrow());
+        assert_eq!(seen, [2, 3, 4]);
+        let replies = texts(&bot);
+        assert_eq!(replies.len(), 3);
+        assert!(replies[0].starts_with("M1 · message · not acted on: jazari doesn't act on an edited message"), "{}", replies[0]);
+        assert!(replies[1].starts_with("M2 · forwarded message · not acted on: jazari never acts on a forwarded message"), "{}", replies[1]);
+        assert!(replies[2].contains("this is a photo, and jazari reads only text"), "{}", replies[2]);
+        let kept: Vec<String> = ledger::list(&store, None, None).unwrap().into_iter().map(|m| m.text).collect();
+        assert!(kept.contains(&"/approve 14".to_string()) && kept.contains(&"/deny 3".to_string()), "the text is kept for the trail");
+        assert!(ledger::unhandled(&store).unwrap().is_empty(), "a restart doesn't run them either");
+    }
+
+    fn question(store: &Store) -> (i64, i64) {
+        store.add_product("shop", "/r", 0.0).unwrap();
+        let t = store.add_task(&crate::jazari::store::NewTask { product: "shop", role: "e", title: "Rust", ..Default::default() }, 0.0).unwrap();
+        store.wait_for_founder(t, Some("How?"), None, 0.0).unwrap();
+        let buttons = vec![("1. Image".to_string(), format!("/answer {t} Image")), ("2. Host".to_string(), format!("/answer {t} Host"))];
+        let card = ledger::store_card(store, None, Some(t), Some("How?"), "❓ How?", &buttons, 0.0).unwrap().unwrap();
+        ledger::card_sent(store, card, Some(500), 0.0).unwrap();
+        (t, card)
+    }
+
+    #[test]
+    fn a_card_button_runs_its_stored_command_and_an_old_card_s_button_is_refused() {
+        let store = Store::memory();
+        let (t, old) = question(&store);
+        let new = ledger::store_card(&store, None, Some(t), Some("How now?"), "❓ How now?", &[("1. Image".into(), format!("/answer {t} Image"))], 1.0).unwrap().unwrap();
+        let ops = FakeOps::default();
+        let bot = Bot { transport: Fake::default() };
+        bot.transport.replies.borrow_mut().push(json!([tap(1, 42, &ledger::callback(old, 1)), tap(2, 42, &ledger::callback(new, 0))]));
+        serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
+        assert_eq!(*ops.log.borrow(), [format!("answer {t} Image tapped=true")], "only the newest card's button ran");
+        let replies = texts(&bot);
+        assert!(replies[0].contains(&format!("old card (C{old})")) && replies[0].contains(&format!("C{new}")), "{}", replies[0]);
+        let refused = ledger::message(&store, 1).unwrap().unwrap();
+        assert_eq!((refused.status.as_str(), refused.tapped), ("ignored", true));
+    }
+
+    #[test]
+    fn a_typed_reply_to_a_card_answers_its_task() {
+        let store = Store::memory();
+        let (t, _) = question(&store);
+        let ops = FakeOps::default();
+        let bot = Bot { transport: Fake::default() };
+        assert_eq!(ledger::replied_card(&store, 500).unwrap(), Some(Ok(t)));
+        bot.transport.replies.borrow_mut().push(json!([{"update_id": 5, "message": {"message_id": 60, "chat": {"id": 42, "type": "private"}, "text": "the image, please", "reply_to_message": {"message_id": 500}}}]));
+        serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
+        assert_eq!(*ops.log.borrow(), [format!("answer {t} the image, please tapped=false")]);
+        assert!(ledger::replied_card(&store, 500).unwrap().unwrap().is_err(), "the answered card is closed");
+    }
+
+    fn reply_to(update: i64, to: i64, text: &str) -> serde_json::Value {
+        json!({"update_id": update, "message": {"message_id": update * 10, "chat": {"id": 42, "type": "private"}, "text": text, "reply_to_message": {"message_id": to}}})
+    }
+
+    #[test]
+    fn a_typed_reply_to_an_old_card_does_not_answer_a_newer_question() {
+        let store = Store::memory();
+        let (t, old) = question(&store);
+        let new = ledger::store_card(&store, None, Some(t), Some("Image or host?"), "❓ Image or host?", &[], 1.0).unwrap().unwrap();
+        let ops = FakeOps::default();
+        let bot = Bot { transport: Fake::default() };
+        bot.transport.replies.borrow_mut().push(json!([reply_to(5, 500, "the image"), reply_to(6, 500, "/pause 2h")]));
+        serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
+        assert_eq!(*ops.log.borrow(), ["pause Some(\"2h\")"], "the plain reply answered nothing; a command in a reply still runs");
+        let refused = ledger::message(&store, 1).unwrap().unwrap();
+        assert_eq!(refused.status, "ignored");
+        assert!(refused.detail.contains(&format!("old card (C{old})")) && refused.detail.contains(&format!("C{new}")), "{}", refused.detail);
+        assert!(texts(&bot)[0].contains(&format!("old card (C{old})")), "{:?}", texts(&bot));
+    }
+
+    #[test]
+    fn a_restart_runs_only_typed_text_and_taps_as_they_came() {
+        let store = Store::memory();
+        let (t, _) = question(&store);
+        let ops = FakeOps::default();
+        let bot = Bot { transport: Fake::default() };
+        let at = |update: i64, form: &'static str, text: &'static str, reply_to: Option<i64>, tapped: bool| Incoming {
+            channel: "telegram",
+            chat: Some(42),
+            update_id: Some(update),
+            chat_message_id: (!tapped).then_some(update * 10),
+            form,
+            reply_to,
+            text,
+            tapped,
+            ..Default::default()
+        };
+        let receive = |m: Incoming| ledger::received(&store, &m, 1.0).unwrap().unwrap();
+        // Stored by an older build, which kept no refusal with them.
+        let forwarded = receive(at(1, "forwarded", "/approve 14", None, false));
+        let caption = receive(at(2, "other", "/deny 3", None, false));
+        let secret = receive(at(3, "typed", "/feedback use GITHUB_TOKEN=ghx1234567890", None, false));
+        let focus = receive(at(4, "tap", "fc:7f3a9c21:1", None, true));
+        let answer = receive(at(5, "typed", "the image", Some(500), false));
+        catch_up(&bot, 42, &store, &ops).unwrap();
+        assert_eq!(*ops.log.borrow(), [format!("answer {t} the image tapped=false")], "only the typed reply ran, as the answer to its card");
+        for id in [forwarded, caption, secret, focus] {
+            assert_eq!(ledger::message(&store, id).unwrap().unwrap().status, "ignored", "M{id}");
+        }
+        assert!(ledger::message(&store, secret).unwrap().unwrap().detail.contains("secret"));
+        assert_eq!(ledger::message(&store, answer).unwrap().unwrap().status, "acted");
+        assert!(ledger::unhandled(&store).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_refused_command_is_recorded_as_failed() {
+        let store = Store::memory();
+        let ops = FakeOps::default();
+        let bot = Bot { transport: Fake::default() };
+        bot.transport.replies.borrow_mut().push(json!([own(1, 10, "/tell abcd1234 use staging"), own(2, 20, "/plan ship v2")]));
+        serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
+        for id in [1, 2] {
+            let m = ledger::message(&store, id).unwrap().unwrap();
+            assert_eq!(m.status, "failed", "M{id}: {}", m.detail);
         }
         assert!(ops.log.borrow().is_empty());
-        assert!(!HELP.contains("/tell") && !HELP.contains("/stop"));
-        // Outbound: the bridge reads nothing about those sessions, so their notes never reach the chat.
-        let code = include_str!("bridge.rs").split("#[cfg(test)]").next().unwrap();
-        for host in ["events.jsonl", "load_sessions", "attention", "crate::channel"] {
-            assert!(!code.contains(host), "the bridge must not read or reach the founder's own sessions: {host}");
-        }
     }
 }

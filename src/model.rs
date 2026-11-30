@@ -395,9 +395,41 @@ impl TimelineEntry<'_> {
     }
 }
 
+/// Who runs a session.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Origin {
+    /// Claude Code that the user started.
+    #[default]
+    You,
+    /// A worker of `jazari build run`: headless `claude -p` in a product's container, for one task.
+    Worker(Worker),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Worker {
+    pub product: String,
+    pub task: i64,
+    pub role: String,
+    pub title: String,
+}
+
+impl Origin {
+    /// The session list's TYPE column: `you`, or `jazari` with the worker's role when there is room.
+    pub fn label(&self, width: usize) -> String {
+        match self {
+            Origin::You => "you".into(),
+            Origin::Worker(w) if !w.role.is_empty() && width > "jazari · ".len() => {
+                crate::hook::truncate(&format!("jazari · {}", w.role), width)
+            }
+            Origin::Worker(_) => "jazari".into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Session {
     pub id: String,
+    pub origin: Origin,
     pub cwd: String,
     pub transcript_path: Option<PathBuf>,
     pub status: Status,
@@ -445,6 +477,7 @@ impl Session {
     pub fn new(id: &str, ts: f64) -> Self {
         Self {
             id: id.to_string(),
+            origin: Origin::You,
             cwd: String::new(),
             transcript_path: None,
             status: Status::Idle,
@@ -488,7 +521,8 @@ impl Session {
     /// Corrects the hook-driven status with what only the transcript knows: a turn that ended
     /// without a Stop was interrupted, and a background shell still running keeps the session active.
     pub fn reconcile(&mut self, now: f64) {
-        if self.status == Status::Ended {
+        // A worker sends no hooks: its status comes from jazari's task store.
+        if self.status == Status::Ended || self.worker().is_some() {
             return;
         }
         let running = self.shells().next().is_some();
@@ -536,7 +570,18 @@ impl Session {
         self.stats.busy_secs + live
     }
 
+    /// The jazari worker behind the session, if a worker runs it.
+    pub fn worker(&self) -> Option<&Worker> {
+        match &self.origin {
+            Origin::Worker(w) => Some(w),
+            Origin::You => None,
+        }
+    }
+
     pub fn project(&self) -> String {
+        if let Some(w) = self.worker() {
+            return w.product.clone();
+        }
         std::path::Path::new(&self.cwd)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -550,6 +595,9 @@ impl Session {
     }
 
     fn title_text(&self) -> Option<String> {
+        if let Some(w) = self.worker() {
+            return Some(if w.title.is_empty() { format!("task #{}", w.task) } else { format!("#{} {}", w.task, w.title) });
+        }
         // A `/rename` reaches the transcript at once, and the hooks' title only with the next event,
         // so the transcript's name is never older than the hooks' title.
         self.stats.named.clone().or_else(|| self.title.clone()).or_else(|| self.stats.title.clone()).filter(|t| !t.trim().is_empty())

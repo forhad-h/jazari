@@ -1,8 +1,8 @@
 [package]
 name = "jazari"
-version = "1.0.17"
+version = "1.1.0"
 edition = "2024"
-description = "An AI software company on your Claude subscription, and a live dashboard for every Claude Code session"
+description = "An AI software team on your Claude subscription, and a live dashboard for every Claude Code session"
 license = "MIT"
 repository = "https://github.com/forhad-h/jazari"
 homepage = "https://github.com/forhad-h/jazari"
@@ -23,6 +23,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.151", features = ["preserve_order"] }
 sha2 = "0.10.9"
 sysinfo = "0.39.6"
+unicode-width = "0.2.2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

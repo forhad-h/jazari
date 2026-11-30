@@ -717,7 +717,7 @@ fn draw_clean(f: &mut Frame, area: Rect, v: &crate::clean_view::CleanView, sys: 
 fn draw_list(f: &mut Frame, area: Rect, app: &App, visible: &[&Session]) {
     let selected = app.selected_session();
     // Session info on the left, the machine on the right; the taller side sets the height.
-    let session_rows = selected.map_or(0, |s| 4 + u16::from(s.flag.is_some()) + u16::from(s.said.is_some() || s.waiting > 0 || s.stop_requested));
+    let session_rows = selected.map_or(0, |s| 5 + u16::from(s.flag.is_some()) + u16::from(s.said.is_some() || s.waiting > 0 || s.stop_requested));
     let system_rows = app.system.as_ref().map_or(1, |s| 3 + u16::from(s.disk.is_some()) + u16::from(s.swap_total > 0));
     let [table, bottom] =
         Layout::vertical([Constraint::Min(4), Constraint::Length(2 + session_rows.max(system_rows))]).areas(area);
@@ -807,7 +807,9 @@ fn compose_spans(text: &str, images: &[(usize, std::path::PathBuf)]) -> Vec<Span
 
 /// The question before stopping or interrupting a session.
 fn draw_control(f: &mut Frame, area: Rect, c: &crate::app::Control) {
-    let (title, what) = if c.interrupt {
+    let (title, what) = if let Some(w) = &c.worker {
+        (" Stop ", format!("Stop task #{} now? The {} container restarts; the task then waits for your reply.", w.task, w.product))
+    } else if c.interrupt {
         (" Interrupt now ", format!("Interrupt {} now, as Esc does? Its current step stops.", c.name))
     } else {
         (" Stop ", format!("Stop {} before its next tool call? It is saved; `claude --resume` continues it.", c.name))
@@ -1713,6 +1715,8 @@ fn heading(lines: &mut Vec<Line<'static>>, name: &str, count: usize) {
 
 fn draw_table(f: &mut Frame, area: Rect, app: &App, visible: &[&Session]) {
     let now = crate::now();
+    // A wide table names the worker's role; a narrow one only says who runs the session.
+    let type_width: u16 = if area.width >= 150 { 26 } else { 7 };
     let rows = visible.iter().map(|s| {
         let (style, label) = status_style(s.status);
         let running = s.subagents.values().filter(|a| a.running).count();
@@ -1731,6 +1735,7 @@ fn draw_table(f: &mut Frame, area: Rect, app: &App, visible: &[&Session]) {
         let row = Row::new(vec![
             Cell::from(Span::styled(format!(" {}", s.name()), Style::new().bold())),
             Cell::from(Span::styled(agents, Style::new().fg(ACCENT))),
+            Cell::from(Span::styled(s.origin.label(type_width as usize), Style::new().fg(if s.worker().is_some() { Color::Cyan } else { MUTED }))),
             Cell::from(Span::styled(s.project(), Style::new().fg(ACCENT))),
             Cell::from(context),
             right_cell(fmt_duration(s.running_secs(now))),
@@ -1746,6 +1751,7 @@ fn draw_table(f: &mut Frame, area: Rect, app: &App, visible: &[&Session]) {
     let widths = [
         Constraint::Fill(1),
         Constraint::Length(3),
+        Constraint::Length(type_width),
         Constraint::Length(18),
         Constraint::Length(13),
         Constraint::Length(5),
@@ -1753,18 +1759,18 @@ fn draw_table(f: &mut Frame, area: Rect, app: &App, visible: &[&Session]) {
         Constraint::Length(13),
     ];
     let sorted_col = match app.sort {
-        SortKey::Project => 2,
-        SortKey::Context => 3,
-        SortKey::Age => 4,
-        SortKey::Tokens => 5,
-        SortKey::Status => 6,
+        SortKey::Project => 3,
+        SortKey::Context => 4,
+        SortKey::Age => 5,
+        SortKey::Tokens => 6,
+        SortKey::Status => 7,
     };
     let arrow = if app.sort_reversed { "▴" } else { "▾" };
-    let header = Row::new([" SESSION", "", "PROJECT", "CONTEXT LEFT", "TIME", "TOKENS", "STATUS"].into_iter().enumerate().map(
+    let header = Row::new([" SESSION", "", "TYPE", "PROJECT", "CONTEXT LEFT", "TIME", "TOKENS", "STATUS"].into_iter().enumerate().map(
         |(i, h)| {
             let span = if i == sorted_col { Span::styled(format!("{h}{arrow}"), Style::new().fg(ACCENT)) } else { Span::raw(h) };
             // Status hugs the right edge, so its header does too.
-            if i == 6 { Cell::from(Line::from(vec![span, Span::raw(" ")]).alignment(Alignment::Right)) } else { Cell::from(span) }
+            if i == 7 { Cell::from(Line::from(vec![span, Span::raw(" ")]).alignment(Alignment::Right)) } else { Cell::from(span) }
         },
     ))
     .style(Style::new().fg(MUTED));
@@ -1828,7 +1834,7 @@ fn draw_details(f: &mut Frame, area: Rect, s: &Session) {
     let id = vec![label("id"), Span::styled(s.id.clone(), Style::new().fg(Color::Yellow))];
     let model = s.snapshot.as_ref().and_then(|x| x.model.clone()).or(s.model.clone());
     let model = vec![label("model"), model.map_or_else(|| dim("not known yet"), Span::raw)];
-    let mut lines = vec![now, reply_line(s, width), Line::from(id), Line::from(model)];
+    let mut lines = vec![now, reply_line(s, width), type_line(s), Line::from(id), Line::from(model)];
     lines.extend(flag_line(s));
     lines.extend(channel_line(s));
     let block = Block::bordered()
@@ -1837,6 +1843,23 @@ fn draw_details(f: &mut Frame, area: Rect, s: &Session) {
         .title(session_heading(s));
     // Each line keeps to one row; a long one is cut rather than pushing the others out.
     f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// Who runs the session. For a jazari worker: its role, task and product, and the keys that act
+/// on it.
+fn type_line(s: &Session) -> Line<'static> {
+    let Some(w) = s.worker() else { return Line::from(vec![label("type"), Span::raw("you"), dim(" · Claude Code that you started")]) };
+    // The keys come before the role, so a narrow pane still shows them.
+    let mut spans = vec![label("type"), Span::styled("jazari worker", Style::new().fg(Color::Cyan)), dim(format!(" · task #{}", w.task))];
+    match s.status {
+        Status::Question | Status::Approve => spans.extend([Span::raw("  "), "r".bold(), dim(" answer")]),
+        Status::Active => spans.extend([Span::raw("  "), "x".bold(), dim(" stop")]),
+        _ => {}
+    }
+    if !w.role.is_empty() {
+        spans.push(Span::raw(format!(" · {}", w.role)));
+    }
+    Line::from(spans)
 }
 
 /// What the session is doing now, cut to `width`.
@@ -1869,6 +1892,10 @@ fn reply_line(s: &Session, width: usize) -> Line<'static> {
 fn session_lines(s: &Session, tick: u64, project: Option<&crate::app::ProjectSet>) -> Vec<Line<'static>> {
     let sep = || dim("   ·   ");
     let mut about = vec![label("session")];
+    if let Some(w) = s.worker() {
+        let role = if w.role.is_empty() { String::new() } else { format!(" ({})", w.role) };
+        about.extend([Span::styled(format!("jazari worker{role}"), Style::new().fg(Color::Cyan)), dim(format!(" for task #{} in {}", w.task, w.product)), sep()]);
+    }
     let model = s.snapshot.as_ref().and_then(|x| x.model.clone()).or(s.model.clone());
     if let Some(m) = model {
         about.extend([dim("model "), Span::raw(m), sep()]);

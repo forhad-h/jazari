@@ -19,11 +19,11 @@ use std::process::{Command, Stdio};
 /// The image with the risk check, for this jazari version. A new version builds a new image, which
 /// reuses every layer but the one that installs jazari.
 pub fn image() -> String {
-    format!("jazari-worker:3-{}", env!("CARGO_PKG_VERSION"))
+    format!("jazari-worker:4-{}", env!("CARGO_PKG_VERSION"))
 }
 
 /// The image without the risk check, for a jazari version that has no release.
-const UNCHECKED_IMAGE: &str = "jazari-worker:3-unchecked";
+const UNCHECKED_IMAGE: &str = "jazari-worker:4-unchecked";
 /// Where the product's work folder is inside the container.
 pub const WORK: &str = "/work";
 /// The label that records which host folder a container mounts.
@@ -105,14 +105,14 @@ fn choose_image() -> anyhow::Result<String> {
     if exists(&checked)? {
         return Ok(checked);
     }
-    println!("Building the worker image {checked} (a few minutes the first time)…");
+    super::spinner::line(&format!("Building the worker image {checked} (a few minutes the first time)…"));
     if build(&checked, Some(env!("CARGO_PKG_VERSION")))? {
         return Ok(checked);
     }
-    println!(
+    super::spinner::line(&format!(
         "jazari {} has no release to install in the worker image, so workers run without the risk check.",
         env!("CARGO_PKG_VERSION")
-    );
+    ));
     if !exists(UNCHECKED_IMAGE)? {
         anyhow::ensure!(build(UNCHECKED_IMAGE, None)?, "building {UNCHECKED_IMAGE} failed");
     }
@@ -198,11 +198,15 @@ mod tests {
 
     #[test]
     fn the_checked_image_installs_this_jazari_version_and_the_other_installs_none() {
-        assert_eq!(image(), format!("jazari-worker:3-{}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(image(), format!("jazari-worker:4-{}", env!("CARGO_PKG_VERSION")));
         assert_eq!(build_args("jazari-worker:3-1.2.3", Some("1.2.3")), ["build", "--quiet", "--tag", "jazari-worker:3-1.2.3", "--build-arg", "JAZARI_VERSION=1.2.3", "-"]);
         assert_eq!(build_args(UNCHECKED_IMAGE, None), ["build", "--quiet", "--tag", UNCHECKED_IMAGE, "-"]);
-        // The binary is installed as root, before the image switches to the worker's user.
+        // The binary is installed as root, before the image switches to the worker's user for the rest of the build.
         let install = DOCKERFILE.find("install -m 0755").unwrap();
-        assert!(install < DOCKERFILE.find("USER node").unwrap() && DOCKERFILE.contains("sha256sum -c"));
+        assert!(DOCKERFILE[..install].rfind("USER ").is_some_and(|u| DOCKERFILE[u..].starts_with("USER root")));
+        assert!(install < DOCKERFILE.rfind("USER node").unwrap() && DOCKERFILE.contains("sha256sum -c"));
+        // Rust is installed for the worker's user, so cargo can write to ~/.cargo during a task.
+        let rust = DOCKERFILE.find("rustup-init").unwrap();
+        assert!(DOCKERFILE[..rust].rfind("USER ").is_some_and(|u| DOCKERFILE[u..].starts_with("USER node")));
     }
 }

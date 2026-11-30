@@ -3,6 +3,51 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## 1.1.0 - 2026-11-30
+
+- The first `jazari build run` after this update checks the judges again, because the role files changed
+- Every plan now keeps 30% of the 5-hour and 25% of the 7-day window for you (Max plans kept 10%–15%)
+- A product with a `develop` branch gets jazari's work on `develop`, so `main` keeps only releases
+- Each product's team folder is now `team/` (it was `company/`); move an existing folder with `git mv company team`
+- The worker image has Rust with clippy and rustfmt, so products whose checks run cargo can build
+- A task that asks about the same thing after 2 of your answers gets a "still blocked" card that lists them
+- That card has no buttons, so the same answer is not sent again; jazari does not answer it by itself
+- A blocked run that names no question (for example only "placeholder") counts as a failed run
+- `jazari build run` shows a spinner with the running task and its time, so you can see that it works
+- `jazari build limits --max-5h 40 --max-7d 30` caps jazari's usage; `--max-tokens-5h` caps its own tokens
+- A token cap counts only jazari's task runs, and jazari checks it before each task starts
+- The session list shows each run of a `jazari build run` worker, with its task as the name
+- A new TYPE column says who runs a session: `you` or `jazari`, with the worker's role when wide
+- `enter` and `o` show a worker's history, tokens and last reply from its saved run log
+- `r` on a worker opens its question or approval in the Build view; `x` stops a running worker
+- A stopped worker's task waits for your reply instead of running again
+- `x` stops a worker only while Claude works on its task, and only one stop runs at a time
+- Telegram and jazari share one command list; Telegram shows it as a menu when you type `/`
+- `/help` shows the main commands and guides: `/help new`, `existing`, `answer`, `feedback`, `status`, `all`
+- `/products` and `/use <product>`: commands use the current product when you don't name one
+- Telegram has `/task`, `/tasks <product>`, `/autoanswer`, `/limits` and `/plan`; each reply names the product
+- `jazari build products`, `use`, `status`, `pause` and `resume` do the same at the computer
+- `jazari build --help` lists the commands in groups, with the first steps
+- `jazari build` alone opens the build shell: it starts the supervisor and takes the same commands as Telegram
+- The shell shows a status line, asks for Touch ID before answers and approvals, and `/quit` waits for the running task
+- A plain message is sorted by one Haiku call: feedback, a question, an answer, an idea or unclear
+- Only feedback is stored at once; an answer or an idea waits for your tap, and a question gets an answer
+- jazari asks you before a Claude Code session opens the build shell or sets the plan
+- Lines piped into `jazari build` can't pause, resume or set the plan, and the reply names the command line
+- In the shell, y and n pick Yes and No only when the reply has a No choice
+- `jazari build use`, `products`, `status`, `pause` and `resume` exit with status 1 when they fail
+- `/ask <question>` answers from the data that `/status` and `/tasks` show
+- Each message you send in Telegram gets an id (M41) and a status, kept on your Mac with no time limit
+- jazari replies to your message with that id and status, and edits the reply as a run uses it
+- A question card shows which message answered it, and says when your answer had no effect
+- `/messages` and `jazari build messages` list your messages and what came of each; with an id, the full trail
+- Forwarded and edited messages, photos, and taps or replies on old cards get the reason, and never run
+- A Telegram reply to an open question card answers that card's task
+- A command that Telegram refuses is listed as failed in `/messages`
+- A card that Telegram did not take waits and is sent again, up to every 30 minutes
+- Task reports list your messages about the task, with the run that used each one and its effect
+- Secrets in feedback are redacted before they are stored
+
 ## 1.0.17 - 2026-11-29
 
 - The red team proves each finding with an exploit that has a harmless control request; no proof means no finding

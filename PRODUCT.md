@@ -24,7 +24,7 @@ Every audience below is confirmed. One person is often several of them at once.
 
 ## Product Purpose
 
-jazari has two parts. `jazari build` runs a small AI software company on the user's Claude subscription: it turns an idea into a planned, built, checked, reviewed and merged product, learns the founder's preferences, and in autonomous mode keeps improving it. `jazari watch` is a live terminal dashboard for every Claude Code session on the machine: what each one is doing, which need the user, which skills and subagents they ran, and how many tokens they used. It also:
+jazari has two parts. `jazari build` runs a small AI software team on the user's Claude subscription: it turns an idea into a planned, built, checked, reviewed and merged product, learns the founder's preferences, and in autonomous mode keeps improving it. `jazari watch` is a live terminal dashboard for every Claude Code session on the machine: what each one is doing, which need the user, which skills and subagents they ran, and how many tokens they used. It also:
 - keeps a permanent token history and the reports built on it;
 - ships coordination rules and a board for parallel sessions;
 - turns real usage into a rank, achievements and a shareable card.

@@ -94,7 +94,83 @@ CREATE TABLE IF NOT EXISTS kv (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS cards (
+    id INTEGER PRIMARY KEY,
+    key TEXT UNIQUE,
+    task INTEGER,
+    question TEXT,
+    text TEXT NOT NULL,
+    buttons TEXT NOT NULL DEFAULT '[]',
+    created REAL NOT NULL,
+    sent REAL,
+    chat_message_id INTEGER,
+    tries INTEGER NOT NULL DEFAULT 0,
+    next_try REAL NOT NULL DEFAULT 0,
+    error TEXT,
+    parts_sent INTEGER NOT NULL DEFAULT 0,
+    open INTEGER NOT NULL DEFAULT 1,
+    note TEXT NOT NULL DEFAULT '',
+    shown TEXT NOT NULL DEFAULT '',
+    audited INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS cards_outbox ON cards(sent, next_try);
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY,
+    channel TEXT NOT NULL,
+    chat INTEGER,
+    update_id INTEGER,
+    chat_message_id INTEGER,
+    form TEXT NOT NULL DEFAULT 'typed',
+    reply_to INTEGER,
+    redacted INTEGER NOT NULL DEFAULT 0,
+    ack_message_id INTEGER,
+    ack_body TEXT NOT NULL DEFAULT '',
+    ack_buttons TEXT NOT NULL DEFAULT '[]',
+    card INTEGER REFERENCES cards(id),
+    received REAL NOT NULL,
+    text TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'unknown',
+    tapped INTEGER NOT NULL DEFAULT 0,
+    product TEXT,
+    task INTEGER,
+    run INTEGER,
+    status TEXT NOT NULL DEFAULT 'received',
+    effect TEXT,
+    detail TEXT NOT NULL DEFAULT '',
+    shown TEXT NOT NULL DEFAULT '',
+    version INTEGER NOT NULL DEFAULT 0,
+    synced INTEGER NOT NULL DEFAULT 0,
+    updated REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS messages_open ON messages(status, task);
+CREATE TABLE IF NOT EXISTS message_events (
+    id INTEGER PRIMARY KEY,
+    message INTEGER NOT NULL REFERENCES messages(id),
+    at REAL NOT NULL,
+    status TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    audited INTEGER NOT NULL DEFAULT 0
+);
 ";
+
+/// Columns added to other tables after their first schema: (table, column, definition).
+const LATER_COLUMNS: [(&str, &str, &str); 12] = [
+    // The run that used a founder's reply, and what came of it: `changed` or `no_effect`.
+    ("replies", "run", "INTEGER"),
+    ("replies", "effect", "TEXT"),
+    // The ledger message a signal came from, when it came through the bridge.
+    ("signals", "message", "INTEGER"),
+    // Databases made by a build from before these ledger columns.
+    ("cards", "parts_sent", "INTEGER NOT NULL DEFAULT 0"),
+    ("messages", "chat", "INTEGER"),
+    ("messages", "form", "TEXT NOT NULL DEFAULT 'typed'"),
+    ("messages", "reply_to", "INTEGER"),
+    ("messages", "redacted", "INTEGER NOT NULL DEFAULT 0"),
+    ("messages", "ack_body", "TEXT NOT NULL DEFAULT ''"),
+    ("messages", "ack_buttons", "TEXT NOT NULL DEFAULT '[]'"),
+    ("messages", "version", "INTEGER NOT NULL DEFAULT 0"),
+    ("messages", "synced", "INTEGER NOT NULL DEFAULT 0"),
+];
 
 /// Columns added after the first schema, so older databases gain them.
 const NEW_COLUMNS: [(&str, &str); 12] = [
@@ -160,6 +236,8 @@ pub struct Task {
     pub answered_by: Option<String>,
     /// How many questions of this task jazari answered by itself.
     pub auto_answers: i64,
+    /// Unix time the task last changed, for example when a run of it started.
+    pub updated: f64,
 }
 
 /// A task to queue. `kind` defaults to `work`.
@@ -307,6 +385,20 @@ fn follows_recommendation(question: &str, reply: &str) -> bool {
     reply == rec.to_lowercase() || number.is_some_and(|n| reply == n || reply == format!("option {n}"))
 }
 
+/// The option of a stored question that a reply picks: its number and label, when the reply is
+/// the label, the number, or "option <number>".
+fn picked_option(question: &str, reply: &str) -> Option<(String, String)> {
+    let reply = reply.trim().to_lowercase();
+    question.lines().find_map(|l| {
+        let (n, rest) = l.trim().split_once(". ")?;
+        if n.is_empty() || !n.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let label = rest.split(": ").next().unwrap_or(rest).trim();
+        (reply == label.to_lowercase() || reply == n || reply == format!("option {n}")).then(|| (n.to_string(), label.to_string()))
+    })
+}
+
 /// How long done work still counts when [`Store::has_similar`] compares reworded titles: 30 days.
 pub const RECENT_DONE_SECS: f64 = 30.0 * 86_400.0;
 
@@ -353,10 +445,11 @@ fn task_from(r: &rusqlite::Row) -> rusqlite::Result<Task> {
         head: r.get(18)?,
         answered_by: r.get(19)?,
         auto_answers: r.get(20)?,
+        updated: r.get(21)?,
     })
 }
 
-const TASK_COLUMNS: &str = "id, product, role, title, brief, priority, status, attempts, summary, branch, kind, parent, owner_role, round, question, approval, after_task, spec, head, answered_by, auto_answers";
+const TASK_COLUMNS: &str = "id, product, role, title, brief, priority, status, attempts, summary, branch, kind, parent, owner_role, round, question, approval, after_task, spec, head, answered_by, auto_answers, updated";
 
 impl Store {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
@@ -388,7 +481,19 @@ impl Store {
                 conn.execute_batch(&format!("ALTER TABLE tasks ADD COLUMN {col} {ddl}"))?;
             }
         }
+        for (table, col, ddl) in LATER_COLUMNS {
+            let have: Vec<String> = conn.prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            if !have.iter().any(|h| h == col) {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {ddl}"))?;
+            }
+        }
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS messages_update ON messages(chat, update_id)")?;
         Ok(Store { conn })
+    }
+
+    /// The connection, for the message ledger's own queries (`ledger.rs`).
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
     }
 
     pub fn add_product(&self, name: &str, repo: &str, now: f64) -> anyhow::Result<()> {
@@ -482,7 +587,12 @@ impl Store {
             );
         }
         let asked = t.question.as_deref().or(t.approval.as_deref()).map(|q| format!("You asked: {q}\n")).unwrap_or_default();
-        let brief = format!("{}\n\n{asked}The founder replied: {}", t.brief, reply.trim());
+        // A picked option is the worker's own words, so it is not quoted as the founder's.
+        let said = match picked_option(question, reply) {
+            Some((n, label)) => format!("The founder chose option {n} of the options you offered: \"{label}\". You wrote that option; the founder did not write it."),
+            None => format!("The founder replied: {}", reply.trim()),
+        };
+        let brief = format!("{}\n\n{asked}{said}", t.brief);
         self.conn.execute(
             "UPDATE tasks SET status = 'queued', brief = ?2, question = NULL, approval = NULL, attempts = 0, answered_by = NULL, updated = ?3 WHERE id = ?1",
             params![id, brief.trim(), now],
@@ -519,6 +629,12 @@ impl Store {
 
     /// The queued task to run next: highest priority first, then oldest, among those whose
     /// `after_task` has landed.
+    /// Runs raw SQL, so a test can break the database on purpose.
+    #[cfg(test)]
+    pub fn execute_for_tests(&self, sql: &str) {
+        self.conn.execute_batch(sql).unwrap();
+    }
+
     #[cfg(test)]
     pub fn next_task(&self) -> anyhow::Result<Option<Task>> {
         self.next_task_except(&[])
@@ -581,13 +697,14 @@ impl Store {
         Ok(self.conn.execute("UPDATE tasks SET status = 'queued', updated = ?1 WHERE status = 'running'", [now])?)
     }
 
-    pub fn add_run(&self, r: &Run) -> anyhow::Result<()> {
+    /// Records a finished run and returns its id.
+    pub fn add_run(&self, r: &Run) -> anyhow::Result<i64> {
         self.conn.execute(
             "INSERT INTO runs (task, started, ended, outcome, session, input, output, cache_read, used_5h, used_7d)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![r.task, r.started, r.ended, r.outcome, r.session, r.input, r.output, r.cache_read, r.used_5h, r.used_7d],
         )?;
-        Ok(())
+        Ok(self.conn.last_insert_rowid())
     }
 
     /// Whether the product already has this task: the same title (ignoring case and punctuation)
@@ -669,8 +786,10 @@ impl Store {
 
     // ---------- the founder's signals and preferences ----------
 
+    /// Stores something the founder said. Secrets are redacted first, because the learner sends
+    /// signals to a model and the text is kept.
     pub fn add_signal(&self, product: &str, source: &str, text: &str, now: f64) -> anyhow::Result<i64> {
-        self.conn.execute("INSERT INTO signals (product, source, text, at) VALUES (?1, ?2, ?3, ?4)", params![product, source, text.trim(), now])?;
+        self.conn.execute("INSERT INTO signals (product, source, text, at) VALUES (?1, ?2, ?3, ?4)", params![product, source, super::telegram::redact(text.trim()), now])?;
         Ok(self.conn.last_insert_rowid())
     }
 
@@ -733,6 +852,13 @@ impl Store {
         let mut st = self.conn.prepare("SELECT id, product, area, lesson FROM lessons WHERE product = ?1 ORDER BY id DESC LIMIT ?2")?;
         let rows = st.query_map(params![product, n as i64], |r| Ok(Lesson { id: r.get(0)?, product: r.get(1)?, area: r.get(2)?, lesson: r.get(3)? }))?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The input and output tokens of the worker runs that ended at `t` or later. Cached reads are
+    /// not counted.
+    pub fn tokens_since(&self, t: f64) -> anyhow::Result<u64> {
+        let n: i64 = self.conn.query_row("SELECT COALESCE(SUM(MAX(input, 0) + MAX(output, 0)), 0) FROM runs WHERE ended >= ?1", [t], |r| r.get(0))?;
+        Ok(n.max(0) as u64)
     }
 
     /// A task's worker runs, oldest first.
@@ -829,6 +955,23 @@ impl Store {
         self.conn.execute("INSERT INTO kv (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![key, value])?;
         Ok(())
     }
+
+    /// Deletes a key and returns its value. One statement, so two processes can't both get it.
+    pub fn take(&self, key: &str) -> anyhow::Result<Option<String>> {
+        Ok(self.conn.query_row("DELETE FROM kv WHERE key = ?1 RETURNING value", [key], |r| r.get(0)).optional()?)
+    }
+
+    /// Every key that starts with `prefix`, with its value.
+    pub fn with_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare("SELECT key, value FROM kv WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key")?;
+        let rows = stmt.query_map([prefix], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn delete(&self, key: &str) -> anyhow::Result<()> {
+        self.conn.execute("DELETE FROM kv WHERE key = ?1", [key])?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -906,6 +1049,24 @@ mod tests {
         let t = s.task(id).unwrap().unwrap();
         assert_eq!((t.status.as_str(), t.question, t.attempts), ("queued", None, 0));
         assert_eq!(t.brief, "Send codes.\n\nYou asked: Which SMS provider?\nThe founder replied: Twilio");
+    }
+
+    #[test]
+    fn a_picked_option_is_written_as_a_choice_of_the_worker_s_words() {
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        let q = "How do we get Rust?\n1. Preinstall Rust in image: no download\n2. Allow the host: one more host\nRecommended: Preinstall Rust in image";
+        for reply in ["Preinstall Rust in image", "option 1", "1"] {
+            let id = s.add_task(&NewTask { product: "shop", role: "e", title: "Rust", ..Default::default() }, 1.0).unwrap();
+            s.wait_for_founder(id, Some(q), None, 2.0).unwrap();
+            s.reply(id, reply, 3.0).unwrap();
+            let brief = s.task(id).unwrap().unwrap().brief;
+            assert!(brief.ends_with("The founder chose option 1 of the options you offered: \"Preinstall Rust in image\". You wrote that option; the founder did not write it."), "{reply}: {brief}");
+        }
+        let id = s.add_task(&NewTask { product: "shop", role: "e", title: "Rust", ..Default::default() }, 1.0).unwrap();
+        s.wait_for_founder(id, Some(q), None, 2.0).unwrap();
+        s.reply(id, "use the image, and pin 1.83", 3.0).unwrap();
+        assert!(s.task(id).unwrap().unwrap().brief.ends_with("The founder replied: use the image, and pin 1.83"));
     }
 
     #[test]
@@ -994,6 +1155,9 @@ mod tests {
         let sig = s.add_signal("shop", "answer", " make it simpler ", 1.0).unwrap();
         assert_eq!(s.pending_signals(10).unwrap()[0].text, "make it simpler");
         s.signals_done(&[sig]).unwrap();
+        let sig = s.add_signal("shop", "feedback", "deploy with GITHUB_TOKEN=ghx1234567890", 1.0).unwrap();
+        assert_eq!(s.pending_signals(10).unwrap()[0].text, "deploy with GITHUB_TOKEN=[redacted]", "a pasted secret is not kept");
+        s.signals_done(&[sig]).unwrap();
         assert!(s.pending_signals(10).unwrap().is_empty());
         s.add_lesson("shop", "code", "Pin the Python version the lockfile is built for.", Some(3), 1.0).unwrap();
         assert_eq!(s.unrecorded_lessons("shop").unwrap().len(), 1);
@@ -1007,5 +1171,19 @@ mod tests {
         s.put("limits", "a").unwrap();
         s.put("limits", "b").unwrap();
         assert_eq!(s.get("limits").unwrap().as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn tokens_since_adds_input_and_output_of_runs_that_ended_since() {
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        let id = s.add_task(&NewTask { product: "shop", role: "engineer", title: "t", ..Default::default() }, 0.0).unwrap();
+        assert_eq!(s.tokens_since(0.0).unwrap(), 0);
+        for (ended, input, output) in [(100.0, 1000, 200), (200.0, 3000, 400), (300.0, 50, 5)] {
+            s.add_run(&Run { task: id, ended, input, output, cache_read: 90_000, ..Default::default() }).unwrap();
+        }
+        assert_eq!(s.tokens_since(0.0).unwrap(), 4655);
+        assert_eq!(s.tokens_since(200.0).unwrap(), 3455, "a run that ended exactly at the start counts");
+        assert_eq!(s.tokens_since(301.0).unwrap(), 0);
     }
 }
