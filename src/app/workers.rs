@@ -6,9 +6,13 @@
 //! `jazari::worker::RunLog`). Here each file becomes a session: the file is its transcript, and
 //! jazari's task store gives the task's role and title and says whether the task runs, waits for
 //! the founder, or is over. A thread reads both and reports through a channel that `tick()` reads.
+//!
+//! The session list shows a product's runs as one team row ([`teams`]), which stays while the
+//! product is in the store. The runs stay sessions of their own, so the row can show the run that
+//! works now and `x` can stop it.
 
 use crate::jazari::dashboard::{Db, TaskRow};
-use crate::model::{Origin, Session, Status, Worker};
+use crate::model::{Origin, Role, Session, Status, Team, TeamTask, Worker};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -54,11 +58,16 @@ pub struct Run {
     pub modified: f64,
 }
 
-/// What the thread found: the runs, and the tasks they ran.
+/// What the thread found: the runs, the tasks they ran, and the products with all their tasks.
 #[derive(Clone, Debug, Default)]
 pub struct Found {
     pub runs: Vec<Run>,
+    /// The tasks of the runs, by id.
     pub tasks: HashMap<i64, TaskRow>,
+    /// The products in jazari's store.
+    pub products: Vec<String>,
+    /// Every task in jazari's store.
+    pub work: Vec<TaskRow>,
 }
 
 /// `task-7-<session>.jsonl` → `(7, session)`.
@@ -90,7 +99,7 @@ pub fn scan(logs: &Path, since: f64) -> Vec<Run> {
 }
 
 /// Reads the run logs and jazari's store on its own thread. The store is opened only when it
-/// exists and a run was found.
+/// exists, so reading it creates nothing.
 pub struct Watch {
     rx: Receiver<Found>,
 }
@@ -113,14 +122,10 @@ fn watch(tx: Sender<Found>) {
     loop {
         let now = crate::now();
         let runs = scan(&logs_dir(), now - SHOW_SECS);
-        if !runs.is_empty() && db.is_none() && Db::exists() {
+        if db.is_none() && Db::exists() {
             db = Db::open().ok();
         }
-        let tasks = match (&db, runs.is_empty()) {
-            (Some(d), false) => Some(d.snapshot(now).map(|s| s.tasks)),
-            _ => None,
-        };
-        if let Some(found) = found(runs, tasks)
+        if let Some(found) = found(runs, db.as_ref().map(Db::work))
             && tx.send(found).is_err()
         {
             return;
@@ -129,13 +134,13 @@ fn watch(tx: Sender<Found>) {
     }
 }
 
-/// The runs and the tasks they ran, from one reading. `tasks` is None when the store wasn't read.
-/// A failed read of the store gives None, so the dashboard keeps its last good reading: with no
-/// tasks, every worker would show as ended until the next reading.
-fn found(runs: Vec<Run>, tasks: Option<anyhow::Result<Vec<TaskRow>>>) -> Option<Found> {
-    let tasks = tasks.unwrap_or(Ok(Vec::new())).ok()?;
-    let tasks = tasks.into_iter().filter(|t| runs.iter().any(|r| r.task == t.id)).map(|t| (t.id, t)).collect();
-    Some(Found { runs, tasks })
+/// The runs, the products and their tasks, from one reading. `work` is None when the store wasn't
+/// read. A failed read of the store gives None, so the dashboard keeps its last good reading: with
+/// no tasks, every worker would show as ended and every team would be gone until the next reading.
+fn found(runs: Vec<Run>, work: Option<anyhow::Result<(Vec<String>, Vec<TaskRow>)>>) -> Option<Found> {
+    let (products, work) = work.unwrap_or(Ok(Default::default())).ok()?;
+    let tasks = work.iter().filter(|t| runs.iter().any(|r| r.task == t.id)).map(|t| (t.id, t.clone())).collect();
+    Some(Found { runs, tasks, products, work })
 }
 
 /// Adds the runs to `sessions` and sets each one's status from its task. Only a task's latest run
@@ -180,6 +185,84 @@ pub fn apply(sessions: &mut HashMap<String, Session>, found: &Found, now: f64) {
         s.set_status(status, if status == Status::Ended { r.modified.min(now) } else { now });
         s.detail = detail;
     }
+}
+
+/// The id of a product's team row.
+pub fn team_id(product: &str) -> String {
+    format!("team:{product}")
+}
+
+/// One row per product for the session list, which stands for all of the product's workers. A
+/// product in the store has its row even when none of its workers ran lately, and the row never
+/// ends: it shows a task that waits for the founder first, else ACTIVE while any worker works,
+/// else IDLE. `sessions` holds the runs after [`apply`].
+pub fn teams(sessions: &HashMap<String, Session>, found: &Found) -> Vec<Session> {
+    let mut products = found.products.clone();
+    for r in &found.runs {
+        if !products.contains(&r.product) {
+            products.push(r.product.clone());
+        }
+    }
+    products.iter().map(|p| team(sessions, found, p)).collect()
+}
+
+fn team(sessions: &HashMap<String, Session>, found: &Found, product: &str) -> Session {
+    let mut runs: Vec<&Session> = found.runs.iter().filter(|r| r.product == product).filter_map(|r| sessions.get(&r.session)).collect();
+    runs.sort_by(|a, b| b.last_event.total_cmp(&a.last_event).then_with(|| a.id.cmp(&b.id)));
+    let working: Vec<&Session> = runs.iter().copied().filter(|s| s.status == Status::Active).collect();
+    let lead = working.first().or_else(|| runs.iter().find(|s| s.status.needs_user())).copied();
+    let tasks: Vec<&TaskRow> = found.work.iter().filter(|t| t.product == product).collect();
+
+    // The working roles first, then the others by their latest task.
+    let mut roles: Vec<Role> = Vec::new();
+    for w in working.iter().filter_map(|s| s.worker()) {
+        if !roles.iter().any(|r| r.name == w.role) {
+            let task = found.tasks.get(&w.task).map_or_else(|| TeamTask { id: w.task, role: w.role.clone(), title: w.title.clone(), status: "running".into(), ..Default::default() }, team_task);
+            roles.push(Role { name: w.role.clone(), active: true, task: Some(task) });
+        }
+    }
+    let mut ran: Vec<&TaskRow> = tasks.iter().copied().filter(|t| t.status != "queued" && !t.role.is_empty()).collect();
+    ran.sort_by(|a, b| b.updated.total_cmp(&a.updated).then(b.id.cmp(&a.id)));
+    for t in ran {
+        if !roles.iter().any(|r| r.name == t.role) {
+            roles.push(Role { name: t.role.clone(), active: false, task: Some(team_task(t)) });
+        }
+    }
+    let of = |status: &str| tasks.iter().filter(|t| t.status == status).map(|t| team_task(t)).collect::<Vec<_>>();
+    let team = Team { product: product.to_string(), lead: lead.map(|s| s.id.clone()), roles, queued: of("queued"), blocked: of("blocked") };
+
+    let (status, detail) = if let Some(t) = tasks.iter().find(|t| t.waits()) {
+        let status = if t.approval.is_some() { Status::Approve } else { Status::Question };
+        (status, format!("#{} {}", t.id, team_task(t).note))
+    } else if let Some(r) = team.roles.iter().find(|r| r.active) {
+        let task = r.task.as_ref().map(|t| format!(" on #{} {}", t.id, t.title)).unwrap_or_default();
+        (Status::Active, format!("{} works{task}", crate::model::role_name(&r.name)))
+    } else {
+        let mut parts = vec!["no worker runs now".to_string()];
+        match (team.queued.len(), team.blocked.len()) {
+            (0, 0) => parts.push("nothing queued".into()),
+            (q, b) => parts.extend([(q, "queued"), (b, "blocked")].into_iter().filter(|(n, _)| *n > 0).map(|(n, what)| format!("{n} {what}"))),
+        }
+        (Status::Idle, parts.join(" · "))
+    };
+    // The row takes the lead run's context, time, tokens and history.
+    let mut s = lead.cloned().unwrap_or_else(|| Session::new("", 0.0));
+    s.id = team_id(product);
+    s.origin = Origin::Team(team);
+    s.status = status;
+    s.detail = detail;
+    s
+}
+
+fn team_task(t: &TaskRow) -> TeamTask {
+    let first = |text: Option<&str>| text.unwrap_or_default().lines().next().unwrap_or_default().to_string();
+    let note = match (t.status.as_str(), &t.approval, &t.question) {
+        ("blocked", Some(a), _) => format!("waits for your approval: {}", first(Some(a))),
+        ("blocked", None, Some(q)) => format!("asks: {}", first(Some(q))),
+        ("blocked", None, None) => Some(first(Some(&t.summary))).filter(|s| !s.is_empty()).unwrap_or_else(|| "blocked".into()),
+        _ => String::new(),
+    };
+    TeamTask { id: t.id, role: t.role.clone(), title: t.title.clone(), status: t.status.clone(), note, waits: t.waits() }
 }
 
 /// Why `x` can't stop the worker `s` now, or None when it can. `stopping` says that a stop is
@@ -301,6 +384,7 @@ mod tests {
         let found = Found {
             runs: vec![run("a", 7, now - 5.0), run("old", 7, now - 900.0), run("b", 8, now - 60.0), run("c", 9, now - 60.0), run("d", 10, now - 60.0), run("e", 11, now - 4000.0)],
             tasks: [task(7, "running"), asking, approving, task(10, "done"), task(11, "running")].into_iter().map(|t| (t.id, t)).collect(),
+            ..Default::default()
         };
         let mut sessions = HashMap::new();
         apply(&mut sessions, &found, now);
@@ -315,7 +399,7 @@ mod tests {
         // Task 12 runs again, but its new run hasn't written its log yet.
         let mut again = task(12, "running");
         again.updated = now - 30.0;
-        let found2 = Found { runs: vec![run("before", 12, now - 300.0)], tasks: [(12, again)].into_iter().collect() };
+        let found2 = Found { runs: vec![run("before", 12, now - 300.0)], tasks: [(12, again)].into_iter().collect(), ..Default::default() };
         let mut later = HashMap::new();
         apply(&mut later, &found2, now);
         assert_eq!(later["before"].status, Status::Ended, "the run before the task started again doesn't work");
@@ -335,10 +419,100 @@ mod tests {
     #[test]
     fn a_failed_reading_of_the_store_keeps_the_last_one() {
         let runs = vec![run("a", 7, 1.0)];
-        let read = found(runs.clone(), Some(Ok(vec![task(7, "running"), task(8, "done")]))).unwrap();
-        assert_eq!(read.tasks.keys().collect::<Vec<_>>(), [&7], "only the tasks of the runs are kept");
+        let read = found(runs.clone(), Some(Ok((vec!["shop".into()], vec![task(7, "running"), task(8, "done")])))).unwrap();
+        assert_eq!(read.tasks.keys().collect::<Vec<_>>(), [&7], "only the tasks of the runs are kept by id");
+        assert_eq!((read.products, read.work.len()), (vec!["shop".to_string()], 2), "the team rows get every task");
         assert!(found(runs.clone(), Some(Err(anyhow::anyhow!("database is locked")))).is_none(), "a failed reading is not sent");
         assert!(found(runs, None).is_some_and(|f| f.tasks.is_empty()), "with no store, the runs show without tasks");
+    }
+
+    /// A task of `role` in the product `shop`, last changed at `updated`.
+    fn task_of(id: i64, role: &str, status: &str, updated: f64) -> TaskRow {
+        TaskRow { role: role.into(), title: format!("task {id}"), updated, ..task(id, status) }
+    }
+
+    fn team_of(teams: &[Session]) -> &crate::model::Team {
+        teams[0].team().expect("a team row")
+    }
+
+    #[test]
+    fn a_team_row_shows_with_no_recent_run_and_never_ends() {
+        let now = 10_000.0;
+        let mut blocked = task_of(5, "tester", "blocked", 30.0);
+        blocked.summary = "needs task 3 merged\nmore".into();
+        let found = Found {
+            runs: vec![run("old", 3, now - 5000.0)],
+            tasks: [(3, task_of(3, "backend engineer", "done", 40.0))].into_iter().collect(),
+            products: vec!["shop".into()],
+            work: vec![blocked, task_of(4, "", "queued", 50.0), task_of(3, "backend engineer", "done", 40.0), task_of(2, "tester", "done", 20.0)],
+        };
+        let mut sessions = HashMap::new();
+        apply(&mut sessions, &found, now);
+        assert_eq!(sessions["old"].status, Status::Ended, "the run itself is over");
+        let teams = teams(&sessions, &found);
+        assert_eq!(teams.len(), 1, "one row per product, not per run");
+        let row = &teams[0];
+        assert_eq!((row.id.as_str(), row.name(), row.project(), row.status), ("team:shop", "shop team".to_string(), "shop".to_string(), Status::Idle));
+        assert_eq!(crate::model::Group::of(row), crate::model::Group::Jazari);
+        assert_eq!(row.detail, "no worker runs now · 1 queued · 1 blocked");
+        let t = team_of(&teams);
+        assert_eq!(t.lead, None);
+        let roles: Vec<(&str, bool, i64)> = t.roles.iter().map(|r| (r.name.as_str(), r.active, r.task.as_ref().unwrap().id)).collect();
+        assert_eq!(roles, [("backend engineer", false, 3), ("tester", false, 5)], "each role with its latest task, newest first");
+        assert_eq!(t.queued.iter().map(|q| q.id).collect::<Vec<_>>(), [4]);
+        assert_eq!((t.blocked[0].id, t.blocked[0].note.as_str(), t.blocked[0].waits), (5, "needs task 3 merged", false));
+
+        // A product with no task and no run still has its row.
+        let bare = Found { products: vec!["shop".into(), "blog".into()], ..Default::default() };
+        let rows = super::teams(&HashMap::new(), &bare);
+        assert_eq!(rows.iter().map(|s| (s.id.as_str(), s.status, s.detail.as_str())).collect::<Vec<_>>(), [
+            ("team:shop", Status::Idle, "no worker runs now · nothing queued"),
+            ("team:blog", Status::Idle, "no worker runs now · nothing queued"),
+        ]);
+        assert!(super::teams(&HashMap::new(), &Found::default()).is_empty(), "no product, no row");
+    }
+
+    #[test]
+    fn a_team_is_active_while_any_run_works_and_asks_before_that() {
+        let now = 10_000.0;
+        let mut found = Found {
+            runs: vec![run("a", 7, now - 5.0), run("b", 6, now - 600.0)],
+            tasks: [(7, task_of(7, "backend engineer", "running", 0.0)), (6, task_of(6, "tester", "done", 100.0))].into_iter().collect(),
+            products: vec!["shop".into()],
+            work: vec![task_of(7, "backend engineer", "running", 0.0), task_of(6, "tester", "done", 100.0)],
+        };
+        let mut sessions = HashMap::new();
+        apply(&mut sessions, &found, now);
+        sessions.get_mut("a").unwrap().stats.tokens.output = 1234;
+        let rows = teams(&sessions, &found);
+        let row = &rows[0];
+        assert_eq!((row.status, row.detail.as_str()), (Status::Active, "backend engineer works on #7 task 7"));
+        assert!(row.working());
+        assert_eq!(row.total_tokens().output, 1234, "the row takes the working run's figures");
+        let t = team_of(&rows);
+        assert_eq!(t.lead.as_deref(), Some("a"));
+        let roles: Vec<(&str, bool, i64)> = t.roles.iter().map(|r| (r.name.as_str(), r.active, r.task.as_ref().unwrap().id)).collect();
+        assert_eq!(roles, [("backend engineer", true, 7), ("tester", false, 6)], "the working role first");
+
+        // A question waits for the founder: the row shows it, and the team still works.
+        let mut asking = task_of(8, "tester", "blocked", 200.0);
+        asking.question = Some("Which SMS provider?\n1. Twilio: paid".into());
+        found.work.push(asking);
+        let rows = teams(&sessions, &found);
+        assert_eq!((rows[0].status, rows[0].detail.as_str()), (Status::Question, "#8 asks: Which SMS provider?"));
+        assert!(rows[0].working(), "the header still counts it as active");
+        assert_eq!(team_of(&rows).waiting().map(|w| w.id), Some(8), "r opens this task");
+        found.work.last_mut().unwrap().approval = Some("deploy: Deploy v1".into());
+        assert_eq!(teams(&sessions, &found)[0].status, Status::Approve);
+
+        // Once the run is over, the team is idle, never ended.
+        found.work.pop();
+        found.work[0].status = "done".into();
+        found.tasks.get_mut(&7).unwrap().status = "done".into();
+        apply(&mut sessions, &found, now);
+        let rows = teams(&sessions, &found);
+        assert_eq!((rows[0].status, team_of(&rows).lead.as_deref()), (Status::Idle, None));
+        assert!(team_of(&rows).roles.iter().all(|r| !r.active));
     }
 
     #[test]

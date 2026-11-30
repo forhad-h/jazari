@@ -203,6 +203,10 @@ pub struct App {
     /// Reads the runs of jazari's workers for the session list. Started in `run()` only, so tests
     /// never read jazari's data.
     pub workers: Option<workers::Watch>,
+    /// The last reading of the workers' runs and jazari's store.
+    workers_found: Option<workers::Found>,
+    /// One row per product of jazari's, standing for its workers in the session list.
+    pub teams: Vec<Session>,
     /// The worker task whose question or approval the Build view should select once it has loaded.
     build_select: Option<i64>,
     /// The result of stopping a worker, from the thread that restarts its container.
@@ -749,6 +753,8 @@ impl App {
             settings: None,
             build_watch: None,
             workers: None,
+            workers_found: None,
+            teams: Vec::new(),
             build_select: None,
             stop_rx: None,
             compose: None,
@@ -761,18 +767,20 @@ impl App {
         }
     }
 
-    /// Sessions in the list, folded group included: the user's own sessions first, then jazari's
-    /// workers, each group in the chosen sort order (working sessions on top by default).
+    /// Sessions in the list, folded group included: the user's own sessions first, then one team
+    /// row per product of jazari's, each group in the chosen sort order (working sessions on top by
+    /// default). A team row stands for the product's workers, so their runs are not listed.
     pub fn listed(&self) -> Vec<&Session> {
-        let now = crate::now();
-        let mut list: Vec<&Session> = self
-            .sessions
-            .values()
-            .filter(|s| self.show_ended || s.status != Status::Ended || now - s.status_since < ENDED_GRACE_SECS)
-            .collect();
+        let mut list: Vec<&Session> = self.shown().filter(|s| s.worker().is_none()).chain(&self.teams).collect();
         crate::model::sort_sessions(&mut list, self.sort, self.sort_reversed, self.compact_window);
         crate::model::group_sessions(&mut list);
         list
+    }
+
+    /// The sessions that are not ended, or ended lately (every one with `a`), workers' runs included.
+    fn shown(&self) -> impl Iterator<Item = &Session> {
+        let now = crate::now();
+        self.sessions.values().filter(move |s| self.show_ended || s.status != Status::Ended || now - s.status_since < ENDED_GRACE_SECS)
     }
 
     /// Sessions that can be selected: [`App::listed`] without the folded group.
@@ -788,6 +796,23 @@ impl App {
             .as_ref()
             .and_then(|id| visible.iter().find(|s| &s.id == id).copied())
             .or_else(|| visible.first().copied())
+    }
+
+    /// The session that `x`, `o` and `y` act on: the selected session, or for a team row the run
+    /// it shows. None for a team with no run now.
+    pub fn selected_run(&self) -> Option<&Session> {
+        let s = self.selected_session()?;
+        match s.team() {
+            Some(t) => t.lead.as_ref().and_then(|id| self.sessions.get(id)),
+            None => Some(s),
+        }
+    }
+
+    /// Says that the selected team row has no run for a key to act on.
+    fn no_run(&mut self) {
+        if let Some(t) = self.selected_session().and_then(|s| s.team()) {
+            self.info = Some(format!("no worker of {} runs now; B shows its tasks ", t.product));
+        }
     }
 
     /// Account-wide 5-hour and 7-day usage, from the most recent status line report.
@@ -1136,7 +1161,7 @@ impl App {
 
     /// Copies the selected session's full id, for `claude --resume` or a bug report.
     fn copy_session_id(&mut self) {
-        let Some(text) = self.selected_session().map(|s| s.mention()) else { return };
+        let Some(text) = self.selected_run().map(|s| s.mention()) else { return self.no_run() };
         match crate::clipboard::copy(&text) {
             crate::clipboard::Copied::Native(_) => self.info = Some(format!("copied {text} ")),
             crate::clipboard::Copied::Terminal => self.info = Some(format!("sent {text} to your terminal's clipboard ")),
@@ -1158,10 +1183,12 @@ impl App {
 
     /// Opens the selected session's last reply on the whole screen, or says it has none yet.
     fn open_reply(&mut self) {
-        let Some(s) = self.selected_session() else { return };
+        // A team row stays selected while its run's reply is open.
+        let row = self.selected_session().map(|s| s.id.clone());
+        let Some(s) = self.selected_run() else { return self.no_run() };
         match crate::reply_view::ReplyView::open(s) {
             Some(view) => {
-                self.selected = Some(view.session.clone());
+                self.selected = row;
                 self.reply = Some(view);
             }
             None => self.info = Some(format!("{} hasn't finished a reply yet ", s.project())),
@@ -1321,6 +1348,7 @@ impl App {
         }
         if let Some(found) = self.workers.as_mut().and_then(workers::Watch::poll) {
             workers::apply(&mut self.sessions, &found, crate::now());
+            self.workers_found = Some(found);
         }
         if let Some(Ok(result)) = self.stop_rx.as_ref().map(|rx| rx.try_recv()) {
             self.stop_rx = None;
@@ -1367,6 +1395,9 @@ impl App {
         let now = crate::now();
         for s in self.sessions.values_mut() {
             s.reconcile(now);
+        }
+        if let Some(found) = &self.workers_found {
+            self.teams = workers::teams(&self.sessions, found);
         }
         // A worker's questions reach the founder through jazari's own notices (Telegram, the B count).
         let alerts = self.alerts.observe(self.sessions.values().filter(|s| s.worker().is_none()));
@@ -1526,7 +1557,7 @@ impl App {
     }
 
     fn refresh_transcripts(&mut self) {
-        let ids: Vec<String> = self.listed().iter().map(|s| s.id.clone()).collect();
+        let ids: Vec<String> = self.shown().map(|s| s.id.clone()).collect();
         for id in ids {
             let Some(session) = self.sessions.get_mut(&id) else { continue };
             let Some(path) = session.transcript_path.clone() else { continue };
@@ -1682,19 +1713,26 @@ impl App {
                 self.usage.reload();
             }
             (View::List, KeyCode::Char('t')) => match self.selected_session().filter(|s| s.status != Status::Ended) {
-                Some(s) if s.worker().is_some() => {
-                    self.info = Some("a jazari worker runs headless and takes no messages: answer its questions with r ".into());
+                Some(s) if Group::of(s) == Group::Jazari => {
+                    self.info = Some("jazari's workers run headless and take no messages: answer their questions with r ".into());
                 }
                 Some(s) => self.compose = Some(Compose::open(s.id.clone(), s.project())),
                 None => {}
             },
-            (View::List, KeyCode::Char('r')) => match self.selected_session().and_then(|s| Some((s.worker()?.task, s.status.needs_user()))) {
-                Some((task, true)) => self.open_build_at(task),
-                Some((task, false)) => self.info = Some(format!("task #{task} has no question or approval waiting for you ")),
-                None => self.open_answer(),
+            (View::List, KeyCode::Char('r')) => match self.selected_session().and_then(|s| s.team()).map(|t| (t.product.clone(), t.waiting().map(|w| w.id))) {
+                // A team answers its oldest waiting task first, as the Build view lists them.
+                Some((_, Some(task))) => self.open_build_at(task),
+                Some((product, None)) => self.info = Some(format!("{product}'s team has no question or approval waiting for you ")),
+                None => match self.selected_session().and_then(|s| Some((s.worker()?.task, s.status.needs_user()))) {
+                    Some((task, true)) => self.open_build_at(task),
+                    Some((task, false)) => self.info = Some(format!("task #{task} has no question or approval waiting for you ")),
+                    None => self.open_answer(),
+                },
             },
             (View::List | View::History, KeyCode::Char('o')) => self.open_reply(),
-            (View::List, KeyCode::Char(k @ ('x' | 'X'))) => match self.selected_session().filter(|s| s.status != Status::Ended) {
+            (View::List, KeyCode::Char('x' | 'X')) if self.selected_run().is_none() => self.no_run(),
+            // A team row stops the run it shows.
+            (View::List, KeyCode::Char(k @ ('x' | 'X'))) => match self.selected_run().filter(|s| s.status != Status::Ended) {
                 // A worker has one way to stop: its container restarts, so `X` does the same as `x`.
                 Some(s) if s.worker().is_some() && workers::stop_refusal(s, self.stop_rx.is_some()).is_some() => {
                     self.info = workers::stop_refusal(s, self.stop_rx.is_some());
