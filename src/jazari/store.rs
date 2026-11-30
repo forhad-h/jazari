@@ -4,11 +4,6 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
-/// The message ledger: the founder's messages and jazari's cards, with their status.
-#[allow(dead_code)]
-#[path = "ledger.rs"]
-pub mod ledger;
-
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS products (
     name TEXT PRIMARY KEY,
@@ -477,7 +472,6 @@ impl Store {
     }
 
     /// The connection, for the message ledger's own queries (`ledger.rs`).
-    #[allow(dead_code)]
     pub(crate) fn conn(&self) -> &Connection {
         &self.conn
     }

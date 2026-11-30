@@ -365,6 +365,35 @@ fn effect_word(m: &Message) -> String {
     }
 }
 
+/// What `/messages` prints: the list, or with an id the message's trail.
+pub fn show(store: &Store, id: Option<i64>, product: Option<&str>, limit: Option<usize>) -> anyhow::Result<String> {
+    match id {
+        Some(id) => trail(store, id)?.map(|(m, e)| trail_text(&m, &e)).ok_or_else(|| anyhow::anyhow!("no message M{id}. /messages lists them")),
+        None => Ok(list_text(&list(store, product, limit)?)),
+    }
+}
+
+fn message_json(m: &Message) -> serde_json::Value {
+    serde_json::json!({
+        "id": m.id, "channel": m.channel, "received": m.received, "text": m.text, "kind": m.kind, "tapped": m.tapped,
+        "product": m.product, "task": m.task, "run": m.run, "card": m.card, "status": m.status, "effect": m.effect,
+        "detail": m.detail, "needs_a_look": needs_a_look(m),
+    })
+}
+
+/// What `jazari build messages --format json` prints: the list, or one message with its events.
+pub fn json(store: &Store, id: Option<i64>, product: Option<&str>, limit: Option<usize>) -> anyhow::Result<serde_json::Value> {
+    Ok(match id {
+        Some(id) => {
+            let (m, events) = trail(store, id)?.ok_or_else(|| anyhow::anyhow!("no message M{id}"))?;
+            let mut v = message_json(&m);
+            v["events"] = events.iter().map(|e| serde_json::json!({ "at": e.at, "status": e.status, "detail": e.detail })).collect();
+            v
+        }
+        None => list(store, product, limit)?.iter().map(message_json).collect(),
+    })
+}
+
 /// What `/messages` and `jazari build messages` print: one line per message.
 pub fn list_text(messages: &[Message]) -> String {
     if messages.is_empty() {
@@ -468,11 +497,6 @@ pub fn store_card(store: &Store, key: Option<&str>, task: Option<i64>, question:
     Ok(Some(id))
 }
 
-/// Whether a card is already stored for `key`.
-pub fn has_card(store: &Store, key: &str) -> anyhow::Result<bool> {
-    Ok(store.conn().query_row("SELECT COUNT(*) FROM cards WHERE key = ?1", [key], |r| r.get::<_, i64>(0))? > 0)
-}
-
 pub fn card(store: &Store, id: i64) -> anyhow::Result<Option<Outgoing>> {
     Ok(store.conn().query_row(&format!("SELECT {CARD_COLUMNS} FROM cards WHERE id = ?1"), [id], card_from).optional()?)
 }
@@ -480,6 +504,12 @@ pub fn card(store: &Store, id: i64) -> anyhow::Result<Option<Outgoing>> {
 /// The card whose Telegram message is `chat_message_id`: a reply to it answers its task.
 pub fn card_in_chat(store: &Store, chat_message_id: i64) -> anyhow::Result<Option<Outgoing>> {
     Ok(store.conn().query_row(&format!("SELECT {CARD_COLUMNS} FROM cards WHERE chat_message_id = ?1"), [chat_message_id], card_from).optional()?)
+}
+
+/// The task of the card whose Telegram message is `chat_message_id`. A typed reply to that card
+/// answers this task.
+pub fn task_for_card(store: &Store, chat_message_id: i64) -> anyhow::Result<Option<i64>> {
+    Ok(card_in_chat(store, chat_message_id)?.and_then(|c| c.task))
 }
 
 /// The button data Telegram sends back for button `i` of card `card`. Only the card's id and the
@@ -747,7 +777,6 @@ mod tests {
         let s = Store::memory();
         let id = store_card(&s, Some("hold:shop"), None, None, "⚠️ shop is on hold", &[], 1.0).unwrap().unwrap();
         assert_eq!(store_card(&s, Some("hold:shop"), None, None, "again", &[], 2.0).unwrap(), None, "once per key");
-        assert!(has_card(&s, "hold:shop").unwrap());
         assert_eq!(outbox(&s, 1.0).unwrap().len(), 1);
         assert_eq!(card_failed(&s, id, "Telegram couldn't be reached", 10.0).unwrap(), 40.0);
         assert!(outbox(&s, 39.0).unwrap().is_empty(), "it waits before the next try");

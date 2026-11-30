@@ -11,7 +11,7 @@
 //! Reports live in `<build>/reports/<product>/task-<id>/`. The supervisor writes them when a task
 //! is done, failed or waits for the founder, and `jazari build report` rebuilds them on request.
 
-use super::store::ledger::Message;
+use super::ledger::Message;
 use super::store::{Judgment, Reply, Run, Store, Task};
 use super::supervisor::Repo;
 use super::telegram::redact;
@@ -108,7 +108,7 @@ pub fn gather(store: &Store, repo: &dyn Repo, build: &Path, task: &Task, now: f6
         runs: store.runs_for(task.id)?,
         judgments: store.judgments(task.id)?,
         replies: store.replies(Some(task.id))?,
-        messages: super::store::ledger::of_task(store, task.id)?,
+        messages: super::ledger::of_task(store, task.id)?,
         entries: entries(&build.join("audit.jsonl"), task.id),
         changes,
         build: build.to_path_buf(),
@@ -727,10 +727,10 @@ mod tests {
         s.add_run(&super::super::store::Run { task: id, started: 1_000.0, ended: 1_900.0, outcome: "done".into(), session: Some("s-1".into()), input: 1200, output: 300, ..Default::default() }).unwrap();
         s.add_eval(id, "evaluator", "eval", true, Some(4), "", 2_000.0, "v1").unwrap();
         s.add_reply(id, "answer", "Use Redis", true, 1_500.0).unwrap();
-        let ledger = super::super::store::ledger::Incoming { channel: "telegram", update_id: Some(7), text: "Use Redis", ..Default::default() };
-        let m = super::super::store::ledger::received(&s, &ledger, 1_500.0).unwrap().unwrap();
-        super::super::store::ledger::understood(&s, m, "answer", Some("shop"), Some(id), 1_500.0).unwrap();
-        super::super::store::ledger::result(&s, m, "no_effect", "run 2 asked the same question again", 1_600.0).unwrap();
+        let ledger = super::super::ledger::Incoming { channel: "telegram", update_id: Some(7), text: "Use Redis", ..Default::default() };
+        let m = super::super::ledger::received(&s, &ledger, 1_500.0).unwrap().unwrap();
+        super::super::ledger::understood(&s, m, "answer", Some("shop"), Some(id), 1_500.0).unwrap();
+        super::super::ledger::result(&s, m, "no_effect", "run 2 asked the same question again", 1_600.0).unwrap();
         let record = build.join("audit.jsonl");
         let mut tail = super::super::audit::tail(&record);
         let mut log = |kind: &str, data: Value| super::super::audit::append(&record, &mut tail, 1_000.0, kind, data).unwrap();

@@ -211,16 +211,14 @@ impl<T: Transport> Bot<T> {
 
     /// Like [`Bot::send_with_buttons`], and returns the id of the last part, which later edits
     /// change.
-    #[allow(dead_code)]
     pub fn send_card(&self, chat: i64, text: &str, buttons: &[(String, String)]) -> anyhow::Result<Option<i64>> {
         self.post(chat, text, buttons, None)
     }
 
-    /// Sends `text` as a reply to the message `to` in the chat, such as the founder's own message.
-    /// Returns the id of the reply's first part.
-    #[allow(dead_code)]
-    pub fn reply(&self, chat: i64, to: i64, text: &str) -> anyhow::Result<Option<i64>> {
-        self.post(chat, text, &[], Some(to))
+    /// Sends `text` as a reply to the message `to` in the chat, such as the founder's own message,
+    /// with buttons under its last part. Returns the id of the reply's first part.
+    pub fn reply(&self, chat: i64, to: i64, text: &str, buttons: &[(String, String)]) -> anyhow::Result<Option<i64>> {
+        self.post(chat, text, buttons, Some(to))
     }
 
     fn post(&self, chat: i64, text: &str, buttons: &[(String, String)], reply_to: Option<i64>) -> anyhow::Result<Option<i64>> {
@@ -501,7 +499,7 @@ pub mod tests {
         let bot = Bot { transport: Fake::default() };
         bot.transport.replies.borrow_mut().extend([json!({"message_id": 71}), json!({"message_id": 72}), json!(true)]);
         assert_eq!(bot.send_card(42, "hi", &[]).unwrap(), Some(71));
-        assert_eq!(bot.reply(42, 9, "M3 · feedback · saved").unwrap(), Some(72));
+        assert_eq!(bot.reply(42, 9, "M3 · feedback · saved", &[]).unwrap(), Some(72));
         bot.edit(42, 72, "M3 · feedback · learned", &[]).unwrap();
         bot.react(42, 9, "👌");
         let calls = bot.transport.calls.borrow();
