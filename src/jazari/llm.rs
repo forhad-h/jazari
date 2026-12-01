@@ -1,13 +1,19 @@
 //! Small one-shot Claude calls on the host for jazari's own bookkeeping: calibrating the judges,
 //! learning the founder's preferences, and drawing lessons from rework. Each call has no tools,
 //! saves no session, is hidden from the dashboard, returns structured output and is stopped after
-//! a timeout. It runs on jazari's Claude token in use (`accounts.rs`), when one is stored.
+//! a timeout. It runs on jazari's Claude token in use (`accounts.rs`), when one is stored. Each
+//! call's input and output tokens are recorded with that token, so they count against jazari's
+//! token caps like its task runs.
 
+use super::store::HostCall;
 use serde_json::Value;
 use std::io::{Read, Write};
 
-/// One call: the instructions, the input, the shape of the answer, the model and the effort.
+/// One call: what it is for, the instructions, the input, the shape of the answer, the model and
+/// the effort.
 pub struct Ask<'a> {
+    /// What the call is for, such as `classify` or `retro`, as it is recorded with its tokens.
+    pub kind: &'a str,
     pub system: &'a str,
     pub prompt: &'a str,
     pub schema: &'a str,
@@ -31,9 +37,10 @@ pub fn claude(a: &Ask) -> anyhow::Result<Value> {
     let mut cmd = std::process::Command::new(program);
     // jazari's own calls run on its Claude token in use, so all of jazari's usage is on its own
     // tokens. With no token stored they use the founder's own Claude Code login.
-    if let Some(token) = super::accounts::host_token() {
-        cmd.env("CLAUDE_CODE_OAUTH_TOKEN", token);
-    }
+    let token = super::accounts::host_token().map(|(id, secret)| {
+        cmd.env("CLAUDE_CODE_OAUTH_TOKEN", secret);
+        id
+    });
     let mut child = cmd
         .args(args)
         .env(crate::prompt_gen::MARKER_ENV, "1")
@@ -63,8 +70,54 @@ pub fn claude(a: &Ask) -> anyhow::Result<Value> {
     }
     let out = reader.join().unwrap_or_default();
     let v: Value = serde_json::from_slice(&out).map_err(|_| anyhow::anyhow!("Claude gave no JSON (is `claude` installed and logged in?)"))?;
+    // A failed call used tokens too.
+    record(&host_call(a.kind, token, &v, crate::now()));
     anyhow::ensure!(v["is_error"] != true, "Claude failed: {}", v["result"].as_str().unwrap_or("unknown error"));
     let s = &v["structured_output"];
     anyhow::ensure!(s.is_object(), "Claude gave no structured answer");
     Ok(s.clone())
+}
+
+/// The tokens one call used, from the `usage` of its JSON reply: the input with the tokens written
+/// to the cache, and the output. `token`: the Claude token it ran on; None is the default one.
+pub fn host_call(kind: &str, token: Option<String>, reply: &Value, at: f64) -> HostCall {
+    let n = |k: &str| reply["usage"][k].as_i64().unwrap_or(0).max(0);
+    HostCall { at, kind: kind.to_string(), token, input: n("input_tokens") + n("cache_creation_input_tokens"), output: n("output_tokens") }
+}
+
+/// Keeps a call's tokens in jazari's store, for the budget. A failure to record does not fail the
+/// call.
+#[cfg(not(test))]
+fn record(c: &HostCall) {
+    if let Err(e) = super::open().and_then(|store| store.add_host_call(c)) {
+        eprintln!("jazari: can't record the tokens of a {} call: {e:#}", c.kind);
+    }
+}
+
+/// Tests never write to the real store.
+#[cfg(test)]
+fn record(_: &HostCall) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::limits::{self, Limits};
+    use super::super::store::Store;
+    use serde_json::json;
+
+    #[test]
+    fn a_host_call_s_usage_counts_in_the_budget_of_its_token() {
+        let reply = json!({"is_error": false, "usage": {"input_tokens": 100, "cache_creation_input_tokens": 50, "output_tokens": 30, "cache_read_input_tokens": 9_000}});
+        let c = host_call("classify", Some("work".into()), &reply, 1_000.0);
+        assert_eq!((c.input, c.output, c.kind.as_str(), c.token.as_deref()), (150, 30, "classify", Some("work")));
+        assert_eq!(host_call("retro", None, &json!({}), 0.0).input, 0, "a reply without usage counts nothing");
+        let s = Store::memory();
+        s.add_host_call(&c).unwrap();
+        s.add_host_call(&host_call("retro", None, &reply, 1_000.0)).unwrap();
+        // The call on `work` counts only on `work`; one with no token counts on the default token.
+        assert_eq!(limits::spent_on(&s, &Limits::default(), "work", 1_100.0).unwrap().tokens_5h, 180);
+        assert_eq!(limits::spent_on(&s, &Limits::default(), limits::DEFAULT_TOKEN, 1_100.0).unwrap().tokens_7d, 180);
+        // A call older than the window leaves it.
+        assert_eq!(limits::spent_on(&s, &Limits::default(), "work", 1_000.0 + 6.0 * 3600.0).unwrap().tokens_5h, 0);
+    }
 }

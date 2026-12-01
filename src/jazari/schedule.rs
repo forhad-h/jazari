@@ -16,8 +16,11 @@
 //! Everything above is kept per Claude token: each saved token ([`super::accounts`]) has its own
 //! readings, refusals, plan, caps and budget. Before each task, [`choose`] picks the token and the
 //! task together. The first token in the order runs the task when it can. With automatic
-//! switching on, a later token runs it when the first one can't. A setup with only the
-//! [`DEFAULT_TOKEN`] works as it did before saved tokens.
+//! switching on, a later token runs it only when the first one is at a hard limit: Claude refused
+//! its run, a window reached the point where work stops on it, or jazari's own tokens reached its
+//! token cap or the task does not fit in what is left of it. Being ahead of the weekly pace is not
+//! a hard limit: the pace slows work only when there is no other token to move to
+//! ([`Tokens::pace`]). A setup with only the [`DEFAULT_TOKEN`] works as it did before saved tokens.
 
 use super::accounts;
 use super::limits::{self, Budget, Caps, Decision, Profile};
@@ -260,6 +263,13 @@ impl Tokens {
     pub fn named(&self) -> bool {
         self.list.len() > 1 || self.list.first().is_some_and(|t| t.id != DEFAULT_TOKEN)
     }
+
+    /// Whether the weekly pace may slow work: only when the work can't move to another token
+    /// (one token, or automatic switching off). With several tokens and switching on, a token
+    /// keeps the work until a hard limit, so the work does not change tokens every half hour.
+    pub fn pace(&self) -> bool {
+        !self.auto_switch || self.list.len() < 2
+    }
 }
 
 /// A plan's profile on one account. The plan's reserve is for the founder's own sessions, so it
@@ -347,10 +357,11 @@ pub struct OnToken<'a> {
 
 /// A token's state now, from its own readings, refusals, caps and runs (`limits:<id>`,
 /// `backoff_until:<id>`, [`limits::spent_on`]). `named`: the stop's reason names the token.
-pub fn on_token<'a>(store: &Store, token: &'a Token, named: bool, now: f64) -> OnToken<'a> {
+/// `pace`: whether the weekly pace may stop it ([`Tokens::pace`]).
+pub fn on_token<'a>(store: &Store, token: &'a Token, named: bool, pace: bool, now: f64) -> OnToken<'a> {
     let gate = match limits::backoff_until(store, &token.id).filter(|t| *t > now) {
         Some(until) => Some((until, "a usage limit refused the last run".to_string(), format!("backoff:{until:.0}"))),
-        None => match limits::check_token(store, &token.profile, &token.caps, &token.id, now) {
+        None => match limits::check_token(store, &token.profile, &token.caps, &token.id, pace, now) {
             Decision::Sleep { until, reason, key } => Some((until, reason, key)),
             Decision::Go => None,
         },
@@ -375,7 +386,7 @@ pub struct Chosen {
     pub token: Option<usize>,
     /// The plan on that token.
     pub plan: Plan,
-    /// Automatic switching chose a later token, because the first one can't run a task now.
+    /// Automatic switching chose a later token, because the first one is at a hard limit.
     pub auto: bool,
     /// Each token's own plan, in order, so each one's low mode is remembered.
     pub plans: Vec<Plan>,
@@ -385,6 +396,8 @@ pub struct Chosen {
 /// which token a task runs on.
 /// - The first token in the order, when a task can run on it.
 /// - Else, only with automatic switching on, the next token in the order on which a task can run.
+///   A token's stop here is always a hard limit, since [`on_token`] leaves out the weekly pace
+///   when switching is possible.
 /// - Else the work waits: for the first token with switching off, and for the token that frees
 ///   first with it on.
 ///
@@ -427,7 +440,7 @@ pub struct Outlook<'a> {
 
 pub fn outlook<'a>(store: &Store, tokens: &'a Tokens, now: f64) -> anyhow::Result<Outlook<'a>> {
     let named = tokens.named();
-    let on: Vec<OnToken> = tokens.list.iter().map(|t| on_token(store, t, named, now)).collect();
+    let on: Vec<OnToken> = tokens.list.iter().map(|t| on_token(store, t, named, tokens.pace(), now)).collect();
     let tasks = store.ready_tasks_except(&[])?;
     let cands = candidates(store, &tasks, &|_| false)?;
     let chosen = choose(&cands, &on, tokens.auto_switch, named, now);
@@ -458,7 +471,7 @@ impl Outlook<'_> {
     pub fn token_lines(&self, store: &Store, now: f64) -> Vec<String> {
         let name = self.in_use().map_or("none", |t| t.name.as_str());
         let switching = if self.auto_switch { "on" } else { "off" };
-        let why = if self.chosen.auto { ", because the tokens before it can't run the next task now" } else { "" };
+        let why = if self.chosen.auto { ", because the tokens before it are at a limit" } else { "" };
         let mut out = vec![format!("Claude token in use: {name}{why} (automatic switching {switching})")];
         for (i, o) in self.on.iter().enumerate() {
             out.push(format!("  {}", token_line(store, o, self.chosen.token == Some(i), now)));
@@ -800,6 +813,66 @@ mod tests {
         assert!(matches!(d, Decision::Sleep { until, .. } if until < 5_000.0), "{d:?}");
     }
 
+    /// A store with one ready task, and token `a` a day into its week with 40% of its 7-day window
+    /// used: well ahead of the weekly pace, and far from any hard limit.
+    fn a_is_ahead_of_pace(now: f64) -> Store {
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        s.add_task(&NewTask { product: "shop", role: "engineer", title: "Build it", ..Default::default() }, 0.0).unwrap();
+        let l = limits::Limits {
+            five_hour: Some(limits::Window { used_pct: 10.0, resets_at: now + 3_600.0, allowed: true }),
+            seven_day: Some(limits::Window { used_pct: 40.0, resets_at: now + 6.0 * 86_400.0, allowed: true }),
+        };
+        limits::save_reading(&s, "a", &l).unwrap();
+        s
+    }
+
+    #[test]
+    fn a_token_ahead_of_the_weekly_pace_keeps_the_work_when_another_token_is_free() {
+        let now = 1_000_000.0;
+        let s = a_is_ahead_of_pace(now);
+        // Over two hours of picks the work never leaves `a`: the pace does not switch tokens.
+        let picks: Vec<(Option<String>, bool, Decision)> = (0..12).map(|i| chosen(&s, &two(true), now + f64::from(i) * 600.0)).collect();
+        assert!(picks.iter().all(|p| *p == (Some("a".to_string()), false, Decision::Go)), "{picks:?}");
+        // With nowhere to move the work, the pace still slows the token, as before.
+        for tokens in [two(false), Tokens { list: vec![token("a", Caps::default())], auto_switch: true }] {
+            let (id, auto, d) = chosen(&s, &tokens, now);
+            assert_eq!((id.as_deref(), auto), (Some("a"), false));
+            assert!(matches!(&d, Decision::Sleep { reason, .. } if reason.contains("ahead of the weekly pace")), "{d:?}");
+        }
+        assert!(!report(&s, &two(true), now).unwrap().iter().any(|l| l.contains("pace")));
+    }
+
+    #[test]
+    fn a_token_at_a_hard_limit_hands_the_work_over_and_gets_it_back_after_the_reset() {
+        let now = 1_000_000.0;
+        let reset = now + 3_600.0;
+        // At 95% of the 5-hour window, an account only jazari uses is full.
+        let s = a_is_ahead_of_pace(now);
+        let full = limits::Limits { five_hour: Some(limits::Window { used_pct: 95.0, resets_at: reset, allowed: true }), seven_day: None };
+        limits::save_reading(&s, "a", &full).unwrap();
+        let (id, auto, d) = chosen(&s, &two(true), now);
+        assert_eq!((id.as_deref(), auto, d), (Some("b"), true, Decision::Go));
+        let line = outlook(&s, &two(true), now).unwrap().token_lines(&s, now).remove(0);
+        assert!(line.contains("because the tokens before it are at a limit"), "{line}");
+        // Back on `a` once its window resets, and only once.
+        let picks: Vec<String> = (0..12).map(|i| chosen(&s, &two(true), now + f64::from(i) * 600.0).0.unwrap()).collect();
+        assert_eq!(picks.windows(2).filter(|w| w[0] != w[1]).count(), 1, "{picks:?}");
+        assert_eq!(picks.last().map(String::as_str), Some("a"));
+        // A percent cap of its own, jazari's token cap, and a refusal are hard limits too.
+        let s = a_is_ahead_of_pace(now);
+        let capped = Tokens { list: vec![token("a", Caps { max_5h_pct: Some(5), ..Default::default() }), token("b", Caps::default())], auto_switch: true };
+        assert_eq!(chosen(&s, &capped, now).0.as_deref(), Some("b"));
+        let id = s.ready_tasks_except(&[]).unwrap()[0].id;
+        s.add_run(&Run { task: id, ended: now - 60.0, input: 200_000, outcome: "failed".into(), token: Some("a".into()), ..Default::default() }).unwrap();
+        let spent = Tokens { list: vec![token("a", Caps { max_tokens_5h: Some(200_000), ..Default::default() }), token("b", Caps::default())], auto_switch: true };
+        assert_eq!(chosen(&s, &spent, now).0.as_deref(), Some("b"));
+        let s = a_is_ahead_of_pace(now);
+        limits::set_backoff(&s, "a", now + 600.0).unwrap();
+        assert_eq!(chosen(&s, &two(true), now).0.as_deref(), Some("b"));
+        assert_eq!(chosen(&s, &two(true), now + 700.0).0.as_deref(), Some("a"));
+    }
+
     #[test]
     fn a_refusal_stops_only_its_own_token() {
         let s = a_is_full();
@@ -858,7 +931,7 @@ mod tests {
         let id = s.ready_tasks_except(&[]).unwrap()[0].id;
         s.add_run(&Run { task: id, ended: 900.0, input: 20_000, outcome: "failed".into(), token: Some("b".into()), ..Default::default() }).unwrap();
         let lines = report(&s, &tokens, 1_000.0).unwrap();
-        assert_eq!(lines[0], "Claude token in use: b, because the tokens before it can't run the next task now (automatic switching on)", "{lines:?}");
+        assert_eq!(lines[0], "Claude token in use: b, because the tokens before it are at a limit (automatic switching on)", "{lines:?}");
         assert!(lines[1].starts_with("  a: 5h 100% (resets ") && lines[1].contains("budget 5-hour 100k of 100k left") && lines[1].contains("waits until"), "{lines:?}");
         assert!(lines[2].starts_with("  ▸ b: 5h no reading") && lines[2].contains("budget 5-hour 280k of 300k left (rolling window)"), "{lines:?}");
         let status = status_lines(&s, &tokens, 1_000.0).unwrap();

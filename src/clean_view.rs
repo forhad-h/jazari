@@ -117,6 +117,9 @@ pub struct CleanView {
     pub progress: Progress,
     /// Items waiting for the batch on the worker to end.
     queue: VecDeque<Item>,
+    /// The summary of the last removals, shown once the rescan after them is done, so it never
+    /// sits next to a spinner.
+    after_scan: Option<Vec<String>>,
     /// Ids of the items in the batch on the worker that have no outcome yet.
     in_flight: BTreeSet<String>,
     scan_fn: Scan,
@@ -147,6 +150,7 @@ impl CleanView {
             ticked: BTreeSet::new(),
             progress: Progress::default(),
             queue: VecDeque::new(),
+            after_scan: None,
             in_flight: BTreeSet::new(),
             scan_fn: Arc::new(real_scan),
             remove_fn: Arc::new(real_remove),
@@ -285,6 +289,9 @@ impl CleanView {
                     self.ticked.retain(|id| ids.contains(id));
                     self.selected = self.selected.min(self.items.len().saturating_sub(1));
                     self.scanning = false;
+                    if let Some(summary) = self.after_scan.take() {
+                        self.log = summary;
+                    }
                 }
                 Msg::Map(map) => self.set_map(map),
                 Msg::Judged(_) | Msg::Ran { .. } | Msg::Finished => {}
@@ -331,7 +338,9 @@ impl CleanView {
             return;
         }
         self.running = false;
-        self.log = self.summary_lines();
+        // The rescan below shows a spinner; the summary waits until it is done.
+        self.after_scan = Some(self.summary_lines());
+        self.log.clear();
         self.freed_30d = crate::clean::freed_last_30_days(crate::now());
         // A cleanup that removed something drops the kept walk, so this walks again.
         self.scan(false);
@@ -380,27 +389,6 @@ impl CleanView {
         Some(crate::clean::summary_line(used, &all))
     }
 
-    /// The space map section: a waiting line while the home folder is walked, then one line per
-    /// folder. Empty until the first plan is in.
-    pub fn map_lines(&self) -> Vec<String> {
-        if let Some(since) = self.mapping_since {
-            return vec![format!("Mapping the disk… {}s", since.elapsed().as_secs())];
-        }
-        if self.used.is_none() && self.items.is_empty() {
-            return Vec::new();
-        }
-        if self.map.is_empty() {
-            return vec!["No folder of 1 GB or more outside the plan.".into()];
-        }
-        self.map
-            .iter()
-            .map(|i| {
-                let note = if i.note.is_empty() { String::new() } else { format!("  · {}", i.note) };
-                format!("{:>9}  {}{note}", crate::clean::fmt_bytes(i.bytes), i.what)
-            })
-            .collect()
-    }
-
     #[cfg(test)]
     pub fn for_tests(items: Vec<Item>) -> Self {
         CleanView {
@@ -422,6 +410,7 @@ impl CleanView {
             ticked: BTreeSet::new(),
             progress: Progress::default(),
             queue: VecDeque::new(),
+            after_scan: None,
             in_flight: BTreeSet::new(),
             scan_fn: Arc::new(|_, _| {}),
             remove_fn: Arc::new(|_, _| panic!("a test removed an item without a fake remover")),
@@ -785,7 +774,6 @@ mod tests {
         let v = scanned(vec![], scan);
         assert_eq!(v.mapping_since, None);
         assert_eq!(v.map.iter().map(|i| i.what.as_str()).collect::<Vec<_>>(), vec!["~/Big", "smaller folders and files in the home folder"]);
-        assert_eq!(v.map_lines()[0], "  30.0 GB  ~/Big");
         assert_eq!(
             v.summary().unwrap(),
             "Used 200.0 GB · found by jazari 1.0 GB · not explained 199.0 GB (31.0 GB in the home folder, 168.0 GB outside it)"
@@ -804,7 +792,7 @@ mod tests {
         });
         let mut v = scanned(vec![], scan);
         assert_eq!(v.items.len(), 1, "the plan shows before the walk ends");
-        assert!(v.map_lines()[0].starts_with("Mapping the disk… "), "{:?}", v.map_lines());
+        assert!(v.mapping_since.is_some(), "the walk is still running");
         assert!(!v.summary().unwrap().contains("home folder"), "no split until the map is in");
         v.on_key(KeyCode::Char('R'));
         assert!(!v.scanning, "a rescan waits for the walk");
@@ -813,7 +801,7 @@ mod tests {
             v.tick();
             std::thread::yield_now();
         }
-        assert_eq!(v.map_lines(), vec!["   5.0 GB  ~/Big", "   2.0 GB  ~/Small"], "largest first");
+        assert_eq!(v.map.iter().map(|i| i.what.as_str()).collect::<Vec<_>>(), vec!["~/Big", "~/Small"], "largest first");
         assert!(v.summary().unwrap().contains("(7.0 GB in the home folder"));
         v.on_key(KeyCode::Char('R'));
         assert!(v.scanning, "R scans and walks again");
@@ -984,8 +972,26 @@ mod tests {
         until(&mut v, |v| !v.running);
         assert_eq!(*seen.lock().unwrap(), vec!["a1", "a2", "b1"], "the second batch runs after the first");
         assert_eq!(ids(&v), vec!["b2"]);
-        assert_eq!(v.log, vec!["removed 3 items (3.0 GB freed)".to_string()]);
         assert!(v.scanning, "the plan is measured again after the last batch");
+        assert!(v.log.is_empty(), "no result next to the spinner while the plan is measured again");
+        assert_eq!(v.after_scan, Some(vec!["removed 3 items (3.0 GB freed)".to_string()]));
+    }
+
+    #[test]
+    fn the_summary_shows_once_the_rescan_is_done() {
+        let mut v = view(vec![item("a", Tier::A), item("b", Tier::A)]);
+        let (go, _) = gated(&mut v);
+        (0..1).for_each(|_| go.send(()).unwrap());
+        // The rescan after the removals sends back the plan without the removed item.
+        let left = vec![item("b", Tier::A)];
+        v.scan_fn = Arc::new(move |_, tx| {
+            let _ = tx.send(Msg::Plan { items: left.clone(), used: None, map: Some(Vec::new()) });
+        });
+        v.on_key(KeyCode::Enter);
+        v.on_key(KeyCode::Char('y'));
+        until(&mut v, |v| !v.running && !v.scanning);
+        assert_eq!(v.log, vec!["removed 1 item (1.0 GB freed)".to_string()], "the result shows alone, after the rescan");
+        assert!(v.progress_line().is_none() && v.after_scan.is_none());
     }
 
     #[test]
@@ -998,7 +1004,7 @@ mod tests {
         v.on_key(KeyCode::Char('y'));
         until(&mut v, |v| !v.running);
         assert_eq!(
-            v.log,
+            v.after_scan.clone().unwrap(),
             vec!["removed 1 item (1.0 GB freed) · kept 1 · failed 1", "kept keep (1.0 GB): in use", "failed fail (1.0 GB): denied"]
         );
         assert_eq!(ids(&v), vec!["keep", "fail"], "kept and failed rows stay");

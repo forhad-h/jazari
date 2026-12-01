@@ -1,6 +1,6 @@
 # First-run test: three developers, one README
 
-This plan tests the install steps in `README.md`. A new developer must see a live session in under 2 minutes. The moderator (the team member who watches) takes notes. The team asks no one to join until the founder approves (kind: contact).
+This plan tests the install steps in `README.md`. A new developer must see a live session in under 2 minutes. The moderator takes notes. The moderator is the team member who sits with the developer, watches, and writes notes. The moderator does not help. The team asks no one to join until the founder approves (kind: contact).
 
 ## Pass rule
 
@@ -13,7 +13,8 @@ This plan tests the install steps in `README.md`. A new developer must see a liv
 1. Use a clean user account or a fresh container. It must have Claude Code but no jazari.
 2. Set `JAZARI_HOME` to an empty scratch folder, so jazari does not write to `~/.jazari`.
 3. Open `README.md` on the developer's screen. Give no other help.
-4. Ask the developer to say their thoughts aloud. Ask for consent to take notes.
+4. Start one Claude Code session in a scratch project folder, and leave it open. T3 needs a live session to show. The developer does not do this step.
+5. Ask the developer to say their thoughts aloud. Ask for consent to take notes.
 
 ## Script for the moderator
 

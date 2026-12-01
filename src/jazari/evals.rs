@@ -373,6 +373,7 @@ const JUDGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 /// One batched calibration call to `claude -p` on the host, stopped after [`JUDGE_TIMEOUT`].
 pub fn claude_judge(call: &Call) -> anyhow::Result<Value> {
     super::llm::claude(&super::llm::Ask {
+        kind: "calibrate",
         system: &call.system,
         prompt: &call.prompt,
         schema: VERDICTS_SCHEMA,

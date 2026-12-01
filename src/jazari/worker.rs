@@ -3,7 +3,7 @@
 //! `result` line carries the structured outcome.
 
 use super::limits::Limits;
-use super::store::Task;
+use super::store::{Task, ESTIMATED, PARTIAL};
 use serde_json::Value;
 use crate::app::workers::{log_file, logs_dir, stop_file};
 use std::io::{BufRead, BufReader};
@@ -116,6 +116,10 @@ pub struct Outcome {
     pub input: i64,
     pub output: i64,
     pub cache_read: i64,
+    /// How the tokens were counted when the run gave no final report: [`PARTIAL`] (the usage of
+    /// the messages seen before it stopped) or [`ESTIMATED`] (none seen, so its estimate counts).
+    /// None: from the final report, or the run never started.
+    pub counted: Option<&'static str>,
     /// Tool calls that the risk check refused: `(rule, reason)`.
     pub refused: Vec<(String, String)>,
 }
@@ -136,6 +140,7 @@ impl Outcome {
             input: 0,
             output: 0,
             cache_read: 0,
+            counted: None,
             refused: Vec::new(),
         }
     }
@@ -387,6 +392,10 @@ pub struct Reader {
     workdir: String,
     /// The run's tool calls by id: (tool, input).
     calls: std::collections::HashMap<String, (String, Value)>,
+    /// The usage of each model message seen, by message id: (input with cache writes, output,
+    /// cached reads). Only the final `result` line adds up the run, so these count a run that
+    /// stops before it.
+    usage: std::collections::HashMap<String, (i64, i64, i64)>,
 }
 
 /// The most refusals a run records.
@@ -430,6 +439,12 @@ impl Reader {
         }
         let blocks = v["message"]["content"].as_array().map(Vec::as_slice).unwrap_or_default();
         if v["type"] == "assistant" {
+            // One message can come as several lines, each with the same usage, so the last one
+            // of each message counts.
+            let (m, n) = (&v["message"], |k: &str| v["message"]["usage"][k].as_i64().unwrap_or(0));
+            if let (Some(id), true) = (m["id"].as_str(), m["usage"].is_object()) {
+                self.usage.insert(id.to_string(), (n("input_tokens") + n("cache_creation_input_tokens"), n("output_tokens"), n("cache_read_input_tokens")));
+            }
             for b in blocks.iter().filter(|b| b["type"] == "tool_use") {
                 if let (Some(id), Some(tool)) = (b["id"].as_str(), b["name"].as_str()) {
                     self.calls.insert(id.to_string(), (tool.to_string(), b["input"].clone()));
@@ -506,6 +521,16 @@ impl Reader {
         if let Some(r) = &self.result {
             let n = |k: &str| r["usage"][k].as_i64().unwrap_or(0);
             (out.input, out.output, out.cache_read) = (n("input_tokens") + n("cache_creation_input_tokens"), n("output_tokens"), n("cache_read_input_tokens"));
+        }
+        // A run that crashed or timed out has no final report: count the messages seen, or, with
+        // none seen, its estimate. A refused run used next to nothing.
+        if out.input + out.output <= 0 {
+            let seen = self.usage.values().fold((0, 0, 0), |a, u| (a.0 + u.0, a.1 + u.1, a.2 + u.2));
+            if seen.0 + seen.1 > 0 {
+                (out.input, out.output, out.cache_read, out.counted) = (seen.0, seen.1, seen.2, Some(PARTIAL));
+            } else if self.result.is_none() && out.kind != Kind::Limited {
+                out.counted = Some(ESTIMATED);
+            }
         }
         out.limits = self.limits;
         out.session = self.session;
@@ -746,6 +771,27 @@ pub mod tests {
         log.line("{\"type\":\"assistant\",\"session_id\":\"s-1\"}", at);
         assert!(log.off && log.pending.is_empty(), "the lines of an unlogged run are not kept");
         assert!(!logs.join("shop").join("task-7-s-1.jsonl").exists());
+    }
+
+    #[test]
+    fn a_run_that_stops_before_its_report_counts_the_usage_it_showed_or_its_estimate() {
+        let msg = |id: &str, input: i64, output: i64| {
+            json!({"type": "assistant", "message": {"id": id, "content": [{"type": "text", "text": "Working."}],
+                "usage": {"input_tokens": input, "cache_creation_input_tokens": 100, "output_tokens": output, "cache_read_input_tokens": 5_000}}}).to_string()
+        };
+        // Two lines of the same message count once; the second message adds to it.
+        let o = read(&[msg("m1", 10, 5), msg("m1", 10, 20), msg("m2", 30, 40)]);
+        assert_eq!((o.kind, o.input, o.output, o.cache_read, o.counted), (Kind::Failed, 240, 60, 10_000, Some(PARTIAL)));
+        // With no usage seen, the run's estimate stands in.
+        let o = read(&[]);
+        assert_eq!((o.input + o.output, o.counted), (0, Some(ESTIMATED)));
+        // A run with its final report counts the report, and a refused run counts nothing.
+        let o = read(&[msg("m1", 10, 5), result_line(json!({"status": "done", "summary": "Added it."}))]);
+        assert_eq!((o.input, o.output, o.counted), (15, 20, None));
+        assert_eq!(read(&[limit_line(1.0, "rejected")]).counted, None);
+        // A worker that never started used nothing.
+        let s = Setup { container: "c", workdir: "/w", base: "main", model: "m", max_turns: 1, system_prompt: "", max_follow_ups: 0, read_only: false };
+        assert_eq!(finish(Err(anyhow::anyhow!("no docker")), Reader::default(), &s).counted, None);
     }
 
     #[test]
