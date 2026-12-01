@@ -58,9 +58,8 @@ pub struct Input {
     pub text: TextBox,
 }
 
-/// A write that waits for a second press of the same key.
+/// A write that waits for `y`. The prompt says what `y` does; any other key cancels it.
 pub struct Pending {
-    pub key: char,
     pub action: Action,
     pub prompt: String,
 }
@@ -129,8 +128,8 @@ pub struct BuildView {
     pub busy: Option<String>,
     /// The last write's result, for the status line.
     pub note: Option<Result<String, String>>,
-    /// Whether this computer can ask for Touch ID or the Mac password. Without it the view only
-    /// reads and denies.
+    /// Whether this computer can ask for Touch ID or the Mac password. Without it, approvals are
+    /// refused. Answers and picked options are sent without the check and recorded in the actions log.
     pub checks: bool,
     /// The command line's text and the lines run before. They stay in memory only.
     pub line: Editor,
@@ -272,31 +271,27 @@ impl BuildView {
     }
 
     fn send(&mut self, a: Action) {
-        if a.needs_presence() && !self.checks {
+        if a.requires_presence() && !self.checks {
             self.note = Some(Err(NO_CHECK.into()));
             return;
         }
-        self.busy = Some(if a.needs_presence() { PRESENCE.into() } else { "Sending…".into() });
+        self.busy = Some(if a.needs_presence() && self.checks { PRESENCE.into() } else { "Sending…".into() });
         self.note = None;
         let _ = self.tx.send(a);
     }
 
-    /// Opens an input box, unless this computer can't run the presence check that sending needs.
+    /// Opens an input box.
     fn ask(&mut self, kind: InputKind) {
-        if !self.checks {
-            self.note = Some(Err(NO_CHECK.into()));
-            return;
-        }
         self.input = Some(Input { kind, text: TextBox::default() });
         self.note = None;
     }
 
-    fn confirm(&mut self, key: char, action: Action, prompt: String) {
-        if action.needs_presence() && !self.checks {
+    fn confirm(&mut self, action: Action, prompt: String) {
+        if action.requires_presence() && !self.checks {
             self.note = Some(Err(NO_CHECK.into()));
             return;
         }
-        self.pending = Some(Pending { key, action, prompt });
+        self.pending = Some(Pending { action, prompt });
     }
 
     /// Opens the details of the selected task, at the top.
@@ -479,7 +474,7 @@ impl BuildView {
     fn on_reply_key(&mut self, code: KeyCode) -> bool {
         let Some(r) = self.reply.as_mut() else { return false };
         match code {
-            KeyCode::Esc => self.reply = None,
+            KeyCode::Esc | KeyCode::Char('q') => self.reply = None,
             KeyCode::Down | KeyCode::Char('j') => r.scroll_by(1),
             KeyCode::Up | KeyCode::Char('k') => r.scroll_by(-1),
             KeyCode::PageDown | KeyCode::Char(' ') => r.scroll_by(PAGE.into()),
@@ -491,7 +486,7 @@ impl BuildView {
                     self.run_line(cmd, Sent { typed: c.to_string(), buttons });
                 }
             }
-            KeyCode::Char('0'..='9' | 'a' | 'y' | 'd') => {}
+            KeyCode::Char('0'..='9' | 'a' | 'y' | 'n' | 'd') => {}
             _ => return false,
         }
         true
@@ -509,7 +504,7 @@ impl BuildView {
         }
         let KeyEvent { code, .. } = key;
         if let Some(p) = self.pending.take() {
-            if code == KeyCode::Char(p.key) && self.busy.is_none() && self.running.is_none() {
+            if code == KeyCode::Char('y') && self.busy.is_none() && self.running.is_none() {
                 self.send(p.action);
             }
             return true;
@@ -518,7 +513,9 @@ impl BuildView {
             return true;
         }
         match code {
-            KeyCode::Esc | KeyCode::Enter if self.details => self.close_details(),
+            // Only esc and q go back; enter does nothing in the details.
+            KeyCode::Esc | KeyCode::Char('q') if self.details => self.close_details(),
+            KeyCode::Enter if self.details => {}
             // The same keys as session details in the dashboard: the arrows select, and the
             // details follow the selected task; J/K scroll them and g/G jump to the top or bottom.
             KeyCode::Down | KeyCode::Char('j') if self.details => {
@@ -536,8 +533,8 @@ impl BuildView {
             KeyCode::Char('g') if self.details => self.scroll = 0,
             KeyCode::Char('G') if self.details => self.scroll = self.scroll_max.get(),
             // Closing the view would lose the reply, so it stays open until the reply is in.
-            KeyCode::Esc | KeyCode::Char('B') if self.running.is_some() => self.note = Some(Err(STILL_RUNNING.into())),
-            KeyCode::Esc | KeyCode::Char('B') => return false,
+            KeyCode::Esc | KeyCode::Char('q' | 'B') if self.running.is_some() => self.note = Some(Err(STILL_RUNNING.into())),
+            KeyCode::Esc | KeyCode::Char('q' | 'B') => return false,
             KeyCode::Down | KeyCode::Char('j') => self.move_by(1),
             KeyCode::Up | KeyCode::Char('k') => self.move_by(-1),
             KeyCode::Tab => {
@@ -557,23 +554,24 @@ impl BuildView {
                     self.ask(InputKind::Answer { task });
                 }
             }
+            // One key picks an option; then Touch ID confirms it, where this computer can ask.
             KeyCode::Char(c @ '1'..='4') => {
                 if let Some(t) = self.task().filter(|t| t.waits()) {
                     let n = c as usize - '1' as usize;
                     if let Some(label) = t.options().get(n) {
-                        let prompt = format!("Press {c} again to answer #{} with \"{label}\"", t.id);
                         let action = Action::Pick { task: t.id, label: label.clone() };
-                        self.confirm(c, action, prompt);
+                        self.send(action);
                     }
                 }
             }
-            KeyCode::Char(c @ ('y' | 'd')) => {
+            // `d` is the old key for deny, kept for one release.
+            KeyCode::Char(c @ ('y' | 'n' | 'd')) => {
                 if let Some(t) = self.task().filter(|t| t.waits())
                     && let Some(what) = t.approval.clone()
                 {
-                    let (verb, action) = if c == 'y' { ("approve", Action::Approve { task: t.id }) } else { ("deny", Action::Deny { task: t.id }) };
-                    let prompt = format!("Press {c} again to {verb} #{}: {what}", t.id);
-                    self.confirm(c, action, prompt);
+                    let (verb, action) = if c == 'y' { ("Approve", Action::Approve { task: t.id }) } else { ("Deny", Action::Deny { task: t.id }) };
+                    let prompt = format!("{verb} #{}: {what}? y {}s", t.id, verb.to_lowercase());
+                    self.confirm(action, prompt);
                 }
             }
             _ => {}
@@ -606,7 +604,7 @@ impl BuildView {
     /// progress, or the last result. The bool is true for an error.
     pub fn status(&self) -> Option<(String, bool)> {
         if let Some(p) = &self.pending {
-            return Some((format!("{} · any other key cancels", p.prompt), false));
+            return Some((format!("{}, any other key cancels", p.prompt), false));
         }
         if let Some(Err(e)) = &self.note {
             return Some((e.clone(), true));
@@ -629,38 +627,37 @@ impl BuildView {
             return vec![("enter", "send"), ("esc", "cancel")];
         }
         if self.pending.is_some() {
-            return vec![("same key", "confirm"), ("any key", "cancel")];
+            return vec![("y", "confirm"), ("any key", "cancel")];
         }
         if let Some(r) = &self.reply {
             let mut keys = vec![("↑↓ pgup pgdn", "scroll")];
             if !r.buttons.is_empty() {
                 keys.push(("1-9", "choose"));
             }
-            keys.extend([("/", "command"), ("esc", "close")]);
+            keys.extend([("/", "command"), ("q/esc", "close")]);
             return keys;
         }
-        let mut keys = if self.details {
-            vec![("↑↓", "select"), ("J/K", "scroll details"), ("g/G", "top/bottom"), ("esc", "back to the list")]
-        } else {
-            vec![("↑↓", "select"), ("tab", "pane")]
-        };
-        if let Some(t) = self.task() {
-            if !self.details {
-                keys.push(("enter", "details"));
+        // The keys that act on a waiting task come first, so a narrow footer still shows them.
+        let mut keys = Vec::new();
+        if let Some(t) = self.task().filter(|t| t.waits()) {
+            if t.question.is_some() {
+                keys.extend([("1-4", "pick"), ("a", "answer")]);
             }
-            if self.checks && t.waits() && t.question.is_some() {
-                keys.extend([("a", "answer"), ("1-4", "pick")]);
-            }
-            if t.waits() && t.approval.is_some() {
+            if t.approval.is_some() {
                 if self.checks {
                     keys.push(("y", "approve"));
                 }
-                keys.push(("d", "deny"));
+                keys.push(("n", "deny"));
             }
         }
-        keys.push(("/", "command"));
-        if !self.details {
-            keys.push(("esc", "back"));
+        if self.details {
+            keys.extend([("↑↓", "select"), ("J/K", "scroll details"), ("g/G", "top/bottom"), ("/", "command"), ("q/esc", "back to the list")]);
+        } else {
+            keys.extend([("↑↓", "select"), ("tab", "pane")]);
+            if self.task().is_some() {
+                keys.push(("enter", "details"));
+            }
+            keys.extend([("/", "command"), ("q/esc", "back")]);
         }
         keys
     }
@@ -686,7 +683,7 @@ const STILL_RUNNING: &str = "A command is still running. Wait for its reply.";
 /// The status line while a write or a command waits for the presence check.
 const PRESENCE: &str = "Waiting for Touch ID or the Mac password…";
 /// The reply to `/quit` in the Build view.
-const QUIT: &str = "/quit leaves the build shell. Esc or B leaves the Build view.";
+const QUIT: &str = "/quit leaves the build shell. Esc, q or B leaves the Build view.";
 
 /// Counts the build questions and approvals that wait for the founder, for the List view. It
 /// reads the store every [`COUNT_EVERY`] on its own thread, and only when the store exists.
@@ -884,26 +881,55 @@ mod tests {
     }
 
     #[test]
-    fn an_approval_needs_a_second_press_of_the_same_key() {
+    fn an_approval_or_a_deny_asks_and_only_y_confirms() {
         let (mut v, rx, _) = BuildView::for_tests(snap(), true);
         v.on_key(key('y'));
-        assert!(sent(&rx).is_empty());
-        v.on_key(key('d'));
-        assert!(sent(&rx).is_empty(), "y then d does neither");
+        assert_eq!(v.status().unwrap().0, "Approve #3: deploy: to production? y approves, any other key cancels");
+        assert_eq!(v.keys(), vec![("y", "confirm"), ("any key", "cancel")]);
+        v.on_key(key('n'));
+        assert!(sent(&rx).is_empty() && v.pending.is_none(), "any other key cancels");
+        v.on_key(key('n'));
+        assert!(v.status().unwrap().0.starts_with("Deny #3"));
+        v.on_key(key('n'));
+        assert!(sent(&rx).is_empty(), "the same key again does not confirm");
         v.on_key(key('y'));
         v.on_key(key('y'));
         assert_eq!(sent(&rx), vec![Action::Approve { task: 3 }]);
     }
 
     #[test]
-    fn a_digit_picks_an_offered_option_after_a_second_press() {
+    fn d_still_denies_for_one_release() {
+        let (mut v, rx, _) = BuildView::for_tests(snap(), true);
+        v.on_key(key('d'));
+        v.on_key(key('y'));
+        assert_eq!(sent(&rx), vec![Action::Deny { task: 3 }]);
+        assert!(!v.keys().iter().any(|(k, _)| *k == "d"), "the footer names only n");
+    }
+
+    #[test]
+    fn one_digit_picks_an_offered_option() {
         let (mut v, rx, _) = BuildView::for_tests(snap(), true);
         v.on_key(key('j'));
-        v.on_key(key('2'));
+        assert_eq!(v.keys()[..2], [("1-4", "pick"), ("a", "answer")]);
         v.on_key(key('2'));
         assert_eq!(sent(&rx), vec![Action::Pick { task: 7, label: "MessageBird".into() }]);
+        assert_eq!(v.status(), Some((PRESENCE.into(), false)), "then Touch ID confirms it");
+        let (mut v, rx, _) = BuildView::for_tests(snap(), true);
+        v.on_key(key('j'));
         v.on_key(key('4'));
-        assert!(v.pending.is_none(), "no fourth option");
+        assert!(sent(&rx).is_empty() && v.pending.is_none(), "no fourth option");
+    }
+
+    #[test]
+    fn enter_never_closes_the_details_and_q_goes_back_one_level() {
+        let (mut v, _, _) = BuildView::for_tests(snap(), true);
+        v.on_key(code(KeyCode::Enter));
+        assert!(v.details);
+        v.on_key(code(KeyCode::Enter));
+        assert!(v.details, "enter does nothing in the details");
+        assert!(v.on_key(key('q')));
+        assert!(!v.details, "q closes the details first");
+        assert!(!v.on_key(key('q')), "then q leaves the view");
     }
 
     #[test]
@@ -927,17 +953,25 @@ mod tests {
     }
 
     #[test]
-    fn without_a_presence_check_only_deny_is_sent() {
-        let (mut v, rx, _) = BuildView::for_tests(snap(), false);
-        for k in ['y', 'y', 'a'] {
-            v.on_key(key(k));
-            assert!(v.input.is_none(), "{k}");
-        }
-        assert!(sent(&rx).is_empty());
+    fn without_a_presence_check_approvals_are_refused_and_answers_are_sent() {
+        let (mut v, rx, tx) = BuildView::for_tests(snap(), false);
+        v.on_key(key('y'));
+        assert!(v.pending.is_none() && sent(&rx).is_empty());
         assert_eq!(v.status(), Some((NO_CHECK.into(), true)));
-        v.on_key(key('d'));
-        v.on_key(key('d'));
+        assert!(!v.keys().contains(&("y", "approve")));
+        v.on_key(key('n'));
+        v.on_key(key('y'));
         assert_eq!(sent(&rx), vec![Action::Deny { task: 3 }]);
+        tx.send(Msg::Done(Ok("Denied.".into()))).unwrap();
+        v.tick();
+        v.on_key(key('j'));
+        v.on_key(key('1'));
+        assert_eq!(sent(&rx), vec![Action::Pick { task: 7, label: "Twilio".into() }]);
+        assert_eq!(v.status(), Some(("Sending…".into(), false)), "no Touch ID to wait for");
+        tx.send(Msg::Done(Ok("sent".into()))).unwrap();
+        v.tick();
+        v.on_key(key('a'));
+        assert!(v.input.is_some(), "a typed answer works too");
     }
 
     #[test]
@@ -1277,7 +1311,7 @@ mod tests {
         };
         reply(&mut v);
         assert_eq!(v.task().map(|t| t.id), Some(3), "an approval is selected");
-        for k in ['y', 'y', 'd', 'd'] {
+        for k in ['y', 'y', 'n', 'd'] {
             assert!(v.on_key(key(k)));
             assert!(v.pending.is_none(), "{k}");
         }
