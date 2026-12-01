@@ -155,6 +155,21 @@ pub fn turns(store: &Store, id: i64) -> anyhow::Result<Vec<Turn>> {
         .collect())
 }
 
+/// One discussion by its id.
+pub fn thread(store: &Store, id: i64) -> anyhow::Result<Thread> {
+    Ok(store.discussion(id)?.ok_or_else(|| anyhow::anyhow!("no discussion {id}. /threads lists them"))?.into())
+}
+
+/// jazari's store, for the dashboard's chat view.
+pub fn live_store() -> anyhow::Result<Store> {
+    super::open()
+}
+
+/// The model call that a founder turn makes: no tools, JSON only, at most [`TIMEOUT_SECS`].
+pub fn live_model(system: &str, prompt: &str, schema: &str) -> anyhow::Result<Value> {
+    super::llm::claude(&super::llm::Ask { system, prompt, schema, model: super::llm::MID, effort: "low", timeout: std::time::Duration::from_secs(TIMEOUT_SECS) })
+}
+
 /// Records the founder's turn, asks the model, and records and returns jazari's reply.
 pub fn say(store: &Store, id: i64, text: &str, now: f64, llm: Llm) -> anyhow::Result<Turn> {
     say_with(store, id, text, now, llm, &Git)

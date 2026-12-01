@@ -11,6 +11,9 @@ GitHub release. Keep each bullet to one short line.
 - `/discuss #24` or `/discuss <text>`: talk a task or a product through with follow-up questions
 - A discussion offers up to 3 ways to settle as buttons: answer the task, add an idea or a task, or save feedback or a preference
 - `/threads` lists the discussions, and `/done [settled]` closes the current one; they also work in Telegram
+- Build view: `c` opens a chat about the selected task, and `C` a chat about the product
+- The chat view shows the discussion as a transcript, with an input box that is always ready
+- In the chat view, `1`-`3` settles with a button, `ctrl+t` lists the discussions and `ctrl+d` closes one
 
 ## 1.1.7 - 2026-12-01
 

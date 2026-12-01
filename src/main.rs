@@ -11,6 +11,8 @@ mod build_ui;
 mod build_view;
 mod card;
 mod channel;
+mod chat_ui;
+mod chat_view;
 mod clean;
 mod clean_judge;
 mod clean_view;

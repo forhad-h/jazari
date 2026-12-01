@@ -516,6 +516,7 @@ Keys:
 - `y` approve.
 - `d` deny.
 - `/` open the command line.
+- `c` discuss the selected task. `C` discuss the selected product.
 - `esc` close the box, the details or the view.
 
 The task details use the same keys as session details in the dashboard. `↑↓`/`jk` select the
@@ -557,6 +558,43 @@ the build shell (`jazari build`) and Telegram. Examples are `/idea`, `/task`, `/
   again. The view uses the same code as the `jazari build` commands, and it sends
 nothing to Telegram. When build questions wait, the session list's footer shows their count next
 to `B`.
+
+**Chat view.** The chat view shows one discussion (see "Discussions") over the whole Build view.
+You can open it in three ways:
+
+- `c` opens the discussion about the selected task, in Needs you, in Tasks or in the details.
+- `C` opens the discussion about the whole product, from anywhere in the Build view.
+- `/discuss` in the command line opens it too. `/discuss #24 why?` opens the discussion about task
+  24 and sends "why?" as the first message.
+
+The title says what the discussion is about. Two examples are `💬 #24 · Fix the login · blocked:
+waits for your answer` and `💬 shop · project`. Your turns are on the right, and jazari's replies are on
+the left, with the newest turn at the bottom. The view follows the newest turn until you scroll up.
+
+The input box at the bottom is always ready for typing. `enter` sends your message. jazari can take
+up to 90 seconds to reply. In that time the view shows "jazari is thinking…", and you can scroll and
+type your next message. You send the next message after the reply is in.
+
+When jazari offers ways to settle, they show as numbered buttons under its last reply. `1`–`3` picks
+one when the input box is empty. `ctrl+1`–`3` (or `alt+1`–`3`) picks one at any time. A button runs
+its command in the same way as the command line. So an answer, an idea or a task asks for Touch ID
+or the Mac password first. After the command works, the view shows "Settled: …", and jazari marks
+the discussion as settled.
+
+Keys of the chat view:
+
+- `enter` send the message.
+- `1`–`3` settle with a button.
+- `↑↓` and `pgup`/`pgdn` scroll the transcript.
+- `J`/`K` scroll the transcript, and `g`/`G` jump to the top or the bottom.
+- `ctrl+t` or `/threads` show the list of discussions. `enter` opens one.
+- `ctrl+d` or `/done` close the discussion. `/done settled` marks it as settled.
+- `?` show the keys.
+- `esc` go back to the Build view. The discussion stays open.
+
+`J`, `K`, `g`, `G`, `?` and `1`–`3` act only when the input box is empty. When the box has text,
+these keys type their character. A line in the box that starts with `/` runs as a command, as in
+the command line.
 
 ## jazari's teams in the session list
 
