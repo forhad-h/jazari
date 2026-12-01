@@ -139,7 +139,7 @@ enum Top {
     Update(update::UpdateArgs),
     /// Remove jazari's hooks from ~/.claude/settings.json.
     Uninstall,
-    /// Print what jazari has: the build commands, roles, scheduled jobs and team/ files (--format json for tools).
+    /// List jazari's commands, roles and jobs (--format json for tools).
     Manifest(jazari::manifest::ManifestArgs),
     /// Hook entrypoint called by Claude Code (reads hook JSON on stdin).
     #[command(hide = true)]
