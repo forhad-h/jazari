@@ -657,7 +657,7 @@ pub fn plan(env: &Env) -> Vec<Item> {
     items.extend(report_items(env));
     items.extend(backup_items(&roots, env));
     items.extend(docker_items(env));
-    items.sort_by(|a, b| a.tier.cmp(&b.tier).then(b.bytes.cmp(&a.bytes)));
+    items.sort_by(|a, b| a.tier.cmp(&b.tier).then(b.bytes.cmp(&a.bytes)).then(a.id.cmp(&b.id)));
     items
 }
 
@@ -1620,8 +1620,8 @@ mod tests {
         let got: Vec<(Tier, String)> = items.iter().map(|i| (i.tier, i.id.replace(&home.display().to_string(), "~"))).collect();
         assert_eq!(got, [
             (Tier::A, "docker-build-cache".to_string()),
-            (Tier::A, "npm-cache".into()),
             (Tier::A, "~/Projects/web/.next".into()),
+            (Tier::A, "npm-cache".into()),
             (Tier::B, "docker-unused-images".into()),
             (Tier::B, "~/Projects/web/node_modules".into()),
             (Tier::C, "docker-volume:web_pgdata".into()),
