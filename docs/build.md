@@ -461,7 +461,9 @@ what the task will cost. Then it starts only work that fits in the tokens that a
   they need no tokens either.
 - `/limits`, `/status` and the Build view show the budget that is left and when each window resets. They also
   show why the next task waits.
-- The budget is kept per Claude token. Today all work runs on one token, called `default`.
+- The budget is kept per Claude token (see Claude tokens). Each token has its own usage reading, its own
+  refusals, its own caps and its own budget. A run counts only toward the budget of the token that it ran on.
+  With only the `default` token, everything works as it did before saved tokens.
 
 **Telling you.** When Telegram is paired, jazari sends you a message only when you must decide or act:
 - a question, or a deploy, spend or contact to approve.
@@ -536,13 +538,19 @@ jazari build claude auto-switch on               # use the next token when the f
   `JAZARI_CLAUDE_TOKEN_<ID>`. `settings.json` keeps only the names, the order and the choices
   (`jazari.claude_tokens`, `jazari.claude_auto_switch`).
 - `add --mine` marks a token whose account your own Claude Code sessions use too.
-- The next task runs on the first token in the order that has "use" on and a stored secret. jazari
-  reads the token again for each run, so a change takes effect at the next task, with no restart.
-  A running task keeps its token to its end.
-- jazari's own model calls on your computer also run on that token. These calls sort your
-  messages, answer discussions, check the judges, learn your preferences and run the team retro.
-  So all of jazari's usage is on its own tokens. When you store no token, these calls use your own
-  Claude Code login.
+- Each token has its own plan and caps. A token's entry in `jazari.claude_tokens` can have
+  `"plan": "max20"` and `"caps": {"max_5h_pct": 70, "max_tokens_5h": 900000}`. The `default`
+  token uses `jazari.plan` and the caps that `jazari build limits` sets.
+- The plan keeps 30% of the 5-hour window and 25% of the 7-day window for your own sessions. jazari
+  keeps this reserve only on a token marked `--mine`. On a token that only jazari uses, work can use
+  up to 95% of each window, or up to the token's own caps.
+- Only tokens that have "use" on and a stored secret count. jazari reads the tokens again before
+  each task, so a change takes effect at the next task, with no restart. A running task keeps its
+  token to its end, even when you change the tokens while it runs.
+- jazari's own model calls on your computer run on the token in use. The token in use is the token
+  that the next task would run on now. These calls sort your messages, answer discussions, check
+  the judges, learn your preferences and run the team retro. So all of jazari's usage is on its own
+  tokens. When you store no token, these calls use your own Claude Code login.
 - These changes ask for Touch ID or your password: `add`, `use`, `order`, `remove`, `skip … off`
   and `auto-switch on`. `skip … on` and `auto-switch off` only make jazari use less, so they need
   no check. On a computer without Touch ID, the commands run as typed. jazari then asks you before
@@ -550,18 +558,35 @@ jazari build claude auto-switch on               # use the next token when the f
 - Telegram can't list or change the tokens. The Settings view shows the token in use and has a
   row for automatic switching.
 
-**Automatic switching** is off unless you turn it on. When it is on, jazari picks the token before
-each task starts:
+**How the scheduler picks the token.** Before each task, the scheduler (see "Scheduling by the
+token budget") looks at each token on its own. A token can't run a task in these cases:
 
-1. It skips each token that is full. A token is full in these cases: a usage window is at 95% or
-   more, the token is at its own cap, or Claude refused a run on it.
-2. It uses the first token in the order that is not full.
-3. When every token is full, it waits for the token that frees first.
+- Claude refused the last run on it. Without a reset time, the token rests for 15 minutes.
+- A usage window is past the reserve, past the token's percent cap or ahead of the weekly pace.
+- The token is at its token cap, or the next task does not fit in the budget that is left on it.
 
-A skipped token stays skipped until its window resets. With no reset time, it rests for 15
-minutes. Then it is first again, so the work goes back to it. A token changes at most one time per
-reset, so the work does not move back and forth. When automatic switching is off, jazari waits for
-the first token when it is full.
+Then the scheduler picks the token and the task together:
+
+1. If a task can run on the first token in the order, it runs there.
+2. If not, and automatic switching is on, it runs on the next token in the order that can run it.
+3. If no token can run it, jazari waits. With automatic switching off, it waits for the first
+   token. With it on, it waits for the token that frees first. The note says why.
+
+**Automatic switching** is off unless you turn it on. A token that can't run a task stays passed
+over until its own window resets. Then it is first again, so the work goes back to it. A token
+changes at most one time per reset, so the work does not move back and forth.
+
+**What you see.** A switch needs no decision from you, so jazari does not send it to Telegram.
+
+- The audit record gets `token.switched` with `from`, `to`, `why` and `auto`. It holds the ids of
+  the tokens, never a secret. A return to the first token after an automatic switch counts as
+  automatic too.
+- Each run stores the id of its token (`runs.token`). Each token's usage reading and refusal are
+  kept under its own id (`limits:<id>`, `backoff_until:<id>`). For the `default` token, jazari also
+  writes the older keys `limits` and `backoff_until`, so older readers keep working.
+- With more than one token, `/status`, `/limits` and the Build view name the token in use. They
+  show one line per token, with its usage, the budget that is left, the reset time, and until when
+  it waits. With only the `default` token, they show what they showed before.
 
 ## Discussions
 

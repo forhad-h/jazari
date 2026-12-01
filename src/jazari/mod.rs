@@ -701,8 +701,8 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
         JazariCmd::Limits { max_5h: None, max_7d: None, max_tokens_5h: None, max_tokens_7d: None, format, .. } => {
             let store = open()?;
             match format {
-                crate::act::Format::Table => print!("{}", limits_report(&store, &limits::plan().profile(), &limits::caps(), crate::now())?),
-                crate::act::Format::Json => println!("{}", serde_json::to_string_pretty(&limits_json(&store, &limits::plan().profile(), &limits::caps(), crate::now())?)?),
+                crate::act::Format::Table => print!("{}", limits_report(&store, &schedule::saved(), crate::now())?),
+                crate::act::Format::Json => println!("{}", serde_json::to_string_pretty(&limits_json(&store, &schedule::saved(), crate::now())?)?),
             }
             Ok(())
         }
@@ -952,13 +952,9 @@ fn read_secret(prompt: &str) -> anyhow::Result<String> {
     Ok(typed)
 }
 
-/// The secret a Claude run uses when the supervisor passes none: the first usable token in the
-/// order, read again for each run.
-fn worker_token() -> anyhow::Result<String> {
-    match accounts::active_token_for_run(&Default::default(), crate::now())? {
-        accounts::ForRun::Run(t) => Ok(t.secret),
-        accounts::ForRun::Wait { why, .. } => anyhow::bail!("{why}"),
-    }
+/// A saved Claude token's secret, by its id: the Keychain, or the environment.
+fn claude_secret(id: &str) -> Option<String> {
+    secrets::get(&secrets::claude_token_service(id))
 }
 
 /// Runs one change to the saved Claude tokens or Telegram bots, and returns what to print.
@@ -1478,11 +1474,15 @@ pub(crate) fn sandbox_status(store: &store::Store) -> anyhow::Result<String> {
     if !counts.is_empty() {
         out.push(format!("Tasks: {}", counts.join(" · ")));
     }
-    let l: limits::Limits = store.get("limits")?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    let pct = |w: Option<limits::Window>| w.map_or("no reading yet".into(), |w| format!("{:.0}%", w.used_pct));
-    out.push(format!("Usage at the last run: 5h {} · 7d {}", pct(l.five_hour), pct(l.seven_day)));
-    // jazari's own token budget, and why the next task waits for it.
-    out.extend(schedule::status_lines(store, &limits::plan().profile(), &limits::caps(), crate::now())?);
+    let tokens = schedule::saved();
+    // With several tokens, the scheduler's lines show each token's usage.
+    if !tokens.named() {
+        let l = limits::reading(store);
+        let pct = |w: Option<limits::Window>| w.map_or("no reading yet".into(), |w| format!("{:.0}%", w.used_pct));
+        out.push(format!("Usage at the last run: 5h {} · 7d {}", pct(l.five_hour), pct(l.seven_day)));
+    }
+    // The Claude tokens, jazari's own token budget, and why the next task waits.
+    out.extend(schedule::status_lines(store, &tokens, crate::now())?);
     if supervisor_paused() {
         out.push("Product work is paused (/resume turns it back on).".into());
     }
@@ -1507,69 +1507,108 @@ fn set_cap<T>(cap: &mut Option<T>, value: Option<String>, parse: fn(&str) -> any
 }
 
 /// What `jazari build limits` prints: each window's use and its cap, jazari's own tokens, and
-/// whether jazari would start a task now.
-fn limits_report(store: &store::Store, profile: &limits::Profile, caps: &limits::Caps, now: f64) -> anyhow::Result<String> {
-    let l = limits::reading(store);
-    let spent = limits::spent(store, &l, now)?;
+/// whether jazari would start a task now. With several Claude tokens, each token has its own rows,
+/// and the scheduler's lines name the token in use.
+fn limits_report(store: &store::Store, tokens: &schedule::Tokens, now: f64) -> anyhow::Result<String> {
     let mut out = String::new();
-    let rows = [
-        ("5-hour", l.five_hour, caps.max_5h_pct, profile.reserve_5h, spent.tokens_5h, caps.max_tokens_5h),
-        ("7-day ", l.seven_day, caps.max_7d_pct, profile.reserve_7d, spent.tokens_7d, caps.max_tokens_7d),
-    ];
-    for (name, w, cap, reserve, used, max) in rows {
-        let usage = match w {
-            Some(w) if w.resets_at <= now => "reset since the last reading".into(),
-            Some(w) => format!("{:.0}% used{}", w.used_pct, if w.allowed { "" } else { " (refused)" }),
-            None => "no reading yet".into(),
-        };
-        let limit = cap.map_or(100.0 - reserve, f64::from);
-        let mut stop = cap.map_or(format!("stops at {limit:.0}% (plan reserve)"), |c| format!("stops at {c}% (your cap)"));
-        // The weekly pace stops work earlier in the week.
-        if let Some(pace) = limits::pace(&l, profile, caps, now).filter(|pace| name.starts_with("7-day") && *pace < limit) {
-            stop.push_str(&format!(", {pace:.0}% for now (weekly pace)"));
+    let named = tokens.named();
+    for t in &tokens.list {
+        let indent = if named { "  " } else { "" };
+        // On an account that the founder's own sessions don't use, no reserve is kept for them.
+        let mine = t.profile.reserve_5h >= t.profile.plan.profile().reserve_5h;
+        let kept = if mine { "plan reserve" } else { "only jazari uses it" };
+        if named {
+            out.push_str(&format!("Claude token {} ({}):\n", t.name, t.profile.plan.label()));
         }
-        let own = max.map_or(format!("jazari {} tokens, no cap", crate::model::fmt_count(used)), |m| {
-            format!("jazari {} of {} tokens", crate::model::fmt_count(used), crate::model::fmt_count(m))
-        });
-        out.push_str(&format!("{name}: {usage}, {stop} · {own}\n"));
+        let (profile, caps) = (&t.profile, &t.caps);
+        let l = limits::reading_on(store, &t.id);
+        let spent = limits::spent_on(store, &l, &t.id, now)?;
+        let rows = [
+            ("5-hour", l.five_hour, caps.max_5h_pct, profile.reserve_5h, spent.tokens_5h, caps.max_tokens_5h),
+            ("7-day ", l.seven_day, caps.max_7d_pct, profile.reserve_7d, spent.tokens_7d, caps.max_tokens_7d),
+        ];
+        for (name, w, cap, reserve, used, max) in rows {
+            let usage = match w {
+                Some(w) if w.resets_at <= now => "reset since the last reading".into(),
+                Some(w) => format!("{:.0}% used{}", w.used_pct, if w.allowed { "" } else { " (refused)" }),
+                None => "no reading yet".into(),
+            };
+            let limit = cap.map_or(100.0 - reserve, f64::from);
+            let mut stop = cap.map_or(format!("stops at {limit:.0}% ({kept})"), |c| format!("stops at {c}% (your cap)"));
+            // The weekly pace stops work earlier in the week.
+            if let Some(pace) = limits::pace(&l, profile, caps, now).filter(|pace| name.starts_with("7-day") && *pace < limit) {
+                stop.push_str(&format!(", {pace:.0}% for now (weekly pace)"));
+            }
+            let own = max.map_or(format!("jazari {} tokens, no cap", crate::model::fmt_count(used)), |m| {
+                format!("jazari {} of {} tokens", crate::model::fmt_count(used), crate::model::fmt_count(m))
+            });
+            out.push_str(&format!("{indent}{name}: {usage}, {stop} · {own}\n"));
+        }
     }
-    if caps.max_tokens_5h.is_some() || caps.max_tokens_7d.is_some() {
+    if tokens.list.iter().any(|t| t.caps.max_tokens_5h.is_some() || t.caps.max_tokens_7d.is_some()) {
         out.push_str("Token caps count only jazari's task runs. Before a task starts, jazari compares its estimated cost with the tokens left.\n");
     }
-    // The token budget, its resets and why tasks wait: built by the scheduler.
-    for line in schedule::report(store, profile, caps, now)? {
+    // The tokens, the budget, its resets and why tasks wait: built by the scheduler.
+    for line in schedule::report(store, tokens, now)? {
         out.push_str(&format!("{line}\n"));
     }
-    match schedule::would(store, profile, caps, now)? {
-        limits::Decision::Go => out.push_str("jazari would start a task now.\n"),
+    let o = schedule::outlook(store, tokens, now)?;
+    let on = o.in_use().filter(|_| named).map_or(String::new(), |t| format!(" on {}", t.name));
+    match o.decision() {
+        limits::Decision::Go => out.push_str(&format!("jazari would start a task now{on}.\n")),
         limits::Decision::Sleep { reason, .. } => out.push_str(&format!("jazari would wait: {reason}.\n")),
     }
     Ok(out)
 }
 
-/// `jazari build limits --format json`: the same reading as [`limits_report`].
-fn limits_json(store: &store::Store, profile: &limits::Profile, caps: &limits::Caps, now: f64) -> anyhow::Result<serde_json::Value> {
-    let l = limits::reading(store);
-    let spent = limits::spent(store, &l, now)?;
-    let window = |w: Option<limits::Window>, cap: Option<u32>, reserve: f64, used: u64, max: Option<u64>| {
-        serde_json::json!({
-            "used_pct": w.filter(|w| w.resets_at > now).map(|w| w.used_pct),
-            "resets_at": w.map(|w| w.resets_at),
-            "stop_at_pct": cap.map_or(100.0 - reserve, f64::from),
-            "cap_pct": cap,
-            "jazari_tokens": used,
-            "max_tokens": max,
-        })
+/// `jazari build limits --format json`: the same reading as [`limits_report`]. The top-level
+/// windows are the token in use; `tokens` has every token.
+fn limits_json(store: &store::Store, tokens: &schedule::Tokens, now: f64) -> anyhow::Result<serde_json::Value> {
+    let o = schedule::outlook(store, tokens, now)?;
+    let windows = |t: &schedule::Token| -> anyhow::Result<(serde_json::Value, serde_json::Value)> {
+        let (profile, caps) = (&t.profile, &t.caps);
+        let l = limits::reading_on(store, &t.id);
+        let spent = limits::spent_on(store, &l, &t.id, now)?;
+        let window = |w: Option<limits::Window>, cap: Option<u32>, reserve: f64, used: u64, max: Option<u64>| {
+            serde_json::json!({
+                "used_pct": w.filter(|w| w.resets_at > now).map(|w| w.used_pct),
+                "resets_at": w.map(|w| w.resets_at),
+                "stop_at_pct": cap.map_or(100.0 - reserve, f64::from),
+                "cap_pct": cap,
+                "jazari_tokens": used,
+                "max_tokens": max,
+            })
+        };
+        Ok((
+            window(l.five_hour, caps.max_5h_pct, profile.reserve_5h, spent.tokens_5h, caps.max_tokens_5h),
+            window(l.seven_day, caps.max_7d_pct, profile.reserve_7d, spent.tokens_7d, caps.max_tokens_7d),
+        ))
     };
-    let (go, reason) = match schedule::would(store, profile, caps, now)? {
+    let mut list = Vec::new();
+    for (i, on) in o.on.iter().enumerate() {
+        let (five, seven) = windows(on.token)?;
+        let waits_until = on.gate.as_ref().map(|g| g.0);
+        list.push(serde_json::json!({
+            "id": on.token.id, "name": on.token.name, "plan": on.token.profile.plan.key(), "in_use": o.chosen.token == Some(i),
+            "five_hour": five, "seven_day": seven, "waits_until": waits_until,
+        }));
+    }
+    let (five, seven) = match o.in_use() {
+        Some(t) => windows(t)?,
+        None => (serde_json::Value::Null, serde_json::Value::Null),
+    };
+    let (go, reason) = match o.decision() {
         limits::Decision::Go => (true, None),
         limits::Decision::Sleep { reason, .. } => (false, Some(reason)),
     };
     Ok(serde_json::json!({
-        "five_hour": window(l.five_hour, caps.max_5h_pct, profile.reserve_5h, spent.tokens_5h, caps.max_tokens_5h),
-        "seven_day": window(l.seven_day, caps.max_7d_pct, profile.reserve_7d, spent.tokens_7d, caps.max_tokens_7d),
+        "five_hour": five,
+        "seven_day": seven,
         "would_start": go,
         "wait_reason": reason,
+        "token_in_use": o.in_use().map(|t| t.id.clone()),
+        "auto_switch": tokens.auto_switch,
+        "tokens": list,
     }))
 }
 
@@ -1645,9 +1684,14 @@ fn run_supervisor(once: bool, skip_evals: bool) -> anyhow::Result<()> {
     std::fs::create_dir_all(&dir)?;
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("supervisor.lock"))?;
     lock.try_lock().map_err(|_| anyhow::anyhow!("a jazari supervisor is already running"))?;
-    // The start check: some saved token can run work. Each run reads the token again, so a
-    // `jazari build claude use` takes effect at the next task, with no restart.
-    accounts::active_token_for_run(&Default::default(), crate::now())?;
+    // The start check: some saved token can run work. The supervisor reads the saved tokens
+    // again before each task, so a `jazari build claude use` takes effect at the next task, with
+    // no restart.
+    anyhow::ensure!(
+        !schedule::saved().list.is_empty(),
+        "no Claude login token for the workers: run `claude setup-token`, then `jazari build claude add <name>` (or {})",
+        secrets::how_to_add(secrets::CLAUDE_TOKEN)
+    );
     let store = open()?;
     // The free lint always gates the start; --skip-evals skips only the paid calibration.
     let roster = personas::all();
@@ -1675,7 +1719,7 @@ fn run_supervisor(once: bool, skip_evals: bool) -> anyhow::Result<()> {
     if requeued > 0 {
         println!("{requeued} task(s) left running by an earlier supervisor went back in the queue.");
     }
-    let runner = worker::Docker { token: Box::new(worker_token) };
+    let runner = worker::Docker;
     let audit_path = dir.join("audit.jsonl");
     let now = crate::now;
     let paused = || crate::act::paused() || supervisor_paused();
@@ -1724,7 +1768,8 @@ fn run_supervisor(once: bool, skip_evals: bool) -> anyhow::Result<()> {
         repo: &supervisor::Git,
         github: &ci::Gh,
         profile,
-        caps: &limits::caps,
+        tokens: &schedule::saved,
+        secret: &claude_secret,
         now: &now,
         paused: &paused,
         work: &work,
@@ -1911,7 +1956,8 @@ mod tests {
         };
         store.put("limits", &serde_json::to_string(&l).unwrap()).unwrap();
         let caps = Caps { max_5h_pct: Some(40), max_tokens_7d: Some(1_000_000), ..Default::default() };
-        let text = super::limits_report(&store, &Plan::Pro.profile(), &caps, 1000.0).unwrap();
+        let one = |caps: Caps| super::schedule::Tokens::single(caps, Plan::Pro.profile());
+        let text = super::limits_report(&store, &one(caps), 1000.0).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
             lines[..3],
@@ -1928,8 +1974,32 @@ mod tests {
         // Early in the week the pace stops work before the cap.
         let early = Limits { seven_day: Some(Window { used_pct: 5.0, resets_at: 1000.0 + 6.0 * 86_400.0, allowed: true }), ..l };
         store.put("limits", &serde_json::to_string(&early).unwrap()).unwrap();
-        let text = super::limits_report(&store, &Plan::Pro.profile(), &Caps { max_7d_pct: Some(30), ..Default::default() }, 1000.0).unwrap();
+        let text = super::limits_report(&store, &one(Caps { max_7d_pct: Some(30), ..Default::default() }), 1000.0).unwrap();
         assert!(text.contains("7-day : 5% used, stops at 30% (your cap), 14% for now (weekly pace)"), "{text}");
+    }
+
+    #[test]
+    fn with_several_tokens_the_limits_report_shows_each_token_and_the_one_in_use() {
+        use super::limits::{self, Caps, Limits, Plan, Window};
+        use super::schedule::{token_profile, Token, Tokens};
+        let store = super::store::Store::memory();
+        let full = Limits { five_hour: Some(Window { used_pct: 100.0, resets_at: 5_000.0, allowed: false }), seven_day: None };
+        limits::save_reading(&store, "default", &full).unwrap();
+        let work = Token { id: "work".into(), name: "work".into(), caps: Caps { max_tokens_5h: Some(200_000), ..Default::default() }, profile: token_profile(Plan::Max20, false) };
+        let tokens = Tokens { list: vec![Token { name: "personal".into(), ..Tokens::single(Caps::default(), Plan::Pro.profile()).list.remove(0) }, work], auto_switch: true };
+        let text = super::limits_report(&store, &tokens, 1000.0).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "Claude token personal (Pro ($20)):");
+        assert!(lines[1].starts_with("  5-hour: 100% used (refused), stops at 70% (plan reserve)"), "{text}");
+        assert_eq!(lines[3], "Claude token work (Max 20x ($200)):");
+        assert!(lines[4].starts_with("  5-hour: no reading yet, stops at 95% (only jazari uses it) · jazari 0 of 200k tokens"), "{text}");
+        assert!(text.contains("Claude token in use: work, because the tokens before it can't run the next task now (automatic switching on)"), "{text}");
+        assert!(text.contains("  personal: 5h 100% (resets ") && text.contains("  ▸ work: 5h no reading · 7d no reading · budget 5-hour 200k of 200k left"), "{text}");
+        assert!(text.ends_with("jazari would start a task now on work.\n"), "{text}");
+        let json = super::limits_json(&store, &tokens, 1000.0).unwrap();
+        assert_eq!((json["token_in_use"].as_str(), json["tokens"][0]["in_use"].as_bool(), json["tokens"][1]["in_use"].as_bool()), (Some("work"), Some(false), Some(true)));
+        assert!(json["tokens"][0]["waits_until"].as_f64().is_some_and(|t| t > 5_000.0), "{json}");
+        assert_eq!(json["five_hour"]["max_tokens"], 200_000);
     }
 
     #[test]

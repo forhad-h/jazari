@@ -35,6 +35,7 @@ jazari watch say "what this session is doing"            # shown on this session
 jazari watch say --attention "what you need from the user" # also notifies the user
 jazari build notify "short note for the user"      # send it to the user's paired Telegram chat (if set up)
 jazari build status | tasks | products | prefs | quality | retro | limits # jazari: its state, the queue, the products, the founder's preferences, gate pass rates, the team retro, usage (status, tasks and limits: --format json)
+                                                    # with several Claude tokens, `limits` shows each token's windows, the token in use, one line per token (usage, budget left, reset, waits until) and "would start a task now on <token>"; JSON adds token_in_use, auto_switch and tokens[]
 jazari build limits --max-5h 40 --max-7d 30         # the founder's caps on jazari's usage (--max-tokens-5h 2M, "off", --clear); only when the user asks
 jazari build new|idea|feedback|prefer|forget|mode   # jazari: start or steer products (see `jazari build --help`)
 jazari build pause --for 2h | resume | plan max5   # change what jazari does on its own; jazari asks the user first, so only when the user asks

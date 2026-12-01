@@ -13,10 +13,16 @@
 //! Work that needs no tokens never waits for the budget: the merge queue and CI polling run
 //! before any of this, and a judge whose branch moved is skipped at no cost.
 //!
-//! The budget is kept per Claude token. Today there is one, [`DEFAULT_TOKEN`].
+//! Everything above is kept per Claude token: each saved token ([`super::accounts`]) has its own
+//! readings, refusals, plan, caps and budget. Before each task, [`choose`] picks the token and the
+//! task together. The first token in the order runs the task when it can. With automatic
+//! switching on, a later token runs it when the first one can't. A setup with only the
+//! [`DEFAULT_TOKEN`] works as it did before saved tokens.
 
+use super::accounts;
 use super::limits::{self, Budget, Caps, Decision, Profile};
 use super::store::{CostSample, Store, Task};
+use serde_json::Value;
 use std::cmp::Ordering;
 
 pub use super::limits::DEFAULT_TOKEN;
@@ -223,17 +229,95 @@ pub fn pick(cands: &[Candidate], budget: &Budget, gate: Option<(f64, &str)>, was
 
 // ---------- per Claude token ----------
 
-/// One Claude token the work can run on, with its own caps.
+/// One Claude token the work can run on, with its own caps and its plan's profile.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Token {
     pub id: String,
+    pub name: String,
     pub caps: Caps,
+    /// The account's plan. Its reserve for the founder's own sessions is kept only on an account
+    /// that those sessions use too ([`token_profile`]).
+    pub profile: Profile,
 }
 
-/// The tokens to schedule on, in order. Today there is one: the default token with the
-/// founder's caps.
-pub fn tokens(caps: &Caps) -> Vec<Token> {
-    vec![Token { id: DEFAULT_TOKEN.into(), caps: *caps }]
+/// The tokens to schedule on, in the order of use, and whether a task may run on a later token
+/// when the first one can't run it now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tokens {
+    pub list: Vec<Token>,
+    pub auto_switch: bool,
+}
+
+impl Tokens {
+    /// One `default` token with these caps and this profile: a setup from before saved tokens.
+    #[cfg(test)]
+    pub fn single(caps: Caps, profile: Profile) -> Tokens {
+        Tokens { list: vec![Token { id: DEFAULT_TOKEN.into(), name: DEFAULT_TOKEN.into(), caps, profile }], auto_switch: false }
+    }
+
+    /// Whether the founder sees the tokens' names: with several tokens, or one that is not the
+    /// `default` one. A setup with only the `default` token shows what it showed before.
+    pub fn named(&self) -> bool {
+        self.list.len() > 1 || self.list.first().is_some_and(|t| t.id != DEFAULT_TOKEN)
+    }
+}
+
+/// A plan's profile on one account. The plan's reserve is for the founder's own sessions, so it
+/// is kept only on an account that they use too (`mine`). On an account that only jazari uses,
+/// work goes on up to [`accounts::FULL_PCT`] of each window, or up to the token's caps.
+pub fn token_profile(plan: limits::Plan, mine: bool) -> Profile {
+    let p = plan.profile();
+    let r = 100.0 - accounts::FULL_PCT;
+    if mine { p } else { Profile { reserve_5h: r, reserve_7d: r, ..p } }
+}
+
+/// The saved tokens from the `jazari` settings object: those with "use" on and a secret stored
+/// (`stored`), in their order. Each token has the plan and the caps of its own entry (`plan`,
+/// `caps`). The `default` token keeps `jazari.plan` and the caps at the top level, which come in
+/// as `plan` and `caps`.
+pub fn tokens_from(j: &Value, caps: &Caps, plan: limits::Plan, stored: &dyn Fn(&str) -> bool) -> Tokens {
+    let list = accounts::claude_tokens(j)
+        .into_iter()
+        .filter(|t| t.use_it && stored(&t.id))
+        .map(|t| {
+            let (caps, plan) = if t.id == DEFAULT_TOKEN {
+                (*caps, plan)
+            } else {
+                (t.extra.get("caps").map(Caps::from_settings).unwrap_or_default(), t.plan.as_deref().and_then(limits::Plan::parse).unwrap_or(limits::Plan::Pro))
+            };
+            Token { profile: token_profile(plan, t.mine), id: t.id, name: t.name, caps }
+        })
+        .collect();
+    Tokens { list, auto_switch: accounts::auto_switch(j) }
+}
+
+/// The saved tokens now, from `settings.json` and the Keychain. Read again on each tick, so a
+/// change takes effect at the next task with no restart.
+#[cfg(not(test))]
+pub fn saved() -> Tokens {
+    use super::secrets;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    // Whether each token's secret is stored, kept for a minute: the Build view reads the tokens
+    // every two seconds, and each Keychain read starts a process. A run reads its secret again
+    // just before it starts.
+    static STORED: Mutex<Option<(f64, HashMap<String, bool>)>> = Mutex::new(None);
+    let now = crate::now();
+    let stored = |id: &str| {
+        let mut cache = STORED.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.as_ref().is_none_or(|(at, _)| now - at > 60.0) {
+            *cache = Some((now, HashMap::new()));
+        }
+        let Some((_, known)) = cache.as_mut() else { return false };
+        *known.entry(id.to_string()).or_insert_with(|| secrets::get(&secrets::claude_token_service(id)).is_some())
+    };
+    tokens_from(&accounts::settings(), &limits::caps(), limits::plan(), &stored)
+}
+
+/// One `default` token in tests, so that a test never reads the real settings or the Keychain.
+#[cfg(test)]
+pub fn saved() -> Tokens {
+    Tokens::single(Caps::default(), limits::Plan::Pro.profile())
 }
 
 fn low_key(token: &str) -> String {
@@ -249,50 +333,164 @@ pub fn remember_low(store: &Store, token: &str, low: bool) {
     let _ = store.put(&low_key(token), if low { "1" } else { "0" });
 }
 
-/// The pick on each token in order: the first token on which a task runs, else every token's
-/// plan, so the caller can wait for the earliest. With one token this is that token's plan.
-pub fn pick_tokens(plans: &[(String, Plan)]) -> Option<&(String, Plan)> {
-    plans.iter().find(|(_, p)| matches!(p.choice, Choice::Run { .. })).or_else(|| {
-        plans.iter().filter(|(_, p)| matches!(p.choice, Choice::Wait { .. })).min_by(|a, b| {
-            let until = |p: &Plan| if let Choice::Wait { until, .. } = p.choice { until } else { f64::MAX };
-            until(&a.1).total_cmp(&until(&b.1))
-        })
-    })
-    .or(plans.first())
+/// What stops new work on one token now: until when, why, and the key that names the stop, so it
+/// is announced once.
+pub type Gate = (f64, String, String);
+
+/// One token as the scheduler sees it before a task: its stop, if any, and its budget.
+pub struct OnToken<'a> {
+    pub token: &'a Token,
+    pub gate: Option<Gate>,
+    pub budget: Budget,
+    pub was_low: bool,
 }
 
-/// What the supervisor would do now on a token: Claude's windows and a full cap first, then the
-/// budget for the ready tasks. For `/limits`, `/status` and the Build view, which can't see the
-/// repos, so a judge whose branch moved counts at its estimate.
-pub fn would_on(store: &Store, profile: &Profile, token: &Token, now: f64) -> anyhow::Result<(Decision, Plan)> {
-    let gate = limits::check_token(store, profile, &token.caps, &token.id, now);
+/// A token's state now, from its own readings, refusals, caps and runs (`limits:<id>`,
+/// `backoff_until:<id>`, [`limits::spent_on`]). `named`: the stop's reason names the token.
+pub fn on_token<'a>(store: &Store, token: &'a Token, named: bool, now: f64) -> OnToken<'a> {
+    let gate = match limits::backoff_until(store, &token.id).filter(|t| *t > now) {
+        Some(until) => Some((until, "a usage limit refused the last run".to_string(), format!("backoff:{until:.0}"))),
+        None => match limits::check_token(store, &token.profile, &token.caps, &token.id, now) {
+            Decision::Sleep { until, reason, key } => Some((until, reason, key)),
+            Decision::Go => None,
+        },
+    };
+    // Each token's stop is announced on its own.
+    let gate = gate.map(|(until, reason, key)| match named {
+        true => (until, format!("{}: {reason}", token.name), format!("{}:{key}", token.id)),
+        false => (until, reason, key),
+    });
+    OnToken { token, gate, budget: limits::budget(store, &token.caps, &token.id, now), was_low: was_low(store, &token.id) }
+}
+
+/// Why no task can run when no token is saved with "use" on and a secret stored.
+pub const NO_TOKEN: &str = "no Claude login token is stored: run `claude setup-token`, then `jazari build claude add <name>`";
+/// How long to wait before looking for a stored token again.
+const NO_TOKEN_WAIT: f64 = 600.0;
+
+/// The scheduler's choice before a task, over every usable token.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chosen {
+    /// The token the task runs on, as a place in the list; None when no token is usable.
+    pub token: Option<usize>,
+    /// The plan on that token.
+    pub plan: Plan,
+    /// Automatic switching chose a later token, because the first one can't run a task now.
+    pub auto: bool,
+    /// Each token's own plan, in order, so each one's low mode is remembered.
+    pub plans: Vec<Plan>,
+}
+
+/// Chooses the token and the task, before the task starts. This is the one place that decides
+/// which token a task runs on.
+/// - The first token in the order, when a task can run on it.
+/// - Else, only with automatic switching on, the next token in the order on which a task can run.
+/// - Else the work waits: for the first token with switching off, and for the token that frees
+///   first with it on.
+///
+/// With no task ready, the token in use is the first one that is not stopped (switching on), or
+/// the first one. A token is passed over only while its own stop lasts, so the work comes back to
+/// the first token once its window resets, and a token changes at most once per reset.
+pub fn choose(cands: &[Candidate], on: &[OnToken], auto_switch: bool, named: bool, now: f64) -> Chosen {
+    let plans: Vec<Plan> = on.iter().map(|o| pick(cands, &o.budget, o.gate.as_ref().map(|(u, r, _)| (*u, r.as_str())), o.was_low, now)).collect();
+    if plans.is_empty() {
+        let plan = pick(cands, &Budget::default(), Some((now + NO_TOKEN_WAIT, NO_TOKEN)), false, now);
+        return Chosen { token: None, plan, auto: false, plans };
+    }
+    let runs = |i: &usize| matches!(plans[*i].choice, Choice::Run { .. });
+    let until = |i: usize| if let Choice::Wait { until, .. } = plans[i].choice { until } else { f64::MAX };
+    let i = if runs(&0) || !auto_switch {
+        0
+    } else if let Some(i) = (1..plans.len()).find(runs) {
+        i
+    } else if plans[0].choice == Choice::Empty {
+        (0..on.len()).find(|&i| on[i].gate.is_none()).unwrap_or(0)
+    } else {
+        (0..plans.len()).min_by(|a, b| until(*a).total_cmp(&until(*b))).unwrap_or(0)
+    };
+    let mut plan = plans[i].clone();
+    // A wait for the budget names the token; a stop names it already.
+    if let (true, None, Choice::Wait { reason, .. }) = (named, &on[i].gate, &mut plan.choice) {
+        *reason = format!("{} ({})", reason, on[i].token.name);
+    }
+    Chosen { token: Some(i), plan, auto: i > 0, plans }
+}
+
+/// What the supervisor would do now. For `/limits`, `/status` and the Build view, which can't see
+/// the repos, so a judge whose branch moved counts at its estimate.
+pub struct Outlook<'a> {
+    pub on: Vec<OnToken<'a>>,
+    pub chosen: Chosen,
+    pub auto_switch: bool,
+    pub named: bool,
+}
+
+pub fn outlook<'a>(store: &Store, tokens: &'a Tokens, now: f64) -> anyhow::Result<Outlook<'a>> {
+    let named = tokens.named();
+    let on: Vec<OnToken> = tokens.list.iter().map(|t| on_token(store, t, named, now)).collect();
     let tasks = store.ready_tasks_except(&[])?;
     let cands = candidates(store, &tasks, &|_| false)?;
-    let budget = limits::budget(store, &token.caps, &token.id, now);
-    let gate_why = match &gate {
-        Decision::Sleep { until, reason, .. } => Some((*until, reason.as_str())),
-        Decision::Go => None,
-    };
-    let plan = pick(&cands, &budget, gate_why, was_low(store, &token.id), now);
-    let decision = match (&gate, &plan.choice) {
-        (Decision::Sleep { .. }, _) => gate,
-        (Decision::Go, Choice::Wait { until, reason }) => Decision::Sleep { until: *until, reason: reason.clone(), key: format!("budget:{until:.0}") },
-        _ => Decision::Go,
-    };
-    Ok((decision, plan))
+    let chosen = choose(&cands, &on, tokens.auto_switch, named, now);
+    Ok(Outlook { on, chosen, auto_switch: tokens.auto_switch, named })
 }
 
-/// [`would_on`] on the token that [`pick_tokens`] chooses.
-pub fn would(store: &Store, profile: &Profile, caps: &Caps, now: f64) -> anyhow::Result<Decision> {
-    let mut decisions = Vec::new();
-    let mut plans = Vec::new();
-    for token in tokens(caps) {
-        let (d, plan) = would_on(store, profile, &token, now)?;
-        decisions.push((token.id.clone(), d));
-        plans.push((token.id, plan));
+impl Outlook<'_> {
+    /// The token the next task runs on: the token in use.
+    pub fn in_use(&self) -> Option<&Token> {
+        self.chosen.token.map(|i| self.on[i].token)
     }
-    let chosen = pick_tokens(&plans).map(|(id, _)| id.clone());
-    Ok(decisions.into_iter().find(|(id, _)| Some(id) == chosen.as_ref()).map_or(Decision::Go, |(_, d)| d))
+
+    /// Whether a task would start now, or why it would wait: the token's stop first, then the
+    /// budget.
+    pub fn decision(&self) -> Decision {
+        let Some(i) = self.chosen.token else {
+            return Decision::Sleep { until: f64::MAX, reason: NO_TOKEN.into(), key: "no-token".into() };
+        };
+        match (&self.on[i].gate, &self.chosen.plan.choice) {
+            (Some((until, reason, key)), _) => Decision::Sleep { until: *until, reason: reason.clone(), key: key.clone() },
+            (None, Choice::Wait { until, reason }) => Decision::Sleep { until: *until, reason: reason.clone(), key: format!("budget:{until:.0}") },
+            _ => Decision::Go,
+        }
+    }
+
+    /// The lines that name the tokens: the one in use, then one line per token with its usage,
+    /// its budget left with the resets, and until when it waits.
+    pub fn token_lines(&self, store: &Store, now: f64) -> Vec<String> {
+        let name = self.in_use().map_or("none", |t| t.name.as_str());
+        let switching = if self.auto_switch { "on" } else { "off" };
+        let why = if self.chosen.auto { ", because the tokens before it can't run the next task now" } else { "" };
+        let mut out = vec![format!("Claude token in use: {name}{why} (automatic switching {switching})")];
+        for (i, o) in self.on.iter().enumerate() {
+            out.push(format!("  {}", token_line(store, o, self.chosen.token == Some(i), now)));
+        }
+        out
+    }
+}
+
+/// [`Outlook::decision`] now.
+#[cfg(test)]
+pub fn would(store: &Store, tokens: &Tokens, now: f64) -> anyhow::Result<Decision> {
+    Ok(outlook(store, tokens, now)?.decision())
+}
+
+/// One token on one line: its name, its last usage with the 5-hour reset, its budget left with
+/// the resets, and until when it waits.
+pub fn token_line(store: &Store, o: &OnToken, in_use: bool, now: f64) -> String {
+    let l = limits::reading_on(store, &o.token.id);
+    let pct = |name: &str, w: Option<limits::Window>, reset: bool| match w.filter(|w| w.resets_at > now) {
+        Some(w) if reset => format!("{name} {:.0}% (resets {})", w.used_pct, super::supervisor::clock(w.resets_at)),
+        Some(w) => format!("{name} {:.0}%", w.used_pct),
+        None => format!("{name} no reading"),
+    };
+    let mark = if in_use { "▸ " } else { "" };
+    let mut parts = vec![format!("{mark}{}: {} · {}", o.token.name, pct("5h", l.five_hour, true), pct("7d", l.seven_day, false))];
+    if let Some(b) = budget_line(&o.budget) {
+        parts.push(b.replacen("jazari's budget: ", "budget ", 1));
+    }
+    if let Some((until, ..)) = &o.gate {
+        parts.push(format!("waits until {}", super::supervisor::clock(*until)));
+    }
+    parts.join(" · ")
 }
 
 /// One line on what is left of jazari's token budget and when each window resets. None without
@@ -309,16 +507,25 @@ pub fn budget_line(budget: &Budget) -> Option<String> {
     (!parts.is_empty()).then(|| format!("jazari's budget: {}", parts.join(" · ")))
 }
 
-/// The lines `/limits` and `/status` add: the budget left, the reserve, low mode, and why tasks
-/// wait. Empty without token caps.
-pub fn report(store: &Store, profile: &Profile, caps: &Caps, now: f64) -> anyhow::Result<Vec<String>> {
+const RESERVE_LINE: &str = "of each token cap is kept for fixes that unblock a merge and for tasks you answered.";
+
+/// The lines `/limits` adds: the tokens (when they are named), the budget left, the reserve, low
+/// mode, and why tasks wait on the token in use. With only the `default` token and no token caps,
+/// none.
+pub fn report(store: &Store, tokens: &Tokens, now: f64) -> anyhow::Result<Vec<String>> {
+    let o = outlook(store, tokens, now)?;
     let mut out = Vec::new();
-    for token in tokens(caps) {
-        let budget = limits::budget(store, &token.caps, &token.id, now);
-        let Some(line) = budget_line(&budget) else { continue };
+    let budgets = o.on.iter().any(|t| budget_line(&t.budget).is_some());
+    if o.named {
+        out.extend(o.token_lines(store, now));
+    } else if let Some(line) = o.on.first().and_then(|t| budget_line(&t.budget)) {
         out.push(line);
-        out.push(format!("{RESERVE_PCT:.0}% of each token cap is kept for fixes that unblock a merge and for tasks you answered."));
-        let (_, plan) = would_on(store, profile, &token, now)?;
+    }
+    if budgets {
+        out.push(format!("{RESERVE_PCT:.0}% {RESERVE_LINE}"));
+    }
+    if let Some(i) = o.chosen.token.filter(|i| budget_line(&o.on[*i].budget).is_some()) {
+        let plan = &o.chosen.plans[i];
         if plan.low {
             out.push(format!("Low budget: less than {LOW_PCT:.0}% is left, so only tasks that fit start, the cheapest first."));
         }
@@ -327,16 +534,20 @@ pub fn report(store: &Store, profile: &Profile, caps: &Caps, now: f64) -> anyhow
     Ok(out)
 }
 
-/// The lines `/status` adds: the budget left with its resets, and why the next task waits, when it
-/// waits for the budget. Empty without token caps.
-pub fn status_lines(store: &Store, profile: &Profile, caps: &Caps, now: f64) -> anyhow::Result<Vec<String>> {
+/// The lines `/status` adds: the tokens (when they are named), the budget left with its resets,
+/// and why the next task waits. With only the `default` token, the budget and the wait only with
+/// token caps.
+pub fn status_lines(store: &Store, tokens: &Tokens, now: f64) -> anyhow::Result<Vec<String>> {
+    let o = outlook(store, tokens, now)?;
     let mut out = Vec::new();
-    for token in tokens(caps) {
-        let Some(line) = budget_line(&limits::budget(store, &token.caps, &token.id, now)) else { continue };
+    if o.named {
+        out.extend(o.token_lines(store, now));
+    } else {
+        let Some(line) = o.on.first().and_then(|t| budget_line(&t.budget)) else { return Ok(out) };
         out.push(line);
-        if let (_, Plan { choice: Choice::Wait { reason, .. }, .. }) = would_on(store, profile, &token, now)? {
-            out.push(format!("Next task: {reason}"));
-        }
+    }
+    if let Choice::Wait { reason, .. } = &o.chosen.plan.choice {
+        out.push(format!("Next task: {reason}"));
     }
     Ok(out)
 }
@@ -521,30 +732,136 @@ mod tests {
         let l = limits::Limits { five_hour: Some(limits::Window { used_pct: 10.0, resets_at: 5_000.0, allowed: true }), seven_day: None };
         s.put("limits", &serde_json::to_string(&l).unwrap()).unwrap();
         let caps = Caps { max_tokens_5h: Some(100_000), ..Default::default() };
-        assert_eq!(would(&s, &p, &caps, now).unwrap(), Decision::Go, "an empty queue waits for nothing");
+        let one = |caps: Caps| Tokens::single(caps, p);
+        assert_eq!(would(&s, &one(caps), now).unwrap(), Decision::Go, "an empty queue waits for nothing");
         let id = s.add_task(&NewTask { product: "shop", role: "engineer", title: "Build it", ..Default::default() }, 0.0).unwrap();
         s.add_run(&Run { task: id, ended: now - 10.0, input: 50_000, output: 5_000, outcome: "failed".into(), ..Default::default() }).unwrap();
-        let Decision::Sleep { until, reason, .. } = would(&s, &p, &caps, now).unwrap() else { panic!() };
+        let Decision::Sleep { until, reason, .. } = would(&s, &one(caps), now).unwrap() else { panic!() };
         assert_eq!(until, 5_000.0);
         assert!(reason.starts_with(&format!("#{id} waits for the 5-hour window: needs ~40k, 35k left after the 10k kept")), "{reason}");
-        let lines = report(&s, &p, &caps, now).unwrap();
+        let lines = report(&s, &one(caps), now).unwrap();
         assert!(lines[0].starts_with("jazari's budget: 5-hour 45k of 100k left (resets "), "{lines:?}");
         assert!(lines.iter().any(|l| l.starts_with(&format!("#{id} waits for the 5-hour window"))), "{lines:?}");
-        assert!(report(&s, &p, &Caps::default(), now).unwrap().is_empty());
-        let status = status_lines(&s, &p, &caps, now).unwrap();
+        assert!(!lines.iter().any(|l| l.contains("Claude token")), "the default token alone is not named: {lines:?}");
+        assert!(report(&s, &one(Caps::default()), now).unwrap().is_empty());
+        let status = status_lines(&s, &one(caps), now).unwrap();
         assert_eq!(status.len(), 2, "{status:?}");
         assert!(status[1].starts_with(&format!("Next task: #{id} waits for the 5-hour window")), "{status:?}");
     }
 
+    fn token(id: &str, caps: Caps) -> Token {
+        Token { id: id.into(), name: id.into(), caps, profile: token_profile(limits::Plan::Max5, false) }
+    }
+
+    fn two(auto_switch: bool) -> Tokens {
+        Tokens { list: vec![token("a", Caps::default()), token("b", Caps::default())], auto_switch }
+    }
+
+    /// A store with one ready task, and token `a` refused until its 5-hour window resets at 5000.
+    fn a_is_full() -> Store {
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        s.add_task(&NewTask { product: "shop", role: "engineer", title: "Build it", ..Default::default() }, 0.0).unwrap();
+        let l = limits::Limits { five_hour: Some(limits::Window { used_pct: 100.0, resets_at: 5_000.0, allowed: false }), seven_day: None };
+        limits::save_reading(&s, "a", &l).unwrap();
+        s
+    }
+
+    fn chosen(s: &Store, tokens: &Tokens, now: f64) -> (Option<String>, bool, Decision) {
+        let o = outlook(s, tokens, now).unwrap();
+        (o.in_use().map(|t| t.id.clone()), o.chosen.auto, o.decision())
+    }
+
     #[test]
-    fn with_several_tokens_the_first_that_runs_wins_else_the_earliest_wait() {
-        let plan = |choice: Choice| Plan { choice, waits: Vec::new(), low: false };
-        let wait = |until: f64| plan(Choice::Wait { until, reason: String::new() });
-        let plans = vec![("a".to_string(), wait(9.0)), ("b".to_string(), wait(5.0))];
-        assert_eq!(pick_tokens(&plans).unwrap().0, "b");
-        let plans = vec![("a".to_string(), wait(9.0)), ("b".to_string(), plan(Choice::Run { id: 1, estimate: 1 }))];
-        assert_eq!(pick_tokens(&plans).unwrap().0, "b");
-        assert_eq!(pick_tokens(&[("a".to_string(), plan(Choice::Empty))]).unwrap().0, "a");
-        assert!(pick_tokens(&[]).is_none());
+    fn with_automatic_switching_off_a_spent_token_waits_for_its_reset() {
+        let s = a_is_full();
+        let (id, auto, d) = chosen(&s, &two(false), 1_000.0);
+        assert_eq!((id.as_deref(), auto), (Some("a"), false));
+        let Decision::Sleep { until, reason, key } = d else { panic!("{d:?}") };
+        assert!(until > 5_000.0 && reason == "a: the 5-hour limit is used up", "{reason}");
+        assert!(key.starts_with("a:"), "each token's stop is announced on its own: {key}");
+    }
+
+    #[test]
+    fn with_automatic_switching_on_the_next_token_runs_and_the_first_comes_back_after_its_reset() {
+        let s = a_is_full();
+        let (id, auto, d) = chosen(&s, &two(true), 1_000.0);
+        assert_eq!((id.as_deref(), auto, d), (Some("b"), true, Decision::Go));
+        // The reading of `a` is old after its reset, so `a` is first again, and stays first: the
+        // work changed token once each way.
+        let picks: Vec<String> = (0..12).map(|i| chosen(&s, &two(true), 1_000.0 + f64::from(i) * 600.0).0.unwrap()).collect();
+        assert_eq!(picks.windows(2).filter(|w| w[0] != w[1]).count(), 1, "{picks:?}");
+        assert_eq!(picks.last().map(String::as_str), Some("a"));
+        // With both full, the work waits for the token that frees first.
+        let l = limits::Limits { five_hour: Some(limits::Window { used_pct: 100.0, resets_at: 3_000.0, allowed: false }), seven_day: None };
+        limits::save_reading(&s, "b", &l).unwrap();
+        let (id, _, d) = chosen(&s, &two(true), 1_000.0);
+        assert_eq!(id.as_deref(), Some("b"));
+        assert!(matches!(d, Decision::Sleep { until, .. } if until < 5_000.0), "{d:?}");
+    }
+
+    #[test]
+    fn a_refusal_stops_only_its_own_token() {
+        let s = a_is_full();
+        limits::set_backoff(&s, "b", 9_000.0).unwrap();
+        let tokens = two(true);
+        let o = outlook(&s, &tokens, 1_000.0).unwrap();
+        assert!(o.on[1].gate.as_ref().is_some_and(|g| g.1 == "b: a usage limit refused the last run"));
+        assert_eq!(limits::backoff_until(&s, DEFAULT_TOKEN), None, "the default token is not touched");
+        let fresh = Store::memory();
+        limits::set_backoff(&fresh, "b", 9_000.0).unwrap();
+        let o = outlook(&fresh, &tokens, 1_000.0).unwrap();
+        assert!(o.on[0].gate.is_none() && o.on[1].gate.is_some());
+    }
+
+    #[test]
+    fn the_saved_tokens_keep_their_order_plan_and_caps_and_skip_unusable_ones() {
+        use serde_json::json;
+        let j = json!({"plan": "max20", "max_tokens_5h": 500_000, "claude_auto_switch": true, "claude_tokens": [
+            {"id": "work", "name": "Work", "plan": "max5", "caps": {"max_tokens_5h": 200_000}},
+            {"id": "off", "name": "Off", "use": false},
+            {"id": "default", "name": "default", "mine": true},
+            {"id": "nosecret", "name": "No secret"},
+        ]});
+        let caps = Caps::from_settings(&j);
+        let t = tokens_from(&j, &caps, limits::Plan::Max20, &|id| id != "nosecret");
+        assert!(t.auto_switch && t.named());
+        assert_eq!(t.list.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["work", "default"], "a skipped token and one with no secret are never used");
+        let (work, default) = (&t.list[0], &t.list[1]);
+        assert_eq!((work.profile.plan, work.caps.max_tokens_5h, work.profile.reserve_5h), (limits::Plan::Max5, Some(200_000), 5.0));
+        assert_eq!((default.profile.plan, default.caps.max_tokens_5h), (limits::Plan::Max20, Some(500_000)));
+        assert_eq!(default.profile, limits::Plan::Max20.profile(), "the reserve for the founder's sessions stays on their own account");
+        // An old setup: one default token with today's plan and caps.
+        let old = json!({"plan": "max5"});
+        let t = tokens_from(&old, &Caps::default(), limits::Plan::Max5, &|_| true);
+        assert_eq!(t, Tokens::single(Caps::default(), limits::Plan::Max5.profile()));
+        assert!(!t.named());
+        assert!(tokens_from(&old, &Caps::default(), limits::Plan::Max5, &|_| false).list.is_empty());
+    }
+
+    #[test]
+    fn with_no_usable_token_only_work_that_needs_none_runs() {
+        let s = a_is_full();
+        let none = Tokens { list: Vec::new(), auto_switch: true };
+        let o = outlook(&s, &none, 1_000.0).unwrap();
+        assert!(o.in_use().is_none());
+        assert!(matches!(o.decision(), Decision::Sleep { reason, .. } if reason == NO_TOKEN));
+        let cands = [Candidate { id: 7, priority: 0, waiting_since: 0.0, estimate: 0, urgent: false }];
+        assert_eq!(choose(&cands, &[], true, false, 1_000.0).plan.choice, Choice::Run { id: 7, estimate: 0 });
+    }
+
+    #[test]
+    fn the_limits_text_names_the_token_in_use_and_each_token_s_budget() {
+        let s = a_is_full();
+        let caps = Caps { max_tokens_5h: Some(100_000), ..Default::default() };
+        let tokens = Tokens { list: vec![token("a", caps), token("b", Caps { max_tokens_5h: Some(300_000), ..Default::default() })], auto_switch: true };
+        let id = s.ready_tasks_except(&[]).unwrap()[0].id;
+        s.add_run(&Run { task: id, ended: 900.0, input: 20_000, outcome: "failed".into(), token: Some("b".into()), ..Default::default() }).unwrap();
+        let lines = report(&s, &tokens, 1_000.0).unwrap();
+        assert_eq!(lines[0], "Claude token in use: b, because the tokens before it can't run the next task now (automatic switching on)", "{lines:?}");
+        assert!(lines[1].starts_with("  a: 5h 100% (resets ") && lines[1].contains("budget 5-hour 100k of 100k left") && lines[1].contains("waits until"), "{lines:?}");
+        assert!(lines[2].starts_with("  ▸ b: 5h no reading") && lines[2].contains("budget 5-hour 280k of 300k left (rolling window)"), "{lines:?}");
+        let status = status_lines(&s, &tokens, 1_000.0).unwrap();
+        assert_eq!(status.len(), 3, "{status:?}");
     }
 }

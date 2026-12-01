@@ -72,7 +72,8 @@ pub fn draw(f: &mut Frame, area: Rect, v: &BuildView) {
         Constraint::Length(needs_h),
         Constraint::Min(3),
         Constraint::Length(input_h),
-        Constraint::Length(2),
+        // One line per Claude token when there are several (token wiring).
+        Constraint::Length(1 + v.snap.limits.lines().count().clamp(1, 4) as u16),
     ])
     .areas(inner);
 
@@ -323,8 +324,8 @@ fn draw_status(f: &mut Frame, area: Rect, v: &BuildView) {
         None if !v.checks => Line::from(dim(" This computer can't ask for Touch ID, so approvals are refused here. Answers are sent and recorded in the actions log.")),
         None => Line::default(),
     });
-    if !v.snap.limits.is_empty() {
-        lines.push(Line::from(dim(format!(" {}", v.snap.limits))));
+    for l in v.snap.limits.lines() {
+        lines.push(Line::from(dim(format!(" {l}"))));
     }
     f.render_widget(Paragraph::new(lines), area);
 }

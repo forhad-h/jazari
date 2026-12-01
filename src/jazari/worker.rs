@@ -206,16 +206,14 @@ pub trait Runner {
 
 /// `docker exec` into the product's container. The Claude login token reaches docker through
 /// its environment (`-e NAME` with no value), never through its arguments.
-pub struct Docker {
-    /// The token for a Claude run that is given none: read again at the start of each run, so
-    /// a change of the saved tokens reaches the next run with no restart.
-    pub token: Box<dyn Fn() -> anyhow::Result<String>>,
-}
+pub struct Docker;
 
 impl Runner for Docker {
+    /// A Claude run gets the token that the supervisor picked before the task ([`run_with`]), so
+    /// this runs only checks and git, which never get one.
     fn run(&self, container: &str, workdir: &str, command: &[String], with_token: bool, line: &mut dyn FnMut(&str)) -> anyhow::Result<i32> {
-        let token = if with_token { Some((self.token)()?) } else { None };
-        self.run_as(container, workdir, command, token.as_deref(), line)
+        anyhow::ensure!(!with_token, "a Claude run needs the token that the supervisor picked for it");
+        self.run_as(container, workdir, command, None, line)
     }
 
     fn run_as(&self, container: &str, workdir: &str, command: &[String], token: Option<&str>, line: &mut dyn FnMut(&str)) -> anyhow::Result<i32> {
@@ -516,17 +514,9 @@ impl Reader {
     }
 }
 
-/// Runs one task on the runner's own choice of token and reads its outcome. A worker that can't
-/// start is a failure, not an error.
-pub fn run(runner: &dyn Runner, task: &Task, s: &Setup) -> Outcome {
-    let mut reader = Reader::new(s.workdir);
-    finish(runner.run(s.container, s.workdir, &args(task, s), true, &mut |l| reader.line(l)), reader, s)
-}
-
-/// Runs one task on the Claude token `token` (`accounts::active_token_for_run`), and reads its
-/// outcome. The run keeps this token to its end. The supervisor calls it once it picks the token
-/// before each task; until then [`run`] reads the first usable token for each run.
-#[allow(dead_code)]
+/// Runs one task on the Claude token `token` (the secret of the token that the supervisor picked
+/// before the task), and reads its outcome. The run keeps this token to its end, even when the
+/// saved tokens change meanwhile. A worker that can't start is a failure, not an error.
 pub fn run_with(runner: &dyn Runner, task: &Task, s: &Setup, token: &str) -> Outcome {
     let mut reader = Reader::new(s.workdir);
     finish(runner.run_as(s.container, s.workdir, &args(task, s), Some(token), &mut |l| reader.line(l)), reader, s)
@@ -606,8 +596,9 @@ pub mod tests {
         let s = Setup { container: "c", workdir: "/w", base: "main", model: "m", max_turns: 1, system_prompt: "", max_follow_ups: 0, read_only: false };
         run_with(&r, &task(), &s, "token-a");
         run_with(&r, &task(), &s, "token-b");
-        run(&r, &task(), &s);
-        assert_eq!(*r.0.borrow(), [Some("token-a".to_string()), Some("token-b".to_string()), Some("the runner's own".to_string())]);
+        assert_eq!(*r.0.borrow(), [Some("token-a".to_string()), Some("token-b".to_string())]);
+        let refused = Docker.run("c", "/w", &["true".to_string()], true, &mut |_| {});
+        assert!(refused.is_err(), "a Claude run never starts without the token picked for it");
     }
 
     fn read(lines: &[String]) -> Outcome {
