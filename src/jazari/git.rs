@@ -233,6 +233,44 @@ pub fn discard(repo: &Path, s: &Staged) {
     remove_worktree(repo, &s.dir);
 }
 
+/// The URL of the repo's `origin` remote, if it has one.
+pub fn origin_url(repo: &Path) -> Option<String> {
+    run(repo, &["remote", "get-url", "origin"]).ok().filter(|u| !u.is_empty())
+}
+
+/// The arguments that push one task branch to `origin` and nothing else: the explicit refspec
+/// `refs/heads/<branch>:refs/heads/<branch>`, with a lease on that one ref. `lease` is the commit
+/// the remote branch must have now; None means it must not exist yet. `delete` pushes the empty
+/// source instead, which deletes only that remote branch.
+pub fn push_args(branch: &str, lease: Option<&str>, delete: bool) -> anyhow::Result<Vec<String>> {
+    anyhow::ensure!(valid_branch(branch), "refusing to push {branch:?}: not a jazari task branch");
+    let dst = format!("refs/heads/{branch}");
+    let spec = if delete { format!(":{dst}") } else { format!("{dst}:{dst}") };
+    Ok(vec!["push".into(), "--no-verify".into(), "--quiet".into(), format!("--force-with-lease={dst}:{}", lease.unwrap_or("")), "origin".into(), spec])
+}
+
+/// Runs a push from the host repo. It never asks for a password: a push that needs one fails.
+fn push(repo: &Path, args: &[String]) -> anyhow::Result<()> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(repo).args(safety()?).args(args).stdin(Stdio::null()).env("GIT_TERMINAL_PROMPT", "0");
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+    let out = cmd.output()?;
+    anyhow::ensure!(out.status.success(), "git push failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    Ok(())
+}
+
+/// Pushes a task branch to `origin`. See [`push_args`].
+pub fn push_branch(repo: &Path, branch: &str, lease: Option<&str>) -> anyhow::Result<()> {
+    push(repo, &push_args(branch, lease, false)?)
+}
+
+/// Deletes a task branch on `origin`, only while it still points at `sha`.
+pub fn delete_remote_branch(repo: &Path, branch: &str, sha: &str) -> anyhow::Result<()> {
+    push(repo, &push_args(branch, Some(sha), true)?)
+}
+
 /// The files whose added lines look like credentials.
 pub fn secrets(repo: &Path, base: &str, rev: &str) -> Vec<String> {
     let Ok(diff) = run(repo, &["diff", "--unified=0", "--no-color", &format!("{base}...{rev}")]) else { return Vec::new() };
@@ -423,6 +461,19 @@ pub mod tests {
         run(&r, &["branch", "develop"]).unwrap();
         assert_eq!(default_branch(&r).unwrap(), "develop");
         std::fs::remove_dir_all(r).ok();
+    }
+
+    #[test]
+    fn a_push_names_only_the_task_branch_with_a_lease_on_it() {
+        let a = push_args("jazari/task-7", None, false).unwrap();
+        assert_eq!(a, ["push", "--no-verify", "--quiet", "--force-with-lease=refs/heads/jazari/task-7:", "origin", "refs/heads/jazari/task-7:refs/heads/jazari/task-7"]);
+        let a = push_args("jazari/task-7", Some("abc"), false).unwrap();
+        assert!(a.contains(&"--force-with-lease=refs/heads/jazari/task-7:abc".to_string()));
+        let d = push_args("jazari/task-7", Some("abc"), true).unwrap();
+        assert_eq!(d.last().unwrap(), ":refs/heads/jazari/task-7", "a delete names only that branch");
+        for other in ["main", "develop", "refs/heads/main", "jazari/task-7:main"] {
+            assert!(push_args(other, None, false).is_err() && push_args(other, Some("x"), true).is_err(), "{other}");
+        }
     }
 
     #[test]

@@ -71,6 +71,7 @@ pub const SPECS: &[Spec] = &[
     spec("forget", "<id>", "drop a preference", "/forget 4", Scope::Both, "Preferences"),
     spec("mode", "[product] normal|autonomous", "stop after your tasks, or keep improving the product", "/mode autonomous", Scope::Both, "Settings"),
     spec("autoanswer", "[product] on|off", "let jazari answer routine questions, or send each one to you", "/autoanswer off", Scope::Both, "Settings"),
+    spec("ci", "[product] on|off", "run the product's GitHub CI on each task branch before it merges; on only at your computer", "/ci on", Scope::Both, "Settings"),
     spec("pause", "[30m|2h|1d]", "start no new task; a running task finishes", "/pause 2h", Scope::Both, "Settings"),
     spec("resume", "", "start tasks again after /pause", "/resume", Scope::Both, "Settings"),
     spec("plan", "[pro|max5|max20]", "show your Claude plan; set it at your computer", "/plan", Scope::Both, "Settings"),
@@ -131,6 +132,8 @@ pub enum Command {
     Forget(i64),
     Mode { product: String, mode: String },
     AutoAnswer { product: String, on: bool },
+    /// CI on GitHub for a product's task branches.
+    Ci { product: String, on: bool },
     Pause(Option<String>),
     Resume,
     Limits,
@@ -179,6 +182,7 @@ impl Command {
             Command::Forget(_) => "forget",
             Command::Mode { .. } => "mode",
             Command::AutoAnswer { .. } => "autoanswer",
+            Command::Ci { .. } => "ci",
             Command::Pause(_) => "pause",
             Command::Resume => "resume",
             Command::Limits => "limits",
@@ -199,6 +203,8 @@ impl Command {
     pub fn scope(&self) -> Scope {
         match self {
             Command::Plan(Some(_)) => Scope::Terminal,
+            // Turning CI on lets jazari push task branches with the Mac's GitHub login.
+            Command::Ci { on: true, .. } => Scope::Terminal,
             _ => self.spec().map_or(Scope::Both, |s| s.scope),
         }
     }
@@ -218,6 +224,7 @@ impl Command {
                 | Command::Proposal { accept: true, .. }
                 | Command::Mode { .. }
                 | Command::AutoAnswer { .. }
+                | Command::Ci { .. }
         ) || matches!(self, Command::Confirm { choice, .. } if choice == "answer" || choice == "idea")
     }
 
@@ -247,6 +254,7 @@ impl Command {
             Command::Proposal { id, .. } => format!("accept proposal #{id}"),
             Command::Mode { product, mode } => format!("set {product} to {mode} mode"),
             Command::AutoAnswer { product, .. } => format!("change who answers the questions for {product}"),
+            Command::Ci { product, on } => format!("turn CI on GitHub {} for {product}", if *on { "on" } else { "off" }),
             Command::Confirm { choice, .. } if choice == "answer" => "send your answer to a build task".into(),
             Command::Confirm { .. } => "queue your idea".into(),
             _ => "run a build command".into(),
@@ -342,6 +350,11 @@ pub fn parse(text: &str, ctx: &Ctx) -> Command {
             "off" => Some(Command::AutoAnswer { product, on: false }),
             _ => None,
         }),
+        "ci" => needs_product("ci", &|product, s| match s.to_ascii_lowercase().as_str() {
+            "on" => Some(Command::Ci { product, on: true }),
+            "off" => Some(Command::Ci { product, on: false }),
+            _ => None,
+        }),
         "pause" => Command::Pause(arg(rest)),
         "resume" => Command::Resume,
         "limits" => Command::Limits,
@@ -424,6 +437,7 @@ pub trait Ops {
     fn forget(&self, id: i64) -> anyhow::Result<String>;
     fn mode(&self, product: &str, mode: &str) -> anyhow::Result<String>;
     fn auto_answer(&self, product: &str, on: bool) -> anyhow::Result<String>;
+    fn ci(&self, product: &str, on: bool) -> anyhow::Result<String>;
     fn limits(&self) -> anyhow::Result<String>;
     /// The newest messages with what came of each, or the trail of message `id`.
     fn messages(&self, id: Option<i64>) -> anyhow::Result<String>;
@@ -492,6 +506,7 @@ fn run(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> Result<St
         match (&cmd, cmd.scope()) {
             (Command::HostOnly, _) => return Err(HOST_ONLY.into()),
             (Command::Plan(Some(_)), _) => return Err("You can set the plan only at your computer: type /plan <plan> in the build shell (`jazari build`).".into()),
+            (Command::Ci { on: true, .. }, _) => return Err("You can turn CI on GitHub on only at your computer: type /ci <product> on in the build shell (`jazari build`). /ci <product> off works here.".into()),
             (_, Scope::Shell) => return Err(format!("/{} works only in the build shell at your computer.", cmd.spec().map_or("", |s| s.name))),
             (_, Scope::Terminal) => {
                 return Err(format!("/{} works only at your computer: type it in the build shell, which `jazari build` opens.", cmd.spec().map_or("", |s| s.name)));
@@ -521,6 +536,7 @@ fn run(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> Result<St
         Command::Forget(id) => done(ops.forget(id)),
         Command::Mode { product, mode } => about(&product, ops.mode(&product, &mode)),
         Command::AutoAnswer { product, on } => about(&product, ops.auto_answer(&product, on)),
+        Command::Ci { product, on } => about(&product, ops.ci(&product, on)),
         Command::Pause(d) => done(ops.pause(d.as_deref())),
         Command::Resume => done(ops.resume()),
         Command::Limits => done(ops.limits()),
@@ -740,7 +756,13 @@ impl Ops for Machine {
             return Ok("There are no products yet. Send /new <name> <idea> to start one.".into());
         }
         let current = current_product(&store);
-        let mut out: Vec<String> = products.iter().map(|p| format!("{}{} ({})", if current.as_deref() == Some(&p.name) { "▸ " } else { "  " }, p.name, p.mode)).collect();
+        let mut out: Vec<String> = products
+            .iter()
+            .map(|p| {
+                let ci = if store.ci_on(&p.name).unwrap_or(false) { ", CI on GitHub" } else { "" };
+                format!("{}{} ({}{ci})", if current.as_deref() == Some(&p.name) { "▸ " } else { "  " }, p.name, p.mode)
+            })
+            .collect();
         out.push(match current {
             Some(c) => format!("The current product is {c}. /use <product> changes it."),
             None => "No product is current. /use <product> chooses one.".into(),
@@ -836,6 +858,10 @@ impl Ops for Machine {
         super::set_auto_answers(&super::open()?, product, on)
     }
 
+    fn ci(&self, product: &str, on: bool) -> anyhow::Result<String> {
+        super::set_ci(&super::open()?, product, on)
+    }
+
     fn limits(&self) -> anyhow::Result<String> {
         super::limits_report(&super::open()?, &limits::plan().profile(), &limits::caps(), crate::now()).map(|s| s.trim_end().to_string())
     }
@@ -908,6 +934,9 @@ pub(crate) mod tests {
         assert_eq!(parse("/prefer all Copy Keep it short", &c), Command::Prefer { product: "all".into(), area: "copy".into(), rule: "Keep it short".into() });
         assert!(matches!(parse("/mode fast", &c), Command::Unknown(_)));
         assert!(matches!(parse("/autoanswer maybe", &c), Command::Unknown(_)));
+        assert_eq!(parse("/ci on", &c), Command::Ci { product: "shop".into(), on: true });
+        assert_eq!(parse("/ci notes OFF", &c), Command::Ci { product: "notes".into(), on: false });
+        assert!(matches!(parse("/ci", &c), Command::Unknown(_)) && matches!(parse("/ci later", &c), Command::Unknown(_)));
 
         // With no current product, a command that needs one asks which.
         let none = ctx(&["shop", "notes"], None);
@@ -1075,6 +1104,9 @@ pub(crate) mod tests {
         fn auto_answer(&self, p: &str, on: bool) -> anyhow::Result<String> {
             self.note(format!("autoanswer {p} {on}"))
         }
+        fn ci(&self, p: &str, on: bool) -> anyhow::Result<String> {
+            self.note(format!("ci {p} {on}"))
+        }
         fn limits(&self) -> anyhow::Result<String> {
             Ok("limits".into())
         }
@@ -1111,7 +1143,7 @@ pub(crate) mod tests {
     fn telegram_refuses_the_commands_for_the_computer_and_replies_name_the_product() {
         let ops = FakeOps { ctx: ctx(&["shop"], Some("shop")), ..Default::default() };
         let run = |t: &str, s: Surface| reply(parse(t, &ops.ctx), s, &ops, false).text;
-        for t in ["/add shop ~/code/shop", "/report 3", "/reports", "/team", "/plan max5", "/quit"] {
+        for t in ["/add shop ~/code/shop", "/report 3", "/reports", "/team", "/plan max5", "/ci on", "/quit"] {
             let reply = run(t, Surface::Telegram);
             assert!(reply.contains("at your computer") || reply.contains("build shell"), "{t}: {reply}");
         }
@@ -1128,12 +1160,14 @@ pub(crate) mod tests {
         assert_eq!(ops.log.borrow()[4], "feedback shop make the buttons green");
         assert!(run("/resume", Surface::Telegram).starts_with("Couldn't: nothing to resume"));
         assert!(run("/answer 4 yes", Surface::Terminal).contains("ok"));
+        assert_eq!(run("/ci off", Surface::Telegram), "[shop] ok", "turning CI off works from Telegram");
+        assert_eq!(run("/ci on", Surface::Terminal), "[shop] ok");
     }
 
     #[test]
     fn approvals_answers_and_new_work_need_presence_in_the_shell() {
         let c = ctx(&["shop"], Some("shop"));
-        for t in ["/answer 3 yes", "/approve 3", "/idea x", "/task x", "/run red-team", "/new a b", "/add a b", "/mode normal", "/autoanswer on", "/accept 1"] {
+        for t in ["/answer 3 yes", "/approve 3", "/idea x", "/task x", "/run red-team", "/new a b", "/add a b", "/mode normal", "/autoanswer on", "/ci on", "/ci off", "/accept 1"] {
             assert!(parse(t, &c).needs_presence(), "{t}");
         }
         for t in ["/deny 3", "/ignore 1", "/run", "/status", "/feedback x", "/pause", "/use shop"] {

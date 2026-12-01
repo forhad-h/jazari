@@ -631,6 +631,16 @@ impl Store {
         self.put(&format!("auto_answers:{product}"), if on { "on" } else { "off" })
     }
 
+    /// Whether jazari runs a product's CI on GitHub for its task branches. Off unless turned on.
+    pub fn ci_on(&self, product: &str) -> anyhow::Result<bool> {
+        Ok(self.get(&format!("ci:{product}"))?.as_deref() == Some("on"))
+    }
+
+    pub fn set_ci(&self, product: &str, on: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(self.product(product)?.is_some(), "no product called {product}");
+        self.put(&format!("ci:{product}"), if on { "on" } else { "off" })
+    }
+
     pub fn task(&self, id: i64) -> anyhow::Result<Option<Task>> {
         Ok(self.conn.query_row(&format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?1"), [id], task_from).optional()?)
     }
@@ -1035,6 +1045,11 @@ mod tests {
         s.set_mode("shop", "autonomous").unwrap();
         assert_eq!(s.product("shop").unwrap().unwrap().mode, "autonomous");
         assert!(s.set_mode("shop", "wild").is_err() && s.set_mode("nope", "normal").is_err());
+        assert!(!s.ci_on("shop").unwrap(), "CI on GitHub is off by default");
+        s.set_ci("shop", true).unwrap();
+        assert!(s.ci_on("shop").unwrap());
+        s.set_ci("shop", false).unwrap();
+        assert!(!s.ci_on("shop").unwrap() && s.set_ci("nope", true).is_err());
         let a = s.add_task(&NewTask { product: "shop", role: "engineer", title: "low", brief: "", priority: 0, parent: None, ..Default::default() }, 1.0).unwrap();
         let b = s.add_task(&NewTask { product: "shop", role: "engineer", title: "high", brief: "", priority: 5, parent: None, ..Default::default() }, 2.0).unwrap();
         let c = s.add_task(&NewTask { product: "shop", role: "engineer", title: "high, newer", priority: 5, ..Default::default() }, 3.0).unwrap();

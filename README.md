@@ -552,6 +552,7 @@ jazari dashboard. In the paired chat:
 | `/accept <id>`, `/ignore <id>` | Decide on a proposal: a new check, or a change from the team retro |
 | `/feedback`, `/prefer`, `/prefs`, `/forget` | Your preferences (see "It learns how you like the work" in Building products) |
 | `/mode [product] normal\|autonomous`, `/autoanswer [product] on\|off` | How a product works, and who answers routine questions |
+| `/ci [product] on\|off` | Run the product's GitHub CI on each task branch before it merges (see "CI on GitHub"). You turn it on only at your computer |
 | `/pause [30m\|2h\|1d]` and `/resume` | Pause product work: the supervisor starts no new task. Your own sessions are not affected |
 | `/limits`, `/plan` | The usage and your caps, and your Claude plan |
 | `/messages`, `/messages <id>` | Your recent messages and what came of each, or the full trail of one message |
@@ -682,6 +683,7 @@ jazari build messages                                                # your mess
 jazari build personas                                                # the roles workers take
 jazari build mode notes autonomous                                   # keep improving it after your tasks (or: normal)
 jazari build auto-answer notes off                                   # send every worker question to you (default: on)
+jazari build ci notes on                                             # run the product's GitHub CI on each task branch (default: off)
 jazari build feedback notes "Keep the screen text short"             # how you like the work; learned after a few times
 jazari build prefer all design "Primary buttons are green"           # a preference that applies at once
 jazari build prefs                                                   # what jazari learned about you
@@ -776,26 +778,55 @@ worker writes can run there. A branch with new commits passes these gates in ord
 
    Code without a checks script fails this gate. The commit that passes is pinned: every later stage judges
    it, and the merge uses exactly that commit.
-2. **The evaluator.** A separate, read-only judge with a fresh context scores the work against the builder's role
+2. **CI on GitHub**, only when the product has it on (see "CI on GitHub" after this list). jazari pushes the
+   task branch, and the next gate starts after the product's workflows pass on the pinned commit.
+3. **The evaluator.** A separate, read-only judge with a fresh context scores the work against the builder's role
    rubric (`assets/jazari/rubrics.md`):
    - every role is judged on: done as asked, claims match evidence, scope, and no secrets;
    - each kind of work adds its own criteria: code, plan, design, docs or security.
 
-   Each criterion is pass or fail, with evidence. The harness's check output is given to the judge as evidence,
-   so a claim like "the tests pass" is verified, not believed. To pass:
+   Each criterion is pass or fail, with evidence. The harness's check output and the CI result are given to the
+   judge as evidence, so a claim like "the tests pass" is verified, not believed. When CI on GitHub is off, the
+   judge is told so, and it does not ask for CI proof that a worker can't get. To pass:
    - every critical criterion must pass;
    - at least 80% of all criteria must pass;
    - the overall score must be 4 or 5.
-3. **Code review, then security review.** Both reviewers are read-only. Changes to `*.md` files only skip both
+4. **Code review, then security review.** Both reviewers are read-only. Changes to `*.md` files only skip both
    reviews; any other change, `team/checks.sh` included, gets both.
-4. **The merge queue.** The merge commit is built aside, `team/checks.sh` runs again on the merged result, and
+5. **The merge queue.** The merge commit is built aside, `team/checks.sh` runs again on the merged result, and
    only then does the base branch move. The base branch is `develop` when the repo has one, so `main` keeps
    only your releases. Without `develop`, it is `main`, then `master`.
 
 A failed gate sends a fix task back to the role that built the branch. The fix carries the findings, the failed
 criteria and the original spec. After three rounds the task waits for you. A merge that conflicts goes back to
-the builder. If your checkout of `main` has uncommitted changes, the merge waits until it is clean. jazari doesn't
-push.
+the builder. If your checkout of `main` has uncommitted changes, the merge waits until it is clean. jazari pushes nothing,
+except a task branch for CI on GitHub when you turn it on.
+
+**CI on GitHub.** Workers can't push, because they have no GitHub login and the proxy limits their network.
+So a worker can't prove that the product's GitHub workflows pass, for example a Windows job. Turn CI on for a
+product with `jazari build ci <product> on` (or `/ci on` in the build shell). Then jazari runs CI for the
+workers:
+
+1. A branch passes the checks and the secret scan. Then jazari pushes only that branch from your computer, with
+   a lease on that one branch: `git push --force-with-lease=refs/heads/jazari/task-N:<last pushed commit>
+   origin refs/heads/jazari/task-N:refs/heads/jazari/task-N`. No worker sees a token.
+2. On later ticks, jazari reads the runs for that branch and commit with `gh run list`, once a minute. The
+   supervisor does other work in the meantime.
+3. When every run passes, the evaluator starts with the result as evidence, and the merge can follow.
+   - A failed run sends a fix task to the builder. The fix carries the failed jobs and the end of their log
+     (`gh run view --log-failed`).
+   - Runs that don't finish within 45 minutes count as "CI timed out", and a fix task goes to the builder.
+4. After the merge, jazari deletes the remote task branch. It deletes the branch only if the branch still has
+   the commit that jazari pushed.
+
+jazari never pushes another branch, never opens or merges a pull request on GitHub, and never changes another
+remote branch. CI needs a GitHub `origin`, `gh` logged in (`gh auth login`), and a workflow that runs on pushes
+to `jazari/**` branches. Sometimes one of these is missing, or no run starts within 10 minutes. Then jazari
+continues without CI, tells the evaluator, and tells you on Telegram once a day. The merge of a commit waits
+for CI to pass. A commit that was evaluated before you turned CI on gets CI before its merge. `/ci off` works
+from Telegram too. `/ci on` needs Touch ID or the Mac password, and works only at your computer. Each push and result is in the
+audit record (`ci.pushed`, `ci.passed`, `ci.failed`, `ci.skipped`, `ci.deleted`). `/products` shows which
+products have CI on.
 
 **Quality per role.** Every judgment is recorded. `jazari build quality` shows, for each role and gate:
 - how often it ran;
@@ -1146,8 +1177,8 @@ the build shell (`jazari build`) and Telegram, for example `/idea`, `/task`, `/n
   and you can go on using the view in that time. Until the reply comes back, `esc` and `B` do not
   close the view, so the reply is not lost.
 - Some commands ask for Touch ID or the Mac password in the shell, and they ask for it here too.
-  These are answers, approvals, accepted proposals, new products, ideas, tasks, `/mode` and
-  `/autoanswer`. Without
+  These are answers, approvals, accepted proposals, new products, ideas, tasks, `/mode`,
+  `/autoanswer` and `/ci`. Without
   Touch ID, the view refuses them with the same message as the keys.
 - When a command fails, the line that you typed comes back in the command line, so that you can
   change it. When the failed command was a choice, the choices stay, so the same number picks it

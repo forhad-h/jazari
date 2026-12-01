@@ -9,6 +9,7 @@ mod audit;
 mod bridge;
 mod cadence;
 mod card;
+mod ci;
 mod classify;
 pub mod commands;
 pub mod dashboard;
@@ -169,6 +170,14 @@ pub enum JazariCmd {
     /// the default), or send every question to you (`off`).
     #[command(alias = "autoanswer")]
     AutoAnswer {
+        product: String,
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
+    /// Run the product's own GitHub CI on each task branch before it merges (`on`), or not (`off`,
+    /// the default). jazari pushes only the task branch, from your computer, and deletes it again
+    /// after the merge.
+    Ci {
         product: String,
         #[arg(value_parser = ["on", "off"])]
         state: String,
@@ -498,6 +507,10 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
             println!("{}", set_auto_answers(&open()?, &product, state == "on")?);
             Ok(())
         }
+        JazariCmd::Ci { product, state } => {
+            println!("{}", set_ci(&open()?, &product, state == "on")?);
+            Ok(())
+        }
         JazariCmd::Feedback { product, text } => {
             println!("{}", feedback(&open()?, &product, &text.join(" "))?);
             Ok(())
@@ -642,6 +655,17 @@ fn plan(set: Option<&str>) -> anyhow::Result<String> {
 fn set_auto_answers(store: &store::Store, product: &str, on: bool) -> anyhow::Result<String> {
     store.set_auto_answers(product, on)?;
     Ok(if on { format!("jazari answers routine questions for {product} with the worker's recommended option.") } else { format!("Every question for {product} now comes to you.") })
+}
+
+fn set_ci(store: &store::Store, product: &str, on: bool) -> anyhow::Result<String> {
+    store.set_ci(product, on)?;
+    Ok(if on {
+        format!(
+            "CI on GitHub is on for {product}. After a task branch passes the local checks, jazari pushes that branch to `origin` and waits for the workflows before evaluation and merge. It needs a GitHub `origin`, `gh` logged in, and a workflow that runs on pushes to `jazari/**` branches."
+        )
+    } else {
+        format!("CI on GitHub is off for {product}. jazari pushes nothing, and the local checks are the gate.")
+    })
 }
 
 /// Queues one task for a role.
@@ -1099,6 +1123,7 @@ fn run_supervisor(once: bool, skip_evals: bool) -> anyhow::Result<()> {
         store: &store,
         runner: &runner,
         repo: &supervisor::Git,
+        github: &ci::Gh,
         profile,
         caps: &limits::caps,
         now: &now,
