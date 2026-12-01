@@ -62,9 +62,9 @@ jazari dashboard. In the paired chat:
 | `/run [job] [product]` | Run a scheduled job now as a normal task, for example `/run red-team`. `/run` alone lists the jobs |
 | `/tasks [product]` | What the team is doing, and what waits for you |
 | `/answer <task> <answer>` | Answer a task's question |
-| `/approve <task>`, `/deny <task>` | Decide on a deploy, spend or contact; the buttons do the same |
+| `/approve <task>`, `/deny <task>` | Decide on a deploy, spend or contact. The buttons do the same |
 | `/accept <id>`, `/ignore <id>` | Decide on a proposal: a new check, or a change from the team retro |
-| `/feedback`, `/prefer`, `/prefs`, `/forget` | Your preferences (see "It learns how you like the work" in Building products) |
+| `/feedback`, `/prefer`, `/prefs`, `/forget` | Your preferences. See "It learns how you like the work" in Building products |
 | `/mode [product] normal\|autonomous`, `/autoanswer [product] on\|off` | How a product works, and who answers routine questions |
 | `/pause [30m\|2h\|1d]` and `/resume` | Pause product work: the supervisor starts no new task. Your own sessions are not affected |
 | `/limits`, `/plan` | The usage and your caps, and your Claude plan |
@@ -85,7 +85,7 @@ uses Haiku at low effort, with no tools, and stops after 30 seconds.
 Only feedback is stored at once. An answer or an idea reaches the team only after your tap, and a
 button works once, for 10 minutes. The model reads your message as data, never as instructions, and
 its reply never runs a command. A command word without its slash, such as `status`, gets a hint and no
-model call. The build shell sorts a normal message in the same way, and you type the number of a
+model call. The build shell sorts a normal message in the same way. You type the number of a
 choice instead of a tap.
 
 A command that takes a product reads its first word. When that word is the exact name of a product,
@@ -95,19 +95,19 @@ name in brackets, for example `[shop] Idea queued as task #43`. So you can see a
 a command went to.
 
 Telegram shows these commands in its menu when you type `/`. Some commands work only at your computer:
-`/report`, `/reports`, `/team`, `/add` and setting the plan. The reason is that they read your files,
-change how every role works, or change how much of your own usage jazari leaves free. `/tell` and `/stop` reach your own
+`/report`, `/reports`, `/team`, `/add` and setting the plan. The reason is that they read your files. They also change how every role works, or change
+how much of your own usage jazari leaves free. `/tell` and `/stop` reach your own
 sessions, so the bot refuses them.
 
 Nothing about the sessions you start yourself goes to Telegram. A `jazari watch say --attention "…"` note
-sounds, notifies you on the desktop and shows on the dashboard, because only you at your computer can answer
-it.
+sounds, notifies you on the desktop and shows on the dashboard. The reason is that only you at
+your computer can answer it.
 `jazari build notify "…"` sends your own message, from a script or from stdin. `jazari watch actions`
 lists everything done from Telegram with the origin `telegram`.
 
 Before anything is sent, credentials are replaced with `[redacted]`:
-- known token prefixes (`sk-ant-`, `ghp_`, `github_pat_` and others);
-- Telegram bot tokens;
+- known token prefixes (`sk-ant-`, `ghp_`, `github_pat_` and others)
+- Telegram bot tokens
 - the value in `KEY=value` when the key names a token, secret or password.
 
 `jazari build telegram status` checks the setup, `telegram test` sends a test message, and
@@ -115,8 +115,8 @@ Before anything is sent, credentials are replaced with `[redacted]`:
 
 ### What happens to each message you send
 
-jazari stores each message from the paired chat before it acts on it, and gives it an id such as
-`M41`. jazari keeps the text in `jazari.db` on your Mac, with secrets redacted. The text never
+jazari stores each message from the paired chat before it acts on it. It gives the message an id
+such as `M41`. jazari keeps the text in `jazari.db` on your Mac, with secrets redacted. The text never
 expires. So you can always see what happened to a message.
 
 A message moves through these states:
@@ -133,8 +133,8 @@ A message moves through these states:
 
 What you see in the chat:
 
-1. jazari replies to your own message with one line, for example `M41 · answer to #7 · back in the
-   queue, waiting for a run`. It also puts a reaction on your message. 👀 means that the work
+1. jazari replies to your own message with one line, for example
+   `M41 · answer to #7 · back in the queue, waiting for a run`. It also puts a reaction on your message. 👀 means that the work
    continues. 👌 means a result. 🤔 means no effect, ignored or failed.
 2. jazari edits that reply when a run uses your answer and when the run ends. It also edits the
    question card: the card says which message answered it, and it loses its buttons. Telegram does

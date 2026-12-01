@@ -16,16 +16,16 @@ needs `bash`, `cargo` and `python3`. It runs these steps and exits non-zero if o
 1. `cargo build --locked`
 2. `cargo test --locked`
 3. `cargo clippy --locked --all-targets -- -D warnings`
-4. A check that every relative link in the Markdown files points to a file that exists
-   (`team/check_links.py`), and its test (`team/test_check_links.sh`).
+4. A check that every relative link in the Markdown files leads to a file that exists. The check is
+   `team/check_links.py`. Its test is `team/test_check_links.sh`.
 
 ## Releasing
 
-Releases are built by [`dist`](https://opensource.axo.dev/cargo-dist/) in
-`.github/workflows/release.yml` for macOS (arm64, x64), Linux (arm64, x64) and Windows (x64).
-Bump `version` in `Cargo.toml`, rename `## Unreleased` in `CHANGELOG.md` to `## X.Y.Z - date`
-(dist puts that section in the release notes, and `jazari update` shows it as "What's new"),
-commit, then:
+[`dist`](https://opensource.axo.dev/cargo-dist/) builds releases in `.github/workflows/release.yml`.
+It builds for macOS (arm64, x64), Linux (arm64, x64) and Windows (x64).
+Bump `version` in `Cargo.toml`. Rename `## Unreleased` in `CHANGELOG.md` to `## X.Y.Z - date`.
+Dist puts that section in the release notes, and `jazari update` shows it as "What's new".
+Then commit and run:
 
 ```sh
 git tag v1.0.0 && git push origin v1.0.0
