@@ -1,7 +1,7 @@
 # jazari
 
 Rust TUI dashboard and CLI for Claude Code sessions (ratatui, rusqlite with bundled SQLite, resvg).
-User-facing reference: `README.md`. Product and terms: `PRODUCT.md`, `CONCEPTS.md`.
+User-facing reference: `README.md` (the short front door) and the files in `docs/`. Product and terms: `PRODUCT.md`, `CONCEPTS.md`.
 
 ## Commands
 
@@ -35,7 +35,7 @@ commit `Cargo.lock`, and give every `cfg`-gated platform path a fallback.
 
 ## Every user-visible change also updates
 
-- `README.md`: the key list near the top and the relevant section.
+- `README.md`: the main key list, when a main key changes. The full key list and the details go in the matching `docs/` file (`docs/watch.md`, `docs/build.md`, `docs/guards.md` and the others that README.md links). Keep `README.md` under 150 lines.
 - `CHANGELOG.md` under `## Unreleased`: one short line per bullet, shown by `jazari update`.
 - `assets/SKILL.md`, when a CLI command or its output changes.
 - The footer key hints in `ui.rs` and `ShareView::keys()`.

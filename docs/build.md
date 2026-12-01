@@ -1,0 +1,609 @@
+# jazari build: building products
+
+How the AI team builds a product, and the Build view.
+
+## Building products
+
+jazari runs a small AI software team on your Claude subscription. You bring the ideas, and it plans, builds,
+reviews and merges them. It asks you only for decisions and approvals.
+
+```sh
+jazari build new notes "A private, end-to-end encrypted notes app"   # a new repo, planned by the Chief of Staff
+jazari build idea notes "Add sharing a note by link"                 # a new idea for an existing product
+jazari build product add shop ~/code/shop                            # or bring a repo you already have
+jazari build products                                                # the products, and which one is current
+jazari build use shop                                                # the product that the shell and Telegram use by default
+jazari build task shop "Add rate limiting to login" --role backend-engineer --priority 2
+jazari build run-job red-team shop                                   # run a scheduled job now, as a normal task (alone: list the jobs)
+jazari build plan max5                                               # pro, max5 or max20: how hard it works
+jazari build limits --max-5h 40 --max-7d 30                          # cap jazari's share of the usage windows
+jazari build run                                                     # the supervisor; --once runs at most one task
+jazari build service install supervisor                              # macOS: run it in the background, from login
+jazari build status                                                  # products, tasks, usage, disk and memory
+jazari build tasks                                                   # the queue, and what waits for you
+jazari build pause 2h                                                # start no new task for 2 hours (resume: start again)
+jazari build answer 12 "Use Twilio"                                  # answer a task's question
+jazari build approve 14                                              # decide on a deploy, spend or contact
+jazari build deny 14                                                 # or deny it
+jazari build report 12                                               # what jazari did for task 12, and why (--ai: full version)
+jazari build reports                                                 # every task report, newest first
+jazari build messages                                                # your messages to jazari and what came of each (41: one message's trail)
+jazari build personas                                                # the roles workers take
+jazari build mode notes autonomous                                   # keep improving it after your tasks (or: normal)
+jazari build auto-answer notes off                                   # send every worker question to you (default: on)
+jazari build ci notes on                                             # run the product's GitHub CI on each task branch (default: off)
+jazari build feedback notes "Keep the screen text short"             # how you like the work; learned after a few times
+jazari build prefer all design "Primary buttons are green"           # a preference that applies at once
+jazari build prefs                                                   # what jazari learned about you
+jazari build forget 4                                                # drop rule #4 (it stays in the history)
+jazari build retro                                                   # the team retro: the open proposal, or when the next one runs (--now: run one)
+jazari build accept 3                                                # accept proposal #3 (or: ignore 3)
+```
+
+In a terminal, `jazari build run` shows a status line under its messages. The line has a spinner and
+the task that runs now. When no task runs, it says why the supervisor waits. It also shows how long
+that has taken. The background
+service writes to a log, so it shows no status line.
+
+**The build shell.** `jazari build` with no command opens the build shell in the terminal. It works
+like Claude Code: the messages scroll, and the input line stays at the bottom.
+
+```text
+⏸ #39 shop waits for you: Which payment provider? (/answer 39 …)
+› /answer 39 Stripe
+Thanks. Task #39 is back in the queue with your answer.
+jazari build · shop (normal) · supervisor running · #42 qa-engineer: Test the search box · 5h 23% · 7d 41%
+› _
+```
+
+- The shell starts the supervisor, the same as `jazari build run`, and prints its messages over the
+  input line. If a supervisor already runs (the background service or another terminal), the shell
+  starts no second one. Your commands still reach that supervisor, and the shell prints each task
+  that starts to wait for you.
+- The status line sits over the input line. It shows the current product, the supervisor, the
+  running task and the number of tasks that wait for you. It also shows the usage at the last run.
+- Type the same commands as in Telegram. `/help` lists them. A normal message is sorted as in
+  Telegram. You type the number of a choice, such as `1` for "Queue it".
+- The shell asks for Touch ID or the Mac password first.
+  It applies to an answer, an approval, an accepted proposal or new work. The Build view in the dashboard does the same.
+  It asks for its keys and for its command line. A deny needs no check.
+- `/quit` or Ctrl-D leaves after the running task finishes. Press Ctrl-D again to stop at once: the
+  task then goes back in the queue. Ctrl-C clears the input line.
+- When the input is not a terminal, the shell runs each line as a command and starts no supervisor:
+  `echo /status | jazari build`. In this mode the shell does not pause or resume jazari, and it does
+  not set the plan. It names the command line to run instead, such as `jazari build pause 1d`.
+  A Claude Code session can send lines through a pipe. So jazari asks you before a session runs
+  `jazari build` with no command.
+
+**Before the first run:** save a long-lived Claude login token for the workers. Run `claude setup-token`,
+then on macOS save the token with `security add-generic-password -a "$USER" -s jazari-claude-token -w`.
+Elsewhere, set `JAZARI_CLAUDE_TOKEN`. Docker must be running. New products' repos go in
+`~/.jazari/build/products/`. When `JAZARI_HOME` is set, they go under it. You can also use the folder set by
+`jazari.products_dir` in `settings.json`.
+
+**The team.** Each task names a role from `jazari build personas`. There are 36 roles:
+- **Leadership and planning:** Chief of Staff, Product Manager, Architect, Security Architect, CISO, Tech Lead.
+- **Engineers:** backend, frontend, mobile, data, ML, edge/offline, platform/SRE, database.
+- **Design:** UX, UI, accessibility, technical writing.
+- **Quality:** QA, bug hunter, performance, code review.
+- **Security:** AppSec, red team, blue team, supply chain, cryptography, privacy, compliance, incident response.
+
+**Red team and blue team.** A security finding counts only when a script proves it.
+1. The red team starts the product inside its container, at a loopback address, against a throwaway database. It
+   attacks nothing else.
+2. It first runs every earlier exploit in `team/redteam/exploits/` again, so an old hole that comes back is found.
+3. It calls every route as anonymous, a user, a second user and an admin.
+   Then it attacks the 6 highest-ranked threats from `team/THREAT-MODEL.md`.
+4. Each exploit sends the attack and a harmless control request. It prints `exploited` only when the attack works
+   and the control does not. Ideas that no exploit proves are listed as tried, never as findings.
+5. Each proven finding goes to `team/SECURITY-FINDINGS.md` with a verdict, a severity and OWASP, CWE and WSTG
+   tags. It also becomes a blue-team task.
+6. The blue team writes a regression test that fails first, makes the smallest fix, and runs the exploit again.
+   The finding is fixed only when the exploit prints `safe`. Otherwise the blue team marks it "fix unverified", and
+   the CISO treats it as a release blocker.
+
+This red-team process is strong automated testing, but it does not replace a human penetration test before a high-stakes launch.
+- **Growth:** market, research, growth, communications, support.
+
+Planning roles use the plan's lead model (Opus on Max). Roles that build use Sonnet, and support uses Haiku. A new idea
+goes to the Chief of Staff. It writes `team/VISION.md`, the roadmap, an architecture ADR, the threat model and
+`SECURITY.md`, and then queues the first milestone's tasks. They run in order: each starts once the one before it
+is merged. These files are in the `team/` folder of the product's repo, and they are the team's memory.
+
+**The pipeline: nothing a worker claims is trusted until it is verified.** Every task runs as a fresh
+headless Claude session in the product's container. It runs inside a fresh clone that jazari makes in
+`~/.jazari/build/work/<product>/`. The container never sees your repo or its `.git`, and your checkout is
+never switched. The worker's commits come back as a git bundle, which jazari fetches into your repo as
+`jazari/task-<id>`. Every git command jazari runs on your Mac turns off hooks and fsmonitor. So nothing a
+worker writes can run there. A branch with new commits passes these gates in order:
+
+1. **Harness checks.** These are deterministic and cost no tokens:
+   - jazari runs `team/checks.sh` (build, tests, linters, type checks) in the container, on a fresh clone of
+     the branch. The script comes from `main`, not from the branch, so a worker can't weaken the gate it is
+     judged by. Until `main` has a script, jazari uses the branch's new one once. jazari tells you,
+     and that change gets full code and security review.
+   - it scans the diff for credentials, including key files, tokens, JWTs and passwords in URLs.
+
+   Code without a checks script fails this gate. The commit that passes is pinned: every later stage judges
+   it, and the merge uses exactly that commit.
+2. **CI on GitHub**, only when the product has it on (see "CI on GitHub" after this list). jazari pushes the
+   task branch, and the next gate starts after the product's workflows pass on the pinned commit.
+3. **The evaluator.** A separate, read-only judge with a fresh context scores the work against the builder's role
+   rubric (`assets/jazari/rubrics.md`):
+   - every role is judged on: done as asked, claims match evidence, scope, and no secrets.
+   - each kind of work adds its own criteria: code, plan, design, docs or security.
+
+   Each criterion is pass or fail, with evidence. jazari gives the harness's check output and the CI result to the
+   judge as evidence. So a claim like "the tests pass" is verified, not believed. When CI on GitHub is off, the
+   judge is told so, and it does not ask for CI proof that a worker can't get. To pass:
+   - every critical criterion must pass.
+   - at least 80% of all criteria must pass.
+   - the overall score must be 4 or 5.
+4. **Code review, then security review.** Both reviewers are read-only. Changes to `*.md` files only skip both
+   reviews. Any other change, `team/checks.sh` included, gets both.
+5. **The merge queue.** jazari builds the merge commit aside, and `team/checks.sh` runs again on the merged result.
+   Only then does the base branch move. The base branch is `develop` when the repo has one, so `main` keeps
+   only your releases. Without `develop`, it is `main`, then `master`.
+
+A failed gate sends a fix task back to the role that built the branch. The fix carries the findings, the failed
+criteria and the original spec. After three rounds the task waits for you. A merge that conflicts goes back to
+the builder. If your checkout of `main` has uncommitted changes, the merge waits until it is clean. jazari pushes nothing,
+except a task branch for CI on GitHub when you turn it on.
+
+**CI on GitHub.** Workers can't push, because they have no GitHub login and the proxy limits their network.
+So a worker can't prove that the product's GitHub workflows pass, for example a Windows job. Turn CI on for a
+product with `jazari build ci <product> on` (or `/ci on` in the build shell). Then jazari runs CI for the
+workers:
+
+1. A branch passes the checks and the secret scan. Then jazari pushes only that branch from your computer, with
+   a lease on that one branch: `git push --force-with-lease=refs/heads/jazari/task-N:<last pushed commit>
+   origin refs/heads/jazari/task-N:refs/heads/jazari/task-N`. No worker sees a token.
+2. On later ticks, jazari reads the runs for that branch and commit with `gh run list`, once a minute. The
+   supervisor does other work in the meantime.
+3. When every run passes, the evaluator starts with the result as evidence, and the merge can follow.
+   - A failed run sends a fix task to the builder. The fix carries the failed jobs and the end of their log
+     (`gh run view --log-failed`).
+   - Runs that don't finish within 45 minutes count as "CI timed out", and a fix task goes to the builder.
+4. After the merge, jazari deletes the remote task branch. It deletes the branch only if the branch still has
+   the commit that jazari pushed.
+
+jazari never pushes another branch, never opens or merges a pull request on GitHub, and never changes another
+remote branch. CI needs a GitHub `origin`, `gh` logged in (`gh auth login`), and a workflow that runs on pushes
+to `jazari/**` branches. Sometimes one of these is missing, or no run starts within 10 minutes. Then jazari
+continues without CI, tells the evaluator, and tells you on Telegram once a day. The merge of a commit waits
+for CI to pass. A commit that was evaluated before you turned CI on gets CI before its merge. `/ci off` works
+from Telegram too. `/ci on` needs Touch ID or the Mac password, and works only at your computer. Each push and result is in the
+audit record (`ci.pushed`, `ci.passed`, `ci.failed`, `ci.skipped`, `ci.deleted`). `/products` shows which
+products have CI on.
+
+
+**Quality per role.** Every judgment is recorded. `jazari build quality` shows, for each role and gate:
+- how often it ran.
+- how often it passed.
+- the average score.
+
+A building role that fails most of its last 8 evaluations moves up to the plan's lead model. jazari tells you.
+
+**Changing the team.** `jazari build personas --export` copies the built-in `personas.md` and `rubrics.md` to
+`~/.jazari/build/`. jazari uses your copies from then on. `jazari build evals` checks a change with effort
+matched to its size, so a small edit costs little or nothing:
+
+- **No change:** each role, each rubric group and the evaluator have a fingerprint. If none changed, jazari spends no
+  tokens.
+- **Lint, always run, free:** it finds duplicate or missing roles, unknown rubric groups and rubrics with no critical
+  criterion. It also finds unsafe instructions and the prompt-size budget. Unsafe instructions are such as "git push" or "always approve".
+- **A minor edit (a few words):** lint only, then the canary watches live results.
+- **A moderate edit:** the judges see only the known-bad calibration cases (`assets/jazari/evals.json`).
+  It is one batched call per rubric group, on the small model at low effort.
+- **A major change:** every case, on the production judge model at high effort. A change counts as major in four cases.
+  First, a criterion is added, removed or re-weighted. Second, a role's tier or rubric changes.
+  Third, more than a third of the text changes. Fourth, it is the first check.
+
+A judge that approves one of the planted defects blocks `jazari build run`. Such defects include missing tests
+behind a "tests pass" claim, SQL injection and scope creep. They also include a committed key, a vague plan and poor contrast.
+They also include a wrong command in docs and an unproven security finding. `--skip-evals` overrides the block. jazari tags live judgments
+with the role's prompt version. If a changed role passes clearly less often than its earlier versions, jazari
+tells you.
+
+**Two modes, set per product.**
+- **Normal (the default):** jazari does the tasks from your ideas and answers, then stops.
+- **Autonomous:** when none of your tasks can start, jazari keeps improving the product. This includes the time when
+  your tasks wait for your answer, or wait for another task to be merged. The jobs are a bug hunt, a dependency
+  vulnerability check and a red-team attack on the local app. They also include a usability and accessibility audit,
+  a performance check, a docs refresh, and finding the next improvement. Each job runs only when it is due and the
+  code changed since it last ran. So an idle product costs no tokens. Cheaper plans run the jobs less often.
+  For example, the bug hunt runs weekly on Pro.
+  It runs every 2 days on Max 5x and daily on Max 20x.
+
+Use `jazari build new <name> <idea> --autonomous`, `jazari build mode <product> autonomous|normal`, or
+`/mode` in Telegram.
+
+**Run a job now.** `/run <job> [product]` queues one of these jobs at once, as a normal task for the product.
+It works in any mode. Without a product, it uses the current product. For example, `/run red-team` starts a
+red-team attack on the current product. jazari then counts the job as run, so the schedule does not queue it
+again before its next interval. `/run` alone lists the jobs: `bugs`, `dependencies`, `red-team`, `ux`,
+`performance`, `docs` and `next`. It works in the build shell, in the Build view's command line and in
+Telegram. In the shell and the Build view, it asks for Touch ID or the Mac password, like `/task`. On the
+command line, use `jazari build run-job <job> [product]`.
+
+**What needs you.** Every message jazari sends you is a short card in Easy English:
+1. an icon and a title.
+2. what happened or what is needed.
+3. why.
+4. the options, with what each one changes.
+5. the recommendation.
+6. how to reply.
+
+Options come as buttons. A worker that needs a decision asks this way, and you tap a button or reply with
+`/answer`. To deploy, spend money or contact real users, a worker must ask for approval with ✅ Approve and ❌ Deny
+buttons. No production, payment or outreach credentials ever enter the container. Approved work comes back as
+runbooks for you to run.
+
+**It pushes back.** Workers check your instructions against the threat model, the security rules, the ADRs and user
+data. When an instruction conflicts with them, they ask instead of following it silently. They offer a safer
+alternative with the evidence. You decide, and a choice against the advice is recorded as an ADR with your reason.
+A few choices cross a hard line. They are shipping a known critical vulnerability, a secret in the code, harm to user
+data, or anything illegal. For those, a button isn't enough. You reply with `/answer <task> override: <your reason>`.
+
+**It answers routine questions by itself.** Before a worker's question reaches you, a fixed check decides whether
+it is routine. No model takes part in this decision. jazari answers only when all of these are true:
+
+- The question has at least two options and a recommended option, and the recommendation matches exactly one option.
+- It is not a hard line, and it is not a deploy, spend or contact request.
+- No risk word is in the question, its reason or any option's label or effect. None is in the reason for the
+  recommendation or the run's summary. The risk words cover deploys, spending, contacting people, secrets, user data, security,
+  payments, deleting data and network access. The check matches whole words, ignores case and also reads common
+  spelling tricks, such as `d3ploy` or `de-ploy`.
+- The text was not cut short, and it has no unusual characters, such as look-alike letters.
+- jazari answered this task fewer than 3 times before.
+
+When the check is not sure, you get the question. jazari always picks the worker's recommended option, never the
+first option. It sends no Telegram message for this answer. The audit record gets a `task.auto_answer` entry, and
+`jazari build tasks` shows the task as "answered by jazari". While the task is still queued, `/answer <task> <answer>`
+replaces jazari's answer. `jazari build auto-answer <product> off` sends every question of that product to you.
+
+**It tells you when your answer did not help.** Some answers need a change outside the task, for example in the
+worker image or in the allowed hosts. The task can't make that change, so it asks about the same thing again.
+An answer counts as one that did not help in two cases. Either the next question is about the same thing, or the
+question offers your answer again as an option. After one such answer, the question card says so. After 2, you
+get a "still blocked" card instead. It lists those answers and has no buttons, so you don't send the same answer
+again. jazari does not answer such a task by itself, and the audit record gets a `task.stuck` entry. A new,
+different question starts the count again from zero. A run can also end blocked but say nothing that you could
+answer, for example only "placeholder". That run counts as a failed run, so you don't get it as a question.
+
+**It learns how you like the work.** Everything you tell jazari is a signal. Signals are answers, ideas, `/feedback`, and plain
+messages that are sorted as feedback. A small batched call turns the signals into short rules, such as "Primary buttons are green".
+- **Learn:** A rule becomes active after you say it 3 times, or 2 times when you are firm ("always", "never").
+  `/prefer` sets one at once.
+- **Use:** each role gets only the rules for its area. A designer gets design rules, and a writer gets copy rules.
+  The evaluator checks them, so you don't have to ask a fourth time.
+- **Change:** When you go in a new direction twice, the new rule replaces the old one. The old one stays in the
+  history.
+- **Fade:** A rule you haven't mentioned in 60 days becomes a suggestion, which is followed but not checked.
+- **Refuse:** A request that would weaken quality or security, such as "skip the tests", is never learned as a
+  rule.
+- **Tell you:** changes are not pushed to Telegram. `/prefs` lists them, each with `/forget <id>` to undo it.
+  The whole profile is in `~/.jazari/build/FOUNDER.md`.
+
+**It learns from its own rework.** When a branch needed fixes before it merged, jazari draws a one-line lesson
+from what the gates found. The next workers get it, and every 5 lessons a task writes them into the product's
+`team/LEARNINGS/`. When the same review criterion fails 3 times in two weeks, jazari proposes an automatic check
+in `team/checks.sh`. That is the cheapest lasting fix. You accept it with one tap.
+
+**It improves the team itself.** From time to time, jazari holds a team retro. It looks at which review
+criteria failed, and it proposes changes to the roles and the rubrics:
+1. **When:** every 7 days (14 on Pro). A retro needs at least 10 new judgments, and some of them must have
+   failed. When nothing failed, jazari makes no call.
+2. **What:** one call on the plan's lead model reads the failed criteria per role. It also reads the scores and the
+   lessons from rework. It proposes at most 3 small edits. An example is a new line for the Backend Engineer: "quote
+   the checks' output in your summary". It leaves out `team/checks.sh` failures from before the current
+   jazari version, because an update can fix the harness or the tools in the worker image.
+3. **Fixed checks:** jazari drops an edit that weakens the team or doesn't fit. That is an edit that:
+   - removes a criterion or a `[critical]` mark.
+   - changes a heading (a role's tier or rubric) or the scoring rules.
+   - matches no passage, or more than one.
+   - fails the lint of `jazari build evals`.
+4. **You decide:** you get one card with ✅ Accept and Ignore. `~/.jazari/build/retros/<id>.md` shows every
+   change before and after. `jazari build retro` shows the open proposal, and `--now` runs a retro at once.
+5. **Apply:** before its next task, the supervisor backs up the files to `retros/<id>/`. Then it writes the
+   changes and calibrates the judges. If a judge check fails or can't run, jazari puts the backup back.
+   After that, the canary compares the changed roles' live results with their earlier versions.
+
+jazari writes only the file that the changes touch, as your own copy in `~/.jazari/build/`. jazari then uses
+that copy instead of the built-in file. So later jazari updates to that file don't reach it.
+
+**Skills.** Workers get jazari's skills in their Claude folder. The default is Easy English, with its checker.
+`"jazari": {"skills": ["easy-english", "ae-bangla-copy"]}` in `settings.json` picks others, and `["all"]` gives
+every skill in the library. The checker's report on changed docs goes to the evaluator as evidence.
+
+**The container.** The first task builds the worker image (`jazari-worker:4-<version>`). It has Node.js, Python 3, Rust with clippy and rustfmt, a C toolchain, git, ripgrep and shellcheck. Workers install anything else in user space. The first task then creates the product's container
+(`jazari-<name>`). The container:
+- sees only the product's work folder (the clones jazari makes), mounted at `/work`.
+- runs as a normal user, with no Linux capabilities.
+- is limited to 2 CPUs, 2 GB of memory and 512 processes.
+- is restarted before every task and every check run, so nothing a worker starts outlives it.
+- uses the image of the running jazari version. jazari removes the images of earlier versions when it
+  replaces their containers.
+- reaches the network only through the product's egress proxy (see the next paragraph).
+
+**The network.** Each product has its own internal Docker network (`jazari-net-<name>`), which has no route
+out. Its worker container is only on that network. Its one way out is the product's proxy
+(`jazari-egress-<name>`, a small tinyproxy container). The proxy lets through only these hosts:
+- the Claude API: `api.anthropic.com`
+- the package registries: `registry.npmjs.org`, `pypi.org`, `files.pythonhosted.org`, `crates.io`,
+  `index.crates.io` and `static.crates.io`
+- GitHub: `github.com`, `codeload.github.com` and `objects.githubusercontent.com`
+- the hosts in the product's `team/EGRESS`, one per line. `*.example.com` allows the subdomains of
+  `example.com`.
+
+jazari reads `team/EGRESS` from the default branch, so a worker's branch can't add a host before it is
+reviewed. A change to the file gets the full code review and security review. The proxy tunnels only to port
+443. The container's DNS server is set to an address where nothing answers. So it can't look up outside
+names, or send data out inside DNS queries. Each host that the proxy refuses goes in the audit record as
+`egress.denied`. Telegram asks you once per product and host whether to add it to `team/EGRESS`.
+
+Workers run with permissions bypassed, which applies only inside that container. Only the Claude runs get the
+login token. The checks and git commands don't. A run is stopped after 45 minutes.
+
+**The risk check in the container.** jazari's risk check also runs inside the container, before each tool call
+of a worker. Permissions are bypassed there, so the check is what stops a risky command. The image installs
+the Linux jazari of the same version from its GitHub release and checks the file's sha256. The check passes
+to each run through `--settings`, which the worker can't change. It also sets `disableAllHooks` to false, so a
+project file can't turn the hook off. The check ignores the settings inside the container, and the worker
+can't remove the program. Nobody can answer a question during a run. So a call that the check would ask
+about is refused, like a call it blocks. The worker is told to stop with the status "blocked" and to ask you
+what it needs. Each refusal goes in the audit record as `risk.refused`, with the task, the rule and the
+reason. jazari runs the same check again outside the container, on the call's own input, before it writes
+the entry. So a command that only prints a refusal adds no entry. A development build has no release to
+install. So it gets an image without the check,
+and jazari says so when it builds that image.
+
+**Limits to know.** These are not handled yet. The plan to fix them is in
+`docs/plans/2026-11-26-jazari-hardening-followups.md`:
+- **Allowed hosts that take uploads.** The proxy checks only the host name. Some allowed hosts accept uploads
+  from anyone with a token. Examples are a push or a gist on GitHub, and a new package on npm, PyPI or crates.io. With such a
+  token, a worker can send data out through them. A worker has no such token by default. But a token in a
+  prompt, an issue or a file of the repo opens that way out. Keep tokens out of what the workers read.
+- **The rule to ask first.** The workers must ask you before a deploy, a spend or contact with users. That is
+  still a rule that they follow. But the proxy makes it hard to break. Production APIs, payment providers and
+  mail services are not on the allow list unless you add them to `team/EGRESS`.
+- **The audit record's check stays on your Mac.** Someone with access to your Mac can rewrite the record and its
+  saved head together, and `jazari build audit` won't notice. A copy that this machine can't change would fix
+  that, and it is planned.
+- **Stopping during a task.** Ctrl-C, or macOS stopping the service, lets the supervisor finish the task it is on.
+  Then it saves the audit head and exits. A second Ctrl-C stops it at once. macOS waits only about 20 seconds,
+  so it cuts off a long task. Then the head is not saved, and the task goes back in the queue at the next start.
+- **The hard-line flag comes from the worker.** A worker marks a question as a hard line, so the written override
+  is a courtesy check, not a gate. The gates still stop the real risks. These gates are the checks and the reviews. Also, no production,
+  payment or outreach credentials are in the container.
+
+**Usage limits.** Each run reports the 5-hour and 7-day windows, and jazari waits when it must.
+- When the next task would eat into the share kept for you, jazari sleeps until that window resets. On every plan, jazari keeps 30% of the 5-hour window for your own sessions.
+  It also keeps 25% of the 7-day window for them.
+  So it stops at 70% and 75% of the account's use. Bigger plans get more turns per task, not a smaller share.
+- It also sleeps if a window refused the run.
+- It sleeps when it is ahead of an even pace through the week.
+- A task refused for usage goes back in the queue without counting as a failure.
+- `jazari build limits` shows the last reading, your caps, jazari's own tokens and whether it would start a task.
+
+**Usage caps.** You can set your own limits in place of the plan's share. jazari saves them in `settings.json`,
+and the supervisor reads them before each task, so a change needs no restart.
+
+```sh
+jazari build limits --max-5h 40 --max-7d 30    # stop when the account has used 40% of the 5-hour or 30% of the 7-day window
+jazari build limits --max-tokens-5h 2M         # stop when jazari's own runs have used 2M tokens in this 5-hour window
+jazari build limits --max-7d off               # remove one cap
+jazari build limits --clear                    # remove all caps
+```
+
+- The window percentages count the whole account: your own sessions and jazari's runs together. So a percent cap
+  limits the total. It replaces the plan's share for that window, and the weekly pace spreads that cap over the week.
+- A token cap counts only jazari's task runs. It adds up the input and output tokens of the runs that ended in
+  the current window. Cached reads are not counted. jazari's other small model calls are not counted either:
+  learning your preferences, lessons from rework and the team retro. jazari cannot measure its own share as a percentage,
+  because Claude reports only the total for the account.
+- jazari checks the caps before it starts each task. It does not stop a task that is running. So a long task
+  can go past a token cap, and the next task waits.
+- When a cap stops work, the sleep reason names that cap. For example: "5-hour usage is 41%, and your 5-hour cap
+  is 40%".
+
+**Telling you.** When Telegram is paired, jazari sends you a message only when you must decide or act:
+- a question, or a deploy, spend or contact to approve.
+- a task that keeps failing, or that waits until you say how to go on.
+- a proposal to add a check, or a role that got worse after a change.
+- a product on hold, or a supervisor that won't start or keeps failing.
+- an audit record that was changed.
+
+When a task fails 3 times in a row, jazari stops it and asks you how to go on. The question has three
+buttons: **Try again**, **Smaller steps** and **Explain the blocker**. jazari marks one of them as
+recommended. If the last run ended without a clear error, it recommends trying again. Otherwise, it
+recommends smaller steps. A worker's own background agents can wake it after its report. jazari then keeps
+that report, so the run does not count as failed.
+
+jazari does not send news. News is built, merged, sleeping until a limit resets, and preferences learned. Ask with `/status`,
+`/tasks` or `/prefs`, and the supervisor's output has all of it.
+
+**Pausing.** `jazari watch pause` pauses it, together with everything else jazari does on its own. `/pause`
+on Telegram pauses only the supervisor.
+
+**The record.** Every start, finish, merge and sleep is added to `~/.jazari/build/audit.jsonl`. Each entry
+carries the hash of the one before it, so `jazari build audit` finds an edited or deleted entry.
+- The head is the hash of the last entry. The supervisor saves the entry count and the head in
+  `audit-head.json`. It does this at start, at stop and every 50 entries.
+- `jazari build audit` fails when the record has fewer entries than that copy, or a different hash at that
+  entry. So it finds entries cut from the end, and a record that was written again. From 50 entries on, a
+  missing copy is an error too.
+- If the record is already broken when the supervisor starts, it tells you on Telegram.
+- Your answers, approvals and denials go in the record as `task.reply` entries, with secrets redacted. The
+  supervisor writes them at its next step, because it is the only writer of the record.
+
+**Task reports.** When a task is done, fails or waits for you, the supervisor writes a report about it. A retry or a
+pause for a usage limit puts the task back in the queue. That run gets no report of its own, but the next report
+shows it.
+Every fact in a report comes from the task queue, the audit record or git. No model writes any part of it.
+- `human.md` is short: what was asked, what jazari did, the result, what needs your attention, and where to
+  look next.
+- `ai.md` is the full version for Claude sessions. It has front matter with the schema and the jazari version.
+  Then it has the brief and a timeline with the line number of each audit entry. It also has questions and
+  answers, and your messages and what came of each. It also has approvals, gates, risk refusals, refused hosts,
+  runs and tokens, the commits and files changed, and related tasks.
+  Text that a worker wrote is quoted in fenced blocks marked `untrusted`.
+- Both versions have secrets redacted. Reports are never sent to Telegram.
+- They are kept in `~/.jazari/build/reports/<product>/task-<id>/` (under `JAZARI_HOME` when it is set).
+
+```sh
+jazari build report 12              # the short version
+jazari build report 12 --ai         # the full version
+jazari build report 12 --ai --path  # only its file path, to cite it
+jazari build report 12 --refresh    # build it again from the current data
+jazari build reports --product shop # list the reports
+```
+
+## jazari manifest
+
+`jazari manifest` prints a short description of jazari, in Markdown. It lists:
+
+- the build commands, where each one works, and its command line form
+- the scheduled jobs, with their roles and how often each one runs on each plan
+- the roles that workers take
+- the files in each product's `team/` folder that jazari and its roles read and write.
+
+jazari makes this text from the tables that its code runs on, so the names in it are always exact.
+`jazari manifest --format json` prints the same data as JSON, for tools.
+
+Two parts of jazari send the manifest to Claude:
+
+- The prompt and skill generator (`n` in the dashboard) gets the whole manifest in one case.
+  Your idea, its name or your feedback must say "jazari", such as "a prompt about jazari's red-teaming".
+  Then the draft uses the exact names, such as the `red-team` role and `/run red-team`.
+  The generator does not ask you for them. Other ideas don't get the manifest.
+- A plain message to jazari, in Telegram or in the build shell, gets the commands and the jobs. So a
+  question such as "how do I start red-teaming?" gets an answer that names `/run red-team`.
+
+## Build view
+
+`B` in the dashboard opens the Build view. It shows jazari's own work: products, tasks and the
+questions that workers ask you. Each product's team also shows in the session list. See
+"jazari's teams in the session list".
+
+- **Needs you:** every blocked task with a question or an approval, oldest first.
+- **Products:** each product's mode, and how many tasks run, wait for you or wait in the queue.
+- **Tasks:** the selected product's tasks, in the same order as `jazari build tasks`. A task whose
+  question jazari answered by itself shows "answered by jazari", so you can check the answer.
+- **Status line:** whether the supervisor runs, and the 5-hour and 7-day usage.
+
+Keys:
+
+- `↑↓`/`jk` select.
+- `tab` switch between Needs you, Products and Tasks.
+- `enter` task details.
+- `a` type an answer.
+- `1`–`4` pick an offered option.
+- `y` approve.
+- `d` deny.
+- `/` open the command line.
+- `esc` close the box, the details or the view.
+
+The task details use the same keys as session details in the dashboard. `↑↓`/`jk` select the
+previous or next task, and the details follow it. `J`/`K` scroll the details, `g`/`G` jump to the top
+or the bottom, and `pgup`/`pgdn` scroll a page. The bottom border shows which lines you see. `esc` or
+`enter` goes back to the list. The details stay on their task when the lists reload, and so does the
+selection.
+
+`1`–`4`, `y` and `d` need a second press of the same key, so one wrong key sends nothing.
+Every write that approves or speaks for you asks for Touch ID or your Mac password first. A deny
+needs no check. On Linux and Windows there is no such check. There the Build view can deny.
+Its command line runs only the commands that read, such as `/status`, `/help` and `/messages`. Use
+`jazari build ...` in a terminal for the rest.
+
+**Command line.** `/` opens a command line at the bottom of the view. It runs the same commands as
+the build shell (`jazari build`) and Telegram. Examples are `/idea`, `/task`, `/new`, `/mode`,
+`/feedback`, `/messages`, `/status` and `/help`.
+
+- The prompt shows the product that is selected when the line opens: the selected task's product,
+  or the selected product. For example `[shop] /`. A command on this line that names no product
+  uses this product. The view does not change the current product. Only `/use <product>` changes
+  it.
+- When the selected task has a question, the line starts with `/answer <task> `.
+- `enter` runs the line, `esc` closes it, and `↑`/`↓` bring back the lines that you ran before. The
+  view keeps these lines only until it closes.
+- A short reply shows in the status line. A long reply, such as the reply to `/help` or
+  `/messages`, opens a box over the panes. `↑↓`/`jk` and `pgup`/`pgdn` scroll the box, and `esc`
+  closes it. When a reply offers choices, such as "Queue it" for a normal message, `1`–`9` picks one.
+  While the box is open, `a`, `y`, `d` and the digits do not act on the task behind it.
+- jazari sorts a normal message without `/` as in Telegram. The sorting can take up to 30 seconds,
+  and you can go on using the view in that time. Until the reply comes back, `esc` and `B` do not
+  close the view, so the reply is not lost.
+- Some commands ask for Touch ID or the Mac password in the shell, and they ask for it here too.
+  These are answers, approvals, accepted proposals, new products, ideas, tasks, `/mode`,
+  `/autoanswer` and `/ci`. Without
+  Touch ID, the view refuses them with the same message as the keys.
+- When a command fails, the line that you typed comes back in the command line.
+  You can then change it. When the failed command was a choice, the choices stay, so the same number picks it
+  again. The view uses the same code as the `jazari build` commands, and it sends
+nothing to Telegram. When build questions wait, the session list's footer shows their count next
+to `B`.
+
+## jazari's teams in the session list
+
+The session list has two groups. The sessions that you started come first, under
+`Your sessions`. jazari's work comes after them, under `jazari`, with one row for each product
+in jazari's build store. Each group's header shows how many rows it has and how many of them are
+active, for example `Your sessions · 5 · 1 active`. Inside each group, the list uses the sort
+column that you chose with `s`. A group with no rows has no header.
+
+A product's row is its team, for example `shop team`. The project is the product. The row stays
+in the list while the product is in the store. The row also stays when no worker ran for days. So the row
+never shows `ENDED`. Its status is one of these:
+
+| Status | When |
+|---|---|
+| `QUESTION` or `APPROVE` | A task of the product waits for your answer or approval. |
+| `ACTIVE` | A worker of the product works now, and no task waits for you. |
+| `IDLE` | No worker works now. |
+
+When a task waits for you and a worker works at the same time, the row shows the question. The
+header still counts the team as active. When a worker waits for your answer or approval, the
+header also says so, for example `1 need you`.
+
+After the name, the row shows in grey how many tasks are queued and blocked. CONTEXT LEFT, TIME
+and TOKENS come from the run that the row shows. This run is the newest run that works now. If no
+run works, it is the newest run that waits for you. When the team has no such run, these columns are empty.
+
+`enter` opens the team's details. A separate Roles box shows:
+
+- each role that ran or runs now, with `ACTIVE` or `IDLE`
+- its current task or its last task, with that task's status
+- every queued task and every blocked task, with what a blocked task waits for
+
+`J`/`K` scroll the Roles box. The row can show a run. Then the details under the Roles box also
+show the context, tokens and history of that run, and `tab` moves `J`/`K` between the Roles box and
+the details of the selected event.
+
+`B` shows every task.
+
+`w` hides the team rows, and `w` again shows them. While they are hidden, the `jazari` header
+stays in the list with its counts. `↑↓` then moves only through your own sessions.
+
+A worker runs `claude -p` in the product's container, so its transcript stays in the container.
+For this reason, `jazari build run` saves the output of each run on your computer, in
+`~/.jazari/build/sessions/<product>/task-<id>-<session>.jsonl`. The dashboard reads this file
+as the run's transcript. So the team's details show the history and the tokens of its run, and
+`o` shows the run's last reply. When a new run of the product starts, jazari removes the files
+that are older than 30 days.
+
+A worker can't take a message while it runs, so the keys do different things on a team row:
+
+- `r` opens the Build view on the team's oldest question or approval. You answer it there, with
+  the same Touch ID or password check as everywhere else.
+- `x` (and `X`) stops the run that works now. jazari restarts the product's container, which
+  ends the run at once. The task then waits for your reply, so jazari does not run it again until
+  you answer. `x` works only while Claude works on the task. After the run's result, jazari checks
+  the work, and that step can't be stopped. While one stop is in progress, `x` waits for it. When
+  no worker of the team runs, `x` says so.
+- `o` and `y` act on the run that the row shows. `o` shows its last reply, and `y` copies its name
+  and id.
+- `t` says that a worker takes no messages.
+
+A worker's question does not play the dashboard's alert sound. It reaches you through the count
+next to `B` and through Telegram, when the bridge runs.

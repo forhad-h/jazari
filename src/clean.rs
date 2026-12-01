@@ -657,7 +657,7 @@ pub fn plan(env: &Env) -> Vec<Item> {
     items.extend(report_items(env));
     items.extend(backup_items(&roots, env));
     items.extend(docker_items(env));
-    items.sort_by(|a, b| a.tier.cmp(&b.tier).then(b.bytes.cmp(&a.bytes)));
+    items.sort_by(|a, b| a.tier.cmp(&b.tier).then(b.bytes.cmp(&a.bytes)).then(a.id.cmp(&b.id)));
     items
 }
 
@@ -1571,7 +1571,7 @@ mod tests {
     fn plans_caches_idle_build_output_and_docker_by_tier() {
         let t = tree("plan");
         let home = &t.0;
-        file(&home.join(".npm/_cacache/blob"), 60_000_000);
+        file(&home.join(".npm/_cacache/blob"), 70_000_000);
         file(&home.join(".npm/_npx/tiny"), 10);
         // An idle project with build output, deps and a tracked `.turbo` that must stay.
         let web = home.join("Projects/web");

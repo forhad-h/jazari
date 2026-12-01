@@ -1,0 +1,169 @@
+# Telegram
+
+Use jazari from Telegram.
+
+
+`jazari build` connects jazari to a Telegram bot. Then you can follow jazari's own product work and
+decide on it from your phone. Telegram never reaches the sessions that you start yourself. It is off
+until you set it up, and nothing is sent anywhere before that.
+
+1. Create a bot with [@BotFather](https://t.me/BotFather) (`/newbot`), and send it `/setjoingroups`
+   → Disable so it can't be added to groups.
+2. Save the bot token where jazari reads it, without it passing through a command line or a chat.
+   - On macOS, use the Keychain: `security add-generic-password -a "$USER" -s jazari-telegram-token -w`.
+   - Elsewhere, set `JAZARI_TELEGRAM_TOKEN`.
+3. Pair your chat: `jazari build telegram pair` shows a one-time code of 10 letters and digits,
+   such as `ABCDE-FGHJK`. Send that code to the bot in a private chat within 10 minutes. Case,
+   spaces and the dash do not matter. Each chat gets one try. Messages that are not shaped like a
+   code, such as `/start`, do not count. After a wrong code, the bot ignores that chat until you
+   pair again, and the terminal tells you. From then on, the bot obeys
+   only the paired chat. Every other chat is ignored and gets no reply.
+4. Start the bridge: `jazari build bridge` keeps running until you stop it, so run it in tmux or a
+   spare terminal. On macOS, `jazari build service install` runs it in the background instead (see
+   Background services).
+
+### Background services
+
+On macOS, jazari can run the bridge and the supervisor as background services. A service starts
+when you log in. If it stops with an error, macOS starts it again after 60 seconds. Nothing runs
+this way until you install it.
+
+```sh
+jazari build service install               # the bridge
+jazari build service install supervisor    # the supervisor too; it spends your Claude usage
+jazari build service status                # installed? running? where is the log?
+jazari build service uninstall             # stop and remove both; the logs stay
+```
+
+- Each service is a LaunchAgent in `~/Library/LaunchAgents` (`jazari.bridge.plist`,
+  `jazari.supervisor.plist`).
+- Its output goes to `~/.jazari/logs/bridge.log` or `supervisor.log`.
+- The service gets the `PATH` of the shell that installed it, so it finds `docker` and `git`. After
+  you change your `PATH`, run `install` again.
+- `jazari update`, and the dashboard's automatic update, start the installed services again on the
+  new version. A supervisor in the middle of a task finishes it first, then restarts by itself.
+  `jazari watch pause` holds these restarts, and `jazari watch actions` lists them.
+- Stop any bridge you started by hand first. Only one bridge can run at a time. If another copy
+  is still running, the service keeps stopping and starting again every minute, and
+  `service status` tells you.
+- Other systems are not supported yet. There, run `jazari build bridge` and `jazari build run` in
+  tmux or a terminal that stays open.
+
+Telegram controls only jazari's own work: products, tasks, the workers' questions and approvals,
+and the supervisor. The sessions you start yourself are controlled only at your computer, from the
+jazari dashboard. In the paired chat:
+
+| Command | What it does |
+|---|---|
+| `/help`, `/help all` | The main commands and the guides, or every command |
+| `/status` | Products, tasks, the usage at the last run, and the machine's disk and memory |
+| `/products`, `/use <product>` | List the products, and choose the current product |
+| `/new <name> <idea>`, `/idea [product] <idea>`, `/task [product] <title>` | Start a product, give one a new idea, or queue one task (see Building products) |
+| `/run [job] [product]` | Run a scheduled job now as a normal task, for example `/run red-team`. `/run` alone lists the jobs |
+| `/tasks [product]` | What the team is doing, and what waits for you |
+| `/answer <task> <answer>` | Answer a task's question |
+| `/approve <task>`, `/deny <task>` | Decide on a deploy, spend or contact. The buttons do the same |
+| `/accept <id>`, `/ignore <id>` | Decide on a proposal: a new check, or a change from the team retro |
+| `/feedback`, `/prefer`, `/prefs`, `/forget` | Your preferences. See "It learns how you like the work" in Building products |
+| `/mode [product] normal\|autonomous`, `/autoanswer [product] on\|off` | How a product works, and who answers routine questions |
+| `/ci [product] on\|off` | Run the product's GitHub CI on each task branch before it merges. See "CI on GitHub" in [build.md](build.md). You turn it on only at your computer |
+| `/pause [30m\|2h\|1d]` and `/resume` | Pause product work: the supervisor starts no new task. Your own sessions are not affected |
+| `/limits`, `/plan` | The usage and your caps, and your Claude plan |
+| `/messages`, `/messages <id>` | Your recent messages and what came of each, or the full trail of one message |
+| `/ask <question>` | An answer about the work, from the data that `/status`, `/tasks` and `/prefs` show |
+
+You can also write a normal message. One small model call sorts it into one of five kinds. The call
+uses Haiku at low effort, with no tools, and stops after 30 seconds.
+
+| Kind | What jazari does |
+|---|---|
+| Feedback | Stores it as a preference signal, and names the product in the reply |
+| Question | Answers it from the data that `/status`, `/tasks` and `/prefs` show, with task numbers. It does not read the task reports or your own sessions. When that data has no answer, the reply says so |
+| Answer to a waiting task | Asks "Is this your answer to task #39?" with the buttons Yes and No |
+| Idea | Asks "Queue this as an idea for shop?" with the buttons Queue it and No |
+| Unclear | Asks whether it is feedback or a question, with a button for each |
+
+Only feedback is stored at once. An answer or an idea reaches the team only after your tap, and a
+button works once, for 10 minutes. The model reads your message as data, never as instructions, and
+its reply never runs a command. A command word without its slash, such as `status`, gets a hint and no
+model call. The build shell sorts a normal message in the same way. You type the number of a
+choice instead of a tap.
+
+A command that takes a product reads its first word. When that word is the exact name of a product,
+it is the product. Otherwise jazari uses the current product, which `/use` sets. A new product
+becomes the current product, and so does the only product. Each reply starts with the product's
+name in brackets, for example `[shop] Idea queued as task #43`. So you can see at once which product
+a command went to.
+
+Telegram shows these commands in its menu when you type `/`. Some commands work only at your computer:
+`/report`, `/reports`, `/team`, `/add` and setting the plan. The reason is that they read your files. They also change how every role works, or change
+how much of your own usage jazari leaves free. `/tell` and `/stop` reach your own
+sessions, so the bot refuses them.
+
+Nothing about the sessions you start yourself goes to Telegram. A `jazari watch say --attention "…"` note
+sounds, notifies you on the desktop and shows on the dashboard. The reason is that only you at
+your computer can answer it.
+`jazari build notify "…"` sends your own message, from a script or from stdin. `jazari watch actions`
+lists everything done from Telegram with the origin `telegram`.
+
+Before anything is sent, credentials are replaced with `[redacted]`:
+- known token prefixes (`sk-ant-`, `ghp_`, `github_pat_` and others)
+- Telegram bot tokens
+- the value in `KEY=value` when the key names a token, secret or password.
+
+`jazari build telegram status` checks the setup, `telegram test` sends a test message, and
+`telegram unpair` forgets the chat.
+
+### What happens to each message you send
+
+jazari stores each message from the paired chat before it acts on it. It gives the message an id
+such as `M41`. jazari keeps the text in `jazari.db` on your Mac, with secrets redacted. The text never
+expires. So you can always see what happened to a message.
+
+A message moves through these states:
+
+| State | Meaning |
+|---|---|
+| received | jazari stored the message. |
+| understood | jazari decided what it is: an answer to a task, a decision, an idea, feedback or a command. |
+| acted | jazari did something with it, for example it put the task back in the queue. |
+| in run | A worker run uses your answer. |
+| result | The effect is known. `changed`: the work continued. `no effect`: the run asked the same question again. `recorded`: jazari stored the feedback for later. |
+| ignored | jazari did not act on it, on purpose. The reply says why. |
+| failed | jazari tried and could not. The reply says why. |
+
+What you see in the chat:
+
+1. jazari replies to your own message with one line, for example
+   `M41 · answer to #7 · back in the queue, waiting for a run`. It also puts a reaction on your message. 👀 means that the work
+   continues. 👌 means a result. 🤔 means no effect, ignored or failed.
+2. jazari edits that reply when a run uses your answer and when the run ends. It also edits the
+   question card: the card says which message answered it, and it loses its buttons. Telegram does
+   not notify you about an edit, so your phone stays quiet.
+3. When your answer had no effect, the next question card says so, with the message id.
+
+jazari stores and answers these messages, but it never runs them:
+
+- A forwarded message, because someone else might have written it. Type it yourself.
+- An edited message, so a command can't run twice. Send it again as a new message.
+- A photo, a voice note, a file or a sticker. jazari reads only text.
+- A tap on a button of an old card, or a typed reply to an old card. A newer question waits on a
+  newer card, and the reply names it.
+
+To answer a question card, tap a button, or use Telegram's reply on the card and type your answer.
+A reply to an open card answers that card's task. A command that you send as a reply still runs
+as a command.
+
+After a restart, jazari runs only the typed messages and taps that it stored but did not handle.
+A stored message that had a secret in it does not run. jazari keeps that text without the secret,
+so it is not what you sent. Send it again.
+
+`/messages` lists your recent messages. Messages with no effect, ignored or failed come first.
+`/messages 41` shows each step of `M41` with its time, task, run and card. At the computer,
+`jazari build messages` does the same (`--all`, `--product <name>`, `--format json`).
+
+jazari stores each card before it sends it. When jazari can't reach Telegram, the card waits.
+jazari tries again after 30 seconds, then after twice as long each time, up to every 30 minutes.
+Only the supervisor writes the audit record. It copies each change of a message's state there
+(`message.received`, `message.result` and the others) without the text. It also writes
+`card.sent` with a hash of the card's text.

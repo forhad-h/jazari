@@ -3,6 +3,12 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- `jazari --help`, `jazari watch --help` and `jazari build --help` list the most used commands first, with a "Start here" line
+- The README is now a short front door, and the full guide moved to the `docs/` folder
+- A command piped into `head` no longer prints a panic when the pipe closes, and exits with code 141
+
 ## 1.1.7 - 2026-12-01
 
 - An agent team's lead spawns a teammate for each task and only manages, so its own tokens go to planning and checking
