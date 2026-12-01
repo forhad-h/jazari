@@ -3,6 +3,12 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- At the disk warning level, jazari goes on to tier B (unused Docker images, idle node_modules) when tier A is not enough
+- With automatic cleanup on, the disk warning lets sessions go on with their work, without a handoff
+- `jazari watch clean --auto-clean-tier-b on|off` and a Settings row turn automatic tier B cleanup on or off
+
 ## 1.1.6 - 2026-12-01
 
 - In the Build view's task details, `J`/`K` scroll and `g`/`G` jump, as in session details, and the details stay on their task when the lists reload

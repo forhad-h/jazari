@@ -91,7 +91,9 @@ jazari watch disk --format json          # every volume in use, the levels, the 
 
 To free space, `jazari watch clean --format json` lists items by tier (`A` rebuilt automatically, `B`
 slow to get back, `C` holds data) with `id`, `bytes` and Claude's advice. Run tier A with
-`jazari watch clean --tier-a`. Run tier B items (`jazari watch clean --run <id>`) only after the user agrees.
+`jazari watch clean --tier-a`. When `auto_clean` and `auto_clean_tier_b` in that JSON are true, jazari removes
+tier A and then tier B on its own at the warning level, so don't ask the user about them. Otherwise run tier B
+items (`jazari watch clean --run <id>`) only after the user agrees.
 Tier C can't be removed from the command line: point the user to `D` in the dashboard. Never
 delete these things yourself with `rm`, `docker volume rm` or similar; jazari rechecks every target
 before removing it.

@@ -828,9 +828,24 @@ pub fn freed_last_30_days(now: f64) -> Option<u64> {
 
 /// Turns automatic tier A cleanup on or off.
 pub fn set_auto(on: bool) -> anyhow::Result<()> {
+    set_disk("auto_clean", on)
+}
+
+/// Turns automatic tier B cleanup on or off.
+pub fn set_auto_b(on: bool) -> anyhow::Result<()> {
+    set_disk("auto_clean_tier_b", on)
+}
+
+fn set_disk(key: &str, on: bool) -> anyhow::Result<()> {
     let mut disk = crate::settings::get("disk").and_then(|v| v.as_object().cloned()).unwrap_or_default();
-    disk.insert("auto_clean".into(), json!(on));
+    disk.insert(key.into(), json!(on));
     crate::settings::set("disk", serde_json::Value::Object(disk))
+}
+
+/// Whether automatic cleanup goes on to tier B when tier A was not enough (on unless turned off).
+/// It needs automatic cleanup itself to be on.
+pub fn auto_b_enabled() -> bool {
+    crate::disk::Config::load().clean_b
 }
 
 // ---------- automatic cleanup ----------
@@ -884,7 +899,9 @@ impl Drop for CleanLock {
     }
 }
 
-/// `jazari watch clean --auto`: tier A only, then one notification saying what was freed.
+/// `jazari watch clean --auto`: tier A, then, while the disk is still at the warning level and
+/// automatic tier B cleanup is on, the tier B items from the largest down. It stops as soon as the
+/// disk is below the warning level. Then one notification says what was freed.
 fn auto() -> anyhow::Result<()> {
     let cfg = crate::disk::Config::load();
     let home = dirs::home_dir().unwrap_or_default();
@@ -899,7 +916,11 @@ fn auto() -> anyhow::Result<()> {
     let env = Env::real();
     let items = plan(&env);
     let tier_a: Vec<&Item> = items.iter().filter(|i| i.tier == Tier::A).collect();
-    let results = run_all(&tier_a, &env, true);
+    let mut results = run_all(&tier_a, &env, true);
+    if auto_enabled() && cfg.clean_b {
+        let still_full = || crate::disk::measure(&home).is_some_and(|r| cfg.thresholds.level(&r) >= crate::disk::Level::Warning);
+        results.extend(tier_b_while(&items, still_full, |item| run_and_record(item, &env, true)));
+    }
     drop(lock);
     let done: Vec<String> = results
         .iter()
@@ -912,6 +933,20 @@ fn auto() -> anyhow::Result<()> {
         crate::alerts::notify(&format!("jazari freed about {}", fmt_bytes(total)), &format!("{}{now}", done.join(", ")));
     }
     Ok(())
+}
+
+/// Runs the tier B items from the largest down while `full` says the disk still needs space.
+fn tier_b_while(items: &[Item], full: impl Fn() -> bool, mut run: impl FnMut(&Item) -> Outcome) -> Vec<(String, u64, Outcome)> {
+    let mut b: Vec<&Item> = items.iter().filter(|i| i.tier == Tier::B).collect();
+    b.sort_by_key(|i| std::cmp::Reverse(i.bytes));
+    let mut out = Vec::new();
+    for item in b {
+        if !full() {
+            break;
+        }
+        out.push((item.what.clone(), item.bytes, run(item)));
+    }
+    out
 }
 
 // ---------- Claude Code versions, scratch folders, and what jazari only reports ----------
@@ -1134,7 +1169,7 @@ fn removable(items: &[Item]) -> u64 {
 #[derive(Args)]
 pub struct CleanArgs {
     /// Show the plan without running anything (what `jazari watch clean` does on its own).
-    #[arg(long, conflicts_with_all = ["run", "tier_a", "judge", "auto_clean"])]
+    #[arg(long, conflicts_with_all = ["run", "tier_a", "judge", "auto_clean", "auto_clean_tier_b"])]
     plan: bool,
     /// Run these items (ids from the plan); tier C is never run.
     #[arg(long, num_args = 1..)]
@@ -1145,6 +1180,10 @@ pub struct CleanArgs {
     /// Turn automatic tier A cleanup at the warning level on or off.
     #[arg(long, value_parser = ["on", "off"])]
     auto_clean: Option<String>,
+    /// Turn automatic tier B cleanup on or off: after tier A, while the disk is still at the
+    /// warning level.
+    #[arg(long, value_parser = ["on", "off"])]
+    auto_clean_tier_b: Option<String>,
     /// Ask Claude whether each data-holding item (tier C) can go; it only advises.
     #[arg(long)]
     judge: bool,
@@ -1162,6 +1201,11 @@ pub fn run(a: CleanArgs) -> anyhow::Result<()> {
     if let Some(on) = a.auto_clean {
         set_auto(on == "on")?;
         println!("{}", auto_label(on == "on"));
+        return Ok(());
+    }
+    if let Some(on) = a.auto_clean_tier_b {
+        set_auto_b(on == "on")?;
+        println!("{}", auto_b_label(on == "on"));
         return Ok(());
     }
     let env = Env::real();
@@ -1204,6 +1248,7 @@ pub fn run(a: CleanArgs) -> anyhow::Result<()> {
         Format::Json => {
             let out = json!({
                 "auto_clean": auto_enabled(),
+                "auto_clean_tier_b": auto_b_enabled(),
                 "freed_last_30_days_bytes": freed_30d,
                 "items": items.iter().map(|i| json!({
                     "id": i.id,
@@ -1255,6 +1300,14 @@ pub fn run(a: CleanArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub fn auto_b_label(on: bool) -> String {
+    if on {
+        "Auto-clean tier B: on. When tier A is not enough, jazari also removes tier B items, the largest first, until the disk is below the warning level (`jazari watch clean --auto-clean-tier-b off`).".into()
+    } else {
+        "Auto-clean tier B: off. Tier B items are removed only when you run them (`jazari watch clean --auto-clean-tier-b on`).".into()
+    }
+}
+
 pub fn auto_label(on: bool) -> String {
     if on {
         "Auto-clean: on. Tier A is cleaned on its own when the disk reaches the warning level (`jazari watch clean --auto-clean off`).".into()
@@ -1266,6 +1319,21 @@ pub fn auto_label(on: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_tier_b_goes_from_the_largest_and_stops_when_there_is_room() {
+        let item = |id: &str, tier, bytes| Item { id: id.into(), tier, what: id.into(), bytes, action: Action::None, note: String::new() };
+        let items = vec![item("small-b", Tier::B, 1), item("a", Tier::A, 99), item("big-b", Tier::B, 50), item("mid-b", Tier::B, 10), item("c", Tier::C, 500)];
+        let ran = std::cell::RefCell::new(Vec::new());
+        // The disk needs room before the first two items only.
+        let out = tier_b_while(&items, || ran.borrow().len() < 2, |i| {
+            ran.borrow_mut().push(i.id.clone());
+            Outcome::Done { freed: i.bytes }
+        });
+        assert_eq!(*ran.borrow(), ["big-b", "mid-b"], "tier B only, the largest first, and it stops when there is room");
+        assert_eq!(out.len(), 2);
+        assert!(tier_b_while(&items, || false, |_| unreachable!()).is_empty());
+    }
 
     struct Tree(PathBuf);
     impl Drop for Tree {

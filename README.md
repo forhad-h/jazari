@@ -107,7 +107,7 @@ A session can type keys into the dashboard, so the view sorts changes by how saf
   - turning off the skill timing check (see "Skills")
   - a later handoff warning or context block, or turning one of them off
   - pausing jazari, and any change to whether a handoff ends the old session
-  - turning auto-clean on, because it then deletes caches on its own
+  - turning auto-clean or auto-clean tier B on, because it then deletes files on its own
 
   On a computer without Touch ID (Linux and Windows), the view shows the command to run in a
   terminal instead.
@@ -267,7 +267,7 @@ and counts only space a process can write (not APFS purgeable space). The System
 | Level | Default | What happens |
 |---|---|---|
 | notice | 80% full or under 30 GB free | shown in the meters |
-| warning | 90% or 15 GB | Claude is told once to finish the step, start no large builds, pulls or installs, and write a handoff |
+| warning | 90% or 15 GB | jazari frees space on its own (see [Disk cleanup](#disk-cleanup)), and Claude is told once to go on but start no large pulls or installs. With auto-clean off, Claude is told to finish the step and write a handoff |
 | critical | 95% or 8 GB | the next tool call is refused and the session stops, with its state saved; `claude --resume <id>` continues it once space is freed |
 | emergency | 98% or 3 GB | the watcher deletes its ballast and interrupts running sessions (SIGINT) |
 
@@ -1228,7 +1228,7 @@ comes from that rather than file times, which installs and git keep refreshing.
 | Tier | What | How it is removed |
 |---|---|---|
 | **A** rebuilt automatically, no data | npm, npx, Yarn, pip, uv, Go, Gradle and Cargo caches, Homebrew downloads, Xcode DerivedData, Docker build cache; `.next`, `.turbo`, `.parcel-cache` and Cargo `target/` in projects with no session for a day | on its own once the disk reaches the warning level (and at critical even with auto-clean off), at most every 30 minutes, then one notification saying what was freed |
-| **B** rebuilt, but slow to get back | `node_modules` in projects idle 14 days, Docker images no container uses, pnpm store, Maven repository, Claude Code worktrees whose branch is merged and clean | after one confirmation |
+| **B** rebuilt, but slow to get back | `node_modules` in projects idle 14 days, Docker images no container uses, pnpm store, Maven repository, Claude Code worktrees whose branch is merged and clean, old Claude Code versions | on its own after tier A, while the disk is still at the warning level: the largest first, one at a time, until the disk is below the warning level. With auto-clean tier B off, after one confirmation |
 | **C** holds data | backup copies next to their original (`src.bak-1119`, `app-backup`, `site_old`), Docker volumes no container uses, each container stopped over 7 days (its own files can hold data); worktrees with changes or unmerged commits are listed but never removed | one at a time from `D`, after a confirmation that says it can't be brought back |
 
 `J` in the view (`jazari watch clean --judge`) asks Claude whether each tier C item can go. It gets
@@ -1261,6 +1261,7 @@ jazari watch clean --tier-a            # remove every tier A item now
 jazari watch clean --run npm-cache ~/Projects/web/node_modules   # tier A or B items by id
 jazari watch clean --judge             # ask Claude about the tier C items
 jazari watch clean --auto-clean off    # don't clean tier A on its own at the warning level
+jazari watch clean --auto-clean-tier-b off   # don't go on to tier B on its own
 ```
 
 At the critical level the guard still lets plain `jazari watch disk`, `jazari watch system` and `jazari watch clean`
