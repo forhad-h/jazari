@@ -8,7 +8,7 @@ use crate::jazari::dashboard::{Action, Db, NO_CHECK, Presence, Snapshot, TaskRow
 use crate::jazari::shell::{self, Editor, Key, Outcome, Pick};
 use crate::prompt_view::TextBox;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
@@ -98,6 +98,18 @@ impl ReplyBox {
     }
 }
 
+/// A command line that still ran when the Build view closed. Its reply keeps arriving on `rx`, and
+/// the next Build view shows it.
+struct Parked {
+    rx: Receiver<Msg>,
+    sent: Option<Sent>,
+    running: String,
+}
+
+/// The command line that the closed Build view left running. The dashboard opens a new Build view
+/// each time, so the reply waits here until then.
+static PARKED: Mutex<Option<Parked>> = Mutex::new(None);
+
 /// The line that runs now, kept until its reply comes back.
 struct Sent {
     /// What the founder typed, or the digit pressed in the reply box.
@@ -149,6 +161,9 @@ pub struct BuildView {
     /// Where a command line's thread sends its reply.
     reply_tx: Sender<Msg>,
     rx: Receiver<Msg>,
+    /// Where the reply of a command line from an earlier Build view arrives.
+    late: Option<Receiver<Msg>>,
+    parked: &'static Mutex<Option<Parked>>,
 }
 
 impl BuildView {
@@ -160,7 +175,9 @@ impl BuildView {
         let run: Runner = Arc::new(|line: &str, current: Option<&str>| {
             shell::run_typed(line, &commands::Machine { current: current.map(String::from) }, &crate::jazari::dashboard::presence, NO_CHECK)
         });
-        Self::with(atx, mrx, reply_tx, run, crate::jazari::dashboard::presence_available())
+        let mut v = Self::with(atx, mrx, reply_tx, run, crate::jazari::dashboard::presence_available());
+        v.unpark();
+        v
     }
 
     fn with(tx: Sender<Action>, rx: Receiver<Msg>, reply_tx: Sender<Msg>, run: Runner, checks: bool) -> Self {
@@ -193,6 +210,33 @@ impl BuildView {
             tx,
             reply_tx,
             rx,
+            late: None,
+            parked: &PARKED,
+        }
+    }
+
+    /// Leaves a running command line for the next Build view: its reply channel, what was typed,
+    /// and the status line.
+    fn park(&mut self) {
+        let Some(running) = self.running.take() else { return };
+        let rx = self.late.take().unwrap_or_else(|| std::mem::replace(&mut self.rx, channel().1));
+        let parked = Parked { rx, sent: self.sent.take(), running };
+        *self.parked.lock().unwrap_or_else(|e| e.into_inner()) = Some(parked);
+    }
+
+    /// Takes the command line that an earlier Build view left running. It runs on here, and its
+    /// reply shows when it arrives.
+    fn unpark(&mut self) {
+        let Some(p) = self.parked.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        (self.late, self.sent, self.running) = (Some(p.rx), p.sent, Some(p.running));
+    }
+
+    fn on_command_reply(&mut self, line: String, outcome: Outcome) {
+        self.running = None;
+        let sent = self.sent.take();
+        match outcome {
+            Outcome::Quit => self.note = Some(Ok(QUIT.into())),
+            Outcome::Reply(r) => self.show_reply(line, r, sent),
         }
     }
 
@@ -233,13 +277,20 @@ impl BuildView {
                     }
                     self.note = Some(result);
                 }
-                Msg::Reply(line, outcome) => {
-                    self.running = None;
-                    let sent = self.sent.take();
-                    match outcome {
-                        Outcome::Quit => self.note = Some(Ok(QUIT.into())),
-                        Outcome::Reply(r) => self.show_reply(line, r, sent),
-                    }
+                Msg::Reply(line, outcome) => self.on_command_reply(line, outcome),
+            }
+        }
+        // The earlier view's channel also carries its old store readings: only the reply counts.
+        while let Some(rx) = &self.late {
+            match rx.try_recv() {
+                Ok(Msg::Reply(line, outcome)) => {
+                    self.late = None;
+                    self.on_command_reply(line, outcome);
+                }
+                Ok(_) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    (self.late, self.running, self.sent) = (None, None, None);
                 }
             }
         }
@@ -582,9 +633,11 @@ impl BuildView {
             KeyCode::PageUp if self.details => self.scroll_by(-i32::from(PAGE)),
             KeyCode::Char('g') if self.details => self.scroll = 0,
             KeyCode::Char('G') if self.details => self.scroll = self.scroll_max.get(),
-            // Closing the view would lose the reply, so it stays open until the reply is in.
-            KeyCode::Esc | KeyCode::Char('q' | 'B') if self.running.is_some() => self.note = Some(Err(STILL_RUNNING.into())),
-            KeyCode::Esc | KeyCode::Char('q' | 'B') => return false,
+            // A command line that still runs goes on, and the next Build view shows its reply.
+            KeyCode::Esc | KeyCode::Char('q' | 'B') => {
+                self.park();
+                return false;
+            }
             KeyCode::Down | KeyCode::Char('j') => self.move_by(1),
             KeyCode::Up | KeyCode::Char('k') => self.move_by(-1),
             KeyCode::Tab => {
@@ -738,6 +791,8 @@ impl BuildView {
         let (atx, arx) = channel();
         let (mtx, mrx) = channel();
         let mut v = Self::with(atx, mrx, mtx.clone(), run, checks);
+        // Each test has its own place for a parked command line, apart from the dashboard's.
+        v.parked = Box::leak(Box::new(Mutex::new(None)));
         mtx.send(Msg::Snapshot(Ok(snap))).unwrap();
         v.tick();
         (v, arx, mtx)
@@ -1327,28 +1382,47 @@ mod tests {
     }
 
     #[test]
-    fn esc_keeps_the_view_open_while_a_command_runs() {
+    fn esc_and_b_leave_while_a_command_runs_and_the_next_view_shows_the_reply() {
         let (go, wait_go) = channel::<()>();
         let wait_go = std::sync::Mutex::new(wait_go);
         let run: Runner = Arc::new(move |line: &str, _: Option<&str>| {
             wait_go.lock().unwrap().recv().unwrap();
             Outcome::Reply(format!("ran {line}\nwith a second line").into())
         });
-        let (mut v, _, _) = BuildView::for_tests_with(snap(), true, run);
-        v.on_key(key('/'));
-        typed(&mut v, "status");
-        v.on_key(code(KeyCode::Enter));
-        assert!(v.running.is_some());
-        for k in [code(KeyCode::Esc), key('B')] {
-            assert!(v.on_key(k), "the view stays open");
-            assert_eq!(v.status(), Some((STILL_RUNNING.into(), true)));
+        for leave in [code(KeyCode::Esc), key('B')] {
+            let (mut v, _, _) = BuildView::for_tests_with(snap(), true, run.clone());
+            v.on_key(key('/'));
+            typed(&mut v, "status");
+            v.on_key(code(KeyCode::Enter));
+            assert!(v.running.is_some());
+            assert!(!v.on_key(leave), "the view closes while the command runs");
+            assert!(v.running.is_none());
+
+            // The dashboard opens a new view; the reply arrives after that.
+            let (mut next, _, _) = BuildView::for_tests_with(snap(), true, run.clone());
+            next.parked = v.parked;
+            drop(v);
+            next.unpark();
+            assert_eq!(next.status(), Some(("Running /status…".into(), false)), "the new view says that it still runs");
+            go.send(()).unwrap();
+            wait(&mut next);
+            assert_eq!(next.reply.as_ref().map(|r| r.text.as_str()), Some("ran /status\nwith a second line"), "the reply is kept");
+            assert!(next.status().is_none());
+            next.on_key(code(KeyCode::Esc));
+            assert!(!next.on_key(code(KeyCode::Esc)), "with nothing running, esc closes the view");
         }
-        go.send(()).unwrap();
-        wait(&mut v);
-        assert_eq!(v.reply.as_ref().map(|r| r.text.as_str()), Some("ran /status\nwith a second line"), "the reply is kept");
-        assert!(v.status().is_none());
-        v.on_key(code(KeyCode::Esc));
-        assert!(!v.on_key(code(KeyCode::Esc)), "with nothing running, esc closes the view");
+    }
+
+    #[test]
+    fn a_parked_command_line_ends_when_its_thread_is_gone() {
+        let (mut v, _, _) = BuildView::for_tests(snap(), true);
+        let (tx, rx) = channel();
+        *v.parked.lock().unwrap() = Some(Parked { rx, sent: None, running: "Running /status…".into() });
+        v.unpark();
+        assert!(v.running.is_some());
+        drop(tx);
+        v.tick();
+        assert!(v.running.is_none() && v.late.is_none(), "a reply that can never come stops blocking the view");
     }
 
     #[test]

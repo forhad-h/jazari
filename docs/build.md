@@ -579,8 +579,8 @@ the build shell (`jazari build`) and Telegram. Examples are `/idea`, `/task`, `/
   closes it. When a reply offers choices, such as "Queue it" for a normal message, `1`–`9` picks one.
   While the box is open, `a`, `y`, `d` and the digits do not act on the task behind it.
 - jazari sorts a normal message without `/` as in Telegram. The sorting can take up to 30 seconds,
-  and you can go on using the view in that time. Until the reply comes back, `esc` and `B` do not
-  close the view, so the reply is not lost.
+  and you can go on using the view in that time. `esc` and `B` still leave the view while a
+  command runs. The command goes on, and the reply shows when you open the Build view again.
 - Some commands ask for Touch ID or the Mac password in the shell, and they ask for it here too.
   These are answers, approvals, accepted proposals, new products, ideas, tasks, `/retry`, `/mode`,
   `/autoanswer` and `/ci`. Without
