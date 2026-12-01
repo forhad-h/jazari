@@ -308,7 +308,12 @@ fn limits_line(s: &store::Store, profile: &limits::Profile, caps: &limits::Caps,
         let own: Vec<String> = [own("5h", spent.tokens_5h, caps.max_tokens_5h), own("7d", spent.tokens_7d, caps.max_tokens_7d)].into_iter().flatten().collect();
         parts.push(format!("jazari tokens {}", own.join(", ")));
     }
-    let go = match limits::decide_capped(&l, profile, caps, &spent, now) {
+    // Claude's windows and the caps first, then the scheduler: a task may wait for jazari's budget.
+    let decision = match limits::decide_capped(&l, profile, caps, &spent, now) {
+        limits::Decision::Go => super::schedule::would(s, profile, caps, now)?,
+        sleep => sleep,
+    };
+    let go = match decision {
         limits::Decision::Go => "jazari would start a task now".to_string(),
         limits::Decision::Sleep { reason, .. } => format!("jazari would wait: {reason}"),
     };

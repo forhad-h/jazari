@@ -1,6 +1,8 @@
 //! The supervisor: one task at a time, for as long as it runs.
 //!
-//! Each tick it checks the pause and the usage windows, then takes the next queued task. The
+//! Each tick it checks the pause, moves the merge queue and reads CI, which need no tokens. Then
+//! it checks the usage windows and lets the scheduler ([`super::schedule`]) pick the next task
+//! that fits in jazari's token budget. The
 //! worker runs in the product's container, in a fresh clone the host made in jazari's work
 //! folder. The container never sees the product's repo or its `.git`. The worker's commits come
 //! back as a bundle, and nothing it claims is trusted until it is verified.
@@ -31,6 +33,7 @@ use super::git::{Stage, Staged};
 use super::limits::{self, Decision, Profile};
 use super::personas::{self, Tier};
 use super::routine;
+use super::schedule;
 use super::ledger;
 use super::store::{NewTask, Run, Store, Task};
 use super::worker::{self, Kind, Outcome, Runner, Setup};
@@ -308,6 +311,47 @@ fn announce_sleep(d: &Deps, until: f64, reason: &str, key: &str) {
     if d.store.get(&format!("told:sleep:{key}")).ok().flatten().is_none() {
         let _ = d.store.put(&format!("told:sleep:{key}"), "1");
         note(&Card::new("😴", "jazari is paused for usage", format!("It starts again at {}.", clock(until))).why(format!("{}.", capital(reason))));
+    }
+}
+
+/// Writes once per task and window why the next task waits for jazari's token budget.
+fn announce_wait(d: &Deps, until: f64, reason: &str) {
+    let task = reason.split_whitespace().next().unwrap_or("");
+    let key = format!("told:budget:{task}:{until:.0}");
+    if d.store.get(&key).ok().flatten().is_none() {
+        let _ = d.store.put(&key, "1");
+        (d.audit)("budget.wait", json!({ "until": until, "reason": reason }));
+        note(&Card::new("⏳", "The next task waits for jazari's budget", format!("It can start at {}.", clock(until))).why(format!("{}.", capital(reason))));
+    }
+}
+
+/// A judge whose branch moved after it was queued: it is skipped without a run, so it costs no
+/// tokens.
+fn needs_no_tokens(d: &Deps, t: &Task) -> bool {
+    let (true, Some(approved)) = (matches!(t.kind.as_str(), "eval" | "review" | "security"), &t.head) else { return false };
+    let Ok(Some(product)) = d.store.product(&t.product) else { return false };
+    d.repo.head(Path::new(&product.repo), &format!("refs/heads/{}", worker::branch(t))).as_ref() != Some(approved)
+}
+
+/// Records a run that took jazari's tokens past a cap, once per window. The run is never stopped
+/// for the budget; this tells how far the estimates were off.
+fn note_overshoot(d: &Deps, task: &Task, estimate: Option<u64>, used: u64, token: &str) {
+    let caps = schedule::tokens(&(d.caps)()).into_iter().find(|t| t.id == token).map(|t| t.caps).unwrap_or_default();
+    let now = (d.now)();
+    for (name, room) in limits::budget(d.store, &caps, token, now).rooms() {
+        if room.used <= room.cap {
+            continue;
+        }
+        let key = format!("told:overshoot:{token}:{name}:{:.0}", room.resets.unwrap_or((now / 3600.0).floor() * 3600.0));
+        if d.store.get(&key).ok().flatten().is_some() {
+            continue;
+        }
+        let _ = d.store.put(&key, "1");
+        (d.audit)("budget.overshoot", json!({ "task": task.id, "token": token, "window": name, "cap": room.cap, "used": room.used, "run": used, "estimate": estimate }));
+        let count = crate::model::fmt_count;
+        let est = estimate.map_or(String::new(), |e| format!(" (estimated ~{})", count(e)));
+        note(&Card::new("📈", format!("jazari went past its {name} token cap"), format!("#{} used {}{est}. jazari has used {} of {} in this window.", task.id, count(used), count(room.used), count(room.cap)))
+            .why("A running task is never stopped for the budget. No new task starts until the window resets."));
     }
 }
 
@@ -938,32 +982,65 @@ pub fn tick(d: &Deps) -> anyhow::Result<Tick> {
     if (d.paused)() {
         return Ok(Tick::Paused);
     }
+    // Work that needs no tokens goes on whatever the usage and the budget are.
     retry_merges(d)?;
     poll_ci(d)?;
     let now = (d.now)();
-    if let Some(until) = d.store.get("backoff_until")?.and_then(|t| t.parse::<f64>().ok()).filter(|t| *t > now) {
-        announce_sleep(d, until, "a usage limit refused the last run", &format!("backoff:{until:.0}"));
-        return Ok(Tick::Sleeping { until });
+    // Today all work runs on one Claude token; the scheduler keeps its state per token.
+    let token = schedule::tokens(&(d.caps)()).remove(0);
+    // A stop by Claude's usage windows or a full token cap: only work that needs no tokens starts.
+    let gate = match limits::backoff_until(d.store, &token.id).filter(|t| *t > now) {
+        Some(until) => Some((until, "a usage limit refused the last run".to_string(), format!("backoff:{until:.0}"))),
+        None => match limits::check_token(d.store, &d.profile, &token.caps, &token.id, now) {
+            Decision::Sleep { until, reason, key } => Some((until, reason, key)),
+            Decision::Go => None,
+        },
+    };
+    let budget = limits::budget(d.store, &token.caps, &token.id, now);
+    let was_low = schedule::was_low(d.store, &token.id);
+    if gate.is_none() {
+        learn(d, now);
+        // The retro uses the strong model, so it waits while the budget is low.
+        if !schedule::is_low(&budget, was_low) {
+            retro(d, now);
+        }
     }
-    if let Decision::Sleep { until, reason, key } = limits::check(d.store, &d.profile, &(d.caps)(), now) {
-        announce_sleep(d, until, &reason, &key);
-        return Ok(Tick::Sleeping { until });
-    }
-    learn(d, now);
-    retro(d, now);
     // One product that can't be set up doesn't stop the others.
     let mut held = held(d, now)?;
     loop {
-        let Some(task) = d.store.next_task_except(&held)? else {
-            // No task can start now: the founder's tasks are done, wait for an answer, or wait for
-            // another task to land. Products in autonomous mode get their next improvement job;
-            // normal ones stop here.
-            if improve(d, &held, now)? {
-                continue;
+        let ready = d.store.ready_tasks_except(&held)?;
+        let cands = schedule::candidates(d.store, &ready, &|t| needs_no_tokens(d, t))?;
+        let plan = schedule::pick(&cands, &budget, gate.as_ref().map(|(until, reason, _)| (*until, reason.as_str())), was_low, now);
+        schedule::remember_low(d.store, &token.id, plan.low);
+        let (task, estimate) = match plan.choice {
+            schedule::Choice::Run { id, estimate } => (ready.into_iter().find(|t| t.id == id).expect("the picked task is ready"), estimate),
+            schedule::Choice::Wait { until, reason } => {
+                return Ok(match &gate {
+                    Some((until, reason, key)) => {
+                        announce_sleep(d, *until, reason, key);
+                        Tick::Sleeping { until: *until }
+                    }
+                    None => {
+                        announce_wait(d, until, &reason);
+                        Tick::Sleeping { until }
+                    }
+                });
             }
-            return Ok(Tick::Idle);
+            schedule::Choice::Empty => {
+                if let Some((until, reason, key)) = &gate {
+                    announce_sleep(d, *until, reason, key);
+                    return Ok(Tick::Sleeping { until: *until });
+                }
+                // No task can start now: the founder's tasks are done, wait for an answer, or wait
+                // for another task to land. Products in autonomous mode get their next improvement
+                // job; normal ones stop here.
+                if improve(d, &held, now)? {
+                    continue;
+                }
+                return Ok(Tick::Idle);
+            }
         };
-        match run_task(d, &task, now) {
+        match run_task(d, &task, now, Some(estimate).filter(|e| *e > 0), &token.id) {
             Ok(t) => return Ok(t),
             Err(e) => {
                 d.store.set_status(task.id, "queued", None, None, now)?;
@@ -1039,8 +1116,9 @@ fn improve(d: &Deps, held: &[String], now: f64) -> anyhow::Result<bool> {
     Ok(false)
 }
 
-/// Runs one task. An error means its product couldn't be set up; nothing was spent.
-fn run_task(d: &Deps, task: &Task, now: f64) -> anyhow::Result<Tick> {
+/// Runs one task on a Claude token, with the tokens the scheduler expects it to use. An error
+/// means its product couldn't be set up; nothing was spent.
+fn run_task(d: &Deps, task: &Task, now: f64, estimate: Option<u64>, token: &str) -> anyhow::Result<Tick> {
     let product = d.store.product(&task.product)?.ok_or_else(|| anyhow::anyhow!("task #{} names a missing product", task.id))?;
     let repo = PathBuf::from(&product.repo);
     let branch = worker::branch(task);
@@ -1069,7 +1147,7 @@ fn run_task(d: &Deps, task: &Task, now: f64) -> anyhow::Result<Tick> {
     let since = earlier.clone().or_else(|| d.repo.head(&repo, &base)).unwrap_or_default();
     d.store.set_status(task.id, "running", None, Some(&branch), now)?;
     ledger::used(d.store, task.id, now)?;
-    (d.audit)("task.start", json!({ "task": task.id, "product": task.product, "role": task.role, "kind": task.kind, "title": task.title, "branch": branch }));
+    (d.audit)("task.start", json!({ "task": task.id, "product": task.product, "role": task.role, "kind": task.kind, "title": task.title, "branch": branch, "estimate": estimate }));
     let persona = personas::find(&task.role);
     let system_prompt = if task.kind == "eval" {
         let builder = personas::find(&owner(task));
@@ -1109,7 +1187,10 @@ fn run_task(d: &Deps, task: &Task, now: f64) -> anyhow::Result<Tick> {
             cache_read: outcome.cache_read,
             used_5h: outcome.limits.and_then(|l| l.five_hour).map(|w| w.used_pct),
             used_7d: outcome.limits.and_then(|l| l.seven_day).map(|w| w.used_pct),
+            estimate: estimate.map(|e| e as i64),
+            token: Some(token.into()),
         })?;
+        note_overshoot(d, task, estimate, (outcome.input.max(0) + outcome.output.max(0)) as u64, token);
         (d.audit)("task.cancelled", json!({ "task": task.id, "branch": branch }));
         return Ok(Tick::Ran { task: task.id, kind: Kind::Failed });
     }
@@ -1132,7 +1213,7 @@ fn run_task(d: &Deps, task: &Task, now: f64) -> anyhow::Result<Tick> {
     let gates = built.then(|| gates(d, task, &container, &repo, &work, &base, &branch));
     let rev = task.head.clone().unwrap_or_else(|| branch.clone());
     let docs = super::git::docs_only(&d.repo.changed_files(&repo, &base, &rev));
-    record(d, task, &outcome, gates, docs, &branch, now)?;
+    record(d, task, &outcome, gates, docs, &branch, now, (estimate, token))?;
     Ok(Tick::Ran { task: task.id, kind: if hollow(&outcome) { Kind::Failed } else { outcome.kind } })
 }
 
@@ -1329,7 +1410,11 @@ fn effect_of(o: &Outcome, run: i64, asked_before: Option<&str>) -> Option<(&'sta
     }
 }
 
-fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, branch: &str, started: f64) -> anyhow::Result<()> {
+/// Records a finished run and acts on its outcome. `spend` is the run's estimate and its Claude
+/// token.
+#[allow(clippy::too_many_arguments)]
+fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, branch: &str, started: f64, spend: (Option<u64>, &str)) -> anyhow::Result<()> {
+    let (estimate, token) = spend;
     let failed;
     let o = if hollow(o) {
         failed = Outcome { kind: Kind::Failed, summary: format!("the worker stopped without saying what it needs (it said: {})", o.summary), ..o.clone() };
@@ -1351,7 +1436,10 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
         cache_read: o.cache_read,
         used_5h: o.limits.and_then(|l| l.five_hour).map(|w| w.used_pct),
         used_7d: o.limits.and_then(|l| l.seven_day).map(|w| w.used_pct),
+        estimate: estimate.map(|e| e as i64),
+        token: Some(token.into()),
     })?;
+    note_overshoot(d, task, estimate, (o.input.max(0) + o.output.max(0)) as u64, token);
     // The founder's answers that this run used, and what came of them.
     let effect = effect_of(o, run, asked_before.as_deref());
     if let Some((effect, detail)) = &effect {
@@ -1361,7 +1449,7 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
         }
     }
     if let Some(l) = o.limits {
-        s.put("limits", &serde_json::to_string(&l)?)?;
+        limits::save_reading(s, token, &l)?;
     }
     let name = format!("#{} {}", task.id, task.title);
     let owner = owner(task);
@@ -1517,7 +1605,7 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
             // With a refused window on record, the next tick sleeps until its reset; without one,
             // wait a while and try again.
             if !o.limits.is_some_and(|l| l.refused()) {
-                s.put("backoff_until", &(now + BACKOFF_SECS).to_string())?;
+                limits::set_backoff(s, token, now + BACKOFF_SECS)?;
             }
         }
     }
@@ -2816,6 +2904,70 @@ mod tests {
         assert_eq!(w.store.task(id).unwrap().unwrap().status, "queued");
         w.caps.set(limits::Caps::default());
         assert!(matches!(w.tick(), Tick::Ran { .. }), "without the cap, the plan keeps 30% back, so work goes on at 45%");
+    }
+
+    /// A reading whose 5-hour window resets at 9000, and earlier runs that used `tokens` of
+    /// jazari's budget in it.
+    fn reading_resets_at_9000(w: &World) {
+        let l = limits::Limits { five_hour: Some(limits::Window { used_pct: 10.0, resets_at: 9000.0, allowed: true }), seven_day: None };
+        limits::save_reading(&w.store, limits::DEFAULT_TOKEN, &l).unwrap();
+    }
+
+    fn spent_before(w: &World, tokens: i64, cap: u64) {
+        reading_resets_at_9000(w);
+        let old = w.store.add_task(&NewTask { product: "shop", role: "technical-writer", title: "Old work", ..Default::default() }, 0.0).unwrap();
+        w.store.set_status(old, "done", None, None, 0.0).unwrap();
+        w.store.add_run(&Run { task: old, started: 800.0, ended: 900.0, outcome: "done".into(), input: tokens, ..Default::default() }).unwrap();
+        w.caps.set(limits::Caps { max_tokens_5h: Some(cap), ..Default::default() });
+    }
+
+    #[test]
+    fn near_the_token_cap_a_task_that_fits_goes_first_and_the_run_keeps_its_estimate() {
+        let w = World::new(vec![approve()]);
+        // 100k cap, 60k used: 40k left, 10k of it kept for urgent work.
+        spent_before(&w, 60_000, 100_000);
+        let heavy = w.add("Build login"); // about 40k: it doesn't fit
+        w.repo.heads.borrow_mut().insert("jazari/task-1".into(), "sha-1".into());
+        let review = w.store.add_task(&NewTask { priority: 0, ..judge_task("review", "Review: Login", "sha-1") }, 0.0).unwrap(); // about 30k
+        assert_eq!(w.tick(), Tick::Ran { task: review, kind: Kind::Done });
+        assert_eq!(w.store.task(heavy).unwrap().unwrap().status, "queued");
+        let run = &w.store.runs_for(review).unwrap()[0];
+        assert_eq!((run.estimate, run.token.as_deref()), (Some(30_000), Some("default")));
+        // The test run reports a window that resets much later; keep the one at 9000.
+        reading_resets_at_9000(&w);
+        // The review used a few tokens, so neither the big task nor the security review that the
+        // approval queued (about 30k) fits now: the tick waits for the reset and says why.
+        assert_eq!(w.tick(), Tick::Sleeping { until: 9000.0 });
+        assert!(w.audit.borrow().contains(&"budget.wait".to_string()));
+        assert!(w.store.task(heavy).unwrap().unwrap().status == "queued" && w.runner.of("claude").len() == 1);
+    }
+
+    #[test]
+    fn at_a_spent_budget_work_that_needs_no_tokens_goes_on() {
+        let w = World::new(vec![]);
+        spent_before(&w, 100_000, 100_000);
+        let work = w.add("Build login");
+        w.repo.heads.borrow_mut().insert("jazari/task-1".into(), "sha-new".into());
+        let stale = w.store.add_task(&NewTask { priority: 0, ..judge_task("security", "Security review: Login", "sha-approved") }, 0.0).unwrap();
+        // The stale review is skipped without a run, even though no tokens are left.
+        assert_eq!(w.tick(), Tick::Ran { task: stale, kind: Kind::Done });
+        assert!(w.audit.borrow().contains(&"stage.skipped".to_string()));
+        assert!(matches!(w.tick(), Tick::Sleeping { .. }));
+        assert_eq!(w.store.task(work).unwrap().unwrap().status, "queued");
+        assert!(w.runner.of("claude").is_empty());
+    }
+
+    #[test]
+    fn a_run_that_goes_past_the_cap_is_finished_and_recorded_once() {
+        let big = json!({"type": "result", "subtype": "success", "is_error": false, "session_id": "s-1",
+            "usage": {"input_tokens": 50_000, "output_tokens": 0}, "structured_output": {"status": "done", "summary": "Fixed."}});
+        let w = World::new(vec![vec![limit_line(0.1, "allowed"), big.to_string()]]);
+        spent_before(&w, 55_000, 100_000);
+        // A fix is urgent, so it may use the reserve: about 30k of the 45k left.
+        let fix = w.store.add_task(&NewTask { product: "shop", role: "backend-engineer", title: "Fix: Login", kind: "work", round: 1, branch: Some("jazari/task-1"), ..Default::default() }, 0.0).unwrap();
+        assert!(matches!(w.tick(), Tick::Ran { task, .. } if task == fix));
+        assert_eq!(w.store.runs_for(fix).unwrap()[0].input, 50_000, "the run was not stopped");
+        assert_eq!(w.audit.borrow().iter().filter(|a| *a == "budget.overshoot").count(), 1);
     }
 
     /// The harness runs the script's text with `bash -c`, so only the extra argument tells the

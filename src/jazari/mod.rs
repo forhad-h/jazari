@@ -27,6 +27,7 @@ mod report;
 mod retro;
 mod routine;
 mod sandbox;
+mod schedule;
 pub mod secrets;
 mod service;
 mod spinner;
@@ -1148,6 +1149,8 @@ pub(crate) fn sandbox_status(store: &store::Store) -> anyhow::Result<String> {
     let l: limits::Limits = store.get("limits")?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let pct = |w: Option<limits::Window>| w.map_or("no reading yet".into(), |w| format!("{:.0}%", w.used_pct));
     out.push(format!("Usage at the last run: 5h {} · 7d {}", pct(l.five_hour), pct(l.seven_day)));
+    // jazari's own token budget, and why the next task waits for it.
+    out.extend(schedule::status_lines(store, &limits::plan().profile(), &limits::caps(), crate::now())?);
     if supervisor_paused() {
         out.push("Product work is paused (/resume turns it back on).".into());
     }
@@ -1199,9 +1202,13 @@ fn limits_report(store: &store::Store, profile: &limits::Profile, caps: &limits:
         out.push_str(&format!("{name}: {usage}, {stop} · {own}\n"));
     }
     if caps.max_tokens_5h.is_some() || caps.max_tokens_7d.is_some() {
-        out.push_str("Token caps count only jazari's task runs. jazari checks them before each task starts.\n");
+        out.push_str("Token caps count only jazari's task runs. Before a task starts, jazari compares its estimated cost with the tokens left.\n");
     }
-    match limits::check(store, profile, caps, now) {
+    // The token budget, its resets and why tasks wait: built by the scheduler.
+    for line in schedule::report(store, profile, caps, now)? {
+        out.push_str(&format!("{line}\n"));
+    }
+    match schedule::would(store, profile, caps, now)? {
         limits::Decision::Go => out.push_str("jazari would start a task now.\n"),
         limits::Decision::Sleep { reason, .. } => out.push_str(&format!("jazari would wait: {reason}.\n")),
     }
@@ -1222,7 +1229,7 @@ fn limits_json(store: &store::Store, profile: &limits::Profile, caps: &limits::C
             "max_tokens": max,
         })
     };
-    let (go, reason) = match limits::check(store, profile, caps, now) {
+    let (go, reason) = match schedule::would(store, profile, caps, now)? {
         limits::Decision::Go => (true, None),
         limits::Decision::Sleep { reason, .. } => (false, Some(reason)),
     };
@@ -1570,13 +1577,19 @@ mod tests {
         store.put("limits", &serde_json::to_string(&l).unwrap()).unwrap();
         let caps = Caps { max_5h_pct: Some(40), max_tokens_7d: Some(1_000_000), ..Default::default() };
         let text = super::limits_report(&store, &Plan::Pro.profile(), &caps, 1000.0).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
-            text,
-            "5-hour: reset since the last reading, stops at 40% (your cap) · jazari 0 tokens, no cap\n\
-             7-day : 20% used, stops at 75% (plan reserve) · jazari 0 of 1M tokens\n\
-             Token caps count only jazari's task runs. jazari checks them before each task starts.\n\
-             jazari would start a task now.\n"
+            lines[..3],
+            [
+                "5-hour: reset since the last reading, stops at 40% (your cap) · jazari 0 tokens, no cap",
+                "7-day : 20% used, stops at 75% (plan reserve) · jazari 0 of 1M tokens",
+                "Token caps count only jazari's task runs. Before a task starts, jazari compares its estimated cost with the tokens left.",
+            ]
         );
+        // The scheduler's budget: what is left and when the window resets.
+        assert!(lines[3].starts_with("jazari's budget: 7-day 1M of 1M left (resets "), "{text}");
+        assert_eq!(lines[4], "10% of each token cap is kept for fixes that unblock a merge and for tasks you answered.");
+        assert_eq!(lines[5..], ["jazari would start a task now."]);
         // Early in the week the pace stops work before the cap.
         let early = Limits { seven_day: Some(Window { used_pct: 5.0, resets_at: 1000.0 + 6.0 * 86_400.0, allowed: true }), ..l };
         store.put("limits", &serde_json::to_string(&early).unwrap()).unwrap();

@@ -430,9 +430,37 @@ jazari build limits --clear                    # remove all caps
   learning your preferences, lessons from rework and the team retro. jazari cannot measure its own share as a percentage,
   because Claude reports only the total for the account.
 - jazari checks the caps before it starts each task. It does not stop a task that is running. So a long task
-  can go past a token cap, and the next task waits.
+  can go past a token cap, and the next task waits. The audit record gets `budget.overshoot` with the numbers.
 - When a cap stops work, the sleep reason names that cap. For example: "5-hour usage is 41%, and your 5-hour cap
   is 40%".
+
+**Scheduling by the token budget.** The token caps are jazari's budget. Before a task starts, jazari estimates
+what the task will cost. Then it starts only work that fits in the tokens that are left.
+
+- The estimate comes from earlier runs of the same kind and role. A fix is compared only with other fixes.
+  jazari takes the 75th percentile: 3 of 4 earlier runs used no more than the estimate. It needs 3 runs of the
+  role. With fewer, it uses runs of the same kind by any role. Without any runs, it uses 40k tokens for work.
+  It uses 30k for a fix, an evaluation or a review. A brief that is longer than usual raises the estimate by up to half.
+  A shorter brief lowers it by up to a fifth.
+- Each run records its estimate next to the tokens that it used, so the next estimates learn from it.
+- 10% of each token cap is kept for urgent work. Urgent work is a fix that a branch needs before it can be
+  merged, and a task that you answered.
+- Tasks still go by priority (`/top`), then by age. A task that waits for another task, waits for your answer,
+  or was cancelled never starts. If the first task does not fit, it waits with a reason, and a smaller task
+  behind it can start. Here is an example of a reason:
+  "#12 waits for the 5-hour window: needs ~120k, 40k left after the 90k kept for urgent work, resets Tue 15:30".
+- When 20% of a cap or less is left, the budget is low. Then the cheapest of the tasks with the same priority
+  goes first, and the team retro waits. The budget stays low until 30% is left again, so it does not switch on
+  and off after every run.
+- A task that has waited 6 hours and still does not fit stops other work from going ahead of it. Urgent work
+  can still start. So the waiting task gets the room after the window resets, and no task waits forever.
+- A task bigger than a whole window waits for a fresh window, and then it starts.
+- Work that needs no tokens never waits for the budget. This work is the merge queue and CI on GitHub. It is
+  also a review whose branch moved, because jazari skips that review without a run. The checks and the secret scan run right after a worker run, and
+  they need no tokens either.
+- `/limits`, `/status` and the Build view show the budget that is left and when each window resets. They also
+  show why the next task waits.
+- The budget is kept per Claude token. Today all work runs on one token, called `default`.
 
 **Telling you.** When Telegram is paired, jazari sends you a message only when you must decide or act:
 - a question, or a deploy, spend or contact to approve.
