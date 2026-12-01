@@ -101,7 +101,7 @@ Commands by group:
   Preferences:  feedback, prefer, prefs, forget
   Settings:     mode, auto-answer, ci, plan, pause, resume
   Team:         personas, quality, retro, evals, audit
-  Setup:        telegram, bridge, service, notify, supervisor
+  Setup:        claude, telegram, bridge, service, notify, supervisor
   Your own Claude Code sessions: handoff, rules, prompt, skill, project, coordination
 
 Run `jazari build` with no command to open the build shell. It starts the supervisor, shows what

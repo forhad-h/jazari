@@ -181,15 +181,45 @@ CREATE TABLE IF NOT EXISTS answers (
 );
 CREATE INDEX IF NOT EXISTS answers_of ON answers(task, id);
 CREATE TABLE IF NOT EXISTS chat_links (
-    chat_message_id INTEGER PRIMARY KEY,
+    bot TEXT NOT NULL DEFAULT 'default',
+    chat_message_id INTEGER NOT NULL,
     message INTEGER,
     task INTEGER,
     discussion INTEGER,
     body TEXT NOT NULL DEFAULT '',
     buttons TEXT NOT NULL DEFAULT '[]',
-    at REAL NOT NULL
+    at REAL NOT NULL,
+    PRIMARY KEY (bot, chat_message_id)
 );
 ";
+
+/// Telegram counts message ids per bot, so a new bot's low ids can equal an old bot's. Cards,
+/// messages and chat links keep the saved bot (`accounts.rs`) beside each message id, and every
+/// lookup by message id filters by it. NULL, in rows from before this column, means `default`.
+/// An older `chat_links`, keyed by the message id alone, is rebuilt with the key (bot, message
+/// id); this runs once, in one transaction.
+fn add_bot_columns(conn: &Connection) -> anyhow::Result<()> {
+    for table in ["cards", "messages"] {
+        let have: Vec<String> = conn.prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        if !have.iter().any(|h| h == "bot") {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN bot TEXT"))?;
+        }
+    }
+    let links: Vec<String> = conn.prepare("SELECT name FROM pragma_table_info('chat_links')")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    if !links.iter().any(|h| h == "bot") {
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE chat_links_new (bot TEXT NOT NULL DEFAULT 'default', chat_message_id INTEGER NOT NULL, message INTEGER, task INTEGER,
+                 discussion INTEGER, body TEXT NOT NULL DEFAULT '', buttons TEXT NOT NULL DEFAULT '[]', at REAL NOT NULL, PRIMARY KEY (bot, chat_message_id));
+             INSERT INTO chat_links_new (bot, chat_message_id, message, task, discussion, body, buttons, at)
+                 SELECT 'default', chat_message_id, message, task, discussion, body, buttons, at FROM chat_links;
+             DROP TABLE chat_links;
+             ALTER TABLE chat_links_new RENAME TO chat_links;
+             COMMIT;",
+        )?;
+    }
+    Ok(())
+}
 
 /// Columns added to other tables after their first schema: (table, column, definition).
 const LATER_COLUMNS: [(&str, &str, &str); 14] = [
@@ -438,6 +468,8 @@ fn answer_source() -> String {
 /// the same item.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ChatLink {
+    /// The saved Telegram bot that sent the reply; empty means `default`.
+    pub bot: String,
     pub chat_message_id: i64,
     /// The ledger message that this reply acknowledges.
     pub message: Option<i64>,
@@ -670,6 +702,8 @@ impl Store {
             }
         }
         conn.execute_batch("CREATE INDEX IF NOT EXISTS messages_update ON messages(chat, update_id)")?;
+        // The saved Telegram bot beside each stored message id.
+        add_bot_columns(&conn)?;
         Ok(Store { conn })
     }
 
@@ -1348,21 +1382,27 @@ impl Store {
 
     /// Records what a chat reply belongs to, in place of an earlier record for it.
     pub fn link_chat_message(&self, l: &ChatLink, now: f64) -> anyhow::Result<()> {
+        let bot = if l.bot.is_empty() { super::accounts::DEFAULT } else { l.bot.as_str() };
         self.conn.execute(
-            "INSERT OR REPLACE INTO chat_links (chat_message_id, message, task, discussion, body, buttons, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![l.chat_message_id, l.message, l.task, l.discussion, l.body, serde_json::to_string(&l.buttons)?, now],
+            "INSERT OR REPLACE INTO chat_links (bot, chat_message_id, message, task, discussion, body, buttons, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![bot, l.chat_message_id, l.message, l.task, l.discussion, l.body, serde_json::to_string(&l.buttons)?, now],
         )?;
         Ok(())
     }
 
-    /// What the chat reply `chat_message_id` belongs to, when jazari recorded it.
-    pub fn chat_link(&self, chat_message_id: i64) -> anyhow::Result<Option<ChatLink>> {
+    /// What the chat reply `chat_message_id` of the saved bot `bot` belongs to, when jazari
+    /// recorded it. Another bot's reply with the same message id never matches.
+    pub fn chat_link(&self, bot: &str, chat_message_id: i64) -> anyhow::Result<Option<ChatLink>> {
         Ok(self
             .conn
-            .query_row("SELECT chat_message_id, message, task, discussion, body, buttons FROM chat_links WHERE chat_message_id = ?1", [chat_message_id], |r| {
-                let buttons: String = r.get(5)?;
-                Ok(ChatLink { chat_message_id: r.get(0)?, message: r.get(1)?, task: r.get(2)?, discussion: r.get(3)?, body: r.get(4)?, buttons: serde_json::from_str(&buttons).unwrap_or_default() })
-            })
+            .query_row(
+                "SELECT chat_message_id, message, task, discussion, body, buttons, bot FROM chat_links WHERE bot = ?1 AND chat_message_id = ?2",
+                params![bot, chat_message_id],
+                |r| {
+                    let buttons: String = r.get(5)?;
+                    Ok(ChatLink { chat_message_id: r.get(0)?, message: r.get(1)?, task: r.get(2)?, discussion: r.get(3)?, body: r.get(4)?, buttons: serde_json::from_str(&buttons).unwrap_or_default(), bot: r.get(6)? })
+                },
+            )
             .optional()?)
     }
 
@@ -1698,5 +1738,32 @@ mod tests {
         assert_eq!(ids(&[]), vec![high, blog, low], "{later} waits for {low} to land");
         assert_eq!(ids(&["blog".to_string()]), vec![high, low]);
         assert_eq!(s.next_task_except(&[]).unwrap().map(|t| t.id), Some(high));
+    }
+}
+
+#[cfg(test)]
+mod bot_tests {
+    use super::*;
+
+    #[test]
+    fn an_old_chat_links_table_gets_the_bot_key_and_keeps_its_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE chat_links (chat_message_id INTEGER PRIMARY KEY, message INTEGER, task INTEGER, discussion INTEGER,
+                 body TEXT NOT NULL DEFAULT '', buttons TEXT NOT NULL DEFAULT '[]', at REAL NOT NULL);
+             INSERT INTO chat_links (chat_message_id, task, at) VALUES (57, 4, 1.0);",
+        )
+        .unwrap();
+        let s = Store::init(conn).unwrap();
+        assert_eq!(s.chat_link("default", 57).unwrap().unwrap().task, Some(4), "the old row belongs to the default bot");
+        assert!(s.chat_link("alerts", 57).unwrap().is_none(), "another bot's message 57 is another message");
+        s.link_chat_message(&ChatLink { bot: "alerts".into(), chat_message_id: 57, task: Some(9), ..Default::default() }, 2.0).unwrap();
+        assert_eq!(s.chat_link("alerts", 57).unwrap().unwrap().task, Some(9));
+        assert_eq!(s.chat_link("default", 57).unwrap().unwrap().task, Some(4), "the old bot's link stays");
+        // Running the migration again changes nothing.
+        add_bot_columns(s.conn()).unwrap();
+        assert_eq!(s.chat_link("default", 57).unwrap().unwrap().task, Some(4));
+        let cols: Vec<String> = s.conn().prepare("SELECT name FROM pragma_table_info('cards')").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+        assert!(cols.iter().any(|c| c == "bot"));
     }
 }

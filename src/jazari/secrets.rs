@@ -8,10 +8,32 @@ pub const TELEGRAM_TOKEN: &str = "jazari-telegram-token";
 pub const TELEGRAM_CHAT: &str = "jazari-telegram-chat";
 pub const CLAUDE_TOKEN: &str = "jazari-claude-token";
 
+/// The Keychain service of a saved entry: the old service for `default`, so a setup from before
+/// saved entries keeps working, and `<base>.<id>` for any other entry.
+fn entry_service(base: &str, id: &str) -> String {
+    if id == super::accounts::DEFAULT { base.to_string() } else { format!("{base}.{id}") }
+}
+
+/// The service of the saved Claude token `id`: `jazari-claude-token.work`.
+pub fn claude_token_service(id: &str) -> String {
+    entry_service(CLAUDE_TOKEN, id)
+}
+
+/// The service of the saved Telegram bot `id`'s token.
+pub fn telegram_token_service(id: &str) -> String {
+    entry_service(TELEGRAM_TOKEN, id)
+}
+
+/// The service of the chat that the saved Telegram bot `id` is paired with.
+pub fn telegram_chat_service(id: &str) -> String {
+    entry_service(TELEGRAM_CHAT, id)
+}
+
 /// The environment variable that overrides a Keychain service:
-/// `jazari-telegram-token` → `JAZARI_TELEGRAM_TOKEN`.
+/// `jazari-telegram-token` → `JAZARI_TELEGRAM_TOKEN`, `jazari-claude-token.work` →
+/// `JAZARI_CLAUDE_TOKEN_WORK`.
 pub fn env_name(service: &str) -> String {
-    service.to_ascii_uppercase().replace('-', "_")
+    service.to_ascii_uppercase().replace(['-', '.'], "_")
 }
 
 /// The secret, from its environment variable or the Keychain. None when it is set in neither.
@@ -100,5 +122,19 @@ mod tests {
         assert_eq!(env_name(TELEGRAM_TOKEN), "JAZARI_TELEGRAM_TOKEN");
         assert_eq!(env_name(CLAUDE_TOKEN), "JAZARI_CLAUDE_TOKEN");
         assert!(how_to_add(TELEGRAM_TOKEN).contains(if cfg!(target_os = "macos") { TELEGRAM_TOKEN } else { "JAZARI_TELEGRAM_TOKEN" }));
+    }
+
+    #[test]
+    fn each_saved_entry_has_its_own_service_and_default_keeps_the_old_one() {
+        assert_eq!(claude_token_service("default"), CLAUDE_TOKEN);
+        assert_eq!(claude_token_service("work"), "jazari-claude-token.work");
+        assert_eq!(telegram_token_service("default"), TELEGRAM_TOKEN);
+        assert_eq!(telegram_token_service("alerts-2"), "jazari-telegram-token.alerts-2");
+        assert_eq!(telegram_chat_service("default"), TELEGRAM_CHAT);
+        assert_eq!(telegram_chat_service("alerts-2"), "jazari-telegram-chat.alerts-2");
+        assert_eq!(env_name(&claude_token_service("work")), "JAZARI_CLAUDE_TOKEN_WORK");
+        assert_eq!(env_name(&telegram_chat_service("alerts-2")), "JAZARI_TELEGRAM_CHAT_ALERTS_2");
+        // Every service name is one plain word, so `security -i` can take it.
+        assert!(add_command("u", &claude_token_service("work"), "x").is_ok());
     }
 }

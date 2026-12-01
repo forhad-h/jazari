@@ -104,7 +104,8 @@ jazari build · shop (normal) · supervisor running · #42 qa-engineer: Test the
 
 **Before the first run:** save a long-lived Claude login token for the workers. Run `claude setup-token`,
 then on macOS save the token with `security add-generic-password -a "$USER" -s jazari-claude-token -w`.
-Elsewhere, set `JAZARI_CLAUDE_TOKEN`. Docker must be running. New products' repos go in
+Elsewhere, set `JAZARI_CLAUDE_TOKEN`. You can also save it with `jazari build claude add <name>`
+(see Claude tokens). Docker must be running. New products' repos go in
 `~/.jazari/build/products/`. When `JAZARI_HOME` is set, they go under it. You can also use the folder set by
 `jazari.products_dir` in `settings.json`.
 
@@ -513,6 +514,54 @@ jazari build report 12 --ai --path  # only its file path, to cite it
 jazari build report 12 --refresh    # build it again from the current data
 jazari build reports --product shop # list the reports
 ```
+
+## Claude tokens
+
+jazari's work runs on the Claude login tokens that you save. Each token is the long-lived token
+from `claude setup-token`. The first token is saved as `default`. It uses the Keychain name
+`jazari-claude-token` (or `JAZARI_CLAUDE_TOKEN`), so a setup from an older version keeps working
+with no change.
+
+```sh
+jazari build claude tokens                       # the saved tokens, in the order of use
+jazari build claude add work --plan max20        # save a token: paste it, it is not shown
+jazari build claude use work                     # move it to the top of the order
+jazari build claude order work default           # set the order: the named tokens first
+jazari build claude skip work on                 # "don't use": jazari skips it (off uses it again)
+jazari build claude remove work                  # remove it and its secret
+jazari build claude auto-switch on               # use the next token when the first one is full
+```
+
+- The secret goes to the Keychain as `jazari-claude-token.<id>`. On other systems, set
+  `JAZARI_CLAUDE_TOKEN_<ID>`. `settings.json` keeps only the names, the order and the choices
+  (`jazari.claude_tokens`, `jazari.claude_auto_switch`).
+- `add --mine` marks a token whose account your own Claude Code sessions use too.
+- The next task runs on the first token in the order that has "use" on and a stored secret. jazari
+  reads the token again for each run, so a change takes effect at the next task, with no restart.
+  A running task keeps its token to its end.
+- jazari's own model calls on your computer also run on that token. These calls sort your
+  messages, answer discussions, check the judges, learn your preferences and run the team retro.
+  So all of jazari's usage is on its own tokens. When you store no token, these calls use your own
+  Claude Code login.
+- These changes ask for Touch ID or your password: `add`, `use`, `order`, `remove`, `skip … off`
+  and `auto-switch on`. `skip … on` and `auto-switch off` only make jazari use less, so they need
+  no check. On a computer without Touch ID, the commands run as typed. jazari then asks you before
+  a Claude Code session runs them.
+- Telegram can't list or change the tokens. The Settings view shows the token in use and has a
+  row for automatic switching.
+
+**Automatic switching** is off unless you turn it on. When it is on, jazari picks the token before
+each task starts:
+
+1. It skips each token that is full. A token is full in these cases: a usage window is at 95% or
+   more, the token is at its own cap, or Claude refused a run on it.
+2. It uses the first token in the order that is not full.
+3. When every token is full, it waits for the token that frees first.
+
+A skipped token stays skipped until its window resets. With no reset time, it rests for 15
+minutes. Then it is first again, so the work goes back to it. A token changes at most one time per
+reset, so the work does not move back and forth. When automatic switching is off, jazari waits for
+the first token when it is full.
 
 ## Discussions
 

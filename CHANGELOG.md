@@ -5,6 +5,12 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- `jazari build claude`: save several Claude tokens, set their order, mark one "don't use", or remove one
+- Automatic token switching (off by default): when the first token is full, the next task runs on the next one
+- jazari's own model calls (sorting, discussions, judges, retro) run on its Claude token in use
+- `jazari build telegram bots|add|pair|use|remove`: save several Telegram bots and choose the one in use
+- A bot switch moves the open cards to the new bot; a running bridge follows at its next round
+- Settings view: rows for the Claude tokens, automatic switching and the Telegram bot
 - Usage limit guard: at 90% of the 5-hour or 7-day window, each session is told once to write a handoff
 - Usage limit guard: at 98%, only reading, searching and the handoff run until the window resets
 - `jazari watch usage-guard` shows the usage and sets the levels (`--warn`, `--block`); Settings view has both rows

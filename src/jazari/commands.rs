@@ -5,6 +5,7 @@
 //! product, it is the product. Otherwise the current product is used (`/use`). Every reply to
 //! such a command starts with the product's name in brackets, so a wrong guess is easy to see.
 
+use super::accounts::AccountCmd;
 use super::classify::{self, Held, Kind, Verdict};
 use super::{cadence, discuss, limits, store};
 
@@ -81,6 +82,8 @@ pub const SPECS: &[Spec] = &[
     spec("pause", "[30m|2h|1d]", "start no new task; a running task finishes", "/pause 2h", Scope::Both, "Settings"),
     spec("resume", "", "start tasks again after /pause", "/resume", Scope::Both, "Settings"),
     spec("plan", "[pro|max5|max20]", "show your Claude plan; set it at your computer", "/plan", Scope::Both, "Settings"),
+    spec("claude", "tokens|use|order|skip|remove|auto-switch", "the Claude tokens that jazari's work runs on, and their order", "/claude use work", Scope::Terminal, "Settings"),
+    spec("telegram", "bots|use|remove", "the Telegram bots, and the one jazari talks through", "/telegram bots", Scope::Terminal, "Settings"),
     spec("quit", "", "leave the build shell after the running task finishes", "/quit", Scope::Shell, "Settings"),
 ];
 
@@ -192,6 +195,8 @@ pub enum Command {
     /// The founder's messages in the ledger, or one message's trail.
     Messages(Option<i64>),
     Plan(Option<String>),
+    /// `/claude ...` or `/telegram ...`: the saved Claude tokens or Telegram bots.
+    Account(AccountCmd),
     Report(i64),
     Reports(Option<String>),
     Team,
@@ -247,6 +252,8 @@ impl Command {
             Command::Limits => "limits",
             Command::Messages(_) => "messages",
             Command::Plan(_) => "plan",
+            Command::Account(AccountCmd::Bots | AccountCmd::AddBot(_) | AccountCmd::PairBot(_) | AccountCmd::UseBot(_) | AccountCmd::RemoveBot(_)) => "telegram",
+            Command::Account(_) => "claude",
             Command::Report(_) => "report",
             Command::Reports(_) => "reports",
             Command::Team => "team",
@@ -289,6 +296,7 @@ impl Command {
                 | Command::Ci { .. }
                 | Command::Manage { op: TaskOp::Retry, .. }
         ) || matches!(self, Command::Confirm { choice, .. } if matches!(choice.as_str(), "answer" | "idea" | "task"))
+            || matches!(self, Command::Account(a) if a.needs_presence())
     }
 
     /// Whether the command is refused on a computer that can't ask for Touch ID or the Mac
@@ -319,6 +327,7 @@ impl Command {
             Command::Pause(Some(d)) => Some(format!("jazari build pause {d}")),
             Command::Resume => Some("jazari build resume".into()),
             Command::Plan(Some(p)) => Some(format!("jazari build plan {p}")),
+            Command::Account(a) if !a.reads_only() => Some(a.cli()),
             _ => None,
         }
     }
@@ -337,6 +346,7 @@ impl Command {
             Command::AutoAnswer { product, .. } => format!("change who answers the questions for {product}"),
             Command::Ci { product, on } => format!("turn CI on GitHub {} for {product}", if *on { "on" } else { "off" }),
             Command::Manage { task, op: TaskOp::Retry } => format!("queue build task #{task} again"),
+            Command::Account(a) => a.reason(),
             Command::Confirm { choice, .. } if choice == "answer" => "send your answer to a build task".into(),
             Command::Confirm { choice, .. } if choice == "task" => "queue your task".into(),
             Command::Confirm { .. } => "queue your idea".into(),
@@ -455,6 +465,8 @@ pub fn parse(text: &str, ctx: &Ctx) -> Command {
             r => r.trim_start_matches(['M', 'm']).parse().map_or_else(|_| usage("messages"), |id| Command::Messages(Some(id))),
         },
         "plan" => Command::Plan(arg(rest).map(|p| p.to_ascii_lowercase())),
+        "claude" => AccountCmd::parse_claude(rest).map_or_else(Command::Unknown, Command::Account),
+        "telegram" => AccountCmd::parse_telegram(rest).map_or_else(Command::Unknown, Command::Account),
         "report" => number(rest).map_or_else(|| usage("report"), Command::Report),
         "reports" => Command::Reports(arg(rest)),
         "team" => Command::Team,
@@ -564,6 +576,10 @@ pub trait Ops {
     /// The newest messages with what came of each, or the trail of message `id`.
     fn messages(&self, id: Option<i64>) -> anyhow::Result<String>;
     fn plan(&self, plan: Option<&str>) -> anyhow::Result<String>;
+    /// Lists or changes the saved Claude tokens or Telegram bots. Only the terminal runs it.
+    fn accounts(&self, cmd: &AccountCmd) -> anyhow::Result<String> {
+        anyhow::bail!("{} works only at your computer", cmd.cli())
+    }
     fn report(&self, task: i64) -> anyhow::Result<String>;
     fn reports(&self, product: Option<&str>) -> anyhow::Result<String>;
     fn team(&self) -> anyhow::Result<String>;
@@ -811,6 +827,7 @@ fn run(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> Result<St
         Command::Limits => done(ops.limits()),
         Command::Messages(id) => done(ops.messages(id)),
         Command::Plan(p) => done(ops.plan(p.as_deref())),
+        Command::Account(a) => done(ops.accounts(&a)),
         Command::Report(task) => done(ops.report(task)),
         Command::Reports(p) => done(ops.reports(p.as_deref())),
         Command::Team => done(ops.team()),
@@ -1228,6 +1245,13 @@ impl Ops for Machine {
         super::plan(plan)
     }
 
+    fn accounts(&self, cmd: &AccountCmd) -> anyhow::Result<String> {
+        // A token is pasted with hidden input, and pairing waits for a code: both need a terminal
+        // of their own.
+        anyhow::ensure!(!cmd.terminal_only(), "run `{}` in a terminal: it reads a secret or waits for a code", cmd.cli());
+        super::run_account(cmd)
+    }
+
     fn report(&self, task: i64) -> anyhow::Result<String> {
         Ok(super::report::show(&super::open()?, &super::supervisor::Git, &super::dir(), task, false, false, false, crate::now())?.trim_end().to_string())
     }
@@ -1561,6 +1585,28 @@ pub(crate) mod tests {
         assert!(run("/answer 4 yes", Surface::Terminal).contains("ok"));
         assert_eq!(run("/ci off", Surface::Telegram), "[shop] ok", "turning CI off works from Telegram");
         assert_eq!(run("/ci on", Surface::Terminal), "[shop] ok");
+    }
+
+    #[test]
+    fn telegram_can_never_switch_claude_tokens_or_bots() {
+        let ops = FakeOps { ctx: ctx(&["shop"], Some("shop")), ..Default::default() };
+        for t in ["/claude tokens", "/claude use work", "/claude order work default", "/claude skip work off", "/claude auto-switch on", "/telegram bots", "/telegram use alerts", "/telegram remove old"] {
+            let cmd = parse(t, &ops.ctx);
+            assert!(matches!(cmd, Command::Account(_)), "{t}: {cmd:?}");
+            assert_eq!(cmd.scope(), Scope::Terminal, "{t}");
+            let r = reply(cmd, Surface::Telegram, &ops, false);
+            assert!(r.failed && r.text.contains("only at your computer"), "{t}: {}", r.text);
+        }
+        assert!(ops.log.borrow().is_empty(), "nothing ran: {:?}", ops.log.borrow());
+        assert!(matches!(parse("/claude skip work maybe", &ops.ctx), Command::Unknown(_)));
+        // In the shell, the changes that move work ask for Touch ID, and a piped line can't run them.
+        assert!(parse("/claude use work", &ops.ctx).needs_presence() && parse("/telegram use alerts", &ops.ctx).needs_presence());
+        assert!(!parse("/claude skip work on", &ops.ctx).needs_presence() && !parse("/claude auto-switch off", &ops.ctx).needs_presence());
+        assert_eq!(parse("/claude use work", &ops.ctx).reason(), "run its work on the Claude token work");
+        assert_eq!(parse("/claude use work", &ops.ctx).acting_cli().as_deref(), Some("jazari build claude use work"));
+        assert_eq!(parse("/telegram bots", &ops.ctx).acting_cli(), None, "a list only reads");
+        let out = super::super::shell::run_piped_line("/claude auto-switch on", &ops, &|_| super::super::dashboard::Presence::Confirmed);
+        assert!(matches!(out, super::super::shell::Outcome::Reply(r) if r.text.contains("jazari build claude auto-switch on")));
     }
 
     #[test]

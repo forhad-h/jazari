@@ -39,6 +39,8 @@ jazari build limits --max-5h 40 --max-7d 30         # the founder's caps on jaza
 jazari build new|idea|feedback|prefer|forget|mode   # jazari: start or steer products (see `jazari build --help`)
 jazari build pause --for 2h | resume | plan max5   # change what jazari does on its own; jazari asks the user first, so only when the user asks
 jazari build ci [<product>] on|off                  # run the product's GitHub CI on each task branch; jazari asks the user first, so only when the user asks
+jazari build claude tokens | telegram bots          # the saved Claude tokens (order, in use, "don't use") and Telegram bots; they only read
+jazari build claude use|order|skip|remove|auto-switch, telegram add|pair|use|remove # change them; jazari asks the user first, so only when the user asks (`claude add` and `telegram add` read a secret the user pastes)
                                                     # never run `jazari build` with no command or pipe into it: it is the user's build shell, and jazari asks the user first
 jazari build report <task> --ai                     # what jazari did for a build task and why: the full report
 jazari build reports                                # every task report, newest first
