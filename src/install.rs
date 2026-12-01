@@ -538,9 +538,16 @@ pub fn install(with_statusline: bool) -> anyhow::Result<()> {
         Err(e) => eprintln!("warning: couldn't create the prompts folder: {e:#}"),
     }
     crate::terminal::offer_tmux();
-    println!("Sessions already running pick them up after a restart (or /hooks reload). Run `jazari` to open the dashboard.");
+    println!("Sessions already running pick them up after a restart (or /hooks reload).");
+    println!("\n{NEXT_STEPS}");
     Ok(())
 }
+
+/// The last lines of `jazari install`: what to run next.
+pub(crate) const NEXT_STEPS: &str = "Next:
+  jazari                                 open the dashboard
+  jazari build new <name> \"<idea>\"       start a product from an idea
+  jazari build telegram pair             talk to jazari from your phone (optional)";
 
 pub fn uninstall() -> anyhow::Result<()> {
     let (path, mut settings) = load()?;
