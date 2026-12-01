@@ -1571,7 +1571,7 @@ mod tests {
     fn plans_caches_idle_build_output_and_docker_by_tier() {
         let t = tree("plan");
         let home = &t.0;
-        file(&home.join(".npm/_cacache/blob"), 60_000_000);
+        file(&home.join(".npm/_cacache/blob"), 70_000_000);
         file(&home.join(".npm/_npx/tiny"), 10);
         // An idle project with build output, deps and a tracked `.turbo` that must stay.
         let web = home.join("Projects/web");
@@ -1620,8 +1620,8 @@ mod tests {
         let got: Vec<(Tier, String)> = items.iter().map(|i| (i.tier, i.id.replace(&home.display().to_string(), "~"))).collect();
         assert_eq!(got, [
             (Tier::A, "docker-build-cache".to_string()),
-            (Tier::A, "~/Projects/web/.next".into()),
             (Tier::A, "npm-cache".into()),
+            (Tier::A, "~/Projects/web/.next".into()),
             (Tier::B, "docker-unused-images".into()),
             (Tier::B, "~/Projects/web/node_modules".into()),
             (Tier::C, "docker-volume:web_pgdata".into()),
