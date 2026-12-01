@@ -1115,9 +1115,11 @@ Keys: `↑↓`/`jk` select · `tab` switch between Needs you, Products and Tasks
 `a` type an answer · `1`–`4` pick an offered option · `y` approve · `d` deny · `/` open the command
 line · `esc` close the box, the details or the view.
 
-In the task details, `↑↓`/`jk` scroll the text, and `pgup`, `pgdn`, `home` and `end` move further. The
-bottom border shows which lines you see. `esc` or `enter` goes back to the list, where `↑↓` select
-another task. The details stay on their task when the lists reload, and so does the selection.
+The task details use the same keys as session details in the dashboard. `↑↓`/`jk` select the
+previous or next task, and the details follow it. `J`/`K` scroll the details, `g`/`G` jump to the top
+or the bottom, and `pgup`/`pgdn` scroll a page. The bottom border shows which lines you see. `esc` or
+`enter` goes back to the list. The details stay on their task when the lists reload, and so does the
+selection.
 
 `1`–`4`, `y` and `d` need a second press of the same key, so one wrong key sends nothing.
 Every write that approves or speaks for you asks for Touch ID or your Mac password first. A deny

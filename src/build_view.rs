@@ -301,6 +301,8 @@ impl BuildView {
 
     /// Opens the details of the selected task, at the top.
     fn open_details(&mut self) {
+        // The selected row, not the task that the details show now.
+        self.details = false;
         self.shown = self.task().map(|t| t.id);
         self.details = self.shown.is_some();
         self.scroll = 0;
@@ -517,13 +519,22 @@ impl BuildView {
         }
         match code {
             KeyCode::Esc | KeyCode::Enter if self.details => self.close_details(),
-            // In the details, the arrows scroll the text. Esc goes back to the list to select another task.
-            KeyCode::Down | KeyCode::Char('j') if self.details => self.scroll_by(1),
-            KeyCode::Up | KeyCode::Char('k') if self.details => self.scroll_by(-1),
-            KeyCode::PageDown | KeyCode::Char(' ') if self.details => self.scroll_by(PAGE.into()),
+            // The same keys as session details in the dashboard: the arrows select, and the
+            // details follow the selected task; J/K scroll them and g/G jump to the top or bottom.
+            KeyCode::Down | KeyCode::Char('j') if self.details => {
+                self.move_by(1);
+                self.open_details();
+            }
+            KeyCode::Up | KeyCode::Char('k') if self.details => {
+                self.move_by(-1);
+                self.open_details();
+            }
+            KeyCode::Char('J') if self.details => self.scroll_by(3),
+            KeyCode::Char('K') if self.details => self.scroll_by(-3),
+            KeyCode::PageDown if self.details => self.scroll_by(PAGE.into()),
             KeyCode::PageUp if self.details => self.scroll_by(-i32::from(PAGE)),
-            KeyCode::Home if self.details => self.scroll = 0,
-            KeyCode::End if self.details => self.scroll = self.scroll_max.get(),
+            KeyCode::Char('g') if self.details => self.scroll = 0,
+            KeyCode::Char('G') if self.details => self.scroll = self.scroll_max.get(),
             // Closing the view would lose the reply, so it stays open until the reply is in.
             KeyCode::Esc | KeyCode::Char('B') if self.running.is_some() => self.note = Some(Err(STILL_RUNNING.into())),
             KeyCode::Esc | KeyCode::Char('B') => return false,
@@ -628,7 +639,11 @@ impl BuildView {
             keys.extend([("/", "command"), ("esc", "close")]);
             return keys;
         }
-        let mut keys = if self.details { vec![("↑↓ pgup pgdn", "scroll"), ("esc", "back to the list")] } else { vec![("↑↓", "select"), ("tab", "pane")] };
+        let mut keys = if self.details {
+            vec![("↑↓", "select"), ("J/K", "scroll details"), ("g/G", "top/bottom"), ("esc", "back to the list")]
+        } else {
+            vec![("↑↓", "select"), ("tab", "pane")]
+        };
         if let Some(t) = self.task() {
             if !self.details {
                 keys.push(("enter", "details"));
@@ -816,24 +831,31 @@ mod tests {
     }
 
     #[test]
-    fn open_details_stay_on_their_task_and_the_arrows_scroll_them() {
+    fn open_details_stay_on_their_task_and_capital_j_k_scroll_them() {
         let (mut v, _, tx) = BuildView::for_tests(snap(), true);
         v.on_key(code(KeyCode::Down));
         assert_eq!(v.task().map(|t| t.id), Some(7));
         v.on_key(code(KeyCode::Enter));
-        assert!(v.details && v.keys().contains(&("↑↓ pgup pgdn", "scroll")));
+        assert!(v.details && v.keys().contains(&("J/K", "scroll details")));
         v.scroll_max.set(5);
-        v.on_key(code(KeyCode::Down));
-        v.on_key(code(KeyCode::Down));
-        assert_eq!((v.scroll, v.task().map(|t| t.id)), (2, Some(7)), "the arrows scroll and keep the task");
-        v.on_key(code(KeyCode::PageDown));
+        v.on_key(key('J'));
+        assert_eq!((v.scroll, v.task().map(|t| t.id)), (3, Some(7)), "J scrolls and keeps the task");
+        v.on_key(key('J'));
         assert_eq!(v.scroll, 5, "scrolling stops at the last row");
+        v.on_key(key('g'));
+        assert_eq!(v.scroll, 0);
+        v.on_key(key('G'));
+        assert_eq!(v.scroll, 5);
         // A reload adds a task that waits and comes first: the details stay on #7.
         let mut more = snap();
         more.tasks.push(row(1, "blocked", Some("Which name?"), None));
         tx.send(Msg::Snapshot(Ok(more))).unwrap();
         v.tick();
         assert_eq!(v.task().map(|t| t.id), Some(7));
+        // The arrows select another task, and the details follow it from the top.
+        v.on_key(code(KeyCode::Up));
+        assert_eq!((v.details, v.scroll, v.task().map(|t| t.id)), (true, 0, Some(3)));
+        v.on_key(code(KeyCode::Down));
         v.on_key(code(KeyCode::Esc));
         assert!(!v.details && v.scroll == 0);
         assert_eq!(v.task().map(|t| t.id), Some(7), "the list selection followed the task to its new row");

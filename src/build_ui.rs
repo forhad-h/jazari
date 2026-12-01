@@ -221,7 +221,7 @@ fn draw_details(f: &mut Frame, area: Rect, t: &TaskRow, v: &BuildView) {
     let scroll = v.scroll.min(max);
     if max > 0 {
         let last = (scroll + inner.height).min(rows);
-        let more = format!(" lines {}–{last} of {rows} · ↑↓ scroll ", scroll + 1);
+        let more = format!(" lines {}–{last} of {rows} · J/K scroll ", scroll + 1);
         let at = Rect { x: area.x + area.width.saturating_sub(more.chars().count() as u16 + 2), y: area.y + area.height - 1, width: more.chars().count() as u16, height: 1 };
         f.render_widget(Paragraph::new(Line::from(dim(more))), at);
     }
