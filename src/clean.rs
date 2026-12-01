@@ -2021,11 +2021,11 @@ pub fn run(a: CleanArgs) -> anyhow::Result<()> {
                 println!("{line}");
             }
             let heads = [
-                (Tier::A, "A  rebuilt automatically, holds no data (`jazari watch clean --tier-a`)"),
-                (Tier::B, "B  rebuilt, but slow to get back (`jazari watch clean --run <id>`)"),
-                (Tier::C, "C  holds data: removed only one at a time from the dashboard (`D`); `--judge` asks Claude"),
-                (Tier::Info, "Report only: freed by the app or tool that owns it"),
-                (Tier::Unknown, "Not explained: the largest folders no item above covers"),
+                (Tier::A, "A  safe to remove: it rebuilds itself and no data is lost (`jazari watch clean --tier-a`)"),
+                (Tier::B, "B  safe to remove, but slow to get back: it is downloaded or built again (`jazari watch clean --run <id>`)"),
+                (Tier::C, "C  may hold your data: check each one, then remove it one at a time from the dashboard (`D`); `--judge` asks Claude"),
+                (Tier::Info, "Report only: jazari never removes these; free them in the app that owns them (see how:)"),
+                (Tier::Unknown, "Not explained: large folders that no group above covers; jazari only lists them"),
             ];
             for (tier, head) in heads {
                 let list: Vec<&Item> = items.iter().filter(|i| i.tier == tier).collect();

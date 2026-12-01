@@ -7,6 +7,7 @@ GitHub release. Keep each bullet to one short line.
 
 - Disk cleanup: `y` on a report-only item copies its command or path
 - The pinned window leaves an empty line between the sessions and the machine lines
+- Disk cleanup's group titles say plainly whether each group is safe, what you lose, and who removes it
 
 ## 1.1.8 - 2026-12-01
 

@@ -637,7 +637,7 @@ fn draw_clean(f: &mut Frame, area: Rect, v: &crate::clean_view::CleanView, sys: 
     f.render_widget(Paragraph::new(summary).wrap(Wrap { trim: false }), summary_area);
     if !map.is_empty() {
         let total: u64 = v.map.iter().map(|i| i.bytes).sum();
-        let mut head = vec![Span::styled(" Not explained · the largest folders no item covers (report only)", Style::new().fg(MUTED).bold())];
+        let mut head = vec![Span::styled(" Not explained · large folders that no group above covers; jazari only lists them", Style::new().fg(MUTED).bold())];
         if total > 0 {
             head.push(dim(format!("  {}", fmt_bytes(total))));
         }
@@ -658,10 +658,10 @@ fn draw_clean(f: &mut Frame, area: Rect, v: &crate::clean_view::CleanView, sys: 
         f.render_widget(Paragraph::new(lines).block(block), guide_area);
     }
     let heads = [
-        (Tier::A, "A · rebuilt automatically, holds no data", Color::Green),
-        (Tier::B, "B · rebuilt, but slow to get back", Color::Yellow),
-        (Tier::C, "C · holds data: one at a time, after you check it", Color::Red),
-        (Tier::Info, "Report only · freed by the app or tool that owns it", MUTED),
+        (Tier::A, "A · safe to remove: it rebuilds itself and no data is lost", Color::Green),
+        (Tier::B, "B · safe to remove, but slow to get back: it is downloaded or built again", Color::Yellow),
+        (Tier::C, "C · may hold your data: check each one, then remove it one at a time", Color::Red),
+        (Tier::Info, "Report only · jazari never removes these: free them in the app that owns them (enter shows how)", MUTED),
     ];
     let mut lines = Vec::new();
     let mut selected_line = 0;
