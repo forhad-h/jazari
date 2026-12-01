@@ -3,7 +3,7 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## Unreleased
+## 1.1.7 - 2026-12-01
 
 - An agent team's lead spawns a teammate for each task and only manages, so its own tokens go to planning and checking
 - At the disk warning level, jazari goes on to tier B (unused Docker images, idle node_modules) when tier A is not enough
