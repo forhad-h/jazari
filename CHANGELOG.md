@@ -7,7 +7,7 @@ GitHub release. Keep each bullet to one short line.
 
 - `jazari --help`, `jazari watch --help` and `jazari build --help` list the most used commands first, with a "Start here" line
 - The README is now a short front door, and the full guide moved to the `docs/` folder
-- Fixed: a command piped into `head` no longer prints a panic when the pipe closes, and exits with code 141.
+- A command piped into `head` no longer prints a panic when the pipe closes, and exits with code 141
 
 ## 1.1.7 - 2026-12-01
 

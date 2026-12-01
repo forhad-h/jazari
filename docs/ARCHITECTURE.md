@@ -77,21 +77,23 @@ founder  ->  queue  ->  supervisor  ->  worker (headless claude -p, in a contain
 (shell or Telegram)       |                  |
                           |            commits come back as a bundle
                           v
-        1 harness checks (team/checks.sh)  ->  2 evaluator  ->  3 code review
-        and secret scan                                         and security review
-                                                                        |
+        1 harness checks (team/checks.sh)  ->  2 CI on GitHub  ->  3 evaluator
+        and secret scan                          (if on)                |
                                                                         v
-                                          4 merge queue: checks again, then merge
+        5 merge queue: checks again, then merge  <-  4 code review and security review
 ```
 
 The gates run in this order (the header of `jazari/supervisor.rs`):
 
 1. **Harness checks.** The base branch's `team/checks.sh` runs on a fresh clone. A secret scan
    of the diff runs too.
-2. **Evaluator.** A fresh, read-only judge scores the work against the role's rubric.
-3. **Code review, then security review.** Both are read-only. Documentation-only changes skip
+2. **CI on GitHub**, only for a product that turns it on. The host pushes the task branch, and
+   the next gate starts after the product's workflows pass on it (`jazari/ci.rs`).
+3. **Evaluator.** A fresh, read-only judge scores the work against the role's rubric, with the
+   check output and the CI result as evidence.
+4. **Code review, then security review.** Both are read-only. Documentation-only changes skip
    them. Any change to `checks.sh` gets both.
-4. **Merge queue.** The approved commit is merged aside, and the checks run again on the result.
+5. **Merge queue.** The approved commit is merged aside, and the checks run again on the result.
    Only then does the default branch move.
 
 A failed gate sends a fix task back. The founder decides after `MAX_ROUNDS` (3) rounds. The
@@ -193,6 +195,7 @@ Every file in `src/` is named once in these tables.
 | `build_view.rs`, `build_ui.rs` | The Build view (`B`) and its drawing |
 | `jazari/mod.rs` | Module list and the build command table |
 | `jazari/supervisor.rs` | Runs tasks and the gates |
+| `jazari/ci.rs` | CI on GitHub: pushes a task branch, reads its runs, deletes it after the merge |
 | `jazari/worker.rs`, `jazari/sandbox.rs`, `jazari/egress.rs` | One worker run, its container, and the only way out |
 | `jazari/store.rs`, `jazari/dashboard.rs`, `jazari/ledger.rs` | The task database, the Build view's reads and writes, the message ledger |
 | `jazari/git.rs`, `jazari/manifest.rs`, `jazari/report.rs` | Git on the host, the manifest, task reports |

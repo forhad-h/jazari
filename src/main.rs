@@ -92,9 +92,9 @@ const BUILD_HELP: &str = "Start here: `jazari build new <name> \"<idea>\"`, then
 Commands by group:
   Start:        new, products, use, product add, idea, task, run-job
   Decide:       answer, approve, deny, accept, ignore
-  Follow:       status, tasks, limits, report, reports
+  Follow:       status, tasks, limits, report, reports, messages
   Preferences:  feedback, prefer, prefs, forget
-  Settings:     mode, auto-answer, plan, pause, resume
+  Settings:     mode, auto-answer, ci, plan, pause, resume
   Team:         personas, quality, retro, evals, audit
   Setup:        telegram, bridge, service, notify, run
   Your own Claude Code sessions: handoff, rules, prompt, skill, project, coordination
@@ -463,6 +463,17 @@ mod cli_tests {
             "notify", "run",
         ] {
             assert!(b.find_subcommand(name).is_some(), "jazari build {name}");
+        }
+    }
+
+    #[test]
+    fn the_build_help_groups_name_every_build_command() {
+        let tree = Cli::command();
+        let b = tree.find_subcommand("build").unwrap();
+        let groups = BUILD_HELP.split("\n\n").find(|p| p.starts_with("Commands by group:")).unwrap();
+        let named: Vec<&str> = groups.split(|c: char| c == ',' || c == ':' || c.is_whitespace()).collect();
+        for cmd in b.get_subcommands().filter(|c| !c.is_hide_set()) {
+            assert!(named.contains(&cmd.get_name()), "jazari build {} is in no group of BUILD_HELP", cmd.get_name());
         }
     }
 
