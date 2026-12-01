@@ -1769,6 +1769,22 @@ pub struct Guide {
     pub how: String,
 }
 
+/// What `y` copies from a guide's `how`: the commands in backticks (one per line), else the first
+/// `~/` path, else the whole line. A backticked part counts as a command when it has a space, so
+/// names to check, such as `.nvmrc`, are left out.
+pub fn how_to_copy(how: &str) -> String {
+    let cmds: Vec<&str> = how.split('`').skip(1).step_by(2).filter(|c| c.trim().contains(' ')).collect();
+    if !cmds.is_empty() {
+        return cmds.join("\n");
+    }
+    if let Some(at) = how.find("~/") {
+        let rest = &how[at..];
+        let end = rest.find([',', ';']).unwrap_or(rest.len());
+        return rest[..end].trim_end().to_string();
+    }
+    how.trim().to_string()
+}
+
 /// The guide for a report-only item, by its id.
 pub fn guide(id: &str) -> Option<Guide> {
     let g = |safe: &str, effect: &str, how: &str| Some(Guide { safe: safe.into(), effect: effect.into(), how: how.into() });
@@ -1947,7 +1963,7 @@ pub fn run(a: CleanArgs) -> anyhow::Result<()> {
         for id in &a.run {
             match items.iter().find(|i| &i.id == id) {
                 None => eprintln!("{id}: not in the plan (run `jazari watch clean` to list items)"),
-                Some(i) if i.tier == Tier::C => eprintln!("{id}: holds data; remove it from the dashboard (`D`), one item at a time"),
+                Some(i) if i.tier == Tier::C => eprintln!("{id}: holds data; remove it from the dashboard (`D`)"),
                 Some(i) if matches!(i.tier, Tier::Info | Tier::Unknown) => {
                     let how = guide(&i.id).map_or(i.note.clone(), |g| g.how);
                     eprintln!("{id}: jazari only reports this; {how}");
@@ -2005,11 +2021,11 @@ pub fn run(a: CleanArgs) -> anyhow::Result<()> {
                 println!("{line}");
             }
             let heads = [
-                (Tier::A, "A  rebuilt automatically, holds no data (`jazari watch clean --tier-a`)"),
-                (Tier::B, "B  rebuilt, but slow to get back (`jazari watch clean --run <id>`)"),
-                (Tier::C, "C  holds data: removed only one at a time from the dashboard (`D`); `--judge` asks Claude"),
-                (Tier::Info, "Report only: freed by the app or tool that owns it"),
-                (Tier::Unknown, "Not explained: the largest folders no item above covers"),
+                (Tier::A, "A  safe to remove: it rebuilds itself and no data is lost (`jazari watch clean --tier-a`)"),
+                (Tier::B, "B  safe to remove, but slow to get back: it is downloaded or built again (`jazari watch clean --run <id>`)"),
+                (Tier::C, "C  may hold your data: check each one, then remove it from the dashboard (`D`); `--judge` asks Claude"),
+                (Tier::Info, "Report only: jazari never removes these; free them in the app that owns them (see how:)"),
+                (Tier::Unknown, "Not explained: large folders that no group above covers; jazari only lists them"),
             ];
             for (tier, head) in heads {
                 let list: Vec<&Item> = items.iter().filter(|i| i.tier == tier).collect();
@@ -2084,6 +2100,14 @@ pub fn auto_label(on: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn y_copies_the_command_else_the_path_else_the_line() {
+        assert_eq!(how_to_copy("check `.nvmrc` and `engines`, then `nvm uninstall v18`"), "nvm uninstall v18");
+        assert_eq!(how_to_copy("`tmutil thinlocalsnapshots / 1 4`, or `tmutil deletelocalsnapshots <date>`"), "tmutil thinlocalsnapshots / 1 4\ntmutil deletelocalsnapshots <date>");
+        assert_eq!(how_to_copy("quit Claude desktop, then delete ~/Library/Application Support/Claude/vm_bundles"), "~/Library/Application Support/Claude/vm_bundles");
+        assert_eq!(how_to_copy("empty the Trash in Finder"), "empty the Trash in Finder");
+    }
 
     #[test]
     fn automatic_tier_b_goes_from_the_largest_and_stops_when_there_is_room() {

@@ -3,6 +3,15 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- `D` opens the same disk cleanup view again while it still removes items, so the queue and progress stay
+- Disk cleanup: `y` on a report-only item copies its command or path
+- The pinned window leaves an empty line between the sessions and the machine lines
+- Disk cleanup's group titles say plainly whether each group is safe, what you lose, and who removes it
+- Disk cleanup: `space` ticks an item, `a` ticks a whole group, and `enter` removes all ticked items after one question
+- Disk cleanup keeps working while it removes items: it shows how many are done and what was freed, and more removals wait their turn
+
 ## 1.1.8 - 2026-12-01
 
 - The pinned window lists only sessions that work or need you; idle and ended sessions are left out

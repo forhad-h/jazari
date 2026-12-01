@@ -259,7 +259,7 @@ tiers. jazari already knows which projects have live sessions and when each was 
 |---|---|---|
 | **A** rebuilt automatically, no data | npm, npx, Yarn, pip, uv, Go, Gradle, Bun, Deno, CocoaPods, Swift, Composer, conda, pre-commit, node-gyp, TypeScript, Electron, sccache and act caches, Cargo crates and git checkouts, Homebrew downloads, Xcode DerivedData, simulator caches, Docker build cache. Also `.next`, `.turbo`, `.parcel-cache`, Cargo `target/` and any folder with a standard `CACHEDIR.TAG` file, such as a shared Cargo target folder, in projects and in their worktrees with no session for a day | on its own once the disk reaches the warning level. At critical it runs even with auto-clean off. It runs at most every 30 minutes, then sends one notification saying what was freed |
 | **B** rebuilt, but slow to get back | `node_modules` in projects idle 14 days, or 7 days when a lockfile is next to it, Docker images no container uses, pnpm store, Maven repository, Puppeteer browsers, Gradle wrapper versions and NuGet packages. Also Xcode device symbols for older OS versions (the newest stays), Hugging Face models that nothing changed for 30 days, Claude Code worktrees whose branch is merged and clean, and old Claude Code versions | on its own after tier A, while the disk is still at the warning level. It removes the largest first, one at a time, until the disk is below the warning level. With auto-clean tier B off, after one confirmation |
-| **C** holds data | backup copies next to their original (`src.bak-1119`, `app-backup`, `site_old`) and Docker volumes no container uses. Also each container stopped over 7 days, because its own files can hold data. Also simulators whose iOS version is no longer installed (`xcrun simctl delete unavailable`) and Ollama models, because a model made with `ollama create` can't be downloaded again. Worktrees with changes or unmerged commits are listed but never removed. Their build output is listed apart, in tier A or B | one at a time from `D`, after a confirmation that says it can't be brought back |
+| **C** holds data | backup copies next to their original (`src.bak-1119`, `app-backup`, `site_old`) and Docker volumes no container uses. Also each container stopped over 7 days, because its own files can hold data. Also simulators whose iOS version is no longer installed (`xcrun simctl delete unavailable`) and Ollama models, because a model made with `ollama create` can't be downloaded again. Worktrees with changes or unmerged commits are listed but never removed. Their build output is listed apart, in tier A or B | only from `D`, never from `--run`. You tick the items, and one confirmation for the ticked items says how many of them can't be brought back. jazari then removes them one at a time and checks each one again right before it deletes it |
 
 A fourth group, **Report only**, lists two kinds of space:
 
@@ -336,6 +336,10 @@ What keeps it safe:
   only while the folder it copies still exists.
 - Folders are deleted outright with Rust's standard library, never `rm -rf` through a shell.
   Moving them to the Trash frees nothing.
+- In `D` you can tick several items and remove them after one confirmation. The confirmation
+  gives the number and size of the items in each tier, and says how many items may hold data.
+  jazari still removes the items one at a time, with the same checks for each item. If an item is
+  kept or fails, the view reports it with the reason and does not try it again.
 - Each action is recorded in the `cleanups` table of the usage history, with the bytes it freed.
   `D` and `jazari watch clean` show the total for the last 30 days. Docker Desktop's disk image may
   give space back only after Docker restarts.
