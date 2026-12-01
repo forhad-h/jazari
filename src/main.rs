@@ -91,7 +91,7 @@ const BUILD_HELP: &str = "Start here: `jazari build new <name> \"<idea>\"`, then
 
 Commands by group:
   Start:        new, products, use, product add, idea, task, run-job
-  Decide:       answer, approve, deny, accept, ignore
+  Decide:       answer, approve, deny, accept, ignore, discuss, threads, done
   Follow:       status, tasks, limits, report, reports, messages
   Preferences:  feedback, prefer, prefs, forget
   Settings:     mode, auto-answer, ci, plan, pause, resume
