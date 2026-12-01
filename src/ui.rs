@@ -597,7 +597,12 @@ fn draw_clean(f: &mut Frame, area: Rect, v: &crate::clean_view::CleanView, sys: 
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    let status_lines = if v.confirm.is_some() || v.busy() || v.judging || !v.log.is_empty() { (v.log.len() as u16 + 1).clamp(2, 6) } else { 0 };
+    let ticked = v.ticked_line();
+    let status_lines = if v.confirm.is_some() || v.busy() || v.judging || !v.log.is_empty() || ticked.is_some() {
+        (v.log.len() as u16 + 1 + u16::from(ticked.is_some())).clamp(2, 7)
+    } else {
+        0
+    };
     let guide = v.guide().map(|g| {
         let labels = [(" safe? ", g.safe, Color::Green), (" if deleted: ", g.effect, Color::Yellow), (" how: ", g.how, ACCENT)];
         // Each part wraps on its own; the box grows to fit them.
@@ -660,7 +665,7 @@ fn draw_clean(f: &mut Frame, area: Rect, v: &crate::clean_view::CleanView, sys: 
     let heads = [
         (Tier::A, "A · safe to remove: it rebuilds itself and no data is lost", Color::Green),
         (Tier::B, "B · safe to remove, but slow to get back: it is downloaded or built again", Color::Yellow),
-        (Tier::C, "C · may hold your data: check each one, then remove it one at a time", Color::Red),
+        (Tier::C, "C · may hold your data: check each one before you tick it; removed items can't be brought back", Color::Red),
         (Tier::Info, "Report only · jazari never removes these: free them in the app that owns them (enter shows how)", MUTED),
     ];
     let mut lines = Vec::new();
@@ -679,8 +684,18 @@ fn draw_clean(f: &mut Frame, area: Rect, v: &crate::clean_view::CleanView, sys: 
             }
             let style = if sel { Style::new().reversed() } else { Style::new() };
             let id = if item.id.starts_with('/') { short_path(&item.id) } else { item.id.clone() };
+            // Ticked, waiting to be removed, can be ticked, or report-only.
+            let mark = if v.ticked.contains(&item.id) {
+                "[x]"
+            } else if v.pending(&item.id) {
+                " … "
+            } else if v.tickable(item) {
+                "[ ]"
+            } else {
+                "   "
+            };
             let mut spans = vec![
-                Span::styled(format!("   {:>9}  {}", fmt_bytes(item.bytes), item.what), style),
+                Span::styled(format!(" {mark} {:>9}  {}", fmt_bytes(item.bytes), item.what), style),
                 dim(format!("  {id}")),
             ];
             if !item.note.is_empty() {
@@ -694,7 +709,7 @@ fn draw_clean(f: &mut Frame, area: Rect, v: &crate::clean_view::CleanView, sys: 
                     _ => Color::Red,
                 };
                 lines.push(Line::from(vec![
-                    Span::raw("              "),
+                    Span::raw("                "),
                     Span::styled(format!("Claude: {}", verdict.call), Style::new().fg(color)),
                     dim(format!(" · {}", verdict.reason)),
                 ]));
@@ -714,12 +729,15 @@ fn draw_clean(f: &mut Frame, area: Rect, v: &crate::clean_view::CleanView, sys: 
     if let Some(q) = v.question() {
         let yes = if v.confirm == Some(crate::clean_view::Confirm::AskClaude) { "y asks, any other key cancels" } else { "y removes, any other key keeps it" };
         out.push(Line::from(Span::styled(format!(" {q}  {yes}"), Style::new().fg(Color::Yellow).bold())));
-    } else if v.running {
-        out.push(Line::from(dim(format!(" {spin} removing…"))));
+    } else if let Some(p) = v.progress_line() {
+        out.push(Line::from(dim(format!(" {spin} {p}"))));
     } else if v.judging {
         out.push(Line::from(dim(format!(" {spin} asking Claude about the data-holding items…"))));
     } else if v.scanning && !v.items.is_empty() {
         out.push(Line::from(dim(format!(" {spin} measuring…"))));
+    }
+    if let Some(t) = ticked.filter(|_| v.confirm.is_none()) {
+        out.push(Line::from(Span::styled(format!(" {t} · enter removes them, esc clears"), Style::new().fg(ACCENT).bold())));
     }
     out.extend(v.log.iter().map(|l| Line::from(format!(" {l}"))));
     f.render_widget(Paragraph::new(out).wrap(Wrap { trim: false }), status);

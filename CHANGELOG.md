@@ -8,6 +8,8 @@ GitHub release. Keep each bullet to one short line.
 - Disk cleanup: `y` on a report-only item copies its command or path
 - The pinned window leaves an empty line between the sessions and the machine lines
 - Disk cleanup's group titles say plainly whether each group is safe, what you lose, and who removes it
+- Disk cleanup: `space` ticks an item, `a` ticks a whole group, and `enter` removes all ticked items after one question
+- Disk cleanup keeps working while it removes items: it shows how many are done and what was freed, and more removals wait their turn
 
 ## 1.1.8 - 2026-12-01
 

@@ -1963,7 +1963,7 @@ pub fn run(a: CleanArgs) -> anyhow::Result<()> {
         for id in &a.run {
             match items.iter().find(|i| &i.id == id) {
                 None => eprintln!("{id}: not in the plan (run `jazari watch clean` to list items)"),
-                Some(i) if i.tier == Tier::C => eprintln!("{id}: holds data; remove it from the dashboard (`D`), one item at a time"),
+                Some(i) if i.tier == Tier::C => eprintln!("{id}: holds data; remove it from the dashboard (`D`)"),
                 Some(i) if matches!(i.tier, Tier::Info | Tier::Unknown) => {
                     let how = guide(&i.id).map_or(i.note.clone(), |g| g.how);
                     eprintln!("{id}: jazari only reports this; {how}");
@@ -2023,7 +2023,7 @@ pub fn run(a: CleanArgs) -> anyhow::Result<()> {
             let heads = [
                 (Tier::A, "A  safe to remove: it rebuilds itself and no data is lost (`jazari watch clean --tier-a`)"),
                 (Tier::B, "B  safe to remove, but slow to get back: it is downloaded or built again (`jazari watch clean --run <id>`)"),
-                (Tier::C, "C  may hold your data: check each one, then remove it one at a time from the dashboard (`D`); `--judge` asks Claude"),
+                (Tier::C, "C  may hold your data: check each one, then remove it from the dashboard (`D`); `--judge` asks Claude"),
                 (Tier::Info, "Report only: jazari never removes these; free them in the app that owns them (see how:)"),
                 (Tier::Unknown, "Not explained: large folders that no group above covers; jazari only lists them"),
             ];
