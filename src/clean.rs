@@ -6,6 +6,10 @@
 //! Tiers: A is rebuilt automatically and holds no data, so jazari runs it on its own once the disk
 //! reaches the warning level. B is rebuilt but slow to get back and runs only when asked. C holds
 //! data and is only reported.
+//!
+//! The plan also measures what jazari can't free: build output kept while a session runs, Docker
+//! Desktop's disk image, and a space map of the largest folders it doesn't know. With these, the
+//! summary line says how much of the used disk the plan explains.
 
 use crate::report::Format;
 use clap::Args;
@@ -21,6 +25,10 @@ const MIN_BYTES: u64 = 50_000_000;
 const BUILD_IDLE_SECS: f64 = 86_400.0;
 /// `node_modules` is offered only for projects idle this long.
 const DEPS_IDLE_SECS: f64 = 14.0 * 86_400.0;
+/// A week is enough when a lockfile next to `node_modules` gets the same packages back.
+const DEPS_LOCKED_IDLE_SECS: f64 = 7.0 * 86_400.0;
+/// Downloaded models are offered once nothing in them changed for this many days.
+const MODEL_IDLE_DAYS: u64 = 30;
 /// A worktree changed more recently than this may have a subagent working in it.
 const WORKTREE_QUIET: Duration = Duration::from_secs(3600);
 /// An automatic cleanup runs at most this often.
@@ -34,6 +42,8 @@ pub enum Tier {
     /// Space jazari leaves to its owner (an app, the system, a version manager): reported with
     /// the command that frees it.
     Info,
+    /// The space map: large folders in the home folder that no other item covers.
+    Unknown,
 }
 
 impl Tier {
@@ -43,6 +53,7 @@ impl Tier {
             Tier::B => "B",
             Tier::C => "C",
             Tier::Info => "info",
+            Tier::Unknown => "unknown",
         }
     }
 }
@@ -59,6 +70,10 @@ pub enum Action {
     DockerVolumeRm(String),
     /// `docker rm` of one stopped container, by id.
     DockerContainerRm(String),
+    /// `ollama rm` of one model, by a name checked with `valid_ollama_name`.
+    OllamaRm(String),
+    /// `xcrun` with fixed arguments, such as `simctl delete unavailable`.
+    Xcrun(&'static [&'static str]),
     /// Delete an old Claude Code CLI version file (never the current one or the newest other).
     RemoveClaudeVersion(PathBuf),
     /// Report only.
@@ -75,6 +90,11 @@ pub enum DirKind {
     Backup { original: PathBuf },
     /// A Claude Code session's scratch folder under `/tmp/claude-<uid>/<project>/`.
     Scratch,
+    /// Debug symbols Xcode copied from one OS version of a device; never the newest in its folder.
+    DeviceSupport,
+    /// Downloaded models (the Hugging Face hub), removed only when nothing in them changed for
+    /// `days` days and none of `tools` runs.
+    Models { days: u64, tools: &'static [&'static str] },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -108,6 +128,10 @@ pub struct Env {
     pub scratch: Option<PathBuf>,
     /// Ids of sessions that haven't ended; each one's scratch folder is named after it.
     pub live_ids: HashSet<String>,
+    /// How long the space map may walk the home folder; None leaves the space map out.
+    pub space_limit: Option<Duration>,
+    /// Where the space map is kept for a few hours, so it isn't walked again on each plan.
+    pub space_cache: Option<PathBuf>,
     pub run: Runner,
 }
 
@@ -145,6 +169,8 @@ impl Env {
             cwds,
             scratch: scratch_root(),
             live_ids,
+            space_limit: None,
+            space_cache: None,
             run: Box::new(run_with_timeout),
         }
     }
@@ -275,6 +301,24 @@ const CACHES: &[Cache] = &[
     Cache { id: "cargo-registry-cache", what: "Cargo downloaded crates", paths: &[".cargo/registry/cache"], tools: &["cargo", "rustc"], tier: Tier::A },
     Cache { id: "cargo-registry-src", what: "Cargo unpacked crates", paths: &[".cargo/registry/src"], tools: &["cargo", "rustc", "rust-analyzer"], tier: Tier::A },
     Cache { id: "gradle-cache", what: "Gradle caches", paths: &[".gradle/caches"], tools: &["gradle", "java"], tier: Tier::A },
+    Cache { id: "bun-cache", what: "Bun cache", paths: &[".bun/install/cache"], tools: &["bun"], tier: Tier::A },
+    Cache { id: "deno-cache", what: "Deno cache", paths: &["Library/Caches/deno", ".cache/deno"], tools: &["deno"], tier: Tier::A },
+    Cache { id: "cocoapods-cache", what: "CocoaPods cache", paths: &["Library/Caches/CocoaPods"], tools: &["pod"], tier: Tier::A },
+    Cache { id: "swiftpm-cache", what: "Swift package cache", paths: &["Library/Caches/org.swift.swiftpm"], tools: &["swift", "xcodebuild", "xcode"], tier: Tier::A },
+    Cache { id: "electron-cache", what: "Electron downloads", paths: &["Library/Caches/electron", ".cache/electron"], tools: &[], tier: Tier::A },
+    Cache { id: "sccache", what: "sccache compiler cache", paths: &["Library/Caches/Mozilla.sccache", ".cache/sccache"], tools: &["sccache"], tier: Tier::A },
+    Cache { id: "act-cache", what: "act (GitHub Actions runner) actions", paths: &[".cache/act"], tools: &["act"], tier: Tier::A },
+    Cache { id: "act-action-cache", what: "act (GitHub Actions runner) cache", paths: &[".cache/actcache"], tools: &["act"], tier: Tier::A },
+    Cache { id: "simulator-caches", what: "iOS simulator caches", paths: &["Library/Developer/CoreSimulator/Caches"], tools: &["simulator", "xcodebuild", "xcode"], tier: Tier::A },
+    Cache { id: "cargo-git-checkouts", what: "Cargo git checkouts", paths: &[".cargo/git/checkouts"], tools: &["cargo", "rustc", "rust-analyzer"], tier: Tier::A },
+    Cache { id: "node-gyp-cache", what: "node-gyp headers", paths: &["Library/Caches/node-gyp", ".cache/node-gyp"], tools: &["npm", "node"], tier: Tier::A },
+    Cache { id: "typescript-cache", what: "TypeScript type downloads", paths: &["Library/Caches/typescript", ".cache/typescript"], tools: &[], tier: Tier::A },
+    Cache { id: "pre-commit-cache", what: "pre-commit hook environments", paths: &[".cache/pre-commit"], tools: &["pre-commit"], tier: Tier::A },
+    Cache { id: "composer-cache", what: "Composer cache", paths: &["Library/Caches/composer", ".cache/composer"], tools: &["composer", "php"], tier: Tier::A },
+    Cache { id: "conda-pkgs", what: "conda package downloads", paths: &["miniconda3/pkgs", "anaconda3/pkgs", "miniforge3/pkgs", ".conda/pkgs"], tools: &["conda", "mamba", "python"], tier: Tier::A },
+    Cache { id: "puppeteer-browsers", what: "Puppeteer browsers", paths: &[".cache/puppeteer"], tools: &["chrome", "node"], tier: Tier::B },
+    Cache { id: "gradle-wrapper", what: "Gradle versions the wrapper downloaded", paths: &[".gradle/wrapper/dists"], tools: &["gradle", "java"], tier: Tier::B },
+    Cache { id: "nuget-packages", what: "NuGet packages", paths: &[".nuget/packages"], tools: &["dotnet"], tier: Tier::B },
     Cache { id: "pnpm-store", what: "pnpm store", paths: &["Library/pnpm/store", ".local/share/pnpm/store"], tools: &["pnpm"], tier: Tier::B },
     Cache { id: "maven-repository", what: "Maven repository (also holds artifacts you installed)", paths: &[".m2/repository"], tools: &["mvn", "java"], tier: Tier::B },
 ];
@@ -282,8 +326,20 @@ const CACHES: &[Cache] = &[
 /// Folder names `RemoveDir` may delete; anything else is refused however it got into a plan.
 const REMOVABLE_NAMES: &[&str] = &[
     "_cacache", "_npx", "Yarn", "yarn", "pip", "uv", "Homebrew", "go-build", "DerivedData", "cache", "src", "caches", "store",
-    "repository", ".next", ".turbo", ".parcel-cache", "target", "node_modules", ".venv", "venv",
+    "repository", ".next", ".turbo", ".parcel-cache", "target", "node_modules", ".venv", "venv", "deno", "CocoaPods",
+    "org.swift.swiftpm", "electron", "Mozilla.sccache", "sccache", "act", "actcache", "Caches", "checkouts", "node-gyp",
+    "typescript", "pre-commit", "composer", "pkgs", "puppeteer", "dists", "packages",
 ];
+
+/// Whether `path` is one of the cache folders in `CACHES`, in the home folder.
+fn is_cache_path(path: &Path, home: &Path) -> bool {
+    CACHES.iter().flat_map(|c| c.paths).any(|p| home.join(p) == path)
+}
+
+/// Whether a folder carries the standard cache tag, which tools write to say "this can be deleted".
+fn is_tagged_cache(path: &Path) -> bool {
+    std::fs::read(path.join("CACHEDIR.TAG")).is_ok_and(|b| b.starts_with(b"Signature: 8a477f597d28d172789f06886806bc55"))
+}
 
 /// Build output and dependency folders inside a project.
 fn project_dir_kind(path: &Path) -> Option<(&'static str, Tier)> {
@@ -298,6 +354,9 @@ fn project_dir_kind(path: &Path) -> Option<(&'static str, Tier)> {
         "target" if path.join("CACHEDIR.TAG").exists() => Some(("Rust build output", Tier::A)),
         "node_modules" if has("package.json") => Some(("node_modules", Tier::B)),
         ".venv" | "venv" if path.join("pyvenv.cfg").exists() => Some(("Python virtual environment", Tier::B)),
+        // A shared Cargo target folder (CARGO_TARGET_DIR) or a test tool's cache, by its tag.
+        _ if is_tagged_cache(path) && path.join(".rustc_info.json").exists() => Some(("Rust build output", Tier::A)),
+        _ if is_tagged_cache(path) => Some(("build cache", Tier::A)),
         _ => None,
     }
 }
@@ -320,7 +379,10 @@ fn find_project_dirs(root: &Path) -> Vec<PathBuf> {
             }
             let name = e.file_name();
             let name = name.to_string_lossy();
-            if depth < 3 && !name.starts_with('.') && !matches!(name.as_ref(), "node_modules" | "target" | "vendor") {
+            // Backup copies are items of their own; worktrees are scanned one by one in `worktree_items`.
+            let worktrees = name == "worktrees" && dir.file_name().is_some_and(|n| n == ".claude");
+            let skip = (name.starts_with('.') && name != ".claude") || backup_base(&name).is_some() || worktrees;
+            if depth < 3 && !skip && !matches!(name.as_ref(), "node_modules" | "target" | "vendor") {
                 stack.push((path, depth + 1));
             }
         }
@@ -381,13 +443,44 @@ fn age_days(path: &Path) -> u64 {
     std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map_or(0, |d| d.as_secs() / 86_400)
 }
 
+/// Days since anything in `path`, down to `depth` levels, last changed.
+fn newest_age_days(path: &Path, depth: usize) -> u64 {
+    let mut age = age_days(path);
+    if depth > 0 {
+        for e in std::fs::read_dir(path).into_iter().flatten().flatten() {
+            let p = e.path();
+            let dir = e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink());
+            age = age.min(if dir { newest_age_days(&p, depth - 1) } else { age_days(&p) });
+        }
+    }
+    age
+}
+
+/// Whether a lockfile next to `node_modules` pins what an install brings back.
+fn has_lockfile(node_modules: &Path) -> bool {
+    let locks = ["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb"];
+    node_modules.parent().is_some_and(|p| locks.iter().any(|f| p.join(f).is_file()))
+}
+
 /// Backup copies next to their original, in project folders and the folders that hold them.
 fn backup_items(roots: &[(PathBuf, f64)], env: &Env) -> Vec<Item> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     for (root, _) in roots {
-        for d in [Some(root.as_path()), root.parent()].into_iter().flatten() {
-            if d != env.home && d.starts_with(&env.home) && !dirs.iter().any(|x| x == d) {
-                dirs.push(d.to_path_buf());
+        // The project's own subfolders too: tools often keep `src.bak-*` copies in a work folder.
+        let subs: Vec<PathBuf> = std::fs::read_dir(root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()))
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                !n.starts_with('.') && backup_base(&n).is_none() && !matches!(n.as_str(), "node_modules" | "target" | "vendor")
+            })
+            .map(|e| e.path())
+            .collect();
+        for d in [Some(root.clone()), root.parent().map(Path::to_path_buf)].into_iter().flatten().chain(subs) {
+            if d != env.home && d.starts_with(&env.home) && !dirs.contains(&d) {
+                dirs.push(d);
             }
         }
     }
@@ -446,7 +539,7 @@ fn worktree_items(roots: &[(PathBuf, f64)], env: &Env) -> Vec<Item> {
         (env.run)("git", &a, Duration::from_secs(10)).map(|s| s.trim().to_string())
     };
     let mut out = Vec::new();
-    for (root, _) in roots {
+    for (root, last) in roots {
         // A session in the repo may have subagents working in its worktrees.
         if is_live(root, env) {
             continue;
@@ -457,7 +550,16 @@ fn worktree_items(roots: &[(PathBuf, f64)], env: &Env) -> Vec<Item> {
             let path = e.path();
             // A subagent working in a worktree is not a session of its own, so recent changes count as use.
             let recent = std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a < WORKTREE_QUIET);
-            if !e.file_type().is_ok_and(|t| t.is_dir()) || recent || in_use(&path, env) {
+            if !e.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            if recent || in_use(&path, env) {
+                let bytes = dir_size(&path);
+                if bytes >= MIN_BYTES {
+                    let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let what = format!("Claude Code worktree in {name}");
+                    out.push(Item { id: format!("kept:{}", path.display()), tier: Tier::Info, what, bytes, action: Action::None, note: "in use or changed in the last hour".into() });
+                }
                 continue;
             }
             let Some(status) = git(&path, &["status", "--porcelain"]) else { continue };
@@ -472,6 +574,11 @@ fn worktree_items(roots: &[(PathBuf, f64)], env: &Env) -> Vec<Item> {
                 continue;
             }
             let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            // Build output inside goes on its own, even when the worktree itself is kept.
+            let build = project_items(&path, env.now - last, &format!("a worktree of {name}"), env);
+            let bytes = bytes.saturating_sub(build.iter().map(|i| i.bytes).sum());
+            let apart = if build.is_empty() { "" } else { "; its build output is listed apart" };
+            out.extend(build);
             let (tier, action, note) = if status.is_empty() && merged {
                 (Tier::B, Action::GitWorktreeRemove { repo: root.clone(), path: path.clone() }, format!("{branch} is merged into {default}, no changes"))
             } else if !status.is_empty() {
@@ -479,19 +586,52 @@ fn worktree_items(roots: &[(PathBuf, f64)], env: &Env) -> Vec<Item> {
             } else {
                 (Tier::C, Action::None, format!("{branch} has commits not in {default}; kept"))
             };
-            out.push(Item { id: path.display().to_string(), tier, what: format!("Claude Code worktree in {name}"), bytes, action, note });
+            out.push(Item { id: path.display().to_string(), tier, what: format!("Claude Code worktree in {name}"), bytes, action, note: format!("{note}{apart}") });
         }
     }
     out
 }
 
-/// Docker's reclaimable space by kind, when the daemon answers.
+/// Docker's reclaimable space by kind, when the daemon answers, and Docker Desktop's disk image.
 fn docker_items(env: &Env) -> Vec<Item> {
-    let Some(text) = (env.run)("docker", &["system", "df", "--format", "{{json .}}"], Duration::from_secs(8)) else { return Vec::new() };
+    let (mut out, used) = docker_engine_items(env);
+    let listed: u64 = out.iter().map(|i| i.bytes).sum();
+    out.extend(docker_disk_image(env, used, listed));
+    out
+}
+
+/// Where Docker Desktop on macOS keeps everything Docker stores, as one disk file.
+fn docker_raw(home: &Path) -> PathBuf {
+    home.join("Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw")
+}
+
+/// Docker Desktop's disk image: the part of it the Docker items don't already list. The file
+/// grows as Docker stores more but rarely shrinks on its own, so it can be far bigger than what
+/// Docker uses.
+fn docker_disk_image(env: &Env, used: Option<u64>, listed: u64) -> Option<Item> {
+    let meta = std::fs::symlink_metadata(docker_raw(&env.home)).ok().filter(|m| m.is_file())?;
+    let real = on_disk(&meta, &mut HashSet::new());
+    let note = match used {
+        Some(u) if real > u + 2_000_000_000 && real > u + u / 4 => {
+            format!("Docker uses {} of its {}; the rest is empty space it hasn't given back", fmt_bytes(u), fmt_bytes(real))
+        }
+        Some(u) => format!("Docker uses {} of its {}", fmt_bytes(u), fmt_bytes(real)),
+        None => format!("{} on disk; Docker isn't running, so jazari can't see what is inside", fmt_bytes(real)),
+    };
+    let what = if listed > 0 { "Docker Desktop's disk image (besides the Docker items above)" } else { "Docker Desktop's disk image" };
+    let bytes = real.saturating_sub(listed);
+    (bytes >= MIN_BYTES).then(|| Item { id: "docker-disk-image".into(), tier: Tier::Info, what: what.into(), bytes, action: Action::None, note })
+}
+
+/// The Docker items jazari can remove, and the space Docker says it uses (None when it doesn't answer).
+fn docker_engine_items(env: &Env) -> (Vec<Item>, Option<u64>) {
+    let Some(text) = (env.run)("docker", &["system", "df", "--format", "{{json .}}"], Duration::from_secs(8)) else { return (Vec::new(), None) };
     let mut out = Vec::new();
+    let mut used = 0;
     let note = "Docker Desktop's disk image may give the space back only after Docker restarts".to_string();
     for line in text.lines() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        used += parse_size(v["Size"].as_str().unwrap_or(""));
         let bytes = parse_size(v["Reclaimable"].as_str().unwrap_or(""));
         let (id, tier, what, action): (&str, Tier, &str, Action) = match v["Type"].as_str().unwrap_or("") {
             "Build Cache" => ("docker-build-cache", Tier::A, "Docker build cache", Action::Docker(&["builder", "prune", "-a", "-f"])),
@@ -504,8 +644,8 @@ fn docker_items(env: &Env) -> Vec<Item> {
     }
     out.extend(stopped_containers(env));
     // Each volume no container uses, named, since one may hold a database.
-    let Some(text) = (env.run)("docker", &["system", "df", "-v", "--format", "{{json .}}"], Duration::from_secs(15)) else { return out };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim()) else { return out };
+    let Some(text) = (env.run)("docker", &["system", "df", "-v", "--format", "{{json .}}"], Duration::from_secs(15)) else { return (out, Some(used)) };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim()) else { return (out, Some(used)) };
     for vol in v["Volumes"].as_array().into_iter().flatten() {
         let name = vol["Name"].as_str().unwrap_or("");
         let bytes = parse_size(vol["Size"].as_str().unwrap_or(""));
@@ -525,7 +665,7 @@ fn docker_items(env: &Env) -> Vec<Item> {
             note: "no container uses it; may hold a database".into(),
         });
     }
-    out
+    (out, Some(used))
 }
 
 /// How long a container must have been stopped before it is offered.
@@ -585,6 +725,422 @@ fn valid_volume_name(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('-') && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
 
+// ---------- Xcode, downloaded models ----------
+
+/// Xcode's folders of debug symbols copied from devices, one subfolder per OS version.
+const DEVICE_SUPPORT: &[&str] = &["iOS DeviceSupport", "watchOS DeviceSupport", "tvOS DeviceSupport", "visionOS DeviceSupport"];
+
+fn xcode_dir(home: &Path) -> PathBuf {
+    home.join("Library/Developer/Xcode")
+}
+
+/// The most recently changed subfolder of `dir`: the OS version Xcode used last, which is kept.
+fn newest_subfolder(dir: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .max()
+        .map(|(_, p)| p)
+}
+
+/// Whether `path` is a device symbols folder jazari may remove: one OS version in a DeviceSupport
+/// folder of Xcode, and not the newest there.
+fn is_old_device_support(path: &Path, home: &Path) -> bool {
+    let Some(parent) = path.parent() else { return false };
+    let named = parent.file_name().and_then(|n| n.to_str()).is_some_and(|n| DEVICE_SUPPORT.contains(&n));
+    named && parent.parent() == Some(xcode_dir(home).as_path()) && newest_subfolder(parent).as_deref() != Some(path)
+}
+
+/// Xcode's device symbols for older OS versions (tier B), simulators whose runtime is gone
+/// (tier C), and what only Xcode should remove (report only).
+fn xcode_items(env: &Env) -> Vec<Item> {
+    let xcode = xcode_dir(&env.home);
+    let mut out = Vec::new();
+    for folder in DEVICE_SUPPORT {
+        let dir = xcode.join(folder);
+        let platform = folder.trim_end_matches(" DeviceSupport");
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = e.path();
+            if !e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()) || !is_old_device_support(&path, &env.home) {
+                continue;
+            }
+            let bytes = dir_size(&path);
+            if bytes < MIN_BYTES {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            out.push(Item {
+                id: path.display().to_string(),
+                tier: Tier::B,
+                what: format!("Xcode symbols for {platform} {name}"),
+                bytes,
+                action: Action::RemoveDir { path, kind: DirKind::DeviceSupport },
+                note: "Xcode copies them again when a device with this version connects".into(),
+            });
+        }
+    }
+    let archives = xcode.join("Archives");
+    let bytes = if archives.is_dir() { dir_size(&archives) } else { 0 };
+    if bytes >= MIN_BYTES {
+        out.push(Item { id: "xcode-archives".into(), tier: Tier::Info, what: "Xcode archives".into(), bytes, action: Action::None, note: String::new() });
+    }
+    out.extend(simulator_items(env));
+    out
+}
+
+/// Simulators: the ones whose runtime is no longer installed as one tier C item, the rest reported.
+fn simulator_items(env: &Env) -> Vec<Item> {
+    let devices = env.home.join("Library/Developer/CoreSimulator/Devices");
+    if !devices.is_dir() {
+        return Vec::new();
+    }
+    let total = dir_size(&devices);
+    let listed = (env.run)("xcrun", &["simctl", "list", "devices", "unavailable", "--json"], Duration::from_secs(20));
+    let v: serde_json::Value = listed.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let mut gone = (0, 0u64);
+    for d in v["devices"].as_object().into_iter().flat_map(|m| m.values()).flat_map(|l| l.as_array().into_iter().flatten()) {
+        let Some(udid) = d["udid"].as_str().filter(|u| is_session_id(u)) else { continue };
+        gone.0 += 1;
+        gone.1 += dir_size(&devices.join(udid));
+    }
+    let mut out = Vec::new();
+    if gone.1 >= MIN_BYTES {
+        out.push(Item {
+            id: "ios-simulators-unavailable".into(),
+            tier: Tier::C,
+            what: format!("{} simulators whose iOS version is no longer installed", gone.0),
+            bytes: gone.1,
+            action: Action::Xcrun(&["simctl", "delete", "unavailable"]),
+            note: "they can't start any more; their apps and data go with them".into(),
+        });
+    }
+    let rest = total.saturating_sub(gone.1);
+    if rest >= MIN_BYTES {
+        out.push(Item { id: "ios-simulators".into(), tier: Tier::Info, what: "iOS simulators".into(), bytes: rest, action: Action::None, note: String::new() });
+    }
+    out
+}
+
+/// Where the Hugging Face libraries keep downloaded models and datasets.
+fn hf_hub(home: &Path) -> PathBuf {
+    home.join(".cache/huggingface/hub")
+}
+
+/// Programs that may be reading a downloaded model.
+const MODEL_TOOLS: &[&str] = &["python", "python3", "hf", "huggingface-cli"];
+
+/// Whether `path` is one model or dataset folder in the Hugging Face cache.
+fn is_hf_entry(path: &Path, home: &Path) -> bool {
+    let named = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("models--") || n.starts_with("datasets--"));
+    named && path.parent() == Some(hf_hub(home).as_path())
+}
+
+/// Downloaded models: Hugging Face ones nothing touched for a month (tier B), Ollama models (tier
+/// C, since one made with `ollama create` can't be pulled again), and LM Studio's (report only).
+fn model_items(env: &Env) -> Vec<Item> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(hf_hub(&env.home)).into_iter().flatten().flatten() {
+        let path = e.path();
+        if !e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()) || !is_hf_entry(&path, &env.home) {
+            continue;
+        }
+        let bytes = dir_size(&path);
+        if bytes < MIN_BYTES {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().replacen("models--", "", 1).replacen("datasets--", "dataset ", 1).replace("--", "/");
+        let what = format!("Hugging Face {name}");
+        let age = newest_age_days(&path, 3);
+        if age < MODEL_IDLE_DAYS {
+            let note = format!("used in the last {MODEL_IDLE_DAYS} days");
+            out.push(Item { id: format!("kept:{}", path.display()), tier: Tier::Info, what, bytes, action: Action::None, note });
+            continue;
+        }
+        out.push(Item {
+            id: path.display().to_string(),
+            tier: Tier::B,
+            what,
+            bytes,
+            action: Action::RemoveDir { path, kind: DirKind::Models { days: MODEL_IDLE_DAYS, tools: MODEL_TOOLS } },
+            note: format!("unchanged for {age} days; downloaded again when code asks for it"),
+        });
+    }
+    // Some tools keep the downloaded files of every model in one shared folder.
+    let shared = hf_hub(&env.home).join("blobs");
+    let bytes = if shared.is_dir() { dir_size(&shared) } else { 0 };
+    if bytes >= MIN_BYTES {
+        out.push(Item { id: "hf-shared-blobs".into(), tier: Tier::Info, what: "Hugging Face downloads shared by several models".into(), bytes, action: Action::None, note: String::new() });
+    }
+    for dir in [".lmstudio/models", ".cache/lm-studio/models"] {
+        let path = env.home.join(dir);
+        let bytes = if path.is_dir() { dir_size(&path) } else { 0 };
+        if bytes >= MIN_BYTES {
+            out.push(Item { id: "lmstudio-models".into(), tier: Tier::Info, what: "LM Studio models".into(), bytes, action: Action::None, note: String::new() });
+            break;
+        }
+    }
+    out
+}
+
+/// Ollama model names jazari passes to `ollama rm`: letters, digits, `.`, `_`, `:`, `/` and `-`.
+fn valid_ollama_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('-') && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-'))
+}
+
+/// Each Ollama model, when Ollama answers; otherwise its folder, reported.
+fn ollama_items(env: &Env) -> Vec<Item> {
+    let Some(list) = (env.run)("ollama", &["list"], Duration::from_secs(10)) else {
+        let path = env.home.join(".ollama/models");
+        let bytes = if path.is_dir() { dir_size(&path) } else { 0 };
+        if bytes < MIN_BYTES {
+            return Vec::new();
+        }
+        return vec![Item { id: "ollama-models".into(), tier: Tier::Info, what: "Ollama models".into(), bytes, action: Action::None, note: "Ollama isn't running, so jazari can't list them".into() }];
+    };
+    let mut out = Vec::new();
+    // NAME  ID  SIZE  MODIFIED, such as `llama3:latest  365c0bd3c000  4.7 GB  3 weeks ago`.
+    for line in list.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        let (Some(name), Some(n), Some(unit)) = (cols.first(), cols.get(2), cols.get(3)) else { continue };
+        let bytes = parse_size(&format!("{n}{unit}"));
+        if !valid_ollama_name(name) || bytes < MIN_BYTES {
+            continue;
+        }
+        out.push(Item {
+            id: format!("ollama:{name}"),
+            tier: Tier::C,
+            what: format!("Ollama model {name}"),
+            bytes,
+            action: Action::OllamaRm(name.to_string()),
+            note: format!("`ollama pull {name}` gets it back, unless you made it with `ollama create`"),
+        });
+    }
+    out
+}
+
+// ---------- the space map and the summary ----------
+
+/// How long the space map may walk the home folder.
+const SPACE_LIMIT: Duration = Duration::from_secs(120);
+/// The space map lists folders that hold at least this much that no item explains.
+const SPACE_MIN: u64 = 1_000_000_000;
+/// A space map is used again for this long, unless a cleanup ran in between.
+const SPACE_KEEP: Duration = Duration::from_secs(6 * 3600);
+
+/// The file that keeps the last space map.
+pub fn space_cache_path() -> PathBuf {
+    crate::data_dir().join("clean-space-map.json")
+}
+
+/// The folder (or file) an item's bytes are in, when there is one in the home folder. Docker's
+/// items all live in Docker Desktop's disk image.
+fn item_path(i: &Item, home: &Path) -> Option<PathBuf> {
+    match &i.action {
+        Action::RemoveDir { path, .. } | Action::GitWorktreeRemove { path, .. } | Action::RemoveClaudeVersion(path) => return Some(path.clone()),
+        Action::OllamaRm(_) => return Some(home.join(".ollama/models")),
+        _ => {}
+    }
+    if let Some(p) = i.id.strip_prefix("kept:") {
+        return Some(PathBuf::from(p));
+    }
+    if i.id.starts_with("docker") {
+        return Some(docker_raw(home));
+    }
+    if let Some(v) = i.id.strip_prefix("nvm:") {
+        return Some(home.join(".nvm/versions/node").join(v));
+    }
+    if let Some(t) = i.id.strip_prefix("rustup:") {
+        return Some(home.join(".rustup/toolchains").join(t));
+    }
+    if let Some(n) = i.id.strip_prefix("app-cache:") {
+        return Some(home.join("Library/Caches").join(n));
+    }
+    let rel = match i.id.as_str() {
+        "claude-vm-bundles" => "Library/Application Support/Claude/vm_bundles",
+        "claude-transcripts" => ".claude/projects",
+        "ios-simulators" | "ios-simulators-unavailable" => "Library/Developer/CoreSimulator/Devices",
+        "trash" => ".Trash",
+        "xcode-archives" => "Library/Developer/Xcode/Archives",
+        "hf-shared-blobs" => ".cache/huggingface/hub/blobs",
+        "ollama-models" => ".ollama/models",
+        "lmstudio-models" => return [".lmstudio/models", ".cache/lm-studio/models"].iter().map(|d| home.join(d)).find(|p| p.is_dir()),
+        _ => return None,
+    };
+    Some(home.join(rel))
+}
+
+/// The folders of a walk that hold at least `SPACE_MIN`, with their size on disk, and the home
+/// folder itself. `complete` is false when the walk ran out of time.
+#[derive(Debug, Default, PartialEq)]
+struct SpaceWalk {
+    nodes: Vec<(PathBuf, u64)>,
+    complete: bool,
+}
+
+struct Walker {
+    deadline: std::time::Instant,
+    min: u64,
+    dev: u64,
+    seen: HashSet<(u64, u64)>,
+    nodes: Vec<(PathBuf, u64)>,
+    complete: bool,
+}
+
+impl Walker {
+    fn walk(&mut self, dir: &Path) -> u64 {
+        if std::time::Instant::now() > self.deadline {
+            self.complete = false;
+            return 0;
+        }
+        let mut total = 0;
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let Ok(m) = e.metadata() else { continue };
+            if m.file_type().is_symlink() {
+                continue;
+            }
+            if m.is_dir() {
+                if device(&m) == self.dev {
+                    total += self.walk(&e.path());
+                }
+            } else {
+                total += on_disk(&m, &mut self.seen);
+            }
+        }
+        if total >= self.min {
+            self.nodes.push((dir.to_path_buf(), total));
+        }
+        total
+    }
+}
+
+/// Walks the home folder once, for `limit` at most, keeping the folders of `min` bytes or more.
+fn walk_home(home: &Path, limit: Duration, min: u64) -> SpaceWalk {
+    let Ok(meta) = std::fs::symlink_metadata(home) else { return SpaceWalk::default() };
+    let mut w = Walker { deadline: std::time::Instant::now() + limit, min, dev: device(&meta), seen: HashSet::new(), nodes: Vec::new(), complete: true };
+    let total = w.walk(home);
+    if !w.nodes.iter().any(|(p, _)| p == home) {
+        w.nodes.push((home.to_path_buf(), total));
+    }
+    SpaceWalk { nodes: w.nodes, complete: w.complete }
+}
+
+/// The last complete walk of `home`, when it is recent enough.
+fn load_walk(path: &Path, home: &Path) -> Option<SpaceWalk> {
+    let fresh = std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a < SPACE_KEEP);
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok().filter(|_| fresh)?).ok()?;
+    if v["home"].as_str() != Some(&*home.to_string_lossy()) {
+        return None;
+    }
+    let nodes = v["nodes"].as_array()?.iter().filter_map(|n| Some((PathBuf::from(n[0].as_str()?), n[1].as_u64()?))).collect();
+    Some(SpaceWalk { nodes, complete: true })
+}
+
+fn save_walk(path: &Path, home: &Path, walk: &SpaceWalk) {
+    let nodes: Vec<serde_json::Value> = walk.nodes.iter().map(|(p, b)| json!([p.display().to_string(), b])).collect();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, json!({ "home": home.display().to_string(), "nodes": nodes }).to_string());
+}
+
+/// The space map: the largest folders in the home folder that no item explains, each counted once
+/// (a folder listed inside another is taken out of the outer one), and what is left in smaller
+/// folders. `covered` holds each item's folder and size; a folder is listed from `min` bytes.
+fn space_map(env: &Env, covered: &[(PathBuf, u64)], limit: Duration, min: u64) -> Vec<Item> {
+    let home = &env.home;
+    let walk = match env.space_cache.as_deref().and_then(|p| load_walk(p, home)) {
+        Some(w) => w,
+        None => {
+            let w = walk_home(home, limit, min);
+            if let (true, Some(p)) = (w.complete, env.space_cache.as_deref()) {
+                save_walk(p, home, &w);
+            }
+            w
+        }
+    };
+    let mut nodes = walk.nodes;
+    // The deepest first, so a folder's listed subfolders are known before the folder itself.
+    nodes.sort_by_key(|(p, _)| std::cmp::Reverse(p.components().count()));
+    let mut below: std::collections::HashMap<PathBuf, u64> = std::collections::HashMap::new();
+    let mut out = Vec::new();
+    for (path, total) in &nodes {
+        // A folder inside an item is explained by it.
+        if covered.iter().any(|(c, _)| path.starts_with(c)) {
+            continue;
+        }
+        let explained: u64 = covered.iter().filter(|(c, _)| c.starts_with(path)).map(|(_, b)| b).sum();
+        let listed = below.get(path).copied().unwrap_or(0);
+        let rest = total.saturating_sub(explained).saturating_sub(listed);
+        let shown = path != home && rest >= min;
+        if shown {
+            let rel = path.strip_prefix(home).map_or_else(|_| path.display().to_string(), |r| format!("~/{}", r.display()));
+            out.push(Item { id: format!("space:{}", path.display()), tier: Tier::Unknown, what: rel, bytes: rest, action: Action::None, note: String::new() });
+        }
+        if path == home && (rest >= min / 20 || !walk.complete) {
+            let note = if walk.complete { String::new() } else { format!("the walk stopped after {} s, so part of the home folder is missing", limit.as_secs()) };
+            out.push(Item { id: "space:other".into(), tier: Tier::Unknown, what: "smaller folders and files in the home folder".into(), bytes: rest, action: Action::None, note });
+        }
+        if let Some(parent) = path.parent() {
+            *below.entry(parent.to_path_buf()).or_default() += listed + if shown { rest } else { 0 };
+        }
+    }
+    out
+}
+
+/// One line: the used disk, what the plan's items explain, and the rest. With a space map, the
+/// rest is split into the home folder and outside it (macOS, apps, local snapshots).
+pub fn summary_line(used: u64, items: &[Item]) -> String {
+    let found: u64 = items.iter().filter(|i| i.tier != Tier::Unknown).map(|i| i.bytes).sum();
+    let rest = used.saturating_sub(found);
+    let mut line = format!("Used {} · found by jazari {} · not explained {}", fmt_bytes(used), fmt_bytes(found), fmt_bytes(rest));
+    if items.iter().any(|i| i.tier == Tier::Unknown) {
+        let home: u64 = items.iter().filter(|i| i.tier == Tier::Unknown).map(|i| i.bytes).sum::<u64>().min(rest);
+        line.push_str(&format!(" ({} in the home folder, {} outside it)", fmt_bytes(home), fmt_bytes(rest - home)));
+    }
+    line
+}
+
+/// Build output and dependencies in a project (or a worktree) with no session for `idle` seconds.
+/// What hasn't been idle long enough is reported as kept, so the summary can account for it.
+fn project_items(root: &Path, idle: f64, name: &str, env: &Env) -> Vec<Item> {
+    let mut out = Vec::new();
+    for path in find_project_dirs(root) {
+        let Some((what, tier)) = project_dir_kind(&path) else { continue };
+        let enough = match tier {
+            Tier::A => BUILD_IDLE_SECS,
+            _ if what == "node_modules" && has_lockfile(&path) => DEPS_LOCKED_IDLE_SECS,
+            _ => DEPS_IDLE_SECS,
+        };
+        // What runs on its own must be provably uncommitted; tier B waits for a confirmation.
+        if tier == Tier::A && !(path.join("CACHEDIR.TAG").exists() || git_ignored(&path, env)) {
+            continue;
+        }
+        let bytes = dir_size(&path);
+        if bytes < MIN_BYTES {
+            continue;
+        }
+        let what = format!("{what} in {name}");
+        if idle < enough {
+            let days = (enough / 86_400.0).round() as u64;
+            let note = if days == 1 { "kept until the project has no session for a day".to_string() } else { format!("kept until the project has no session for {days} days") };
+            out.push(Item { id: format!("kept:{}", path.display()), tier: Tier::Info, what, bytes, action: Action::None, note });
+            continue;
+        }
+        out.push(Item {
+            id: path.display().to_string(),
+            tier,
+            what,
+            bytes,
+            action: Action::RemoveDir { path, kind: DirKind::Project { root: root.to_path_buf() } },
+            note: format!("no session for {} days", (idle / 86_400.0).floor()),
+        });
+    }
+    out
+}
+
 /// Everything that could be cleaned, largest first within each tier.
 pub fn plan(env: &Env) -> Vec<Item> {
     // Without a real home folder every path check below would pass.
@@ -624,30 +1180,30 @@ pub fn plan(env: &Env) -> Vec<Item> {
         }
     }
     for (root, last) in &roots {
-        if is_live(root, env) {
-            continue;
-        }
+        let live = is_live(root, env);
         let idle = env.now - last;
-        for path in find_project_dirs(root) {
-            let Some((what, tier)) = project_dir_kind(&path) else { continue };
-            let enough = if tier == Tier::A { BUILD_IDLE_SECS } else { DEPS_IDLE_SECS };
-            // What runs on its own must be provably uncommitted; tier B waits for a confirmation.
-            if idle < enough || (tier == Tier::A && !(path.join("CACHEDIR.TAG").exists() || git_ignored(&path, env))) {
-                continue;
+        let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if live {
+            // Build output in a busy project is reported, so the summary can account for it.
+            for path in find_project_dirs(root) {
+                let Some((what, _)) = project_dir_kind(&path) else { continue };
+                let bytes = dir_size(&path);
+                if bytes >= MIN_BYTES {
+                    let note = "kept while a session runs in this project".to_string();
+                    items.push(Item { id: format!("kept:{}", path.display()), tier: Tier::Info, what: format!("{what} in {name}"), bytes, action: Action::None, note });
+                }
             }
-            let bytes = dir_size(&path);
-            if bytes < MIN_BYTES {
-                continue;
+        } else {
+            items.extend(project_items(root, idle, &name, env));
+        }
+        // Worktrees of a busy project are left alone (`worktree_items` skips them) but counted.
+        let worktrees = root.join(".claude/worktrees");
+        if live && worktrees.is_dir() {
+            let bytes = dir_size(&worktrees);
+            if bytes >= MIN_BYTES {
+                let what = format!("Claude Code worktrees in {name}");
+                items.push(Item { id: format!("kept:{}", worktrees.display()), tier: Tier::Info, what, bytes, action: Action::None, note: "kept while a session runs in this project".into() });
             }
-            let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            items.push(Item {
-                id: path.display().to_string(),
-                tier,
-                what: format!("{what} in {name}"),
-                bytes,
-                action: Action::RemoveDir { path, kind: DirKind::Project { root: root.clone() } },
-                note: format!("no session for {} days", (idle / 86_400.0).floor()),
-            });
         }
     }
 
@@ -657,6 +1213,13 @@ pub fn plan(env: &Env) -> Vec<Item> {
     items.extend(report_items(env));
     items.extend(backup_items(&roots, env));
     items.extend(docker_items(env));
+    items.extend(xcode_items(env));
+    items.extend(model_items(env));
+    items.extend(ollama_items(env));
+    if let Some(limit) = env.space_limit {
+        let covered: Vec<(PathBuf, u64)> = items.iter().filter_map(|i| Some((item_path(i, &env.home)?, i.bytes))).collect();
+        items.extend(space_map(env, &covered, limit, SPACE_MIN));
+    }
     items.sort_by(|a, b| a.tier.cmp(&b.tier).then(b.bytes.cmp(&a.bytes)).then(a.id.cmp(&b.id)));
     items
 }
@@ -676,7 +1239,10 @@ pub fn check_remove(path: &Path, kind: &DirKind, env: &Env) -> Result<(), String
     let named_right = match kind {
         DirKind::Backup { original } => backup_base(name).is_some_and(|b| path.parent().map(|p| p.join(b)).as_ref() == Some(original)),
         DirKind::Scratch => is_session_id(name),
-        _ => REMOVABLE_NAMES.contains(&name),
+        DirKind::DeviceSupport => is_old_device_support(path, &env.home),
+        DirKind::Models { .. } => is_hf_entry(path, &env.home),
+        DirKind::Cache { .. } => REMOVABLE_NAMES.contains(&name) && is_cache_path(path, &env.home),
+        DirKind::Project { .. } => REMOVABLE_NAMES.contains(&name) || is_tagged_cache(path),
     };
     if !named_right {
         return Err(format!("jazari never removes a folder named {name:?}"));
@@ -711,6 +1277,24 @@ pub fn check_remove(path: &Path, kind: &DirKind, env: &Env) -> Result<(), String
             }
             if project_dir_kind(path).is_none() {
                 return Err("it no longer looks like build output".into());
+            }
+            // In a worktree, a subagent working anywhere in it keeps its build output.
+            let worktree = root.parent().is_some_and(|p| p.ends_with(".claude/worktrees"));
+            if in_use(if worktree { root } else { path }, env) {
+                return Err("a process is working in it".into());
+            }
+        }
+        DirKind::DeviceSupport => {
+            if env.running.contains("xcode") {
+                return Err("Xcode is running".into());
+            }
+        }
+        DirKind::Models { days, tools } => {
+            if let Some(t) = tools.iter().find(|t| env.running.contains(**t)) {
+                return Err(format!("{t} is running"));
+            }
+            if newest_age_days(path, 3) < *days {
+                return Err(format!("it was used in the last {days} days"));
             }
         }
         DirKind::Scratch => {
@@ -764,6 +1348,13 @@ pub fn run_item(item: &Item, env: &Env, measure: &dyn Fn() -> Option<u64>) -> Ou
             Err(why) => return Outcome::Kept(why),
             Ok(()) => std::fs::remove_file(path).map_err(|e| e.to_string()),
         },
+        Action::OllamaRm(name) => {
+            if !valid_ollama_name(name) {
+                return Outcome::Kept("not a plain model name".into());
+            }
+            (env.run)("ollama", &["rm", name], Duration::from_secs(120)).map(|_| ()).ok_or_else(|| "ollama failed (it may not be running)".to_string())
+        }
+        Action::Xcrun(args) => (env.run)("xcrun", args, Duration::from_secs(600)).map(|_| ()).ok_or_else(|| "xcrun failed".to_string()),
         Action::DockerContainerRm(id) => {
             if !valid_container_id(id) {
                 return Outcome::Kept("not a container id".into());
@@ -802,12 +1393,16 @@ pub fn run_and_record(item: &Item, env: &Env, auto: bool) -> Outcome {
         Outcome::Kept(why) => crate::act::record(&action, "kept", why),
         Outcome::Failed(e) => crate::act::record(&action, "failed", e),
     }
+    // The space map counted what is now gone; the next plan walks the home folder again.
+    if matches!(outcome, Outcome::Done { .. }) {
+        let _ = std::fs::remove_file(space_cache_path());
+    }
     if let Outcome::Done { freed } = &outcome
         && let Ok(conn) = crate::store::open()
     {
         let path = match &item.action {
             Action::RemoveDir { path, .. } | Action::GitWorktreeRemove { path, .. } | Action::RemoveClaudeVersion(path) => path.display().to_string(),
-            Action::DockerVolumeRm(name) | Action::DockerContainerRm(name) => name.clone(),
+            Action::DockerVolumeRm(name) | Action::DockerContainerRm(name) | Action::OllamaRm(name) => name.clone(),
             _ => String::new(),
         };
         let c = crate::store::Cleanup { item: &item.id, tier: item.tier.key(), path: &path, estimated: item.bytes, freed: *freed, auto };
@@ -1081,12 +1676,6 @@ fn report_items(env: &Env) -> Vec<Item> {
         size(home.join(".claude/projects")),
         "Claude Code removes old ones itself; `cleanupPeriodDays` in ~/.claude/settings.json keeps fewer days",
     );
-    report(
-        "ios-simulators",
-        "iOS simulators".into(),
-        size(home.join("Library/Developer/CoreSimulator/Devices")),
-        "`xcrun simctl delete unavailable` removes simulators for runtimes no longer installed",
-    );
     report("trash", "the Trash".into(), size(home.join(".Trash")), "empty the Trash in Finder");
     // Node versions other than nvm's default.
     let default = std::fs::read_to_string(home.join(".nvm/alias/default")).unwrap_or_default();
@@ -1199,6 +1788,31 @@ pub fn guide(id: &str) -> Option<Guide> {
             "deleted simulators lose their apps and data; Xcode can create new ones",
             "`xcrun simctl delete unavailable`; Xcode > Settings > Components removes whole runtimes",
         ),
+        "xcode-archives" => g(
+            "yes for builds you no longer ship or debug",
+            "you can't read crash reports from those builds any more; nothing rebuilds them",
+            "Xcode > Window > Organizer > Archives, select old ones and delete them",
+        ),
+        "ollama-models" => g(
+            "yes for models you pulled; not for ones made with `ollama create`",
+            "`ollama pull <name>` downloads a pulled model again",
+            "start Ollama, then `ollama list` and `ollama rm <name>`",
+        ),
+        "hf-shared-blobs" => g(
+            "yes for models you no longer use; not file by file",
+            "code that uses a deleted model downloads it again",
+            "`hf cache scan` lists the models, and `hf cache delete` removes the ones you pick",
+        ),
+        "lmstudio-models" => g(
+            "yes for models you no longer use",
+            "LM Studio downloads a model again when you pick it",
+            "LM Studio > My Models, and delete the ones you don't use",
+        ),
+        "docker-disk-image" => g(
+            "no: it holds every image, container and volume Docker keeps",
+            "removing the file deletes all of Docker's data at once",
+            "remove what Docker doesn't need, then restart Docker; Settings > Resources sets the image's limit",
+        ),
         "trash" => g(
             "yes, if nothing in it is still needed",
             "the files are deleted permanently",
@@ -1287,7 +1901,11 @@ pub fn run(a: CleanArgs) -> anyhow::Result<()> {
         println!("{}", auto_b_label(on == "on"));
         return Ok(());
     }
-    let env = Env::real();
+    let mut env = Env::real();
+    if !a.tier_a && a.run.is_empty() && !a.judge {
+        env.space_limit = Some(SPACE_LIMIT);
+        env.space_cache = Some(space_cache_path());
+    }
     let items = plan(&env);
     if a.tier_a || !a.run.is_empty() {
         let mut chosen: Vec<&Item> = items.iter().filter(|i| (a.tier_a && i.tier == Tier::A) || a.run.contains(&i.id)).collect();
@@ -1295,7 +1913,7 @@ pub fn run(a: CleanArgs) -> anyhow::Result<()> {
             match items.iter().find(|i| &i.id == id) {
                 None => eprintln!("{id}: not in the plan (run `jazari watch clean` to list items)"),
                 Some(i) if i.tier == Tier::C => eprintln!("{id}: holds data; remove it from the dashboard (`D`), one item at a time"),
-                Some(i) if i.tier == Tier::Info => {
+                Some(i) if matches!(i.tier, Tier::Info | Tier::Unknown) => {
                     let how = guide(&i.id).map_or(i.note.clone(), |g| g.how);
                     eprintln!("{id}: jazari only reports this; {how}");
                 }
@@ -1326,9 +1944,17 @@ pub fn run(a: CleanArgs) -> anyhow::Result<()> {
     }
     let freed_30d = freed_last_30_days(env.now);
     let verdicts = crate::clean_judge::load();
+    let disk = crate::disk::measure(&env.home);
+    let summary = disk.as_ref().map(|r| summary_line(r.total.saturating_sub(r.available), &items));
     match a.format {
         Format::Json => {
+            let found: u64 = items.iter().filter(|i| i.tier != Tier::Unknown).map(|i| i.bytes).sum();
+            let used = disk.as_ref().map(|r| r.total.saturating_sub(r.available));
             let out = json!({
+                "summary": summary,
+                "used_bytes": used,
+                "found_bytes": found,
+                "not_explained_bytes": used.map(|u| u.saturating_sub(found)),
                 "auto_clean": auto_enabled(),
                 "auto_clean_tier_b": auto_b_enabled(),
                 "freed_last_30_days_bytes": freed_30d,
@@ -1337,14 +1963,18 @@ pub fn run(a: CleanArgs) -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
         _ => {
-            if let Some(r) = crate::disk::measure(&env.home) {
+            if let Some(r) = &disk {
                 println!("Disk {:.0}% full, {:.1} GB free", r.used_pct(), r.free_gb());
+            }
+            if let Some(line) = &summary {
+                println!("{line}");
             }
             let heads = [
                 (Tier::A, "A  rebuilt automatically, holds no data (`jazari watch clean --tier-a`)"),
                 (Tier::B, "B  rebuilt, but slow to get back (`jazari watch clean --run <id>`)"),
                 (Tier::C, "C  holds data: removed only one at a time from the dashboard (`D`); `--judge` asks Claude"),
                 (Tier::Info, "Report only: freed by the app or tool that owns it"),
+                (Tier::Unknown, "Not explained: the largest folders no item above covers"),
             ];
             for (tier, head) in heads {
                 let list: Vec<&Item> = items.iter().filter(|i| i.tier == tier).collect();
@@ -1387,7 +2017,10 @@ fn item_json(i: &Item, verdict: Option<crate::clean_judge::Verdict>) -> serde_js
         "gb": (i.bytes as f64 / GB * 10.0).round() / 10.0,
         "note": i.note,
         "claude": verdict.map(|v| json!({ "call": v.call, "reason": v.reason })),
-        "path": match &i.action { Action::RemoveDir { path, .. } => Some(path.display().to_string()), _ => None },
+        "path": match &i.action {
+            Action::RemoveDir { path, .. } => Some(path.display().to_string()),
+            _ => i.id.strip_prefix("space:").filter(|p| *p != "other").map(str::to_string),
+        },
     });
     if let Some(g) = guide(&i.id).filter(|_| i.tier == Tier::Info) {
         v["safe"] = json!(g.safe);
@@ -1463,6 +2096,8 @@ mod tests {
             cwds: Vec::new(),
             scratch: None,
             live_ids: HashSet::new(),
+            space_limit: None,
+            space_cache: None,
             run: Box::new(move |prog, args, _| match prog {
                 "git" if !tracked.iter().any(|t| args.contains(t)) => Some(String::new()),
                 _ => None,
@@ -1625,6 +2260,7 @@ mod tests {
             (Tier::B, "docker-unused-images".into()),
             (Tier::B, "~/Projects/web/node_modules".into()),
             (Tier::C, "docker-volume:web_pgdata".into()),
+            (Tier::Info, "kept:~/Projects/api/target".into()),
         ]);
         assert_eq!(items[0].action, Action::Docker(&["builder", "prune", "-a", "-f"]));
         assert_eq!(items[5].what, "Docker volume pgdata of web");
@@ -1639,7 +2275,9 @@ mod tests {
         file(&web.join(".next/a"), 60_000_000);
         let mut e = env(&t.0, 1000.0 * 86_400.0, &[]);
         e.projects = vec![(web, 1000.0 * 86_400.0 - 3600.0)];
-        assert!(plan(&e).is_empty());
+        let items = plan(&e);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].tier == Tier::Info && items[0].action == Action::None && items[0].note.contains("for a day"), "{items:?}");
     }
 
     #[test]
@@ -1665,7 +2303,9 @@ mod tests {
         assert!(check_remove(&home.join("gone/_cacache"), &npm, &e).is_err());
         let outside = std::env::temp_dir().join(format!("jazari-outside-{}/_cacache", std::process::id()));
         file(&outside.join("x"), 1);
-        assert!(check_remove(&outside, &npm, &e).unwrap_err().contains("outside"));
+        assert!(check_remove(&outside, &npm, &e).is_err());
+        let project = DirKind::Project { root: outside.parent().unwrap().to_path_buf() };
+        assert!(check_remove(&outside, &project, &e).unwrap_err().contains("outside"));
         std::fs::remove_dir_all(outside.parent().unwrap()).ok();
 
         // A link that points a removable name somewhere else is refused.
@@ -1788,6 +2428,11 @@ mod tests {
             }
         });
         let mut items = worktree_items(&[(repo.clone(), 0.0)], &e);
+        // The busy ones are only reported, so the summary counts them.
+        let kept: Vec<Item> = items.iter().filter(|i| i.id.starts_with("kept:")).cloned().collect();
+        assert_eq!(kept.len(), 2, "fresh and live");
+        assert!(kept.iter().all(|i| i.tier == Tier::Info && i.action == Action::None));
+        items.retain(|i| !i.id.starts_with("kept:"));
         items.sort_by(|a, b| a.id.cmp(&b.id));
         let got: Vec<(String, Tier, bool)> =
             items.iter().map(|i| (i.id.rsplit('/').next().unwrap().to_string(), i.tier, i.action != Action::None)).collect();
@@ -1855,7 +2500,8 @@ mod tests {
         let ids = [
             "claude-vm-bundles", "claude-transcripts", "ios-simulators", "trash", "time-machine-snapshots",
             "nvm:v18.20.4", "rustup:nightly-aarch64-apple-darwin", "app-cache:Google", "app-cache:ms-playwright",
-            "app-cache:com.microsoft.VSCode.ShipIt",
+            "app-cache:com.microsoft.VSCode.ShipIt", "xcode-archives", "ollama-models", "lmstudio-models", "docker-disk-image",
+            "hf-shared-blobs",
         ];
         for id in ids {
             let g = guide(id).unwrap_or_else(|| panic!("{id} has no guide"));
@@ -1871,6 +2517,229 @@ mod tests {
         assert!(guide("app-cache:ms-playwright").unwrap().how.contains("npx playwright uninstall --all"));
         assert!(guide("app-cache:Google").unwrap().safe.contains("quit"));
         assert_eq!(guide("npm-cache"), None);
+    }
+
+    fn set_age(path: &Path, days: u64) {
+        let at = std::time::SystemTime::now() - Duration::from_secs(days * 86_400);
+        std::fs::File::open(path).unwrap().set_modified(at).unwrap();
+    }
+
+    const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n";
+
+    #[test]
+    #[cfg(unix)]
+    fn build_output_in_an_old_worktree_goes_even_when_the_worktree_is_kept() {
+        let t = tree("wt-build");
+        let repo = t.0.join("Projects/app");
+        let wt = repo.join(".claude/worktrees/ahead");
+        file(&wt.join("src/main.rs"), 60_000_000);
+        file(&wt.join("target/CACHEDIR.TAG"), 10);
+        file(&wt.join("target/debug/big"), 80_000_000);
+        set_age(&wt, 1);
+        let mut e = env(&t.0, 10.0 * 86_400.0, &[]);
+        e.run = Box::new(|prog, args, _| match (prog, &args[2..]) {
+            ("git", ["status", ..]) => Some(String::new()),
+            ("git", ["rev-parse", "HEAD"]) => Some("sha\n".into()),
+            ("git", ["rev-parse", ..]) => Some("ahead\n".into()),
+            _ => None,
+        });
+        let items = worktree_items(&[(repo.clone(), 0.0)], &e);
+        let target = items.iter().find(|i| i.id.ends_with("ahead/target")).expect("the worktree's target folder");
+        assert_eq!(target.tier, Tier::A);
+        assert_eq!(check_remove(&wt.join("target"), &DirKind::Project { root: wt.clone() }, &e), Ok(()));
+        let kept = items.iter().find(|i| i.id.ends_with("worktrees/ahead")).unwrap();
+        assert_eq!(kept.tier, Tier::C, "the worktree has commits not in main");
+        assert!(kept.bytes < 70_000_000, "its build output isn't counted twice: {}", kept.bytes);
+        assert!(kept.note.contains("listed apart"));
+        // A process in the worktree keeps both, and the worktree is reported as kept.
+        e.cwds = vec![wt.join("src")];
+        let items = worktree_items(&[(repo.clone(), 0.0)], &e);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].id.starts_with("kept:") && items[0].action == Action::None);
+        assert!(check_remove(&wt.join("target"), &DirKind::Project { root: wt.clone() }, &e).unwrap_err().contains("process"));
+    }
+
+    #[test]
+    fn a_folder_with_the_cache_tag_is_build_output_and_backups_are_not_searched() {
+        let t = tree("tagged");
+        let root = t.0.join("Projects/app");
+        std::fs::create_dir_all(root.join(".claude/team-target")).unwrap();
+        std::fs::write(root.join(".claude/team-target/CACHEDIR.TAG"), TAG).unwrap();
+        file(&root.join(".claude/team-target/.rustc_info.json"), 2);
+        std::fs::create_dir_all(root.join(".pytest_cache")).unwrap();
+        std::fs::write(root.join(".pytest_cache/CACHEDIR.TAG"), TAG).unwrap();
+        file(&root.join("data/CACHEDIR.TAG"), 10); // not the real tag
+        file(&root.join("src.bak-1/package.json"), 2);
+        file(&root.join("src.bak-1/node_modules/x"), 2);
+        file(&root.join("src/package.json"), 2);
+        let mut found: Vec<String> = find_project_dirs(&root).iter().map(|p| p.strip_prefix(&root).unwrap().display().to_string()).collect();
+        found.sort();
+        assert_eq!(found, [".claude/team-target", ".pytest_cache"]);
+        assert_eq!(project_dir_kind(&root.join(".claude/team-target")), Some(("Rust build output", Tier::A)));
+        assert_eq!(project_dir_kind(&root.join(".pytest_cache")), Some(("build cache", Tier::A)));
+        let e = env(&t.0, 0.0, &[]);
+        assert_eq!(check_remove(&root.join(".claude/team-target"), &DirKind::Project { root: root.clone() }, &e), Ok(()));
+        assert!(check_remove(&root.join("data"), &DirKind::Project { root: root.clone() }, &e).is_err());
+    }
+
+    #[test]
+    fn a_cache_is_removed_only_at_its_own_place() {
+        let t = tree("cache-place");
+        let e = env(&t.0, 0.0, &[]);
+        let npm = DirKind::Cache { tools: &[] };
+        let real = t.0.join("Library/Developer/CoreSimulator/Caches");
+        file(&real.join("dyld/x"), 10);
+        assert_eq!(check_remove(&real, &npm, &e), Ok(()));
+        // The same name somewhere else, even the user's own Library/Caches, is refused.
+        let other = t.0.join("Library/Caches");
+        file(&other.join("x"), 10);
+        assert!(check_remove(&other, &npm, &e).unwrap_err().contains("never removes"));
+        let moved = t.0.join("work/_cacache");
+        file(&moved.join("x"), 10);
+        assert!(check_remove(&moved, &npm, &e).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn xcode_keeps_the_newest_device_symbols_and_names_gone_simulators() {
+        let t = tree("xcode");
+        let home = &t.0;
+        let ds = home.join("Library/Developer/Xcode/iOS DeviceSupport");
+        for (v, age) in [("16.4 (20E247)", 300), ("17.2 (21C62)", 90), ("18.1 (22B83)", 5)] {
+            file(&ds.join(v).join("Symbols/dyld"), 60_000_000);
+            set_age(&ds.join(v), age);
+        }
+        file(&home.join("Library/Developer/Xcode/Archives/2026/App.xcarchive/x"), 60_000_000);
+        let devices = home.join("Library/Developer/CoreSimulator/Devices");
+        let gone = "A1B2C3D4-0000-4000-8000-0123456789AB";
+        file(&devices.join(gone).join("data/x"), 70_000_000);
+        file(&devices.join("B1B2C3D4-0000-4000-8000-0123456789AB/data/x"), 60_000_000);
+        let mut e = env(home, 0.0, &[]);
+        e.run = Box::new(move |prog, args, _| {
+            (prog == "xcrun" && args.contains(&"unavailable")).then(|| {
+                format!(r#"{{"devices":{{"com.apple.CoreSimulator.SimRuntime.iOS-16-4":[{{"udid":"{gone}","isAvailable":false}},{{"udid":"../../x"}}]}}}}"#)
+            })
+        });
+        let items = xcode_items(&e);
+        let mut got: Vec<(Tier, String)> = items.iter().map(|i| (i.tier, i.what.clone())).collect();
+        got.sort();
+        assert_eq!(got, [
+            (Tier::B, "Xcode symbols for iOS 16.4 (20E247)".to_string()),
+            (Tier::B, "Xcode symbols for iOS 17.2 (21C62)".into()),
+            (Tier::C, "1 simulators whose iOS version is no longer installed".into()),
+            (Tier::Info, "Xcode archives".into()),
+            (Tier::Info, "iOS simulators".into()),
+        ]);
+        let sims = items.iter().find(|i| i.id == "ios-simulators").unwrap();
+        assert!(sims.bytes < 70_000_000, "the gone ones aren't counted twice");
+        assert_eq!(items.iter().find(|i| i.tier == Tier::C).unwrap().action, Action::Xcrun(&["simctl", "delete", "unavailable"]));
+        let old = ds.join("16.4 (20E247)");
+        assert_eq!(check_remove(&old, &DirKind::DeviceSupport, &e), Ok(()));
+        assert!(check_remove(&ds.join("18.1 (22B83)"), &DirKind::DeviceSupport, &e).is_err(), "the newest stays");
+        e.running.insert("xcode".into());
+        assert!(check_remove(&old, &DirKind::DeviceSupport, &e).unwrap_err().contains("Xcode"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn models_unused_for_a_month_can_go_and_ollama_names_are_checked() {
+        let t = tree("models");
+        let home = &t.0;
+        let hub = hf_hub(home);
+        let old = hub.join("models--org--old");
+        let new = hub.join("models--org--new");
+        for m in [&old, &new] {
+            file(&m.join("blobs/abc"), 60_000_000);
+        }
+        for p in [old.join("blobs/abc"), old.join("blobs"), old.clone()] {
+            set_age(&p, 40);
+        }
+        file(&hub.join("blobs/41/x"), 60_000_000);
+        let mut e = env(home, 0.0, &[]);
+        let items = model_items(&e);
+        let mut got: Vec<(Tier, String)> = items.iter().map(|i| (i.tier, i.what.clone())).collect();
+        got.sort();
+        assert_eq!(got, [
+            (Tier::B, "Hugging Face org/old".to_string()),
+            (Tier::Info, "Hugging Face downloads shared by several models".into()),
+            (Tier::Info, "Hugging Face org/new".into()),
+        ]);
+        let kind = DirKind::Models { days: MODEL_IDLE_DAYS, tools: MODEL_TOOLS };
+        assert_eq!(check_remove(&old, &kind, &e), Ok(()));
+        assert!(check_remove(&new, &kind, &e).unwrap_err().contains("used in the last"));
+        e.running.insert("python3".into());
+        assert!(check_remove(&old, &kind, &e).unwrap_err().contains("python3 is running"));
+
+        e.run = Box::new(|prog, _, _| {
+            (prog == "ollama").then(|| "NAME            ID              SIZE      MODIFIED\nllama3:latest   365c0bd3c000    4.7 GB    3 weeks ago\n--all   1    9 GB    x\ntiny:1b   2    20 MB    x\n".into())
+        });
+        let items = ollama_items(&e);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!((items[0].tier, items[0].bytes), (Tier::C, 4_700_000_000));
+        assert_eq!(items[0].action, Action::OllamaRm("llama3:latest".into()));
+        assert!(valid_ollama_name("library/qwen2.5:7b-instruct") && !valid_ollama_name("-f") && !valid_ollama_name("a b"));
+        let bad = Item { id: "o".into(), tier: Tier::C, what: "o".into(), bytes: 1, action: Action::OllamaRm("--all".into()), note: String::new() };
+        assert!(matches!(run_item(&bad, &e, &|| None), Outcome::Kept(_)));
+    }
+
+    #[test]
+    fn the_space_map_lists_each_unexplained_byte_once() {
+        const MB: u64 = 1_000_000;
+        let t = tree("space");
+        let home = &t.0;
+        file(&home.join("Big/a/x"), 1_200_000);
+        file(&home.join("Big/b/x"), 600_000);
+        file(&home.join("Big/c/x"), 600_000);
+        file(&home.join("Known/inner/x"), 1_500_000);
+        file(&home.join("small/x"), 100_000);
+        let mut e = env(home, 0.0, &[]);
+        let cache = home.join("data/space.json");
+        e.space_cache = Some(cache.clone());
+        let covered = vec![(home.join("Known"), 1_500_000)];
+        let items = space_map(&e, &covered, Duration::from_secs(60), MB);
+        let got: Vec<(String, u64)> = items.iter().map(|i| (i.what.clone(), i.bytes / 100_000)).collect();
+        // Big/a on its own, Big for what is left in b and c, nothing inside Known.
+        assert!(got.contains(&("~/Big/a".into(), 12)), "{got:?}");
+        assert!(got.contains(&("~/Big".into(), 12)), "{got:?}");
+        assert!(!got.iter().any(|(w, _)| w.contains("Known")), "{got:?}");
+        let other = items.iter().find(|i| i.id == "space:other").unwrap();
+        assert!((100_000..200_000).contains(&other.bytes), "{}", other.bytes);
+        assert!(items.iter().all(|i| i.tier == Tier::Unknown && i.action == Action::None));
+        // The walk is kept, and used again while it is fresh.
+        assert!(cache.exists());
+        std::fs::remove_dir_all(home.join("Big")).unwrap();
+        assert_eq!(space_map(&e, &covered, Duration::from_secs(60), MB), items);
+        std::fs::remove_file(&cache).unwrap();
+        assert!(!space_map(&e, &covered, Duration::from_secs(60), MB).iter().any(|i| i.what.contains("Big")));
+        // A walk that runs out of time says so.
+        let items = space_map(&env(home, 0.0, &[]), &covered, Duration::ZERO, MB);
+        assert!(items.iter().any(|i| i.id == "space:other" && i.note.contains("stopped")));
+    }
+
+    #[test]
+    fn the_summary_splits_what_no_item_explains() {
+        let item = |tier, bytes| Item { id: String::new(), tier, what: String::new(), bytes, action: Action::None, note: String::new() };
+        let g = 1_000_000_000;
+        let items = [item(Tier::A, 10 * g), item(Tier::C, 20 * g), item(Tier::Info, 70 * g)];
+        assert_eq!(summary_line(200 * g, &items), "Used 200.0 GB · found by jazari 100.0 GB · not explained 100.0 GB");
+        let mut with_map = items.to_vec();
+        with_map.push(item(Tier::Unknown, 30 * g));
+        assert_eq!(
+            summary_line(200 * g, &with_map),
+            "Used 200.0 GB · found by jazari 100.0 GB · not explained 100.0 GB (30.0 GB in the home folder, 70.0 GB outside it)"
+        );
+        assert!(summary_line(50 * g, &with_map).contains("not explained 0 MB (0 MB in the home folder, 0 MB outside it)"));
+    }
+
+    #[test]
+    fn every_item_kind_points_at_its_folder_for_the_space_map() {
+        let home = Path::new("/h");
+        let item = |id: &str| Item { id: id.into(), tier: Tier::Info, what: String::new(), bytes: 1, action: Action::None, note: String::new() };
+        assert_eq!(item_path(&item("kept:/h/p/target"), home), Some(PathBuf::from("/h/p/target")));
+        assert_eq!(item_path(&item("docker-unused-images"), home), Some(docker_raw(home)));
+        assert_eq!(item_path(&item("nvm:v20.1.0"), home), Some(PathBuf::from("/h/.nvm/versions/node/v20.1.0")));
+        assert_eq!(item_path(&item("claude-vm-bundles"), home), Some(PathBuf::from("/h/Library/Application Support/Claude/vm_bundles")));
+        assert_eq!(item_path(&item("time-machine-snapshots"), home), None);
     }
 
     #[test]

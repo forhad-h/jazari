@@ -9,6 +9,11 @@ GitHub release. Keep each bullet to one short line.
 - Build view: `esc` and `B` leave the view while a `/` command runs; its reply shows when you open the view again
 - An empty session list shows a "Next" block: the Build view, `jazari build new` and `jazari build telegram pair`
 - The `c` launch list shows "Working with jazari · always on" as a locked row
+- Disk cleanup: one line says how much disk is used, how much jazari found, and how much is not explained
+- Disk cleanup: a space map lists the largest folders that no item explains
+- Disk cleanup: build output in old worktrees can go, even when the worktree itself is kept
+- Disk cleanup: more caches, old Xcode device symbols, unused Hugging Face models, Ollama models and unavailable simulators
+- Disk cleanup: Docker Desktop's disk image, and build output kept for a busy project, are reported with their size
 - `jazari --help`, `jazari watch --help` and `jazari build --help` list the most used commands first, with a "Start here" line
 - The README is now a short front door, and the full guide moved to the `docs/` folder
 - A command piped into `head` no longer prints a panic when the pipe closes, and exits with code 141

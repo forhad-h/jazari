@@ -99,6 +99,8 @@ slow to get back, `C` holds data) with `id`, `bytes` and Claude's advice. Run ti
 tier A and then tier B on its own at the warning level, so don't ask the user about them. Otherwise run tier B
 items (`jazari watch clean --run <id>`) only after the user agrees.
 Tier C can't be removed from the command line: point the user to `D` in the dashboard. Items with
+tier `unknown` are the space map: the largest folders that no item explains. `summary` gives the used
+space, what jazari found and what is not explained. Items with
 tier `info` are only reported. Each one has `safe`, `effect` and `how`: give these to the user,
 and let the user free the space. Never
 delete these things yourself with `rm`, `docker volume rm` or similar; jazari rechecks every target
