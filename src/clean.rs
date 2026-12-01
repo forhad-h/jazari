@@ -1050,17 +1050,42 @@ fn save_walk(path: &Path, home: &Path, walk: &SpaceWalk) {
 /// (a folder listed inside another is taken out of the outer one), and what is left in smaller
 /// folders. `covered` holds each item's folder and size; a folder is listed from `min` bytes.
 fn space_map(env: &Env, covered: &[(PathBuf, u64)], limit: Duration, min: u64) -> Vec<Item> {
-    let home = &env.home;
-    let walk = match env.space_cache.as_deref().and_then(|p| load_walk(p, home)) {
+    let walk = match env.space_cache.as_deref().and_then(|p| load_walk(p, &env.home)) {
         Some(w) => w,
-        None => {
-            let w = walk_home(home, limit, min);
-            if let (true, Some(p)) = (w.complete, env.space_cache.as_deref()) {
-                save_walk(p, home, &w);
-            }
-            w
-        }
+        None => new_walk(env, limit, min),
     };
+    map_from_walk(walk, &env.home, covered, limit, min)
+}
+
+/// Walks the home folder and keeps the walk at `env.space_cache` when it finished in time.
+fn new_walk(env: &Env, limit: Duration, min: u64) -> SpaceWalk {
+    let w = walk_home(&env.home, limit, min);
+    if let (true, Some(p)) = (w.complete, env.space_cache.as_deref()) {
+        save_walk(p, &env.home, &w);
+    }
+    w
+}
+
+/// Each item's folder and size, for the space map.
+fn covered_by(items: &[Item], home: &Path) -> Vec<(PathBuf, u64)> {
+    items.iter().filter_map(|i| Some((item_path(i, home)?, i.bytes))).collect()
+}
+
+/// The space map for a plan made without one, from the walk kept at `env.space_cache`. None when
+/// there is no walk of this home folder from the last few hours.
+pub fn cached_space_map(env: &Env, items: &[Item]) -> Option<Vec<Item>> {
+    let walk = load_walk(env.space_cache.as_deref()?, &env.home)?;
+    Some(map_from_walk(walk, &env.home, &covered_by(items, &env.home), SPACE_LIMIT, SPACE_MIN))
+}
+
+/// The space map for a plan made without one, from a new walk of the home folder. This takes up
+/// to `SPACE_LIMIT`, so it runs on a worker thread. The walk is kept at `env.space_cache`.
+pub fn walk_space_map(env: &Env, items: &[Item]) -> Vec<Item> {
+    let walk = new_walk(env, SPACE_LIMIT, SPACE_MIN);
+    map_from_walk(walk, &env.home, &covered_by(items, &env.home), SPACE_LIMIT, SPACE_MIN)
+}
+
+fn map_from_walk(walk: SpaceWalk, home: &Path, covered: &[(PathBuf, u64)], limit: Duration, min: u64) -> Vec<Item> {
     let mut nodes = walk.nodes;
     // The deepest first, so a folder's listed subfolders are known before the folder itself.
     nodes.sort_by_key(|(p, _)| std::cmp::Reverse(p.components().count()));
@@ -1217,7 +1242,7 @@ pub fn plan(env: &Env) -> Vec<Item> {
     items.extend(model_items(env));
     items.extend(ollama_items(env));
     if let Some(limit) = env.space_limit {
-        let covered: Vec<(PathBuf, u64)> = items.iter().filter_map(|i| Some((item_path(i, &env.home)?, i.bytes))).collect();
+        let covered = covered_by(&items, &env.home);
         items.extend(space_map(env, &covered, limit, SPACE_MIN));
     }
     items.sort_by(|a, b| a.tier.cmp(&b.tier).then(b.bytes.cmp(&a.bytes)).then(a.id.cmp(&b.id)));
@@ -2714,6 +2739,31 @@ mod tests {
         // A walk that runs out of time says so.
         let items = space_map(&env(home, 0.0, &[]), &covered, Duration::ZERO, MB);
         assert!(items.iter().any(|i| i.id == "space:other" && i.note.contains("stopped")));
+    }
+
+    #[test]
+    fn the_dashboard_reads_a_kept_walk_or_walks_on_request() {
+        const G: u64 = 1_000_000_000;
+        let t = tree("space-view");
+        let home = &t.0;
+        file(&home.join("small/x"), 1000);
+        let mut e = env(home, 0.0, &[]);
+        let cache = home.join("data/space.json");
+        e.space_cache = Some(cache.clone());
+        assert_eq!(cached_space_map(&e, &[]), None, "no walk kept yet");
+        assert_eq!(walk_space_map(&e, &[]), Vec::new(), "nothing of 1 GB here");
+        assert_eq!(cached_space_map(&e, &[]), Some(Vec::new()), "the new walk is kept");
+        // A kept walk with large folders; an item's folder is taken out of the map.
+        let at = |p: &str| home.join(p).display().to_string();
+        let nodes = json!([[at("Big"), 5 * G], [at("Known"), 3 * G], [home.display().to_string(), 9 * G]]);
+        std::fs::write(&cache, json!({ "home": home.display().to_string(), "nodes": nodes }).to_string()).unwrap();
+        let known = Item { id: "kept:x".into(), tier: Tier::Info, what: "x".into(), bytes: 3 * G, action: Action::None, note: String::new() };
+        let known = Item { id: format!("kept:{}", at("Known")), ..known };
+        let map = cached_space_map(&e, &[known]).unwrap();
+        let got: Vec<(&str, u64)> = map.iter().map(|i| (i.what.as_str(), i.bytes / G)).collect();
+        assert_eq!(got, vec![("~/Big", 5), ("smaller folders and files in the home folder", 1)]);
+        e.space_cache = None;
+        assert_eq!(cached_space_map(&e, &[]), None, "no cache file, no map");
     }
 
     #[test]

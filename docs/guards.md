@@ -247,7 +247,8 @@ and press `enter` to see a short guide in a box under the list:
 
 ### Where the space is
 
-`jazari watch clean` starts with one line about the whole disk:
+`jazari watch clean` and the dashboard's cleanup view (`D`) start with one line about the whole
+disk:
 
 ```text
 Used 225.5 GB · found by jazari 136.4 GB · not explained 89.1 GB (18.7 GB in the home folder, 70.4 GB outside it)
@@ -261,8 +262,15 @@ outside the home folder belongs to macOS, apps and local snapshots.
 
 To make the space map, jazari measures the whole home folder. This takes up to 2 minutes, so
 jazari keeps the result for 6 hours and measures again after a cleanup. If the time runs out,
-the map says that part of the home folder is missing. Only `jazari watch clean` and its
-`--format json` make the space map. The dashboard and the automatic cleanup don't.
+the map says that part of the home folder is missing. Only `jazari watch clean`, its
+`--format json` and the cleanup view make the space map. The daily scan and the automatic
+cleanup never make it.
+
+In the cleanup view, the space map is a section under the list, largest folder first. Its rows
+are report only, so you can't select or remove them. If a result from the last 6 hours is kept,
+the map shows at once. If not, the rest of the plan shows at once. Then the map section says
+"Mapping the disk… 12s" until jazari has measured the home folder. `R` scans again and also measures
+the home folder again. While the home folder is being measured, `R` waits.
 `--format json` gives the line as `summary`, the numbers as `used_bytes`, `found_bytes` and
 `not_explained_bytes`, and the map as items with tier `unknown`.
 

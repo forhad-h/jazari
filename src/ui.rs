@@ -614,8 +614,42 @@ fn draw_clean(f: &mut Frame, area: Rect, v: &crate::clean_view::CleanView, sys: 
         (lines, rows)
     });
     let guide_rows = guide.as_ref().map_or(0, |g| g.1);
-    let [list, guide_area, status] =
-        Layout::vertical([Constraint::Min(3), Constraint::Length(guide_rows), Constraint::Length(status_lines)]).areas(inner);
+    // The summary line on top and the space map under the list (see `CleanView::map_lines`).
+    // A line too wide for the view breaks before the split of what is not explained.
+    let summary: Vec<String> = match v.summary() {
+        Some(l) if l.chars().count() + 1 > inner.width as usize && l.contains(" (") => l.splitn(2, " (").enumerate().map(|(i, p)| if i == 0 { p.to_string() } else { format!("({p}") }).collect(),
+        Some(l) => vec![l],
+        None => Vec::new(),
+    };
+    let summary_rows = if summary.is_empty() { 0 } else { summary.len() as u16 + 1 };
+    let map = v.map_lines();
+    const MAP_MAX: usize = 6;
+    let map_rows = if map.is_empty() { 0 } else { map.len().min(MAP_MAX) as u16 + 2 };
+    let [summary_area, list, map_area, guide_area, status] = Layout::vertical([
+        Constraint::Length(summary_rows),
+        Constraint::Min(3),
+        Constraint::Length(map_rows),
+        Constraint::Length(guide_rows),
+        Constraint::Length(status_lines),
+    ])
+    .areas(inner);
+    let summary: Vec<Line> = summary.into_iter().map(|l| Line::from(Span::styled(format!(" {l}"), Style::new().bold()))).collect();
+    f.render_widget(Paragraph::new(summary).wrap(Wrap { trim: false }), summary_area);
+    if !map.is_empty() {
+        let total: u64 = v.map.iter().map(|i| i.bytes).sum();
+        let mut head = vec![Span::styled(" Not explained · the largest folders no item covers (report only)", Style::new().fg(MUTED).bold())];
+        if total > 0 {
+            head.push(dim(format!("  {}", fmt_bytes(total))));
+        }
+        let mut lines = vec![Line::from(head)];
+        let more = map.len().saturating_sub(MAP_MAX);
+        let shown = if more > 0 { MAP_MAX - 1 } else { MAP_MAX };
+        lines.extend(map.iter().take(shown).map(|l| Line::from(dim(format!("   {l}")))));
+        if more > 0 {
+            lines.push(Line::from(dim(format!("   … {} more in `jazari watch clean`", more + 1))));
+        }
+        f.render_widget(Paragraph::new(lines), map_area);
+    }
     if let (Some((lines, _)), Some(item)) = (guide, v.items.get(v.selected)) {
         let block = Block::bordered()
             .border_type(BorderType::Rounded)

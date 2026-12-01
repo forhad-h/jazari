@@ -1,15 +1,39 @@
-//! The dashboard's cleanup view (`D`): the plan by tier with sizes, and removing items one at a time
-//! after a confirmation. Scanning and removing run on a worker thread that reports through a
-//! channel read in `tick()`.
+//! The dashboard's cleanup view (`D`): the summary line, the plan by tier with sizes, removing items
+//! one at a time after a confirmation, and the space map. Scanning, mapping and removing run on a
+//! worker thread that reports through a channel read in `tick()`.
 
 use crate::clean::{Item, Outcome, Tier};
 use ratatui::crossterm::event::KeyCode;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Instant;
 
 enum Msg {
-    Plan(Vec<Item>),
+    /// The plan, the used disk, and the space map when a fresh walk was kept. Without one, a
+    /// `Map` follows once the home folder is walked.
+    Plan { items: Vec<Item>, used: Option<u64>, map: Option<Vec<Item>> },
+    Map(Vec<Item>),
     Judged(Result<usize, String>),
     Ran { what: String, outcome: Outcome },
+}
+
+/// What a scan does on the worker thread. `true` walks the home folder again even when a walk is
+/// kept. Tests replace it.
+type Scan = Arc<dyn Fn(bool, &Sender<Msg>) + Send + Sync>;
+
+/// Plans without the space map, so the list shows at once, then takes the map from the kept walk
+/// or walks the home folder (up to two minutes).
+fn real_scan(remap: bool, tx: &Sender<Msg>) {
+    let mut env = crate::clean::Env::real();
+    env.space_cache = Some(crate::clean::space_cache_path());
+    let items = crate::clean::plan(&env);
+    let used = crate::disk::measure(&env.home).map(|r| r.total.saturating_sub(r.available));
+    let map = if remap { None } else { crate::clean::cached_space_map(&env, &items) };
+    let walk = map.is_none();
+    let _ = tx.send(Msg::Plan { items: items.clone(), used, map });
+    if walk {
+        let _ = tx.send(Msg::Map(crate::clean::walk_space_map(&env, &items)));
+    }
 }
 
 /// What waits for `y`.
@@ -38,6 +62,13 @@ pub struct CleanView {
     pub judging: bool,
     /// The guide (safe? if deleted, how) shows under the list for a selected report-only item.
     pub guide_open: bool,
+    /// Used disk space, measured with the plan.
+    pub used: Option<u64>,
+    /// The space map: the largest folders no item covers. Report-only, never selectable.
+    pub map: Vec<Item>,
+    /// When the home folder walk for the space map started, while it runs.
+    pub mapping_since: Option<Instant>,
+    scan_fn: Scan,
     rx: Option<Receiver<Msg>>,
     judge_rx: Option<Receiver<Msg>>,
 }
@@ -56,18 +87,22 @@ impl CleanView {
             verdicts: crate::clean_judge::load(),
             judging: false,
             guide_open: false,
+            used: None,
+            map: Vec::new(),
+            mapping_since: None,
+            scan_fn: Arc::new(real_scan),
             rx: None,
             judge_rx: None,
         };
-        v.scan();
+        v.scan(false);
         v
     }
 
-    fn scan(&mut self) {
+    /// Scans on a worker thread; `remap` walks the home folder again for the space map.
+    fn scan(&mut self, remap: bool) {
         let (tx, rx) = channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(Msg::Plan(crate::clean::plan(&crate::clean::Env::real())));
-        });
+        let scan = self.scan_fn.clone();
+        std::thread::spawn(move || scan(remap, &tx));
         self.rx = Some(rx);
         self.scanning = true;
     }
@@ -75,6 +110,7 @@ impl CleanView {
     /// Removes `items` one at a time, then scans again.
     fn start(&mut self, items: Vec<Item>) {
         let (tx, rx) = channel();
+        let scan = self.scan_fn.clone();
         std::thread::spawn(move || {
             let env = crate::clean::Env::real();
             let lock = crate::clean::CleanLock::take();
@@ -85,7 +121,9 @@ impl CleanView {
                 };
                 let _ = tx.send(Msg::Ran { what: format!("{} ({})", item.what, crate::clean::fmt_bytes(item.bytes)), outcome });
             }
-            let _ = tx.send(Msg::Plan(crate::clean::plan(&env)));
+            drop((lock, env));
+            // A cleanup that removed something drops the kept walk, so this walks again.
+            scan(false, &tx);
         });
         self.rx = Some(rx);
         self.running = true;
@@ -125,11 +163,21 @@ impl CleanView {
                 Err(e) => self.log = vec![format!("couldn't ask Claude: {e}")],
             }
         }
-        let Some(rx) = &self.rx else { return };
+        let Some(rx) = self.rx.take() else { return };
         while let Ok(msg) = rx.try_recv() {
             match msg {
-                Msg::Plan(items) => {
+                Msg::Plan { items, used, map } => {
+                    // Space map rows are never in the selectable list.
+                    let (map_rows, items): (Vec<Item>, Vec<Item>) = items.into_iter().partition(|i| i.tier == Tier::Unknown);
                     self.items = items;
+                    self.used = used.or(self.used);
+                    match map {
+                        Some(map) => self.set_map(map_rows.into_iter().chain(map).collect()),
+                        None => {
+                            self.map.clear();
+                            self.mapping_since = Some(Instant::now());
+                        }
+                    }
                     self.selected = self.selected.min(self.items.len().saturating_sub(1));
                     self.scanning = false;
                     if self.running {
@@ -137,6 +185,7 @@ impl CleanView {
                         self.freed_30d = crate::clean::freed_last_30_days(crate::now());
                     }
                 }
+                Msg::Map(map) => self.set_map(map),
                 Msg::Judged(_) => {}
                 Msg::Ran { what, outcome } => self.log.push(match outcome {
                     Outcome::Done { .. } => format!("removed {what}"),
@@ -145,6 +194,42 @@ impl CleanView {
                 }),
             }
         }
+        self.rx = Some(rx);
+    }
+
+    fn set_map(&mut self, mut map: Vec<Item>) {
+        map.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.id.cmp(&b.id)));
+        self.map = map;
+        self.mapping_since = None;
+    }
+
+    /// Used, found by jazari, and not explained; once the space map is in, the last part is split
+    /// into the home folder and outside it.
+    pub fn summary(&self) -> Option<String> {
+        let used = self.used?;
+        let all: Vec<Item> = self.items.iter().chain(&self.map).cloned().collect();
+        Some(crate::clean::summary_line(used, &all))
+    }
+
+    /// The space map section: a waiting line while the home folder is walked, then one line per
+    /// folder. Empty until the first plan is in.
+    pub fn map_lines(&self) -> Vec<String> {
+        if let Some(since) = self.mapping_since {
+            return vec![format!("Mapping the disk… {}s", since.elapsed().as_secs())];
+        }
+        if self.used.is_none() && self.items.is_empty() {
+            return Vec::new();
+        }
+        if self.map.is_empty() {
+            return vec!["No folder of 1 GB or more outside the plan.".into()];
+        }
+        self.map
+            .iter()
+            .map(|i| {
+                let note = if i.note.is_empty() { String::new() } else { format!("  · {}", i.note) };
+                format!("{:>9}  {}{note}", crate::clean::fmt_bytes(i.bytes), i.what)
+            })
+            .collect()
     }
 
     #[cfg(test)]
@@ -161,6 +246,10 @@ impl CleanView {
             verdicts: Default::default(),
             judging: false,
             guide_open: false,
+            used: None,
+            map: Vec::new(),
+            mapping_since: None,
+            scan_fn: Arc::new(|_, _| {}),
             rx: None,
             judge_rx: None,
         }
@@ -218,8 +307,9 @@ impl CleanView {
             KeyCode::Esc | KeyCode::Char('q' | 'D') | KeyCode::Left | KeyCode::Char('h') => return false,
             KeyCode::Down | KeyCode::Char('j') => self.selected = (self.selected + 1).min(self.items.len().saturating_sub(1)),
             KeyCode::Up | KeyCode::Char('k') => self.selected = self.selected.saturating_sub(1),
-            // `r` is the old key for a rescan, kept for one release.
-            KeyCode::Char('R' | 'r') if !self.busy() => self.scan(),
+            // `r` is the old key for a rescan, kept for one release. A rescan also walks the home
+            // folder again, so it waits for a walk that is still running.
+            KeyCode::Char('R' | 'r') if !self.busy() && self.mapping_since.is_none() => self.scan(true),
             KeyCode::Char('c') if !self.busy() && !self.judging => {
                 if crate::clean_judge::candidates(&self.items).is_empty() {
                     self.log = vec!["no data-holding items to ask Claude about".into()];
@@ -263,7 +353,7 @@ impl CleanView {
             ("A", "all tier A"),
             ("o", if self.auto { "auto-clean: on" } else { "auto-clean: off" }),
             ("c", "ask Claude (uses usage)"),
-            ("R", "rescan"),
+            ("R", "rescan and map"),
             ("q/esc", "back"),
         ]
     }
@@ -352,6 +442,120 @@ mod tests {
         let keys: Vec<&str> = v.keys().iter().map(|(k, _)| *k).collect();
         assert!(keys.contains(&"c") && keys.contains(&"R") && keys.contains(&"o") && !keys.contains(&"J"), "{keys:?}");
         assert!(!v.on_key(KeyCode::Char('q')), "q goes back");
+    }
+
+    fn space(path: &str, gb: u64) -> Item {
+        Item { id: format!("space:{path}"), tier: Tier::Unknown, what: path.into(), bytes: gb * 1_000_000_000, action: Action::None, note: String::new() }
+    }
+
+    /// Runs `scan` as the view's worker and waits until its plan is in.
+    fn scanned(items: Vec<Item>, scan: Scan) -> CleanView {
+        let mut v = view(items);
+        v.scan_fn = scan;
+        v.scan(false);
+        while v.scanning {
+            v.tick();
+            std::thread::yield_now();
+        }
+        v
+    }
+
+    fn temp_home(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("jazari-clean-view-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_kept_walk_shows_the_summary_and_the_map_at_once() {
+        const G: u64 = 1_000_000_000;
+        let home = temp_home("kept");
+        let cache = home.join("data/space.json");
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        let nodes = serde_json::json!([[home.join("Big").display().to_string(), 30 * G], [home.display().to_string(), 31 * G]]);
+        std::fs::write(&cache, serde_json::json!({ "home": home.display().to_string(), "nodes": nodes }).to_string()).unwrap();
+        let (h, c) = (home.clone(), cache.clone());
+        let scan: Scan = Arc::new(move |remap, tx| {
+            let env = crate::clean::Env {
+                home: h.clone(),
+                temp: h.join("tmp"),
+                now: 0.0,
+                live: Vec::new(),
+                projects: Vec::new(),
+                running: Default::default(),
+                cwds: Vec::new(),
+                scratch: None,
+                live_ids: Default::default(),
+                space_limit: None,
+                space_cache: Some(c.clone()),
+                run: Box::new(|_, _, _| None),
+            };
+            assert!(!remap);
+            let items = vec![item("a", Tier::A)];
+            let map = crate::clean::cached_space_map(&env, &items);
+            assert!(map.is_some(), "the kept walk is used, nothing is walked");
+            let _ = tx.send(Msg::Plan { items, used: Some(200 * G), map });
+        });
+        let v = scanned(vec![], scan);
+        assert_eq!(v.mapping_since, None);
+        assert_eq!(v.map.iter().map(|i| i.what.as_str()).collect::<Vec<_>>(), vec!["~/Big", "smaller folders and files in the home folder"]);
+        assert_eq!(v.map_lines()[0], "  30.0 GB  ~/Big");
+        assert_eq!(
+            v.summary().unwrap(),
+            "Used 200.0 GB · found by jazari 1.0 GB · not explained 199.0 GB (31.0 GB in the home folder, 168.0 GB outside it)"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn without_a_kept_walk_the_map_waits_and_follows_the_plan() {
+        let (go, wait) = channel::<()>();
+        let wait = std::sync::Mutex::new(wait);
+        let scan: Scan = Arc::new(move |_, tx| {
+            let _ = tx.send(Msg::Plan { items: vec![item("a", Tier::A)], used: Some(10_000_000_000), map: None });
+            let _ = wait.lock().unwrap().recv();
+            let _ = tx.send(Msg::Map(vec![space("~/Small", 2), space("~/Big", 5)]));
+        });
+        let mut v = scanned(vec![], scan);
+        assert_eq!(v.items.len(), 1, "the plan shows before the walk ends");
+        assert!(v.map_lines()[0].starts_with("Mapping the disk… "), "{:?}", v.map_lines());
+        assert!(!v.summary().unwrap().contains("home folder"), "no split until the map is in");
+        v.on_key(KeyCode::Char('R'));
+        assert!(!v.scanning, "a rescan waits for the walk");
+        go.send(()).unwrap();
+        while v.mapping_since.is_some() {
+            v.tick();
+            std::thread::yield_now();
+        }
+        assert_eq!(v.map_lines(), vec!["   5.0 GB  ~/Big", "   2.0 GB  ~/Small"], "largest first");
+        assert!(v.summary().unwrap().contains("(7.0 GB in the home folder"));
+        v.on_key(KeyCode::Char('R'));
+        assert!(v.scanning, "R scans and walks again");
+    }
+
+    #[test]
+    fn map_rows_are_never_selected_or_removed() {
+        let scan: Scan = Arc::new(|_, tx| {
+            // Even a plan that carries map rows keeps them out of the selectable list.
+            let items = vec![item("a", Tier::A), space("~/Stray", 3)];
+            let _ = tx.send(Msg::Plan { items, used: Some(50_000_000_000), map: Some(vec![space("~/Big", 9)]) });
+        });
+        let mut v = scanned(vec![], scan);
+        assert_eq!(v.items.len(), 1);
+        assert_eq!(v.map.len(), 2);
+        for _ in 0..5 {
+            v.on_key(KeyCode::Down);
+        }
+        assert_eq!(v.selected, 0);
+        v.on_key(KeyCode::Enter);
+        assert_eq!(v.confirm, Some(Confirm::One(0)));
+        assert_eq!(v.question().unwrap(), "Remove a (1.0 GB)?");
+        v.on_key(KeyCode::Char('n'));
+        v.items.clear();
+        v.on_key(KeyCode::Enter);
+        v.on_key(KeyCode::Char('A'));
+        assert_eq!(v.confirm, None, "with only map rows there is nothing to remove");
     }
 
     #[test]

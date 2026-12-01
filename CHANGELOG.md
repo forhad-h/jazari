@@ -11,6 +11,7 @@ GitHub release. Keep each bullet to one short line.
 - The `c` launch list shows "Working with jazari · always on" as a locked row
 - Disk cleanup: one line says how much disk is used, how much jazari found, and how much is not explained
 - Disk cleanup: a space map lists the largest folders that no item explains
+- Disk cleanup view (`D`): the summary line and the space map show too; `R` also measures the home folder again
 - Disk cleanup: build output in old worktrees can go, even when the worktree itself is kept
 - Disk cleanup: more caches, old Xcode device symbols, unused Hugging Face models, Ollama models and unavailable simulators
 - Disk cleanup: Docker Desktop's disk image, and build output kept for a busy project, are reported with their size
