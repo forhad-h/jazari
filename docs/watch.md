@@ -11,6 +11,13 @@ jazari             # open the dashboard
 jazari claude      # start Claude Code here with the project's prompts and skills (see "Prompts and skills per project")
 jazari uninstall   # removes only jazari's hooks, skill and generated prompt files (your own prompts stay)
 jazari update      # install the latest version (shows current → latest and what's new) and add the hooks it brings
+jazari watch status      # live sessions: status, activity, context left and usage limits
+jazari watch report      # token usage by day, session, skill, project, model and agent
+jazari watch clean       # find caches and build output that can be rebuilt, and remove them safely
+jazari watch disk        # free disk space and the levels where sessions are warned and stopped
+jazari watch system      # disk, memory, swap and CPU in one reading
+jazari watch answer --on # answer permission prompts from the dashboard (see "Talking to sessions")
+jazari watch tell <id> "…"   # send a session a message, or stop or interrupt it
 jazari watch pause --for 2h   # hold what jazari does on its own; `jazari watch resume` turns it back on
 jazari watch actions     # what jazari did, refused or held, and who asked
 jazari watch focus       # free memory: choose apps to close (macOS; see "Free memory by closing apps")
