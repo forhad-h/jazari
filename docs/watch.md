@@ -31,7 +31,7 @@ the commands that start a product (`jazari build new <name> "<idea>"`) and conne
 
 Keys in the session list:
 
-- `↑↓`/`jk` select.
+- `↑↓`/`jk` select. `g`/`G` jump to the first or the last session.
 - `enter` opens session details, with its subagents.
 - `o` reads the session's last reply on the whole screen. `y` copies it, and `t` sends the session a message.
 - `y` copies the session name in quotes and its id, such as `"fix login" (1234…)`.

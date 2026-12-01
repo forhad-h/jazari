@@ -552,22 +552,25 @@ Keys:
 - `a` type an answer.
 - `1`–`4` pick an offered option.
 - `y` approve.
-- `d` deny.
+- `n` deny. `d` also denies in this release.
 - `/` open the command line.
 - `c` discuss the selected task. `C` discuss the selected product.
-- `esc` close the box, the details or the view.
+- `esc` or `q` close the box or the details. In the lists, `esc`, `q` and `B` go back to the
+  session list.
+- `?` list every key of the view.
 
 The task details use the same keys as session details in the dashboard. `↑↓`/`jk` select the
 previous or next task, and the details follow it. `J`/`K` scroll the details, `g`/`G` jump to the top
 or the bottom, and `pgup`/`pgdn` scroll a page. The bottom border shows which lines you see. `esc` or
-`enter` goes back to the list. The details stay on their task when the lists reload, and so does the
+`q` goes back to the list. `enter` does nothing in the details. The details stay on their task when the lists reload, and so does the
 selection.
 
-`1`–`4`, `y` and `d` need a second press of the same key, so one wrong key sends nothing.
-Every write that approves or speaks for you asks for Touch ID or your Mac password first. A deny
-needs no check. On Linux and Windows there is no such check. There the Build view can deny.
-Its command line runs only the commands that read, such as `/status`, `/help` and `/messages`. Use
-`jazari build ...` in a terminal for the rest.
+`1`–`4` picks an option with one key, and then Touch ID confirms it. `y` and `n` ask first: `y`
+confirms, and any other key cancels. Every write that approves or speaks for you asks for Touch ID
+or your Mac password first. A deny needs no check. On a computer without Touch ID (Linux and
+Windows), the Build view refuses approvals. It still sends answers and picked options, and it
+records them in the actions log. Its command line refuses the other commands that need the check,
+such as `/new`, `/idea` and `/task`. Use `jazari build ...` in a terminal for them.
 
 **Command line.** `/` opens a command line at the bottom of the view. It runs the same commands as
 the build shell (`jazari build`) and Telegram. Examples are `/idea`, `/task`, `/new`, `/mode`,
