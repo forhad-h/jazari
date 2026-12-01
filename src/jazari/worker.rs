@@ -430,7 +430,13 @@ impl Reader {
             self.refused.truncate(MAX_REFUSED);
         }
         if v["type"] == "result" {
-            self.result = Some(v);
+            // A background agent can wake the worker up after its report. That extra turn ends
+            // with plain text, so the report before it stays the result of the run.
+            let plain = v["subtype"] == "success" && v["is_error"] != true && v["structured_output"].is_null();
+            let reported = self.result.as_ref().is_some_and(|r| !r["structured_output"].is_null());
+            if !(plain && reported) {
+                self.result = Some(v);
+            }
         }
     }
 
@@ -445,6 +451,7 @@ impl Reader {
                 let kind = if why.to_ascii_lowercase().contains("usage limit") || why.contains("rate limit") { Kind::Limited } else { Kind::Failed };
                 Outcome::new(kind, crate::hook::truncate(why, 300))
             }
+            Some(r) if r["structured_output"].is_null() => Outcome::new(Kind::Failed, "the worker ended without its report, so jazari can't tell whether the work is done"),
             Some(r) => {
                 let s = &r["structured_output"];
                 let kind = match s["status"].as_str() {
@@ -555,6 +562,19 @@ pub mod tests {
             r.line(l);
         }
         r.outcome(3)
+    }
+
+    #[test]
+    fn a_plain_text_turn_after_the_report_keeps_the_report() {
+        let plain = json!({"type": "result", "subtype": "success", "is_error": false, "session_id": "s-1", "result": "Both agents finished."}).to_string();
+        let done = result_line(json!({"status": "done", "summary": "The checker passes on all files."}));
+        let o = read(&[result_line(json!({"status": "failed", "summary": "Not finished yet."})), done, plain.clone()]);
+        assert_eq!((o.kind, o.summary.as_str()), (Kind::Done, "The checker passes on all files."));
+        let o = read(&[plain]);
+        assert_eq!(o.kind, Kind::Failed);
+        assert!(o.summary.contains("without its report"), "{}", o.summary);
+        let error = json!({"type": "result", "subtype": "error_max_turns", "is_error": false, "session_id": "s-1"}).to_string();
+        assert_eq!(read(&[result_line(json!({"status": "done", "summary": "Done."})), error]).kind, Kind::Failed, "an error after the report still counts");
     }
 
     #[test]

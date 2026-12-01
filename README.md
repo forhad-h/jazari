@@ -1033,6 +1033,12 @@ jazari build limits --clear                    # remove all caps
 - a product on hold, or a supervisor that won't start or keeps failing;
 - an audit record that was changed;
 
+When a task fails 3 times in a row, jazari stops it and asks you how to go on. The question has three
+buttons: **Try again**, **Smaller steps** and **Explain the blocker**. jazari marks one of them as
+recommended. If the last run ended without a clear error, it recommends trying again. Otherwise, it
+recommends smaller steps. A worker's own background agents can wake it after its report. jazari then keeps
+that report, so the run does not count as failed.
+
 News (built, merged, sleeping until a limit resets, preferences learned) is not sent. Ask with `/status`,
 `/tasks` or `/prefs`, and the supervisor's output has all of it.
 

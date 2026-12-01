@@ -545,7 +545,7 @@ impl Store {
             "INSERT INTO tasks (product, role, title, brief, priority, parent, kind, branch, owner_role, round, after_task, spec, head, created, updated)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
             params![
-                t.product, t.role, t.title.trim(), t.brief.trim(), t.priority, t.parent, kind, t.branch, t.owner_role, t.round, t.after,
+                t.product, t.role, plain_title(t.title), t.brief.trim(), t.priority, t.parent, kind, t.branch, t.owner_role, t.round, t.after,
                 if t.spec.trim().is_empty() { t.brief.trim() } else { t.spec.trim() }, t.head, now
             ],
         )?;
@@ -597,7 +597,7 @@ impl Store {
         let asked = t.question.as_deref().or(t.approval.as_deref()).map(|q| format!("You asked: {q}\n")).unwrap_or_default();
         // A picked option is the worker's own words, so it is not quoted as the founder's.
         let said = match picked_option(question, reply) {
-            Some((n, label)) => format!("The founder chose option {n} of the options you offered: \"{label}\". You wrote that option; the founder did not write it."),
+            Some((n, label)) => format!("The founder chose option {n} of the options in the question: \"{label}\". The founder picked that option but did not write it."),
             None => format!("The founder replied: {}", reply.trim()),
         };
         let brief = format!("{}\n\n{asked}{said}", t.brief);
@@ -982,8 +982,46 @@ impl Store {
     }
 }
 
+/// A task title without a step number in front. A plan often names its tasks `Day 1.2: do x`, and
+/// jazari adds `Fix: ` or `Review: ` in front of a title. So the number moves to the end, and a
+/// title keeps one colon at most: `Day 1.2: split the README` becomes
+/// `Split the README (day 1, step 2)`.
+pub fn plain_title(title: &str) -> String {
+    let title = title.trim();
+    let (head, rest) = match title.split_once(':') {
+        Some((head, rest)) if !rest.trim().is_empty() => (head.trim(), rest.trim()),
+        _ => return title.to_string(),
+    };
+    let lower = head.to_lowercase();
+    let number = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    let step = if let Some(n) = lower.strip_prefix("day ") {
+        match n.trim().split_once('.') {
+            Some((day, step)) if number(day) && number(step) => format!("day {day}, step {step}"),
+            None if number(n.trim()) => format!("day {}", n.trim()),
+            _ => return title.to_string(),
+        }
+    } else if let Some(n) = lower.strip_prefix("step ").map(str::trim).filter(|n| number(n)) {
+        format!("step {n}")
+    } else {
+        return title.to_string();
+    };
+    let mut chars = rest.chars();
+    let first = chars.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
+    format!("{first}{} ({step})", chars.as_str())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_step_number_moves_to_the_end_of_a_title() {
+        assert_eq!(plain_title("Day 1.2: split the README into docs/"), "Split the README into docs/ (day 1, step 2)");
+        assert_eq!(plain_title("Day 3: ship it"), "Ship it (day 3)");
+        assert_eq!(plain_title("Step 4: add tests"), "Add tests (step 4)");
+        for kept in ["Fix: Login", "Plan: notes", "Day one: x", "Day 1.2:", "  Make the link check work  "] {
+            assert_eq!(plain_title(kept), kept.trim(), "{kept}");
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -1069,7 +1107,7 @@ mod tests {
             s.wait_for_founder(id, Some(q), None, 2.0).unwrap();
             s.reply(id, reply, 3.0).unwrap();
             let brief = s.task(id).unwrap().unwrap().brief;
-            assert!(brief.ends_with("The founder chose option 1 of the options you offered: \"Preinstall Rust in image\". You wrote that option; the founder did not write it."), "{reply}: {brief}");
+            assert!(brief.ends_with("The founder chose option 1 of the options in the question: \"Preinstall Rust in image\". The founder picked that option but did not write it."), "{reply}: {brief}");
         }
         let id = s.add_task(&NewTask { product: "shop", role: "e", title: "Rust", ..Default::default() }, 1.0).unwrap();
         s.wait_for_founder(id, Some(q), None, 2.0).unwrap();
