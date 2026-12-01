@@ -11,6 +11,17 @@ GitHub release. Keep each bullet to one short line.
 - `/discuss #24` or `/discuss <text>`: talk a task or a product through with follow-up questions
 - A discussion offers up to 3 ways to settle as buttons: answer the task, add an idea or a task, or save feedback or a preference
 - `/threads` lists the discussions, and `/done [settled]` closes the current one; they also work in Telegram
+- The footer shows at most 8 keys, the most useful for the selected row first; `?` lists every key of the view
+- `q` and `esc` go back one level in every view and box; only `q` on the session list quits jazari
+- `esc` on the session list no longer quits jazari
+- `enter` no longer closes session details or Build task details; `esc` or `q` goes back
+- Every confirmation says what will happen: `y` confirms, and any other key cancels
+- Build view: `n` denies an approval (`d` still works for this release), and `y` then confirms it
+- Build view: one key picks an option, then Touch ID confirms it, with no second press
+- Build view: on a computer without Touch ID, answers and picked options are sent and recorded in the actions log
+- Disk cleanup: `c` asks Claude about the data-holding items after a `y`, because it uses Claude usage
+- Disk cleanup: `R` rescans (`r` still works for this release)
+- Prompt writer: `y` discards an unsaved draft, and any other key keeps it
 
 ## 1.1.7 - 2026-12-01
 

@@ -191,7 +191,7 @@ fn draw_details(f: &mut Frame, area: Rect, t: &TaskRow, v: &BuildView) {
     if let Some(a) = &t.approval {
         lines.push(Line::default());
         lines.push(Line::from(vec![Span::styled("Waits for your approval: ", Style::new().fg(Color::Yellow).bold()), Span::raw(a.clone())]));
-        lines.push(Line::from(dim("y approves, d denies. Each needs a second press.")));
+        lines.push(Line::from(dim("y approves, n denies. Then y confirms it, and any other key cancels.")));
     }
     if let Some(q) = &t.question {
         lines.push(Line::default());
@@ -277,7 +277,7 @@ fn draw_status(f: &mut Frame, area: Rect, v: &BuildView) {
     lines.push(match v.status() {
         Some((t, true)) => Line::from(Span::styled(format!(" {t}"), Style::new().fg(Color::Red))),
         Some((t, false)) => Line::from(Span::styled(format!(" {t}"), Style::new().fg(ACCENT))),
-        None if !v.checks => Line::from(dim(" Read-only here: approvals, answers and new work need Touch ID or the Mac password. d denies, and / runs the commands that read.")),
+        None if !v.checks => Line::from(dim(" This computer can't ask for Touch ID, so approvals are refused here. Answers are sent and recorded in the actions log.")),
         None => Line::default(),
     });
     if !v.snap.limits.is_empty() {

@@ -17,6 +17,8 @@ enum Msg {
 pub enum Confirm {
     One(usize),
     TierA,
+    /// Asking Claude about the data-holding items, which uses Claude usage.
+    AskClaude,
 }
 
 pub struct CleanView {
@@ -190,27 +192,41 @@ impl CleanView {
                 let total: u64 = self.items.iter().filter(|i| i.tier == Tier::A).map(|i| i.bytes).sum();
                 Some(format!("Remove everything in tier A ({})?", crate::clean::fmt_bytes(total)))
             }
+            Confirm::AskClaude => {
+                let n = crate::clean_judge::candidates(&self.items).len();
+                Some(format!("Ask Claude about {n} data-holding item(s)? This runs `claude -p`, which uses your Claude usage."))
+            }
         }
     }
 
     /// Handles a key; false means the view should close.
     pub fn on_key(&mut self, code: KeyCode) -> bool {
         if let Some(confirm) = self.confirm.take() {
-            if matches!(code, KeyCode::Char('y') | KeyCode::Char('Y')) && !self.busy() {
-                let chosen: Vec<Item> = match confirm {
-                    Confirm::One(i) => self.items.get(i).cloned().into_iter().collect(),
-                    Confirm::TierA => self.items.iter().filter(|i| i.tier == Tier::A).cloned().collect(),
-                };
-                self.start(chosen);
+            if !matches!(code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                return true;
+            }
+            match confirm {
+                Confirm::AskClaude if !self.busy() && !self.judging => self.judge(),
+                Confirm::AskClaude => {}
+                _ if self.busy() => {}
+                Confirm::One(i) => self.start(self.items.get(i).cloned().into_iter().collect()),
+                Confirm::TierA => self.start(self.items.iter().filter(|i| i.tier == Tier::A).cloned().collect()),
             }
             return true;
         }
         match code {
-            KeyCode::Esc | KeyCode::Char('D') | KeyCode::Left | KeyCode::Char('h') => return false,
+            KeyCode::Esc | KeyCode::Char('q' | 'D') | KeyCode::Left | KeyCode::Char('h') => return false,
             KeyCode::Down | KeyCode::Char('j') => self.selected = (self.selected + 1).min(self.items.len().saturating_sub(1)),
             KeyCode::Up | KeyCode::Char('k') => self.selected = self.selected.saturating_sub(1),
-            KeyCode::Char('r') if !self.busy() => self.scan(),
-            KeyCode::Char('J') if !self.busy() && !self.judging => self.judge(),
+            // `r` is the old key for a rescan, kept for one release.
+            KeyCode::Char('R' | 'r') if !self.busy() => self.scan(),
+            KeyCode::Char('c') if !self.busy() && !self.judging => {
+                if crate::clean_judge::candidates(&self.items).is_empty() {
+                    self.log = vec!["no data-holding items to ask Claude about".into()];
+                } else {
+                    self.confirm = Some(Confirm::AskClaude);
+                }
+            }
             KeyCode::Char('o') => {
                 self.auto = !self.auto;
                 if crate::clean::set_auto(self.auto).is_err() {
@@ -231,8 +247,10 @@ impl CleanView {
     }
 
     pub fn keys(&self) -> Vec<(&'static str, &'static str)> {
-        if self.confirm.is_some() {
-            return vec![("y", "remove"), ("any key", "keep")];
+        match self.confirm {
+            Some(Confirm::AskClaude) => return vec![("y", "ask Claude"), ("any key", "cancel")],
+            Some(_) => return vec![("y", "remove"), ("any key", "keep")],
+            None => {}
         }
         let enter = match (self.info_selected(), self.guide_open) {
             (true, false) => "how to free it",
@@ -243,10 +261,10 @@ impl CleanView {
             ("↑↓", "select"),
             ("enter", enter),
             ("A", "all tier A"),
-            ("J", "ask Claude"),
             ("o", if self.auto { "auto-clean: on" } else { "auto-clean: off" }),
-            ("r", "rescan"),
-            ("esc", "back"),
+            ("c", "ask Claude (uses usage)"),
+            ("R", "rescan"),
+            ("q/esc", "back"),
         ]
     }
 }
@@ -314,6 +332,26 @@ mod tests {
         v.on_key(KeyCode::Down);
         v.on_key(KeyCode::Enter);
         assert_eq!(v.guide(), None);
+    }
+
+    #[test]
+    fn asking_claude_says_it_uses_claude_and_waits_for_y() {
+        let mut v = view(vec![item("a", Tier::A)]);
+        v.on_key(KeyCode::Char('c'));
+        assert_eq!(v.confirm, None, "nothing to ask about");
+        assert!(v.log[0].contains("no data-holding items"));
+        v.items.push(item("pg", Tier::C));
+        v.on_key(KeyCode::Char('J'));
+        assert_eq!(v.confirm, None, "J no longer asks Claude");
+        v.on_key(KeyCode::Char('c'));
+        assert_eq!(v.confirm, Some(Confirm::AskClaude));
+        assert!(v.question().unwrap().contains("uses your Claude usage"));
+        assert_eq!(v.keys(), vec![("y", "ask Claude"), ("any key", "cancel")]);
+        v.on_key(KeyCode::Char('c'));
+        assert!(v.confirm.is_none() && !v.judging, "any other key cancels");
+        let keys: Vec<&str> = v.keys().iter().map(|(k, _)| *k).collect();
+        assert!(keys.contains(&"c") && keys.contains(&"R") && keys.contains(&"o") && !keys.contains(&"J"), "{keys:?}");
+        assert!(!v.on_key(KeyCode::Char('q')), "q goes back");
     }
 
     #[test]
