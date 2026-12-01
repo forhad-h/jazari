@@ -59,13 +59,15 @@ impl Drop for Pin {
 }
 
 /// The window's text: a title line, the dashboard's status row (the selected session's context and
-/// the 5-hour limit), then one line per session.
+/// the 5-hour limit), then one line per session that works or needs the user. Idle and ended
+/// sessions are left out, because the window is for what needs attention now.
 pub fn text(sessions: &[&Session], ctx: Option<ContextInfo>, limits: Option<(Option<RateWindow>, Option<RateWindow>)>) -> String {
-    let live: Vec<&&Session> = sessions.iter().filter(|s| s.status != Status::Ended).collect();
+    let idle = sessions.iter().filter(|s| matches!(s.status, Status::Idle)).count();
+    let live: Vec<&&Session> = sessions.iter().filter(|s| s.status == Status::Active || s.status.needs_user() || s.status == Status::Error).collect();
     let waiting = live.iter().filter(|s| s.status.needs_user()).count();
     let active = live.iter().filter(|s| s.status == Status::Active).count();
     let mut out = match (waiting, active) {
-        (0, 0) => format!("jazari · {} idle", live.len()),
+        (0, 0) => format!("jazari · {idle} idle"),
         (0, n) => format!("jazari · {n} working"),
         (n, _) => format!("jazari · {n} need{} you", if n == 1 { "s" } else { "" }),
     };
@@ -99,7 +101,7 @@ pub fn text(sessions: &[&Session], ctx: Option<ContextInfo>, limits: Option<(Opt
         out.push_str(&format!("+{} more\n", live.len() - MAX_ROWS));
     }
     if live.is_empty() {
-        out.push_str("no live sessions\n");
+        out.push_str(if idle > 0 { "no session works now\n" } else { "no live sessions\n" });
     }
     out
 }
@@ -138,15 +140,17 @@ mod tests {
             session("b", "Dark mode", Status::Active),
             session("c", "Old work", Status::Ended),
         );
+        let d = session("d", "Waiting", Status::Idle);
         let limits = Some((Some(RateWindow { used_pct: 64.2, resets_at: None }), Some(RateWindow { used_pct: 38.0, resets_at: None })));
         let ctx = ContextInfo { used: 18_000, window: 200_000, limit: 100_000, estimated: false };
-        let text = text(&[&a, &b, &c], Some(ctx), limits);
+        let text = text(&[&a, &b, &c, &d], Some(ctx), limits);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], "jazari · 1 needs you");
         assert_eq!(lines[1], "[ok]ctx 18%[/] · 82.0k left · [warn]5h 64%[/]", "the 7-day limit is left out");
         assert_eq!(lines[2], "Which database should we us…  web             QUESTION ?");
         assert_eq!(lines[3], "Dark mode                     web               ACTIVE ◐");
-        assert_eq!(lines.len(), 4, "ended sessions are left out");
+        assert_eq!(lines.len(), 4, "idle and ended sessions are left out");
+        assert_eq!(super::text(&[&d], None, None), "jazari · 1 idle\nno session works now\n");
         assert_eq!(super::text(&[], None, None), "jazari · 0 idle\nno live sessions\n");
     }
 }
