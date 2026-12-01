@@ -1,14 +1,14 @@
 //! Draws the chat view over the whole Build view: the title says what the discussion is about,
 //! then the thread list when it is open, the transcript, the status line and the input box. The
-//! footer keys and the key list (`?`) both come from `ChatView::keys()`.
+//! footer keys come from `ChatView::keys()`.
 
-use crate::chat_view::{ChatView, LIST_LEN};
+use crate::chat_view::{ChatView, LIST_LEN, SETTLE_KEYS};
 use crate::jazari::discuss::Who;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Paragraph, Wrap};
 
 // The same colors as `ui.rs` and `build_ui.rs`.
 const ACCENT: Color = Color::Cyan;
@@ -38,9 +38,6 @@ pub fn draw(f: &mut Frame, area: Rect, v: &ChatView) {
     }
     draw_status(f, status_area, v);
     draw_input(f, input_area, v);
-    if v.help {
-        draw_help(f, transcript, v);
-    }
 }
 
 /// The turns, oldest first: the founder's on the right, jazari's on the left, and the ways to
@@ -73,7 +70,7 @@ fn lines(v: &ChatView) -> Vec<Line<'static>> {
     let offers = v.offers();
     if !offers.is_empty() {
         out.push(Line::default());
-        out.push(Line::from(dim("Settle it: press a number, or keep asking.")));
+        out.push(Line::from(dim(format!("Settle it: {SETTLE_KEYS} picks a way, or keep asking."))));
         for (i, s) in offers.iter().enumerate() {
             out.push(Line::from(vec![
                 Span::styled(format!(" [{}] ", i + 1), Style::new().fg(ACCENT).bold()),
@@ -151,20 +148,3 @@ fn draw_input(f: &mut Frame, area: Rect, v: &ChatView) {
     f.render_widget(Paragraph::new(line), inner);
 }
 
-/// The key list: the same pairs as the footer, and when the letter keys act.
-fn draw_help(f: &mut Frame, area: Rect, v: &ChatView) {
-    let keys = v.all_keys();
-    let width = keys.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(0);
-    let mut lines: Vec<Line> = keys.iter().map(|(k, label)| Line::from(vec![Span::raw(format!(" {k:<width$}  ")).bold(), dim(label.to_string())])).collect();
-    lines.push(Line::default());
-    lines.push(Line::from(dim(" J, K, g, G, ? and 1-3 act only when the box is empty.")));
-    lines.push(Line::from(dim(" With text in the box, they are typed. ctrl+1-3 settles at any time.")));
-    let h = (lines.len() as u16 + 2).min(area.height);
-    let w = 76.min(area.width);
-    let at = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h };
-    f.render_widget(Clear, at);
-    let b = block(Line::from(Span::styled(" Keys · any key closes ", Style::new().fg(ACCENT).bold())));
-    let inner = b.inner(at);
-    f.render_widget(b, at);
-    f.render_widget(Paragraph::new(lines), inner);
-}

@@ -1628,6 +1628,10 @@ impl App {
     /// Scrolls the wheel as ↓/↑ would, except over a text box or a waiting y/n question, which a
     /// stray scroll shouldn't type into or answer.
     fn on_wheel(&mut self, down: bool) {
+        // chat view: the wheel scrolls its transcript, although its input box has the keys.
+        if self.view == View::Build && self.build.as_mut().is_some_and(|b| b.on_wheel(down)) {
+            return;
+        }
         let asking = self.compose.is_some()
             || self.control.is_some()
             || self.answer_view.is_some()

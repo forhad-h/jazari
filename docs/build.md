@@ -575,26 +575,25 @@ The input box at the bottom is always ready for typing. `enter` sends your messa
 up to 90 seconds to reply. In that time the view shows "jazari is thinking…", and you can scroll and
 type your next message. You send the next message after the reply is in.
 
-When jazari offers ways to settle, they show as numbered buttons under its last reply. `1`–`3` picks
-one when the input box is empty. `ctrl+1`–`3` (or `alt+1`–`3`) picks one at any time. A button runs
+When jazari offers ways to settle, they show as numbered buttons under its last reply.
+`alt+1`–`3` picks one. `ctrl+1`–`3` also picks one in a terminal that sends these keys. A button runs
 its command in the same way as the command line. So an answer, an idea or a task asks for Touch ID
 or the Mac password first. After the command works, the view shows "Settled: …", and jazari marks
 the discussion as settled.
 
-Keys of the chat view:
+Letters, digits and `?` always go into the input box, also when the box is empty. So a message can
+start with any character, and a digit alone never settles anything. A line in the box that starts
+with `/` runs as a command, in the same way as the command line.
+
+Keys of the chat view (the footer shows all of them):
 
 - `enter` send the message.
-- `1`–`3` settle with a button.
-- `↑↓` and `pgup`/`pgdn` scroll the transcript.
-- `J`/`K` scroll the transcript, and `g`/`G` jump to the top or the bottom.
+- `alt+1`–`3` settle with a button.
+- `↑↓`, `pgup`/`pgdn` and the mouse wheel scroll the transcript.
+- `ctrl+g` jump to the top, and `ctrl+e` jump back to the newest turn.
 - `ctrl+t` or `/threads` show the list of discussions. `enter` opens one.
 - `ctrl+d` or `/done` close the discussion. `/done settled` marks it as settled.
-- `?` show the keys.
 - `esc` go back to the Build view. The discussion stays open.
-
-`J`, `K`, `g`, `G`, `?` and `1`–`3` act only when the input box is empty. When the box has text,
-these keys type their character. A line in the box that starts with `/` runs as a command, as in
-the command line.
 
 ## jazari's teams in the session list
 

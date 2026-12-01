@@ -259,6 +259,13 @@ impl BuildView {
         self.note = None;
     }
 
+    // chat view: the mouse wheel scrolls its transcript. True when the chat took the wheel.
+    pub fn on_wheel(&mut self, down: bool) -> bool {
+        let Some(chat) = self.chat.as_mut() else { return false };
+        chat.on_wheel(down);
+        true
+    }
+
     // chat view: closes it when it asked to, and shows its last note in the status line.
     fn after_chat(&mut self) {
         if let Some(chat) = self.chat.take_if(|c| c.leave)

@@ -19,13 +19,15 @@ use std::time::Instant;
 
 /// The rows that PageUp and PageDown scroll.
 const PAGE: i32 = 10;
-/// The rows that J and K scroll.
-const STEP: i32 = 3;
+/// The rows that one turn of the mouse wheel scrolls.
+const WHEEL: i32 = 3;
 /// The most discussions that the thread list shows.
 pub const LIST_LEN: usize = 10;
 /// The status line while a pick waits for the presence check.
 const PRESENCE: &str = "Waiting for Touch ID or the Mac password…";
 const THINKING: &str = "jazari is still thinking. Send your next message when the reply is in.";
+/// The keys that pick a way to settle, as the footer and the buttons show them.
+pub const SETTLE_KEYS: &str = "alt+1-3";
 const RUNNING: &str = "A command is still running. Wait for its reply.";
 
 /// What the chat view reads and writes, so tests run without the store or the model.
@@ -107,8 +109,6 @@ pub struct ChatView {
     /// The last row that scrolling can bring to the top, set when the transcript is drawn.
     pub last_row: Cell<u16>,
     pub list: Option<ThreadList>,
-    /// The key list (`?`) is open.
-    pub help: bool,
     /// The task's state from the Build view's lists, as in "blocked: waits for your answer".
     pub task_state: Option<String>,
     /// The view asks the Build view to close it.
@@ -142,7 +142,6 @@ impl ChatView {
             scroll: None,
             last_row: Cell::new(0),
             list: None,
-            help: false,
             task_state: None,
             leave: false,
             parting: None,
@@ -254,25 +253,23 @@ impl ChatView {
         }
     }
 
-    /// The keys that the footer shows. The key list (`?`) shows [`Self::all_keys`].
+    /// Every key of the chat view, for the footer. Letters, digits and `?` are always typed, so
+    /// every action uses a key that types nothing.
     pub fn keys(&self) -> Vec<(&'static str, &'static str)> {
-        if self.help {
-            return vec![("any key", "close")];
-        }
         if self.list.is_some() {
             return vec![("↑↓", "select"), ("enter", "open"), ("esc", "close the list")];
         }
-        self.all_keys()
-    }
-
-    /// Every key of the chat view, for the footer and the key list.
-    pub fn all_keys(&self) -> Vec<(&'static str, &'static str)> {
         let mut keys = vec![("enter", "send")];
         if !self.offers().is_empty() {
-            keys.push(("1-3", "settle"));
+            keys.push((SETTLE_KEYS, "settle"));
         }
-        keys.extend([("↑↓ J/K pgup/pgdn", "scroll"), ("g/G", "top/bottom"), ("ctrl+t", "threads"), ("ctrl+d", "close thread"), ("?", "keys"), ("esc", "back")]);
+        keys.extend([("↑↓ pgup/pgdn", "scroll"), ("ctrl+g/ctrl+e", "top/bottom"), ("ctrl+t", "threads"), ("ctrl+d", "close thread"), ("esc", "back")]);
         keys
+    }
+
+    /// Scrolls the transcript with the mouse wheel.
+    pub fn on_wheel(&mut self, down: bool) {
+        self.scroll_by(if down { WHEEL } else { -WHEEL });
     }
 
     /// The line over the input box. The bool is true for an error.
@@ -290,7 +287,7 @@ impl ChatView {
             return Some((n.clone(), false));
         }
         if self.scroll.is_some_and(|s| s < self.last_row.get()) {
-            return Some(("You scrolled up. G or ↓ goes back to the newest turn.".into(), false));
+            return Some(("You scrolled up. ctrl+e or ↓ goes back to the newest turn.".into(), false));
         }
         None
     }
@@ -322,10 +319,6 @@ impl ChatView {
 
     /// Handles a key. The view sets `leave` when it should close.
     pub fn on_key(&mut self, key: KeyEvent) {
-        if self.help {
-            self.help = false;
-            return;
-        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         if let Some(list) = self.list.as_mut() {
@@ -345,7 +338,6 @@ impl ChatView {
             }
             return;
         }
-        let empty = self.input.chars.is_empty();
         match key.code {
             KeyCode::Esc => {
                 self.note = None;
@@ -353,14 +345,11 @@ impl ChatView {
             }
             KeyCode::Char('d') if ctrl && !alt => self.close(false),
             KeyCode::Char('t') if ctrl && !alt => self.show_threads(),
-            // Ctrl or Alt with a digit picks even while the box holds text.
+            // Alt with a digit picks. Ctrl with a digit picks too, where the terminal sends it.
+            // Ctrl and Alt together are AltGr on Windows, which types a character.
             KeyCode::Char(c @ '1'..='3') if (ctrl || alt) && !(ctrl && alt) => self.pick(c as usize - '1' as usize),
-            KeyCode::Char(c @ '1'..='3') if empty && !ctrl && !alt && self.offers().len() > c as usize - '1' as usize => self.pick(c as usize - '1' as usize),
-            KeyCode::Char('?') if empty => self.help = true,
-            KeyCode::Char('K') if empty => self.scroll_by(-STEP),
-            KeyCode::Char('J') if empty => self.scroll_by(STEP),
-            KeyCode::Char('g') if empty => self.scroll = (self.last_row.get() > 0).then_some(0),
-            KeyCode::Char('G') if empty => self.scroll = None,
+            KeyCode::Char('g') if ctrl && !alt => self.scroll = (self.last_row.get() > 0).then_some(0),
+            KeyCode::Char('e') if ctrl && !alt => self.scroll = None,
             // The box has one line, so the arrows and the page keys always scroll.
             KeyCode::Up => self.scroll_by(-1),
             KeyCode::Down => self.scroll_by(1),
@@ -681,13 +670,15 @@ pub(crate) mod tests {
         v.on_key(code(KeyCode::Enter));
         until(&mut v, |v| v.thinking.is_none());
         assert_eq!(v.offers().len(), 2);
-        assert!(v.keys().contains(&("1-3", "settle")));
+        assert!(v.keys().contains(&("alt+1-3", "settle")));
         let s = screen(&v, 110, 33);
-        assert!(s.contains("[1] Use Stripe") && s.contains("[2] Add an idea") && s.contains("/answer 24 Stripe"), "{s}");
-        v.on_key(key('3'));
-        assert!(v.running.is_none() && v.input.text() == "3", "no third button: the digit is typed");
-        v.on_key(code(KeyCode::Backspace));
+        assert!(s.contains("[1] Use Stripe") && s.contains("[2] Add an idea") && s.contains("/answer 24 Stripe") && s.contains("alt+1-3 picks"), "{s}");
         v.on_key(key('1'));
+        assert!(v.running.is_none() && v.input.text() == "1", "a bare digit is typed, even into an empty box");
+        v.on_key(code(KeyCode::Backspace));
+        v.on_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::ALT));
+        assert!(v.running.is_none(), "no third button");
+        v.on_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT));
         assert_eq!(v.status(), Some((PRESENCE.into(), false)), "an answer asks for Touch ID");
         until(&mut v, |v| v.running.is_none() && v.thread.as_ref().is_some_and(|t| t.status == "settled"));
         assert_eq!(*lines.lock().unwrap(), ["/answer 24 Stripe [shop]"]);
@@ -715,7 +706,7 @@ pub(crate) mod tests {
         typed(&mut v, "ok");
         v.on_key(code(KeyCode::Enter));
         until(&mut v, |v| v.thinking.is_none());
-        v.on_key(key('1'));
+        v.on_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT));
         assert!(v.running.is_none());
         assert_eq!(v.status(), Some((NO_CHECK.into(), true)));
         assert!(lines.lock().unwrap().is_empty());
@@ -743,35 +734,46 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_scroll_keys_act_only_when_the_box_is_empty() {
+    fn letters_digits_and_question_marks_are_always_typed() {
+        let talk = Arc::new(FakeTalk { settle: stripe(), ..Default::default() });
+        let (mut v, lines) = open(talk, true);
+        typed(&mut v, "ok");
+        v.on_key(code(KeyCode::Enter));
+        until(&mut v, |v| v.thinking.is_none());
+        v.last_row.set(20);
+        for first in ["Go with Stripe", "1 more thing", "? why", "JKgG"] {
+            typed(&mut v, first);
+            assert_eq!(v.input.text(), first, "typed into the empty box");
+            assert!(v.scroll.is_none() && v.running.is_none() && v.list.is_none() && !v.leave, "{first}");
+            v.input = TextBox::default();
+        }
+        assert!(lines.lock().unwrap().is_empty(), "no digit settled anything");
+    }
+
+    #[test]
+    fn the_arrows_page_keys_wheel_and_ctrl_keys_scroll() {
         let talk = Arc::new(FakeTalk::default());
         let (mut v, _) = open(talk, true);
         v.last_row.set(20);
-        v.on_key(key('K'));
-        assert_eq!(v.scroll, Some(17));
+        typed(&mut v, "half a message");
+        v.on_key(code(KeyCode::Up));
+        assert_eq!(v.scroll, Some(19), "the arrows scroll while typing");
         assert!(v.status().unwrap().0.contains("scrolled up"));
         v.on_key(code(KeyCode::PageUp));
-        assert_eq!(v.scroll, Some(7));
-        v.on_key(key('g'));
+        assert_eq!(v.scroll, Some(9));
+        v.on_wheel(false);
+        assert_eq!(v.scroll, Some(6));
+        v.on_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
         assert_eq!(v.scroll, Some(0));
-        v.on_key(key('J'));
+        v.on_wheel(true);
         assert_eq!(v.scroll, Some(3));
-        v.on_key(key('G'));
-        assert_eq!(v.scroll, None, "G follows the newest turn again");
+        v.on_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert_eq!(v.scroll, None, "ctrl+e follows the newest turn again");
         v.on_key(code(KeyCode::Up));
         v.on_key(code(KeyCode::Down));
         assert_eq!(v.scroll, None, "scrolling back to the bottom follows again");
-        typed(&mut v, "hi JKgG?1");
-        assert_eq!(v.input.text(), "hi JKgG?1", "with text in the box, the letters are typed");
-        assert_eq!(v.scroll, None);
-        v.on_key(code(KeyCode::Up));
-        assert_eq!(v.scroll, Some(19), "the arrows scroll while typing");
-        v.input = TextBox::default();
-        v.on_key(key('?'));
-        assert!(v.help && v.keys() == [("any key", "close")]);
-        assert!(screen(&v, 110, 33).contains("ctrl+d"));
-        v.on_key(key('x'));
-        assert!(!v.help && v.input.chars.is_empty(), "the key only closes the list");
+        assert_eq!(v.input.text(), "half a message", "scrolling keeps the text");
+        assert!(v.keys().iter().all(|(k, _)| !k.contains('?')), "the footer lists every key");
     }
 
     #[test]
