@@ -915,7 +915,8 @@ criteria failed, and it proposes changes to the roles and the rubrics:
    failed. When nothing failed, jazari makes no call.
 2. **What:** one call on the plan's lead model reads the failed criteria per role, the scores and the lessons
    from rework. It proposes at most 3 small edits. An example is a new line for the Backend Engineer: "quote
-   the checks' output in your summary".
+   the checks' output in your summary". It leaves out `team/checks.sh` failures from before the current
+   jazari version, because an update can fix the harness or the tools in the worker image.
 3. **Fixed checks:** jazari drops an edit that weakens the team or doesn't fit. That is an edit that:
    - removes a criterion or a `[critical]` mark;
    - changes a heading (a role's tier or rubric) or the scoring rules;

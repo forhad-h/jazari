@@ -3,6 +3,10 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- The team retro leaves out checks failures from before the current jazari version, so it doesn't propose fixes for solved problems
+
 ## 1.1.5 - 2026-11-30
 
 - The session list puts a blank line above jazari's worker group, so the two groups stand apart

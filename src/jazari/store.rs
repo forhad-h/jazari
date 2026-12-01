@@ -353,6 +353,7 @@ pub struct Judged {
     pub passed: bool,
     pub score: Option<i64>,
     pub failed: String,
+    pub at: f64,
 }
 
 /// The founder's reply to a task: `answer`, `approve` or `deny`, with the text already redacted.
@@ -943,8 +944,8 @@ impl Store {
 
     /// Every gate judgment since a Unix time, in all products, oldest first.
     pub fn evals_since(&self, since: f64) -> anyhow::Result<Vec<Judged>> {
-        let mut st = self.conn.prepare("SELECT role, stage, passed, score, failed FROM evals WHERE at > ?1 ORDER BY at, id")?;
-        let rows = st.query_map([since], |r| Ok(Judged { role: r.get(0)?, stage: r.get(1)?, passed: r.get(2)?, score: r.get(3)?, failed: r.get(4)? }))?;
+        let mut st = self.conn.prepare("SELECT role, stage, passed, score, failed, at FROM evals WHERE at > ?1 ORDER BY at, id")?;
+        let rows = st.query_map([since], |r| Ok(Judged { role: r.get(0)?, stage: r.get(1)?, passed: r.get(2)?, score: r.get(3)?, failed: r.get(4)?, at: r.get(5)? }))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 

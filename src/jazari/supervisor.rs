@@ -989,6 +989,7 @@ fn propose_check(d: &Deps, product: &str) -> anyhow::Result<()> {
 fn judged(d: &Deps, task: &Task, stage: &str, passed: bool, score: Option<i64>, failed: &str) -> anyhow::Result<()> {
     let owner = owner(task);
     let version = super::evals::version(&personas::find(&owner));
+    super::retro::note_version(d.store, env!("CARGO_PKG_VERSION"), (d.now)())?;
     d.store.add_eval(task.id, &owner, stage, passed, score, failed, (d.now)(), &version)
 }
 
