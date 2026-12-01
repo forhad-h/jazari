@@ -50,6 +50,8 @@ GitHub release. Keep each bullet to one short line.
 - `jazari watch status` says "No live Claude Code sessions." when there are none
 - `jazari install` ends with the next commands to run
 - Fix: `jazari update --check` no longer changes Claude Code's settings
+- Build view: an answer typed in the `/` line also works on a computer without Touch ID, and the actions log records it
+- The background service and the build shell start the supervisor with `jazari build supervisor`, and the messages use `jazari watch answering on`
 
 ## 1.1.7 - 2026-12-01
 

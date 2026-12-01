@@ -1482,9 +1482,9 @@ impl App {
                 let view = crate::answer_view::AnswerView::open(&s.id, s.project(), (*req).clone(), waiting.len(), crate::presence::available());
                 self.answer_view = Some(view);
             }
-            None if !crate::answer::enabled() => self.info = Some("answering from the dashboard is off: turn it on with `jazari watch answer --on` ".into()),
+            None if !crate::answer::enabled() => self.info = Some("answering from the dashboard is off: turn it on with `jazari watch answering on` ".into()),
             None if !crate::install::answer_hook_present() => {
-                self.error = Some("answering needs jazari's PermissionRequest hook: run `jazari watch answer --on` in a terminal ".into());
+                self.error = Some("answering needs jazari's PermissionRequest hook: run `jazari watch answering on` in a terminal ".into());
             }
             None => {
                 self.info = Some(format!("{} has no prompt waiting for jazari. A prompt that opened before answering was on can't be answered here ", s.project()));

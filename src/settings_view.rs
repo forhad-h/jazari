@@ -292,8 +292,8 @@ pub fn command(id: Id) -> Option<&'static str> {
     Some(match id {
         Id::Scanner => "jazari watch risk --scanner clamdscan|clamscan|off",
         Id::DiskLimits => "jazari watch disk (shows the limits)",
-        Id::Answer => "jazari watch answer --on|--off",
-        Id::AnswerWait => "jazari watch answer --wait <10-600>",
+        Id::Answer => "jazari watch answering on|off",
+        Id::AnswerWait => "jazari watch answering --wait <10-600>",
         Id::Retention => "jazari watch retention <days>|forever",
         Id::GeneratorModel => "\"generator_model\" in settings.json",
         Id::JudgeModel => "\"models\": { \"clean_judge\": ... } in settings.json",
@@ -655,7 +655,7 @@ mod tests {
         select(&mut v, Id::Answer);
         v.on_key(KeyCode::Enter);
         assert!(v.pending.is_none());
-        assert_eq!(v.note.as_deref(), Some("Change it from a terminal: jazari watch answer --on|--off"));
+        assert_eq!(v.note.as_deref(), Some("Change it from a terminal: jazari watch answering on|off"));
         assert!(f.writes.lock().unwrap().is_empty() && f.asked.lock().unwrap().is_empty());
     }
 

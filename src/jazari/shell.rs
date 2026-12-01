@@ -2,7 +2,7 @@
 //! A status line and an input line stay at the bottom, and the founder types the same commands as
 //! in Telegram.
 //!
-//! The supervisor runs as a child process (`jazari build run`), and a thread reads its output.
+//! The supervisor runs as a child process (`jazari build supervisor`), and a thread reads its output.
 //! So its messages print above the input line, and its own stop on SIGINT lets the running task
 //! finish. When another supervisor already runs (the background service or another terminal),
 //! the shell starts none. It then shows the work and takes commands, and the commands reach that
@@ -414,11 +414,11 @@ fn supervisor_elsewhere() -> bool {
     }
 }
 
-/// Starts `jazari build run` as a child, and reads its output on two threads.
+/// Starts `jazari build supervisor` as a child, and reads its output on two threads.
 fn start_supervisor(tx: &Sender<Msg>) -> anyhow::Result<std::process::Child> {
     std::fs::create_dir_all(super::dir())?;
     let mut child = std::process::Command::new(std::env::current_exe()?)
-        .args(["build", "run"])
+        .args(["build", "supervisor"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -537,7 +537,7 @@ fn shell_loop(tx: &Sender<Msg>, rx: &Receiver<Msg>, child: &mut Option<std::proc
                 term.print(&line);
             }
             if !leaving {
-                term.print(&format!("The supervisor stopped ({code}). Your commands still work. `jazari build run` starts it again."));
+                term.print(&format!("The supervisor stopped ({code}). Your commands still work. `jazari build supervisor` starts it again."));
             }
             *child = None;
             *supervisor = if supervisor_elsewhere() { Supervisor::Elsewhere } else { Supervisor::None };

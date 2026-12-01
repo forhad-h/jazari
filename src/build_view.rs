@@ -470,14 +470,14 @@ impl BuildView {
             self.note = Some(Ok(QUIT.into()));
             return;
         }
-        if cmd.needs_presence() && !self.checks {
+        if cmd.requires_presence() && !self.checks {
             self.note = Some(Err(NO_CHECK.into()));
             self.line.reset(&sent.typed);
             self.line_open = true;
             return;
         }
         self.running = Some(match cmd {
-            _ if cmd.needs_presence() => PRESENCE.into(),
+            _ if cmd.needs_presence() && self.checks => PRESENCE.into(),
             Command::Plain(_) | Command::Ask(_) => "Reading your message. This can take up to 30 seconds…".into(),
             _ => format!("Running {}…", crate::hook::truncate(&line, 60)),
         });
@@ -1187,7 +1187,7 @@ mod tests {
         // This computer can't ask: refused at once with the view's message, and nothing runs.
         let (run, log) = fake_runner(Presence::Confirmed);
         let (mut v, _, _) = BuildView::for_tests_with(snap(), false, run);
-        for line in ["approve 3", "answer 7 Twilio", "idea gift cards", "task fix the cart", "new cafe a menu app", "mode autonomous", "autoanswer on", "accept 1"] {
+        for line in ["approve 3", "idea gift cards", "task fix the cart", "new cafe a menu app", "mode autonomous", "autoanswer on", "accept 1"] {
             v.on_key(key('/'));
             typed(&mut v, line);
             v.on_key(code(KeyCode::Enter));
@@ -1202,6 +1202,15 @@ mod tests {
         v.on_key(code(KeyCode::Enter));
         wait(&mut v);
         assert_eq!(*log.lock().unwrap(), ["decide 3 false"], "a deny needs no check");
+
+        // An answer goes on to the shell's runner, which sends it and records it in the actions log.
+        log.lock().unwrap().clear();
+        v.on_key(key('/'));
+        typed(&mut v, "answer 7 Twilio");
+        v.on_key(code(KeyCode::Enter));
+        assert_ne!(v.status(), Some((PRESENCE.into(), false)), "no Touch ID line without a check");
+        wait(&mut v);
+        assert_eq!(log.lock().unwrap().last().map(String::as_str), Some("answer 7 Twilio tapped=false"));
     }
 
     #[test]

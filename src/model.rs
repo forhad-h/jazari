@@ -401,7 +401,7 @@ pub enum Origin {
     /// Claude Code that the user started.
     #[default]
     You,
-    /// A worker of `jazari build run`: headless `claude -p` in a product's container, for one task.
+    /// A worker of `jazari build supervisor`: headless `claude -p` in a product's container, for one task.
     Worker(Worker),
     /// jazari's team for one product: the row that stands for all of the product's workers.
     Team(Team),

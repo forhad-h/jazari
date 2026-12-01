@@ -83,7 +83,7 @@ pub struct Manifest {
 /// The command line form of a build command, when it has one.
 fn cli(name: &str) -> Option<String> {
     match name {
-        "help" | "ask" | "team" | "quit" => None,
+        "help" | "team" | "quit" => None,
         "add" => Some("jazari build product add".into()),
         "run" => Some("jazari build job".into()),
         "autoanswer" => Some("jazari build auto-answer".into()),

@@ -576,6 +576,7 @@ pub(crate) mod tests {
             question: Some("Which provider?\n1. Stripe\n2. Paddle".into()),
             approval: None,
             answered_by: None,
+            answered: None,
             updated: 0.0,
         };
         Snapshot { tasks: vec![task], current: Some("shop".into()), exists: true, ..Default::default() }
