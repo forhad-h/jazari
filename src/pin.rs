@@ -108,6 +108,10 @@ pub fn text(sessions: &[&Session], ctx: Option<ContextInfo>, limits: Option<(Opt
         gauges.push(format!("{}{reset}", gauge(&format!("5h {:.0}%", w.used_pct), w.used_pct / 100.0)));
     }
     if !gauges.is_empty() {
+        // A small gap between the machine lines and the session's context and limit.
+        if !info.is_empty() {
+            info.push('\n');
+        }
         info.push_str(&gauges.join(" · "));
         info.push('\n');
     }
@@ -208,6 +212,11 @@ mod tests {
             own_data: Some(1_300_000_000),
             ..Default::default()
         };
+        let ctx = ContextInfo { used: 18_000, window: 200_000, limit: 100_000, estimated: false };
+        let both = super::text(&[], Some(ctx), None, Some(&sys));
+        let both: Vec<&str> = both.lines().collect();
+        assert_eq!(both[5], "", "a gap between the machine lines and the context line");
+        assert!(both[6].starts_with("[ok]ctx 18%[/]"), "{both:?}");
         let text = super::text(&[], None, None, Some(&sys));
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[1], "no live sessions");
