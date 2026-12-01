@@ -12,6 +12,7 @@ GitHub release. Keep each bullet to one short line.
 - A product's row stays in the list while the product exists, and shows ACTIVE, IDLE or that a task needs you
 - `enter` on a product's row lists its roles with their tasks, and its queued and blocked tasks
 - On a product's row, `x` stops the run that works now, and `r` opens the oldest waiting question
+- A product's details show its roles and tasks in their own Roles box, which `J`/`K` scroll
 
 ## 1.1.4 - 2026-11-30
 

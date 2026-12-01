@@ -348,6 +348,7 @@ mod tests {
     }
 
     /// The action gate for tests: runs the action, records nothing.
+    #[cfg(target_os = "macos")]
     fn pass(_: &crate::act::Action, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         f()
     }

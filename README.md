@@ -77,7 +77,7 @@ When the window is too narrow for every key hint, the footer ends with `? more`.
 The mouse wheel works like `↑↓` in every list and pane; to select text with the mouse, hold `Shift` (`Option` in macOS Terminal and iTerm2) while you drag.
 After `kill -9`, the dashboard cannot restore the terminal. Then mouse moves appear in the shell as text such as `35;32;21M`. Run `reset` to fix the terminal.
 In session details: `↑↓` scroll · `g`/`G` top/bottom · `esc` back.
-In session details also: `f` filter by event kind · `J`/`K` scroll the selected event's details.
+In session details also: `f` filter by event kind · `J`/`K` scroll the selected event's details. For a jazari team, `J`/`K` scroll the Roles box when the team has no run. When it has a run, `tab` moves `J`/`K` between the Roles box and the event's details.
 History lists the newest events first. By default sessions that are working or waiting on you sit on top and the rest keep their place, so rows don't jump around as sessions run.
 
 ### Window on top
@@ -1168,12 +1168,15 @@ After the name, the row shows in grey how many tasks are queued and blocked. CON
 and TOKENS come from the run that the row shows. This run is the newest run that works now. If no
 run works, it is the newest run that waits for you. When the team has no such run, these columns are empty.
 
-`enter` opens the team's details:
+`enter` opens the team's details. A separate Roles box shows:
 
 - each role that ran or runs now, with `ACTIVE` or `IDLE`, and its current task or its last task
   with that task's status
-- the queued tasks and the blocked tasks, the first 3 of each, with what a blocked task waits for
-- the context, tokens and history of the run that the row shows, if there is one
+- every queued task and every blocked task, with what a blocked task waits for
+
+`J`/`K` scroll the Roles box. The row can show a run. Then the details under the Roles box also
+show the context, tokens and history of that run, and `tab` moves `J`/`K` between the Roles box and
+the details of the selected event.
 
 `B` shows every task.
 
@@ -1731,7 +1734,17 @@ statements.
 ```sh
 cargo test
 JAZARI_HOME=/tmp/jazari-dev cargo run          # use a separate event log
+bash team/checks.sh                            # the full quality gate
 ```
+
+`team/checks.sh` is the single quality gate, and CI runs it on Linux, macOS and Windows. It
+needs `bash`, `cargo` and `python3`. It runs these steps and exits non-zero if one fails:
+
+1. `cargo build --locked`
+2. `cargo test --locked`
+3. `cargo clippy --locked --all-targets -- -D warnings`
+4. A check that every relative link in the Markdown files points to a file that exists
+   (`team/check_links.py`), and its test (`team/test_check_links.sh`).
 
 ## Releasing
 
