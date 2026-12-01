@@ -1059,6 +1059,7 @@ fn print(s: &Snapshot, d: &Draft, path: &Path) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::sync::Arc;
 
     fn scratch(name: &str) -> PathBuf {
