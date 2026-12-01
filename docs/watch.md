@@ -16,6 +16,7 @@ jazari watch report      # token usage by day, session, skill, project, model an
 jazari watch clean       # find caches and build output that can be rebuilt, and remove them safely
 jazari watch disk        # free disk space and the levels where sessions are warned and stopped
 jazari watch system      # disk, memory, swap and CPU in one reading
+jazari watch usage-guard # the 5-hour and 7-day usage, and when sessions are warned and refused work
 jazari watch answering on   # answer permission prompts from the dashboard (see "Talking to sessions")
 jazari watch tell <id> "…"   # send a session a message, or stop or interrupt it
 jazari watch pause --for 2h   # hold what jazari does on its own; `jazari watch resume` turns it back on
@@ -90,6 +91,7 @@ A session can type keys into the dashboard, so the view sorts changes by how saf
   - Turn off the command check, OSV lookups, the disk guard or the memory and CPU guard.
   - Turn off the skill timing check (see "Skills").
   - Set a later handoff warning or context block, or turn one of them off.
+  - Set a later usage limit warning or block, or turn one of them off.
   - Pause jazari, or change whether a handoff ends the old session.
   - Turn auto-clean or auto-clean tier B on, because it then deletes files on its own.
 
@@ -159,6 +161,11 @@ These exact figures come from Claude Code's status line feed. So `jazari install
 status line keeps rendering exactly as before, and `jazari uninstall` restores it. Without the
 status line, jazari infers the window size from the model id. It marks this with `≈`. Usage limits
 are not shown.
+
+Near the usage limit, jazari protects the work of every session. At 90% of the 5-hour or 7-day
+window, each session is told once to write a handoff. At 98%, only reading, searching and the
+handoff run until the window resets. `jazari watch usage-guard` shows the figures and sets both
+levels. The section "Usage limit guard" in [guards.md](guards.md) has the details.
 
 Auto-compact point: 967K on native 1M-context models, otherwise the full window, or your
 `autoCompactWindow` / `CLAUDE_CODE_AUTO_COMPACT_WINDOW` if set.

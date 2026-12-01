@@ -61,6 +61,7 @@ mod transcript;
 mod ui;
 mod update;
 mod usage;
+mod usage_guard;
 mod watch;
 
 use clap::{Parser, Subcommand};
@@ -251,6 +252,9 @@ enum Cmd {
     },
     /// How full this session's context is, and the automatic handoff warning (--warn).
     Context(context::ContextArgs),
+    /// The usage limit guard: the 5-hour and 7-day usage, and when sessions are warned (--warn) and
+    /// refused work until a handoff (--block).
+    UsageGuard(usage_guard::UsageGuardArgs),
     /// From inside a session: post what it is doing to jazari (--attention: it needs the user).
     Say(channel::SayArgs),
     /// Free memory by closing apps the work does not need, after you agree (on Telegram or here).
@@ -386,6 +390,7 @@ fn dispatch(cmd: Option<Cmd>) -> anyhow::Result<()> {
         }
         Some(Cmd::Status(args)) => live::status(args),
         Some(Cmd::Context(args)) => context::run(args),
+        Some(Cmd::UsageGuard(args)) => usage_guard::run(args),
         Some(Cmd::Export { file }) => portable::export(file),
         Some(Cmd::Import { file, restore }) => portable::import(&file, restore),
         Some(Cmd::Disk(args)) => disk::run(args),

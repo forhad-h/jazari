@@ -5,6 +5,9 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- Usage limit guard: at 90% of the 5-hour or 7-day window, each session is told once to write a handoff
+- Usage limit guard: at 98%, only reading, searching and the handoff run until the window resets
+- `jazari watch usage-guard` shows the usage and sets the levels (`--warn`, `--block`); Settings view has both rows
 - Build view: a "Now" line says what the supervisor does, and each task shows its step or why it is blocked or failed
 - Build view: `esc` and `B` leave the view while a `/` command runs; its reply shows when you open the view again
 - An empty session list shows a "Next" block: the Build view, `jazari build new` and `jazari build telegram pair`

@@ -149,10 +149,36 @@ handoffs. `jazari watch context --warn <pct|off>` changes the threshold. Don't h
 the user asked you to keep going in this session.
 
 At 90% (`--block <pct|off>`), jazari refuses every tool call except reading, searching, `git
-status|diff|log`, `jazari watch context|status|system|say` and the handoff. Write the handoff as one
+status|diff|log`, `jazari watch context|usage-guard|status|system|say` and the handoff. Write the handoff as one
 Bash call in the form shown in the previous code block, with the quoted `'EOF'`. Only if the user told you to keep going here, run
 `"{{JAZARI_EXE}}" watch context --allow <session>`. It asks the user first, and it lasts until the
 next compact.
+
+## The usage limit guard
+
+```sh
+jazari watch usage-guard                 # the 5-hour and 7-day usage, when each resets, and the guard levels
+jazari watch usage-guard --format json   # windows: window / used_pct / resets_at / reported_at, warn_pct, block_pct
+```
+
+The 5-hour and 7-day usage limits belong to the whole Claude account. jazari reads the newest
+figures that any session's status line reported. When a window reaches `warn_pct` (default 90),
+jazari adds a note once: "The Claude usage limit is at 92% (5-hour window, resets 3:30pm)". Then
+finish the current step and write a handoff with `--no-launch`, so that no new session starts and
+uses more of the limit:
+
+```sh
+"{{JAZARI_EXE}}" build handoff --no-launch <<'EOF'
+Goal: ...
+EOF
+```
+
+It prints the `jazari build handoff resume <id>` command that continues the work later. Tell the
+user where the work stands. At `block_pct` (default 98), jazari refuses every tool call except
+reading, searching, `git status|diff|log`, `jazari watch context|usage-guard|status|system|say` and
+the handoff. A subagent is refused too, and it should stop and report back. The block ends when the
+window resets or the user switches to another Claude account. Only the user changes the levels
+(`--warn <pct|off>`, `--block <pct|off>`).
 
 ## Several sessions in one repo
 

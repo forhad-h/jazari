@@ -30,6 +30,8 @@ pub struct Snapshot {
     pub paused: bool,
     pub warn: Option<u32>,
     pub block: Option<u32>,
+    pub usage_warn: Option<u32>,
+    pub usage_block: Option<u32>,
     pub handoff_pick: bool,
     pub handoff_close: bool,
     pub skill_check: bool,
@@ -59,6 +61,8 @@ impl Snapshot {
             paused: crate::act::paused(),
             warn: crate::settings::context_warning(),
             block: crate::settings::context_block(),
+            usage_warn: crate::settings::usage_warning(),
+            usage_block: crate::settings::usage_block(),
             handoff_pick: crate::handoff::pick_on(),
             handoff_close: crate::handoff::auto_close(),
             skill_check: crate::settings::skill_check(),
@@ -88,6 +92,8 @@ pub enum Id {
     Pause,
     Warn,
     Block,
+    UsageWarn,
+    UsageBlock,
     HandoffPick,
     HandoffClose,
     SkillCheck,
@@ -126,6 +132,8 @@ pub const ROWS: &[Row] = &[
     Row { id: Id::Block, area: "Context and handoff", name: "Context block", help: "Refuses a session's tool calls at this share of the auto-compact point until it hands off. Each press makes it earlier, then off. Turning it off asks for Touch ID or your password." },
     Row { id: Id::HandoffPick, area: "Context and handoff", name: "Handoff picks skills", help: "A small model adds prompts and skills for the next step to a session that starts from a handoff." },
     Row { id: Id::HandoffClose, area: "Context and handoff", name: "Handoff ends old session", help: "A handoff ends the old session after the new one opens. Any change asks for Touch ID or your password, because it decides whether jazari ends sessions." },
+    Row { id: Id::UsageWarn, area: "Usage limit", name: "Usage limit warning", help: "Tells each session once to write a handoff when the 5-hour or 7-day usage window reaches this percent. Each press makes it earlier, then off. Turning it off asks for Touch ID or your password." },
+    Row { id: Id::UsageBlock, area: "Usage limit", name: "Usage limit block", help: "Refuses tool calls except reading, searching and the handoff when a usage window reaches this percent, until it resets. Each press makes it earlier, then off. Turning it off asks for Touch ID or your password." },
     Row { id: Id::SkillCheck, area: "Skills", name: "Skill timing check", help: "A skill can list the steps that it must be loaded before: a commit, a PR, a .md file or a long final reply. jazari refuses such a step until the session has loaded the skill. Turning it off asks for Touch ID or your password." },
     Row { id: Id::AutoClean, area: "Disk", name: "Auto-clean tier A", help: "Removes caches that rebuild on their own when the disk reaches the warning level. At the critical level jazari removes them either way. Turning it on asks for Touch ID or your password." },
     Row { id: Id::AutoCleanB, area: "Disk", name: "Auto-clean tier B", help: "When tier A is not enough, also removes items that are slow to get back but hold no data, such as unused Docker images and the node_modules of idle projects. It goes from the largest and stops when the disk is below the warning level. It needs auto-clean tier A. Turning it on asks for Touch ID or your password." },
@@ -154,6 +162,8 @@ pub enum Write {
     Resume,
     Warn(Option<u32>),
     Block(Option<u32>),
+    UsageWarn(Option<u32>),
+    UsageBlock(Option<u32>),
     HandoffPick(bool),
     HandoffClose(bool),
     SkillCheck(bool),
@@ -166,6 +176,10 @@ pub enum Write {
 const WARN_STEPS: &[u32] = &[90, 80, 70];
 /// The context block's steps, each one earlier than the one before it.
 const BLOCK_STEPS: &[u32] = &[95, 90, 80];
+/// The usage limit warning's steps.
+const USAGE_WARN_STEPS: &[u32] = &[95, 90, 80];
+/// The usage limit block's steps.
+const USAGE_BLOCK_STEPS: &[u32] = &[99, 98, 95];
 
 /// The next step of a percent setting: off, then each step from the latest to the earliest, then
 /// off again. Every move is stricter except the one back to off.
@@ -197,6 +211,8 @@ pub fn value(id: Id, s: &Snapshot) -> String {
         Id::Pause => if s.paused { "paused" } else { "running" }.into(),
         Id::Warn => pct_label(s.warn),
         Id::Block => pct_label(s.block),
+        Id::UsageWarn => pct_label(s.usage_warn),
+        Id::UsageBlock => pct_label(s.usage_block),
         Id::HandoffPick => on_off(s.handoff_pick).into(),
         Id::HandoffClose => on_off(s.handoff_close).into(),
         Id::SkillCheck => on_off(s.skill_check).into(),
@@ -231,6 +247,8 @@ pub fn next(id: Id, s: &Snapshot) -> Option<Write> {
         Id::Pause => if s.paused { Write::Resume } else { Write::Pause },
         Id::Warn => Write::Warn(next_pct(s.warn, WARN_STEPS)),
         Id::Block => Write::Block(next_pct(s.block, BLOCK_STEPS)),
+        Id::UsageWarn => Write::UsageWarn(next_pct(s.usage_warn, USAGE_WARN_STEPS)),
+        Id::UsageBlock => Write::UsageBlock(next_pct(s.usage_block, USAGE_BLOCK_STEPS)),
         Id::HandoffPick => Write::HandoffPick(!s.handoff_pick),
         Id::HandoffClose => Write::HandoffClose(!s.handoff_close),
         Id::SkillCheck => Write::SkillCheck(!s.skill_check),
@@ -261,6 +279,8 @@ pub fn needs_presence(w: Write, s: &Snapshot) -> bool {
         Write::AutoClean(on) | Write::AutoCleanB(on) => on,
         Write::Warn(p) => later(s.warn, p),
         Write::Block(p) => later(s.block, p),
+        Write::UsageWarn(p) => later(s.usage_warn, p),
+        Write::UsageBlock(p) => later(s.usage_block, p),
         Write::Alerts(_) | Write::LaunchMode(_) | Write::Resume | Write::HandoffPick(_) | Write::FocusAuto(_) => false,
     }
 }
@@ -277,6 +297,8 @@ pub fn write_command(w: Write) -> String {
         Write::Resume => "jazari watch resume".into(),
         Write::Warn(p) => format!("jazari watch context --warn {}", p.map_or("off".into(), |p| p.to_string())),
         Write::Block(p) => format!("jazari watch context --block {}", p.map_or("off".into(), |p| p.to_string())),
+        Write::UsageWarn(p) => format!("jazari watch usage-guard --warn {}", p.map_or("off".into(), |p| p.to_string())),
+        Write::UsageBlock(p) => format!("jazari watch usage-guard --block {}", p.map_or("off".into(), |p| p.to_string())),
         Write::HandoffPick(on) => format!("jazari build handoff --pick {}", on_off(on)),
         Write::HandoffClose(on) => format!("jazari build handoff --auto-close {}", on_off(on)),
         Write::AutoClean(on) => format!("press o in the disk view to turn auto-clean {}", on_off(on)),
@@ -336,6 +358,8 @@ fn apply(w: Write) -> anyhow::Result<()> {
         Write::Resume => crate::act::resume().map(|_| ()),
         Write::Warn(p) => crate::settings::set_context_warning(p),
         Write::Block(p) => crate::settings::set_context_block(p),
+        Write::UsageWarn(p) => crate::settings::set_usage_warning(p),
+        Write::UsageBlock(p) => crate::settings::set_usage_block(p),
         Write::HandoffPick(on) => crate::settings::set(crate::handoff::PICK_SETTING, json!(on)),
         Write::HandoffClose(on) => crate::settings::set(crate::handoff::CLOSE_SETTING, json!(on)),
         Write::SkillCheck(on) => crate::settings::set_skill_check(on),
@@ -451,6 +475,8 @@ fn after(id: Id, w: Write, s: &Snapshot) -> String {
         Write::Resume => s.paused = false,
         Write::Warn(v) => s.warn = v,
         Write::Block(v) => s.block = v,
+        Write::UsageWarn(v) => s.usage_warn = v,
+        Write::UsageBlock(v) => s.usage_block = v,
         Write::HandoffPick(v) => s.handoff_pick = v,
         Write::HandoffClose(v) => s.handoff_close = v,
         Write::SkillCheck(v) => s.skill_check = v,
@@ -582,7 +608,7 @@ mod tests {
     }
 
     fn safe() -> Snapshot {
-        Snapshot { alerts: true, command_check: true, osv: false, disk_guard: true, resources_guard: true, warn: Some(80), block: Some(90), ..Snapshot::default() }
+        Snapshot { alerts: true, command_check: true, osv: false, disk_guard: true, resources_guard: true, warn: Some(80), block: Some(90), usage_warn: Some(90), usage_block: Some(98), ..Snapshot::default() }
     }
 
     fn select(v: &mut SettingsView, id: Id) {
@@ -669,6 +695,17 @@ mod tests {
         }
         assert_eq!(*f.writes.lock().unwrap(), vec![Write::Warn(Some(80)), Write::Warn(Some(70)), Write::Warn(None), Write::Warn(Some(90))]);
         assert_eq!(f.asked.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_usage_block_gets_earlier_for_free_and_only_off_or_later_asks() {
+        let s = safe();
+        assert_eq!(next(Id::UsageBlock, &s), Some(Write::UsageBlock(Some(95))));
+        assert_eq!(next(Id::UsageWarn, &s), Some(Write::UsageWarn(Some(80))));
+        assert!(!needs_presence(Write::UsageBlock(Some(95)), &s));
+        assert!(needs_presence(Write::UsageBlock(Some(99)), &s) && needs_presence(Write::UsageBlock(None), &s));
+        assert!(needs_presence(Write::UsageWarn(None), &s) && !needs_presence(Write::UsageWarn(Some(90)), &Snapshot { usage_warn: None, ..s.clone() }));
+        assert_eq!(write_command(Write::UsageBlock(None)), "jazari watch usage-guard --block off");
     }
 
     #[test]

@@ -17,7 +17,7 @@ call except these:
 
 - Tools that read and search files (Read, Grep, Glob and similar tools).
 - `git status`, `git diff` and `git log`.
-- `jazari watch context`, `status`, `system` and `say`.
+- `jazari watch context`, `usage-guard`, `status`, `system` and `say`.
 - The handoff itself: `jazari build handoff <<'EOF'`, with the delimiter in quotes.
 
 The refusal tells Claude what to do next, with the exact commands. Subagents are not blocked,
@@ -37,6 +37,42 @@ jazari watch context --allow 1fe6 # let this session go past the block until its
 
 Inside Claude Code, `jazari watch context` finds its own session. That works in a Bash tool call or
 a hook. Elsewhere, pass `--session`.
+
+## Usage limit guard
+
+Claude's 5-hour and 7-day usage limits belong to the whole account, so all sessions use the same
+limits. The guard hook (`jazari guard --hook`) reads the newest usage figures that any session's
+status line reported. It trusts a reading only in these cases:
+
+- The reading is at most 15 minutes old. An older reading might come from before you switched to
+  another Claude account.
+- The reset time of the window has not passed. After the reset, the old figure no longer counts.
+
+With no trusted reading, the guard does nothing. The status line feed has no account name, so a
+reading is linked to an account only by its time and its reset time. After you switch accounts,
+the next status line report of any session replaces the old figures.
+
+At **90%** of either window, jazari tells each session once to finish the current step and write a
+handoff with `jazari build handoff --no-launch`. This command saves the handoff and prints the
+`jazari build handoff resume <id>` command, so the work can go on after the reset or on another
+account. A session is warned again only for a new window, or after the usage dropped below the level.
+
+At **98%**, jazari refuses every tool call except the ones that the context block allows. These are
+reading, searching, `git status|diff|log`, jazari's own read commands and the handoff. The refusal names the
+window and its reset time. It also says how to go on: wait for the reset, or switch to another account
+with `/login`. Subagents are refused too, because they use the same account. The block never applies
+after the window resets.
+
+```sh
+jazari watch usage-guard              # the usage, when each window resets, and the two levels
+jazari watch usage-guard --format json
+jazari watch usage-guard --warn 85    # warn at 85% instead of 90%
+jazari watch usage-guard --block 95   # refuse work at 95% instead of 98%
+jazari watch usage-guard --block off  # never refuse tool calls; only warn
+```
+
+A session that runs `--warn` or `--block` is asked for your yes first. In the Settings view, a
+later level or `off` asks for Touch ID or your password.
 
 `jazari build handoff` saves the prompt and opens a new terminal. The terminal starts `claude` with
 the prompt, in the session's folder. It tries these options in order:

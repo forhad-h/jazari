@@ -124,7 +124,7 @@ pub fn set_skill_check(on: bool) -> anyhow::Result<()> {
 }
 
 /// Preferences an export carries; anything else in the file stays on this machine.
-const PORTABLE: &[&str] = &["retention_days", "alerts", "context_warning_pct", "context_block_pct", "rules", "launch_mode", "generator_model", "skill_check"];
+const PORTABLE: &[&str] = &["retention_days", "alerts", "context_warning_pct", "context_block_pct", "usage_warning_pct", "usage_block_pct", "rules", "launch_mode", "generator_model", "skill_check"];
 
 /// Where versions before 0.4 kept the retention.
 fn legacy_retention_path() -> PathBuf {
@@ -195,6 +195,40 @@ pub fn context_block() -> Option<u32> {
 
 pub fn set_context_block(pct: Option<u32>) -> anyhow::Result<()> {
     save("context_block_pct", pct.map_or(json!(false), |p| json!(p)))
+}
+
+/// Default percent of the 5-hour or 7-day usage window at which a session is told to write a
+/// handoff.
+pub const DEFAULT_USAGE_WARNING_PCT: u32 = 90;
+/// Default percent of a usage window at which a session's tool calls are refused, except reading,
+/// searching and the handoff.
+pub const DEFAULT_USAGE_BLOCK_PCT: u32 = 98;
+
+/// A percent setting that is on by default: `false` turns it off, a number sets it.
+fn pct_at(path: &Path, key: &str, default: u32) -> Option<u32> {
+    match load_at(path).get(key) {
+        Some(Value::Bool(false)) => None,
+        Some(v) => v.as_u64().map(|p| p as u32).or(Some(default)),
+        None => Some(default),
+    }
+}
+
+/// Percent of a usage window that triggers the usage limit warning; None when it is off.
+pub fn usage_warning() -> Option<u32> {
+    pct_at(&path(), "usage_warning_pct", DEFAULT_USAGE_WARNING_PCT)
+}
+
+pub fn set_usage_warning(pct: Option<u32>) -> anyhow::Result<()> {
+    save("usage_warning_pct", pct.map_or(json!(false), |p| json!(p)))
+}
+
+/// Percent of a usage window at which the usage limit block starts; None when it is off.
+pub fn usage_block() -> Option<u32> {
+    pct_at(&path(), "usage_block_pct", DEFAULT_USAGE_BLOCK_PCT)
+}
+
+pub fn set_usage_block(pct: Option<u32>) -> anyhow::Result<()> {
+    save("usage_block_pct", pct.map_or(json!(false), |p| json!(p)))
 }
 
 /// Badge levels last announced on this machine (`badges_announced`), or None when never
@@ -334,6 +368,18 @@ mod tests {
         assert_eq!(context_warning_at(&file), None);
         set_at(&file, "context_warning_pct", json!(70)).unwrap();
         assert_eq!(context_warning_at(&file), Some(70));
+        std::fs::remove_dir_all(file.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn usage_levels_default_to_90_and_98_and_can_be_off() {
+        let (file, _) = temp("usage");
+        assert_eq!(pct_at(&file, "usage_warning_pct", DEFAULT_USAGE_WARNING_PCT), Some(90));
+        assert_eq!(pct_at(&file, "usage_block_pct", DEFAULT_USAGE_BLOCK_PCT), Some(98));
+        set_at(&file, "usage_block_pct", json!(false)).unwrap();
+        set_at(&file, "usage_warning_pct", json!(85)).unwrap();
+        assert_eq!(pct_at(&file, "usage_block_pct", DEFAULT_USAGE_BLOCK_PCT), None);
+        assert_eq!(pct_at(&file, "usage_warning_pct", DEFAULT_USAGE_WARNING_PCT), Some(85));
         std::fs::remove_dir_all(file.parent().unwrap()).ok();
     }
 
