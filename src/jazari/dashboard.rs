@@ -46,11 +46,17 @@ pub struct TaskRow {
     pub answered: Option<String>,
     /// Unix time the task last changed, for example when a run of it started.
     pub updated: f64,
+    /// `work`, `review`, `eval` or another kind of step.
+    pub kind: String,
+    /// How many review rounds the branch has been through.
+    pub round: i64,
+    /// How many runs of the task failed.
+    pub attempts: i64,
 }
 
 impl TaskRow {
     fn of(t: store::Task) -> Self {
-        TaskRow { id: t.id, product: t.product, role: t.role, title: t.title, status: t.status, summary: t.summary, brief: t.brief, branch: t.branch, question: t.question, approval: t.approval, answered_by: t.answered_by, answered: None, updated: t.updated }
+        TaskRow { id: t.id, product: t.product, role: t.role, title: t.title, status: t.status, summary: t.summary, brief: t.brief, branch: t.branch, question: t.question, approval: t.approval, answered_by: t.answered_by, answered: None, updated: t.updated, kind: t.kind, round: t.round, attempts: t.attempts }
     }
 
     /// The row with its last answer, read from the store.

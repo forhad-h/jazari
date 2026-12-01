@@ -830,7 +830,25 @@ pub fn now_line(snap: &Snapshot, now: f64) -> String {
 pub fn task_step(t: &TaskRow, now: f64) -> String {
     let first = |s: &str| s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
     match t.status.as_str() {
-        "running" => format!("running for {}", crate::ui::fmt_duration(now - t.updated)),
+        "running" => {
+            let mut parts: Vec<String> = Vec::new();
+            match t.kind.as_str() {
+                "work" => parts.push("building".into()),
+                "review" => parts.push("reviewing".into()),
+                "eval" => parts.push("evaluating".into()),
+                "" | "unknown" => {}
+                other => parts.push(other.into()),
+            }
+            if t.round > 0 {
+                parts.push(format!("round {}", t.round));
+            }
+            // A failed run counts one attempt, so this run is the next try.
+            if t.attempts > 0 {
+                parts.push(format!("try {}", t.attempts + 1));
+            }
+            parts.push(format!("running for {}", crate::ui::fmt_duration(now - t.updated)));
+            parts.join(", ")
+        }
         "blocked" => match (&t.approval, &t.question) {
             (Some(a), _) => format!("waits for your approval: {a}"),
             (None, Some(q)) => format!("waits for your answer: {}", first(q)),
@@ -964,6 +982,9 @@ mod tests {
             answered_by: None,
             answered: None,
             updated: 0.0,
+            kind: "work".into(),
+            round: 0,
+            attempts: 0,
         }
     }
 
@@ -994,14 +1015,16 @@ mod tests {
         s.tasks.clear();
         assert_eq!(now_line(&s, 0.0), "Idle: no task is queued.");
         s.tasks.push(TaskRow { updated: 100.0, ..row(12, "running", None, None) });
-        assert_eq!(now_line(&s, 340.0), "Working on #12 shop · engineer: task 12 · running for 4m");
+        assert_eq!(now_line(&s, 340.0), "Working on #12 shop · engineer: task 12 · building, running for 4m");
         s.supervisor = false;
         assert!(now_line(&s, 0.0).starts_with("The supervisor is stopped"));
     }
 
     #[test]
     fn each_task_shows_its_step_or_why_it_stopped() {
-        assert_eq!(task_step(&TaskRow { updated: 0.0, ..row(1, "running", None, None) }, 7200.0), "running for 2h");
+        assert_eq!(task_step(&TaskRow { updated: 0.0, ..row(1, "running", None, None) }, 7200.0), "building, running for 2h");
+        let review = TaskRow { kind: "review".into(), round: 2, attempts: 1, updated: 60.0, ..row(1, "running", None, None) };
+        assert_eq!(task_step(&review, 100.0), "reviewing, round 2, try 2, running for 40s");
         assert_eq!(task_step(&row(2, "blocked", None, Some("deploy: to production")), 0.0), "waits for your approval: deploy: to production");
         assert_eq!(task_step(&row(3, "blocked", Some("\nWhich provider?\n1. Twilio"), None), 0.0), "waits for your answer: Which provider?");
         assert_eq!(task_step(&TaskRow { summary: "tests fail on CI\nlog: …".into(), ..row(4, "failed", None, None) }, 0.0), "tests fail on CI");
