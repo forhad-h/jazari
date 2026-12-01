@@ -655,7 +655,31 @@ fn draw_clean(f: &mut Frame, area: Rect, v: &crate::clean_view::CleanView, sys: 
     f.render_widget(block, area);
 
     let status_lines = if v.confirm.is_some() || v.busy() || v.judging || !v.log.is_empty() { (v.log.len() as u16 + 1).clamp(2, 6) } else { 0 };
-    let [list, status] = Layout::vertical([Constraint::Min(3), Constraint::Length(status_lines)]).areas(inner);
+    let guide = v.guide().map(|g| {
+        let labels = [(" safe? ", g.safe, Color::Green), (" if deleted: ", g.effect, Color::Yellow), (" how: ", g.how, ACCENT)];
+        // Each part wraps on its own; the box grows to fit them.
+        let width = inner.width.saturating_sub(3).max(1) as usize;
+        let lines: Vec<Line> = labels
+            .into_iter()
+            .flat_map(|(l, t, c)| {
+                let mut rows = wrap_line(Line::from(vec![Span::styled(l, Style::new().fg(c).bold()), Span::raw(t)]), width);
+                rows.iter_mut().skip(1).for_each(|r| r.spans.insert(0, Span::raw(" ")));
+                rows
+            })
+            .collect();
+        let rows = lines.len() as u16 + 2;
+        (lines, rows)
+    });
+    let guide_rows = guide.as_ref().map_or(0, |g| g.1);
+    let [list, guide_area, status] =
+        Layout::vertical([Constraint::Min(3), Constraint::Length(guide_rows), Constraint::Length(status_lines)]).areas(inner);
+    if let (Some((lines, _)), Some(item)) = (guide, v.items.get(v.selected)) {
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(FRAME)
+            .title(Span::styled(format!(" Free {} yourself · jazari only reports it ", item.what), Style::new().fg(MUTED)));
+        f.render_widget(Paragraph::new(lines).block(block), guide_area);
+    }
     let heads = [
         (Tier::A, "A · rebuilt automatically, holds no data", Color::Green),
         (Tier::B, "B · rebuilt, but slow to get back", Color::Yellow),

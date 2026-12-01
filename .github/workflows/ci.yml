@@ -2,7 +2,8 @@ name: CI
 
 on:
   push:
-    branches: [main, develop]
+    # jazari/** : task branches that jazari pushes to run CI before it merges them.
+    branches: [main, develop, 'jazari/**']
   pull_request:
 
 jobs:

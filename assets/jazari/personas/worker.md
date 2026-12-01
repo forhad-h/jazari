@@ -27,6 +27,13 @@ How you work:
   - Run it before you finish.
   - When you add a tool or a test suite, add it to the script.
   - If the script doesn't exist and your task adds code, create it.
+- You can't push and can't open a pull request. CI on GitHub is never a reason to ask the founder
+  for a `deploy` approval:
+  - When the product has CI on GitHub turned on, the harness pushes your branch after the checks
+    pass and reads the result. A CI failure comes back to you as a fix task with the failed jobs
+    and their log.
+  - When it is off, `team/checks.sh` is the proof. Say in your summary which systems you could
+    not test.
 - How your work is judged: the harness's own checks first, then an independent evaluator using your
   role's rubric, then code review and security review. Claims without evidence fail, so make your
   summary match what you actually did and verified.

@@ -3,6 +3,17 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## 1.1.7 - 2026-12-01
+
+- An agent team's lead spawns a teammate for each task and only manages, so its own tokens go to planning and checking
+- At the disk warning level, jazari goes on to tier B (unused Docker images, idle node_modules) when tier A is not enough
+- With automatic cleanup on, the disk warning lets sessions go on with their work, without a handoff
+- `jazari watch clean --auto-clean-tier-b on|off` and a Settings row turn automatic tier B cleanup on or off
+- Disk cleanup: `enter` on a report-only item shows if it is safe to delete, what happens, and how to free it yourself
+- `jazari build ci <product> on|off`: jazari runs the product's GitHub CI on each task branch before evaluation and merge
+- With CI on, jazari pushes only the task branch, sends a CI failure back as a fix task, and deletes the branch after the merge
+- With CI off, the evaluator no longer asks for CI proof that a worker can't get
+
 ## 1.1.6 - 2026-12-01
 
 - In the Build view's task details, `J`/`K` scroll and `g`/`G` jump, as in session details, and the details stay on their task when the lists reload

@@ -528,6 +528,7 @@ mod tests {
             | Command::Prefs
             | Command::Mode { .. }
             | Command::AutoAnswer { .. }
+            | Command::Ci { .. }
             | Command::Limits
             | Command::Messages(_)
             | Command::Plan(_)

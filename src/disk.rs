@@ -255,13 +255,18 @@ pub struct Config {
     pub thresholds: Thresholds,
     /// Whether the hook stops sessions at critical. Warnings are sent either way.
     pub guard: bool,
+    /// Whether jazari frees space on its own at the warning level: tier A, and with `clean_b` also
+    /// tier B.
+    pub clean_a: bool,
+    pub clean_b: bool,
 }
 
 impl Config {
     pub fn from_settings(disk: Option<&Value>) -> Self {
         let empty = Map::new();
         let disk = disk.and_then(Value::as_object).unwrap_or(&empty);
-        Config { thresholds: Thresholds::from_settings(disk), guard: disk.get("guard").and_then(Value::as_bool).unwrap_or(true) }
+        let on = |key: &str| disk.get(key).and_then(Value::as_bool).unwrap_or(true);
+        Config { thresholds: Thresholds::from_settings(disk), guard: on("guard"), clean_a: on("auto_clean"), clean_b: on("auto_clean_tier_b") }
     }
 
     pub fn load() -> Self {
@@ -343,11 +348,28 @@ pub fn decide(cfg: &Config, event: &str, session: &str, reading: &Reading, warne
     let (announce, warned) = t.step(reading, warned);
     let note = announce.filter(|l| *l >= Level::Warning).map(|_| {
         let stop = if cfg.guard { format!("jazari stops sessions at {}", fmt_limit(critical)) } else { "the machine can hang when it fills up".into() };
-        Verdict::Note(format!(
-            "[jazari] The disk is {}; {stop}. Finish the current step, don't start large builds, image pulls or \
-             installs, and write a handoff now so the work can continue after space is freed.",
-            fmt_reading(reading),
-        ))
+        // When jazari cleans on its own, the session goes on; it only avoids adding much more.
+        let text = if cfg.clean_a {
+            let what = if cfg.clean_b {
+                "rebuildable caches first, then items that are slow to get back but hold no data, such as unused Docker \
+                 images and the node_modules of idle projects"
+            } else {
+                "rebuildable caches"
+            };
+            format!(
+                "[jazari] The disk is {}; {stop}. jazari is freeing space on its own now: {what}. Go on with your work. \
+                 Don't start large image pulls or installs until `jazari watch system` shows the disk is ok. Don't \
+                 remove anything yourself.",
+                fmt_reading(reading),
+            )
+        } else {
+            format!(
+                "[jazari] The disk is {}; {stop}. Finish the current step, don't start large builds, image pulls or \
+                 installs, and write a handoff now so the work can continue after space is freed.",
+                fmt_reading(reading),
+            )
+        };
+        Verdict::Note(text)
     });
     (note, warned)
 }
@@ -759,7 +781,7 @@ mod tests {
 
     #[test]
     fn the_hook_warns_once_and_halts_every_tool_call_at_critical() {
-        let cfg = Config { thresholds: Thresholds::default(), guard: true };
+        let cfg = Config { thresholds: Thresholds::default(), guard: true, clean_a: false, clean_b: false };
         // Notice: nothing for Claude.
         let (v, w) = decide(&cfg, "PreToolUse", "s1", &disk(40.0), Level::Ok);
         assert_eq!((v, w), (None, Level::Notice));
@@ -789,6 +811,20 @@ mod tests {
         assert!(matches!(v, Some(Verdict::Note(ref t)) if t.contains("can hang")), "{v:?}");
         // Space freed: nothing, and the level re-arms.
         assert_eq!(decide(&off, "PreToolUse", "s1", &disk(105.0), Level::Critical), (None, Level::Ok));
+    }
+
+    #[test]
+    fn with_automatic_cleanup_the_warning_lets_the_session_go_on() {
+        let cfg = Config { thresholds: Thresholds::default(), guard: true, clean_a: true, clean_b: true };
+        let Some(Verdict::Note(text)) = decide(&cfg, "PreToolUse", "s1", &disk(20.0), Level::Notice).0 else { panic!("expected a note") };
+        assert!(text.contains("freeing space on its own") && text.contains("Docker images") && text.contains("Go on with your work"), "{text}");
+        assert!(!text.contains("handoff"), "{text}");
+        let a_only = Config { clean_b: false, ..cfg };
+        let Some(Verdict::Note(text)) = decide(&a_only, "PreToolUse", "s1", &disk(20.0), Level::Notice).0 else { panic!("expected a note") };
+        assert!(text.contains("rebuildable caches.") && !text.contains("Docker images"), "{text}");
+        assert!(matches!(decide(&a_only, "PreToolUse", "s1", &disk(9.0), Level::Warning).0, Some(Verdict::Halt { .. })), "critical still stops");
+        let cfg = Config::from_settings(Some(&json!({"auto_clean_tier_b": false})));
+        assert!(cfg.clean_a && !cfg.clean_b);
     }
 
     #[test]

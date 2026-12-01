@@ -38,6 +38,7 @@ jazari build status | tasks | products | prefs | quality | retro | limits # jaza
 jazari build limits --max-5h 40 --max-7d 30         # the founder's caps on jazari's usage (--max-tokens-5h 2M, "off", --clear); only when the user asks
 jazari build new|idea|feedback|prefer|forget|mode   # jazari: start or steer products (see `jazari build --help`)
 jazari build pause 2h | resume | plan max5         # change what jazari does on its own; jazari asks the user first, so only when the user asks
+jazari build ci <product> on|off                    # run the product's GitHub CI on each task branch; jazari asks the user first, so only when the user asks
                                                     # never run `jazari build` with no command or pipe into it: it is the user's build shell, and jazari asks the user first
 jazari build report <task> --ai                     # what jazari did for a build task and why: the full report
 jazari build reports                                # every task report, newest first
@@ -91,8 +92,12 @@ jazari watch disk --format json          # every volume in use, the levels, the 
 
 To free space, `jazari watch clean --format json` lists items by tier (`A` rebuilt automatically, `B`
 slow to get back, `C` holds data) with `id`, `bytes` and Claude's advice. Run tier A with
-`jazari watch clean --tier-a`. Run tier B items (`jazari watch clean --run <id>`) only after the user agrees.
-Tier C can't be removed from the command line: point the user to `D` in the dashboard. Never
+`jazari watch clean --tier-a`. When `auto_clean` and `auto_clean_tier_b` in that JSON are true, jazari removes
+tier A and then tier B on its own at the warning level, so don't ask the user about them. Otherwise run tier B
+items (`jazari watch clean --run <id>`) only after the user agrees.
+Tier C can't be removed from the command line: point the user to `D` in the dashboard. Items with
+tier `info` are only reported. Each one has `safe`, `effect` and `how`: give these to the user,
+and let the user free the space. Never
 delete these things yourself with `rm`, `docker volume rm` or similar; jazari rechecks every target
 before removing it.
 
