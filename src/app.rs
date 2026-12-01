@@ -1766,7 +1766,10 @@ impl App {
             },
             (View::List, KeyCode::Char('B')) => self.open_build(),
             (View::List, KeyCode::Char('D')) => {
-                self.clean = Some(crate::clean_view::CleanView::open());
+                // A view that still removes items is opened again, so its queue and progress stay.
+                if !self.clean.as_ref().is_some_and(|c| c.running) {
+                    self.clean = Some(crate::clean_view::CleanView::open());
+                }
                 self.view = View::Clean;
             }
             (View::Clean, code) => {

@@ -5,6 +5,7 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- `D` opens the same disk cleanup view again while it still removes items, so the queue and progress stay
 - Disk cleanup: `y` on a report-only item copies its command or path
 - The pinned window leaves an empty line between the sessions and the machine lines
 - Disk cleanup's group titles say plainly whether each group is safe, what you lose, and who removes it
