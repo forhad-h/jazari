@@ -799,6 +799,50 @@ impl BuildView {
     }
 }
 
+/// What the supervisor does now, for the "Now" line at the top of the Build view.
+pub fn now_line(snap: &Snapshot, now: f64) -> String {
+    if !snap.supervisor {
+        return "The supervisor is stopped, so no task starts. Run `jazari build supervisor` to start it.".into();
+    }
+    let running: Vec<&TaskRow> = snap.tasks.iter().filter(|t| t.status == "running").collect();
+    match running.as_slice() {
+        [t] => return format!("Working on #{} {} · {}: {} · {}", t.id, t.product, t.role, t.title, task_step(t, now)),
+        [] => {}
+        many => {
+            let ids: Vec<String> = many.iter().map(|t| format!("#{} {}", t.id, t.product)).collect();
+            return format!("Working on {} tasks: {}", many.len(), ids.join(", "));
+        }
+    }
+    let queued = snap.tasks.iter().filter(|t| t.status == "queued").count();
+    let waiting = snap.needs_you().len();
+    // The limits line ends with what jazari would do now: "jazari would wait: <reason>".
+    let wait = snap.limits.rsplit(" · ").next().and_then(|l| l.strip_prefix("jazari would wait: "));
+    match (queued, wait) {
+        (0, _) if waiting > 0 => format!("Waiting for you: {waiting} {} your answer or approval. No other task is queued.", if waiting == 1 { "task needs" } else { "tasks need" }),
+        (0, _) => "Idle: no task is queued.".into(),
+        (_, Some(reason)) => format!("Waiting before the next of {queued} queued {}: {reason}", if queued == 1 { "task" } else { "tasks" }),
+        _ => format!("Starting the next of {queued} queued {}.", if queued == 1 { "task" } else { "tasks" }),
+    }
+}
+
+/// The current step of a running task, or why a blocked or failed task stopped. Empty for the
+/// other tasks.
+pub fn task_step(t: &TaskRow, now: f64) -> String {
+    let first = |s: &str| s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
+    match t.status.as_str() {
+        "running" => format!("running for {}", crate::ui::fmt_duration(now - t.updated)),
+        "blocked" => match (&t.approval, &t.question) {
+            (Some(a), _) => format!("waits for your approval: {a}"),
+            (None, Some(q)) => format!("waits for your answer: {}", first(q)),
+            _ if !t.summary.trim().is_empty() => first(&t.summary),
+            _ => "blocked, with no reason given".into(),
+        },
+        "failed" if !t.summary.trim().is_empty() => first(&t.summary),
+        "failed" => "failed, with no reason given".into(),
+        _ => String::new(),
+    }
+}
+
 /// The status line when a key waits for the command line that runs now.
 const STILL_RUNNING: &str = "A command is still running. Wait for its reply.";
 /// The status line while a write or a command waits for the presence check.
@@ -935,6 +979,53 @@ mod tests {
             supervisor: true,
             current: Some("shop".into()),
             exists: true,
+        }
+    }
+
+    #[test]
+    fn the_now_line_says_what_the_supervisor_does() {
+        let mut s = snap();
+        s.limits = "5-hour 10% used · jazari would wait: the 5-hour limit is used up".into();
+        assert_eq!(now_line(&s, 0.0), "Waiting before the next of 1 queued task: the 5-hour limit is used up");
+        s.limits = "5-hour 10% used · jazari would start a task now".into();
+        assert_eq!(now_line(&s, 0.0), "Starting the next of 1 queued task.");
+        s.tasks.retain(|t| t.status != "queued");
+        assert!(now_line(&s, 0.0).starts_with("Waiting for you: 2 tasks need"));
+        s.tasks.clear();
+        assert_eq!(now_line(&s, 0.0), "Idle: no task is queued.");
+        s.tasks.push(TaskRow { updated: 100.0, ..row(12, "running", None, None) });
+        assert_eq!(now_line(&s, 340.0), "Working on #12 shop · engineer: task 12 · running for 4m");
+        s.supervisor = false;
+        assert!(now_line(&s, 0.0).starts_with("The supervisor is stopped"));
+    }
+
+    #[test]
+    fn each_task_shows_its_step_or_why_it_stopped() {
+        assert_eq!(task_step(&TaskRow { updated: 0.0, ..row(1, "running", None, None) }, 7200.0), "running for 2h");
+        assert_eq!(task_step(&row(2, "blocked", None, Some("deploy: to production")), 0.0), "waits for your approval: deploy: to production");
+        assert_eq!(task_step(&row(3, "blocked", Some("\nWhich provider?\n1. Twilio"), None), 0.0), "waits for your answer: Which provider?");
+        assert_eq!(task_step(&TaskRow { summary: "tests fail on CI\nlog: …".into(), ..row(4, "failed", None, None) }, 0.0), "tests fail on CI");
+        assert_eq!(task_step(&row(5, "failed", None, None), 0.0), "failed, with no reason given");
+        assert_eq!(task_step(&TaskRow { summary: "set aside until the founder says how to go on".into(), ..row(6, "blocked", None, None) }, 0.0), "set aside until the founder says how to go on");
+        assert_eq!(task_step(&row(7, "queued", None, None), 0.0), "");
+    }
+
+    #[test]
+    fn the_build_view_shows_the_now_line_and_the_reasons_at_both_sizes() {
+        let mut s = snap();
+        s.tasks.push(TaskRow { summary: "tests fail on CI".into(), ..row(11, "failed", None, None) });
+        let (mut v, _, _) = BuildView::for_tests(s, true);
+        v.focus = Pane::Tasks;
+        for (w, h) in [(182, 37), (110, 33)] {
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            term.draw(|f| crate::build_ui::draw(f, f.area(), &v)).unwrap();
+            let buf = term.backend().buffer();
+            let rows: Vec<String> = (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect()).collect();
+            let all = rows.join("\n");
+            assert!(rows[1].contains(" Now Starting the next of 1 queued task."), "{w}x{h}: {}", rows[1]);
+            for needle in ["· waits for your approval: deploy", "· waits for your answer: Which", "· tests fail on CI"] {
+                assert!(all.contains(needle), "{w}x{h}: {needle} missing\n{all}");
+            }
         }
     }
 

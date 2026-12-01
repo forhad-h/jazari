@@ -109,7 +109,7 @@ fn status_glyph(s: Status, tick: u64) -> &'static str {
     }
 }
 
-fn fmt_duration(secs: f64) -> String {
+pub(crate) fn fmt_duration(secs: f64) -> String {
     let s = secs.max(0.0) as u64;
     match s {
         0..60 => format!("{s}s"),

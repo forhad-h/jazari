@@ -5,6 +5,7 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- Build view: a "Now" line says what the supervisor does, and each task shows its step or why it is blocked or failed
 - Build view: `esc` and `B` leave the view while a `/` command runs; its reply shows when you open the view again
 - An empty session list shows a "Next" block: the Build view, `jazari build new` and `jazari build telegram pair`
 - The `c` launch list shows "Working with jazari · always on" as a locked row

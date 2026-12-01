@@ -65,13 +65,21 @@ pub fn draw(f: &mut Frame, area: Rect, v: &BuildView) {
 
     let needs = v.snap.needs_you();
     let needs_h = if first.is_some() { 0 } else { needs.len().clamp(1, NEEDS_ROWS) as u16 + 1 };
+    let now_h = if first.is_some() { 0 } else { 1 };
     let input_h = if v.input.is_some() || v.line_open { 3 } else { 0 };
-    let [needs_area, panes, input_area, status_area] =
-        Layout::vertical([Constraint::Length(needs_h), Constraint::Min(3), Constraint::Length(input_h), Constraint::Length(2)]).areas(inner);
+    let [now_area, needs_area, panes, input_area, status_area] = Layout::vertical([
+        Constraint::Length(now_h),
+        Constraint::Length(needs_h),
+        Constraint::Min(3),
+        Constraint::Length(input_h),
+        Constraint::Length(2),
+    ])
+    .areas(inner);
 
     if let Some(text) = first {
         f.render_widget(Paragraph::new(Line::from(dim(format!(" {text}")))).wrap(Wrap { trim: false }), panes);
     } else {
+        draw_now(f, now_area, v);
         draw_needs(f, needs_area, v, &needs);
         let [left, right] = Layout::horizontal([Constraint::Percentage(30), Constraint::Percentage(70)]).areas(panes);
         draw_products(f, left, v);
@@ -89,6 +97,14 @@ pub fn draw(f: &mut Frame, area: Rect, v: &BuildView) {
         draw_input(f, input_area, input);
     }
     draw_status(f, status_area, v);
+}
+
+/// One line: what the supervisor does now.
+fn draw_now(f: &mut Frame, area: Rect, v: &BuildView) {
+    let text = crate::build_view::now_line(&v.snap, crate::now());
+    let style = if v.snap.supervisor { Style::new() } else { Style::new().fg(Color::Yellow) };
+    let line = Line::from(vec![Span::styled(" Now ", Style::new().fg(ACCENT).bold()), Span::styled(cut(&text, (area.width as usize).saturating_sub(6)), style)]);
+    f.render_widget(Paragraph::new(line), area);
 }
 
 fn draw_needs(f: &mut Frame, area: Rect, v: &BuildView, needs: &[&TaskRow]) {
@@ -159,6 +175,7 @@ fn draw_tasks(f: &mut Frame, area: Rect, v: &BuildView) {
         return;
     }
     let w = inner.width as usize;
+    let now = crate::now();
     let mut lines = Vec::new();
     for i in window(tasks.len(), v.sel_task, inner.height as usize) {
         let t = tasks[i];
@@ -166,11 +183,24 @@ fn draw_tasks(f: &mut Frame, area: Rect, v: &BuildView) {
         let role = format!(" {:<14} ", cut(&t.role, 14));
         let mark = if t.answered_by.is_some() { " · answered by jazari" } else { "" };
         let used = lead.chars().count() + 8 + role.chars().count() + mark.chars().count();
+        // The title keeps at least half of the room after the role, and the step or the reason
+        // gets the rest.
+        let room = w.saturating_sub(used + 1);
+        let step = crate::build_view::task_step(t, now);
+        let (title, step) = if step.is_empty() {
+            (cut(&t.title, room), String::new())
+        } else {
+            let title_w = t.title.chars().count().min((room / 2).max(room.saturating_sub(step.chars().count() + 3)));
+            let title = cut(&t.title, title_w);
+            let left = room.saturating_sub(title.chars().count() + 3);
+            (title, format!(" · {}", cut(&step, left)))
+        };
         let line = Line::from(vec![
             Span::raw(lead),
             Span::styled(format!("{:<8}", t.status), status_style(&t.status)),
             dim(role),
-            Span::raw(cut(&t.title, w.saturating_sub(used + 1))),
+            Span::raw(title),
+            Span::styled(step, status_style(&t.status)),
             dim(mark.to_string()),
         ]);
         lines.push(if v.focus == Pane::Tasks && i == v.sel_task { line.style(HIGHLIGHT) } else { line });
@@ -187,6 +217,11 @@ fn draw_details(f: &mut Frame, area: Rect, t: &TaskRow, v: &BuildView) {
         Line::from(Span::raw(t.title.clone()).bold()),
         Line::from(vec![label("status"), Span::styled(t.status.clone(), status_style(&t.status)), dim(format!(" · {}", t.role))]),
     ];
+    let step = crate::build_view::task_step(t, crate::now());
+    // A question or an approval has its own lines further down.
+    if !step.is_empty() && !t.waits() {
+        lines.push(Line::from(vec![label(if t.status == "running" { "now" } else { "reason" }), Span::raw(step)]));
+    }
     if let Some(b) = &t.branch {
         lines.push(Line::from(vec![label("branch"), Span::raw(b.clone())]));
     }

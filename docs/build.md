@@ -527,10 +527,16 @@ Two parts of jazari send the manifest to Claude:
 questions that workers ask you. Each product's team also shows in the session list. See
 "jazari's teams in the session list".
 
+- **Now:** what the supervisor does now. It names the task that runs and how long it has run.
+  When no task runs, it says why the next queued task waits, for example a usage limit. It also says when no task is
+  queued, when only your answers are missing, and when the supervisor is stopped.
 - **Needs you:** every blocked task with a question or an approval, oldest first.
 - **Products:** each product's mode, and how many tasks run, wait for you or wait in the queue.
 - **Tasks:** the selected product's tasks, in the same order as `jazari build tasks`. A task whose
   question jazari answered by itself shows "answered by jazari", so you can check the answer.
+  After its title, each task shows its step or its reason. A running task shows how long it has
+  run. A blocked task shows what it waits for. A failed task shows the first line of its summary.
+  The details show the same text on a `now` or `reason` line.
   The details of an answered task show the last answer and where it came from, for example
   `Answered from Telegram: Try again · 14:02`.
 - An answer applies only once. If you answer a task that was answered already in another place,
@@ -580,7 +586,7 @@ the build shell (`jazari build`) and Telegram. Examples are `/idea`, `/task`, `/
   While the box is open, `a`, `y`, `d` and the digits do not act on the task behind it.
 - jazari sorts a normal message without `/` as in Telegram. The sorting can take up to 30 seconds,
   and you can go on using the view in that time. `esc` and `B` still leave the view while a
-  command runs. The command goes on, and the reply shows when you open the Build view again.
+  command runs. The command keeps running, and the reply shows when you open the Build view again.
 - Some commands ask for Touch ID or the Mac password in the shell, and they ask for it here too.
   These are answers, approvals, accepted proposals, new products, ideas, tasks, `/retry`, `/mode`,
   `/autoanswer` and `/ci`. Without
