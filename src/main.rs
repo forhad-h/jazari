@@ -284,7 +284,25 @@ pub fn now() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Whether a panic message says that printing failed because the reader of stdout went away.
+fn is_closed_stdout(msg: &str) -> bool {
+    msg.starts_with("failed printing to stdout") && msg.contains("Broken pipe")
+}
+
+/// `jazari ... | head` closes the pipe early: stop quietly, as other tools do, with no panic text.
+fn exit_quietly_on_closed_stdout() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = info.payload().downcast_ref::<String>().map(String::as_str).or_else(|| info.payload().downcast_ref::<&str>().copied());
+        if msg.is_some_and(is_closed_stdout) {
+            std::process::exit(0);
+        }
+        previous(info)
+    }));
+}
+
 fn main() -> anyhow::Result<()> {
+    exit_quietly_on_closed_stdout();
     let cmd = Cli::parse().top.and_then(Top::into_cmd);
     let quiet = matches!(cmd, Some(Cmd::Hook | Cmd::Statusline | Cmd::Context(_) | Cmd::Guard { .. }))
         || matches!(&cmd, Some(Cmd::Answer(a)) if a.hook);
@@ -367,6 +385,13 @@ fn dispatch(cmd: Option<Cmd>) -> anyhow::Result<()> {
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    #[test]
+    fn a_closed_stdout_is_told_from_other_panics() {
+        assert!(is_closed_stdout("failed printing to stdout: Broken pipe (os error 32)"));
+        assert!(!is_closed_stdout("failed printing to stdout: No space left on device (os error 28)"));
+        assert!(!is_closed_stdout("index out of bounds"));
+    }
 
     /// The docs that sessions and people read, with every command line in them checked.
     const DOCS: [(&str, &str); 16] = [
