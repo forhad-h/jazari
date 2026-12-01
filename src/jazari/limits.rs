@@ -105,7 +105,7 @@ pub struct Caps {
 const CAP_KEYS: [&str; 4] = ["max_5h_pct", "max_7d_pct", "max_tokens_5h", "max_tokens_7d"];
 
 impl Caps {
-    fn from_settings(j: &Value) -> Caps {
+    pub fn from_settings(j: &Value) -> Caps {
         let pct = |k: &str| j[k].as_u64().filter(|n| (1..=100).contains(n)).map(|n| n as u32);
         let tokens = |k: &str| j[k].as_u64().filter(|n| *n > 0);
         Caps { max_5h_pct: pct("max_5h_pct"), max_7d_pct: pct("max_7d_pct"), max_tokens_5h: tokens("max_tokens_5h"), max_tokens_7d: tokens("max_tokens_7d") }
@@ -208,13 +208,14 @@ fn window_start(w: Option<Window>, span: f64, now: f64) -> f64 {
 /// count as this one.
 pub const DEFAULT_TOKEN: &str = "default";
 
-/// Adds up the input and output tokens of the task runs that ended in each window. Cached reads
-/// and jazari's other small model calls are not counted.
+/// [`spent_on`] the default token.
+#[cfg(test)]
 pub fn spent(store: &Store, l: &Limits, now: f64) -> anyhow::Result<Spent> {
     spent_on(store, l, DEFAULT_TOKEN, now)
 }
 
-/// [`spent`] for the runs on one Claude token.
+/// Adds up the input and output tokens of the task runs on one Claude token that ended in each
+/// window. Cached reads and jazari's other small model calls are not counted.
 pub fn spent_on(store: &Store, l: &Limits, token: &str, now: f64) -> anyhow::Result<Spent> {
     Ok(Spent {
         tokens_5h: store.tokens_since_on(window_start(l.five_hour, FIVE_HOURS, now), token)?,

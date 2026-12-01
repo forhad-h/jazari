@@ -1233,7 +1233,8 @@ impl Ops for Machine {
     }
 
     fn limits(&self) -> anyhow::Result<String> {
-        super::limits_report(&super::open()?, &limits::plan().profile(), &limits::caps(), crate::now()).map(|s| s.trim_end().to_string())
+        // Per Claude token, with the one in use (token wiring).
+        super::limits_report(&super::open()?, &super::schedule::saved(), crate::now()).map(|s| s.trim_end().to_string())
     }
 
     fn messages(&self, id: Option<i64>) -> anyhow::Result<String> {

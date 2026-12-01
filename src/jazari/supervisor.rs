@@ -30,7 +30,7 @@
 use super::card::Card;
 use super::ci::{self, GitHub};
 use super::git::{Stage, Staged};
-use super::limits::{self, Decision, Profile};
+use super::limits::{self, Profile};
 use super::personas::{self, Tier};
 use super::routine;
 use super::schedule;
@@ -174,8 +174,11 @@ pub struct Deps<'a> {
     /// Pushes task branches and reads their CI runs, for products with CI on GitHub turned on.
     pub github: &'a dyn GitHub,
     pub profile: Profile,
-    /// The founder's usage caps, read again on each tick so a change needs no restart.
-    pub caps: &'a dyn Fn() -> limits::Caps,
+    /// The saved Claude tokens with their plans and caps, and whether automatic switching is on.
+    /// Read again on each tick, so a change needs no restart.
+    pub tokens: &'a dyn Fn() -> schedule::Tokens,
+    /// A saved token's secret, by its id. Only the run's environment gets it.
+    pub secret: &'a dyn Fn(&str) -> Option<String>,
     pub now: &'a dyn Fn() -> f64,
     pub paused: &'a dyn Fn() -> bool,
     /// The product's work folder: the only folder its container mounts.
@@ -336,7 +339,7 @@ fn needs_no_tokens(d: &Deps, t: &Task) -> bool {
 /// Records a run that took jazari's tokens past a cap, once per window. The run is never stopped
 /// for the budget; this tells how far the estimates were off.
 fn note_overshoot(d: &Deps, task: &Task, estimate: Option<u64>, used: u64, token: &str) {
-    let caps = schedule::tokens(&(d.caps)()).into_iter().find(|t| t.id == token).map(|t| t.caps).unwrap_or_default();
+    let caps = (d.tokens)().list.into_iter().find(|t| t.id == token).map(|t| t.caps).unwrap_or_default();
     let now = (d.now)();
     for (name, room) in limits::budget(d.store, &caps, token, now).rooms() {
         if room.used <= room.cap {
@@ -986,22 +989,17 @@ pub fn tick(d: &Deps) -> anyhow::Result<Tick> {
     retry_merges(d)?;
     poll_ci(d)?;
     let now = (d.now)();
-    // Today all work runs on one Claude token; the scheduler keeps its state per token.
-    let token = schedule::tokens(&(d.caps)()).remove(0);
-    // A stop by Claude's usage windows or a full token cap: only work that needs no tokens starts.
-    let gate = match limits::backoff_until(d.store, &token.id).filter(|t| *t > now) {
-        Some(until) => Some((until, "a usage limit refused the last run".to_string(), format!("backoff:{until:.0}"))),
-        None => match limits::check_token(d.store, &d.profile, &token.caps, &token.id, now) {
-            Decision::Sleep { until, reason, key } => Some((until, reason, key)),
-            Decision::Go => None,
-        },
-    };
-    let budget = limits::budget(d.store, &token.caps, &token.id, now);
-    let was_low = schedule::was_low(d.store, &token.id);
-    if gate.is_none() {
+    // Each saved token's own stop (Claude's usage windows, a refusal, a full token cap) and
+    // budget. A stopped token starts only work that needs no tokens.
+    let tokens = (d.tokens)();
+    let named = tokens.named();
+    let mut on: Vec<schedule::OnToken> = tokens.list.iter().map(|t| schedule::on_token(d.store, t, named, now)).collect();
+    // jazari's own calls on the host use the token in use, so they wait while it is stopped.
+    let host = schedule::choose(&[], &on, tokens.auto_switch, named, now).token.map(|i| &on[i]);
+    if let Some(t) = host.filter(|t| t.gate.is_none()) {
         learn(d, now);
         // The retro uses the strong model, so it waits while the budget is low.
-        if !schedule::is_low(&budget, was_low) {
+        if !schedule::is_low(&t.budget, t.was_low) {
             retro(d, now);
         }
     }
@@ -1010,9 +1008,15 @@ pub fn tick(d: &Deps) -> anyhow::Result<Tick> {
     loop {
         let ready = d.store.ready_tasks_except(&held)?;
         let cands = schedule::candidates(d.store, &ready, &|t| needs_no_tokens(d, t))?;
-        let plan = schedule::pick(&cands, &budget, gate.as_ref().map(|(until, reason, _)| (*until, reason.as_str())), was_low, now);
-        schedule::remember_low(d.store, &token.id, plan.low);
-        let (task, estimate) = match plan.choice {
+        let chosen = schedule::choose(&cands, &on, tokens.auto_switch, named, now);
+        for (o, plan) in on.iter().zip(&chosen.plans) {
+            schedule::remember_low(d.store, &o.token.id, plan.low);
+        }
+        let gate = match chosen.token {
+            Some(i) => on[i].gate.clone(),
+            None => Some((now + HOLD_SECS, schedule::NO_TOKEN.to_string(), format!("no-token:{:.0}", (now / 3600.0).floor()))),
+        };
+        let (task, estimate) = match chosen.plan.choice {
             schedule::Choice::Run { id, estimate } => (ready.into_iter().find(|t| t.id == id).expect("the picked task is ready"), estimate),
             schedule::Choice::Wait { until, reason } => {
                 return Ok(match &gate {
@@ -1027,7 +1031,7 @@ pub fn tick(d: &Deps) -> anyhow::Result<Tick> {
                 });
             }
             schedule::Choice::Empty => {
-                if let Some((until, reason, key)) = &gate {
+                if let (Some((until, reason, key)), Some(_)) = (&gate, chosen.token) {
                     announce_sleep(d, *until, reason, key);
                     return Ok(Tick::Sleeping { until: *until });
                 }
@@ -1040,7 +1044,19 @@ pub fn tick(d: &Deps) -> anyhow::Result<Tick> {
                 return Ok(Tick::Idle);
             }
         };
-        match run_task(d, &task, now, Some(estimate).filter(|e| *e > 0), &token.id) {
+        // The token's secret, read just before the run. A token whose secret is gone is left
+        // out, and the choice is made again.
+        let run_on = match chosen.token {
+            Some(i) => match (d.secret)(&on[i].token.id) {
+                Some(secret) => Some(RunOn { token: on[i].token, secret, auto: chosen.auto, why: switch_why(&on, &chosen, i) }),
+                None => {
+                    on.remove(i);
+                    continue;
+                }
+            },
+            None => None,
+        };
+        match run_task(d, &task, now, Some(estimate).filter(|e| *e > 0), run_on.as_ref()) {
             Ok(t) => return Ok(t),
             Err(e) => {
                 d.store.set_status(task.id, "queued", None, None, now)?;
@@ -1116,9 +1132,50 @@ fn improve(d: &Deps, held: &[String], now: f64) -> anyhow::Result<bool> {
     Ok(false)
 }
 
+/// The Claude token a task runs on, as the scheduler chose it before the task.
+struct RunOn<'a> {
+    token: &'a schedule::Token,
+    /// Only the run's environment gets it; records keep the token's id.
+    secret: String,
+    /// Automatic switching chose it, because the tokens before it can't run a task now.
+    auto: bool,
+    /// Why this token, for the audit record of a switch.
+    why: String,
+}
+
+/// Why the chosen token runs the task: the first token in the order, or why the first one can't.
+fn switch_why(on: &[schedule::OnToken], chosen: &schedule::Chosen, i: usize) -> String {
+    if i == 0 {
+        return format!("{} is first in the order", on[0].token.name);
+    }
+    match (&on[0].gate, &chosen.plans[0].choice) {
+        (Some((_, reason, _)), _) => reason.clone(),
+        (None, schedule::Choice::Wait { reason, .. }) => format!("{}: {reason}", on[0].token.name),
+        _ => format!("{} can't run a task now", on[0].token.name),
+    }
+}
+
+/// The kv key of the token that the last run started on: its id, whether automatic switching
+/// chose it, why, and when.
+const IN_USE: &str = "claude_in_use";
+
+/// Notes the token a run starts on. When it is not the token of the run before, the audit record
+/// gets `token.switched` with the ids only, never a secret. A return to the first token after an
+/// automatic switch counts as automatic too.
+fn note_token(d: &Deps, on: &RunOn, task: i64) {
+    let before: Option<serde_json::Value> = d.store.get(IN_USE).ok().flatten().and_then(|t| serde_json::from_str(&t).ok());
+    let from = before.as_ref().and_then(|b| b["id"].as_str().map(String::from)).unwrap_or_else(|| limits::DEFAULT_TOKEN.to_string());
+    let auto = on.auto || (from != on.token.id && before.as_ref().is_some_and(|b| b["auto"] == true));
+    if from != on.token.id {
+        (d.audit)("token.switched", json!({ "from": from, "to": on.token.id, "why": on.why, "auto": auto, "task": task }));
+        note(&Card::new("🔀", format!("Claude token: {}", on.token.name), format!("Task #{task} and the next ones run on {}.", on.token.name)).why(format!("{}.", capital(&on.why))));
+    }
+    let _ = d.store.put(IN_USE, &json!({ "id": on.token.id, "auto": on.auto, "why": on.why, "at": (d.now)() }).to_string());
+}
+
 /// Runs one task on a Claude token, with the tokens the scheduler expects it to use. An error
-/// means its product couldn't be set up; nothing was spent.
-fn run_task(d: &Deps, task: &Task, now: f64, estimate: Option<u64>, token: &str) -> anyhow::Result<Tick> {
+/// means its product couldn't be set up, or no token is stored; nothing was spent.
+fn run_task(d: &Deps, task: &Task, now: f64, estimate: Option<u64>, on: Option<&RunOn>) -> anyhow::Result<Tick> {
     let product = d.store.product(&task.product)?.ok_or_else(|| anyhow::anyhow!("task #{} names a missing product", task.id))?;
     let repo = PathBuf::from(&product.repo);
     let branch = worker::branch(task);
@@ -1132,6 +1189,8 @@ fn run_task(d: &Deps, task: &Task, now: f64, estimate: Option<u64>, token: &str)
         (d.audit)("stage.skipped", json!({ "task": task.id, "branch": branch, "approved": approved }));
         return Ok(Tick::Ran { task: task.id, kind: Kind::Done });
     }
+    let Some(on) = on else { anyhow::bail!("{}", schedule::NO_TOKEN) };
+    let token = on.token.id.as_str();
     let work = (d.work)(&product.name);
     let container = (d.ensure)(&product.name, &work.to_string_lossy(), &allowed(d, &repo, &base))?;
     let item = format!("task-{}", task.id);
@@ -1171,7 +1230,9 @@ fn run_task(d: &Deps, task: &Task, now: f64, estimate: Option<u64>, token: &str)
         read_only: judge,
     };
     let started = (d.now)();
-    let outcome = worker::run(d.runner, task, &setup);
+    note_token(d, on, task.id);
+    // The run keeps this token to its end, whatever changes in the saved tokens meanwhile.
+    let outcome = worker::run_with(d.runner, task, &setup, &on.secret);
     refused_hosts(d, task, started);
     // Cancelled while it ran: the run counts toward the usage, and nothing of it is merged.
     if d.store.task(task.id)?.is_some_and(|t| t.status == super::store::CANCELLED) {
@@ -1768,6 +1829,8 @@ mod tests {
         checks: RefCell<Vec<(i32, String)>>,
         /// The bundle step fails, as when a worker made no commits.
         no_bundle: Cell<bool>,
+        /// The token secret each Claude run got.
+        tokens: RefCell<Vec<String>>,
     }
 
     impl Script {
@@ -1817,6 +1880,13 @@ mod tests {
                     Ok(0)
                 }
             }
+        }
+
+        fn run_as(&self, c: &str, dir: &str, command: &[String], token: Option<&str>, line: &mut dyn FnMut(&str)) -> anyhow::Result<i32> {
+            if let Some(t) = token {
+                self.tokens.borrow_mut().push(t.to_string());
+            }
+            self.run(c, dir, command, token.is_some(), line)
         }
     }
 
@@ -1957,6 +2027,12 @@ mod tests {
         /// Set to write task reports into a scratch folder.
         build_dir: Option<PathBuf>,
         caps: Cell<limits::Caps>,
+        /// The saved tokens; None: the `default` token alone, with `caps`.
+        tokens: RefCell<Option<schedule::Tokens>>,
+        /// Tokens with no secret stored.
+        no_secret: RefCell<Vec<String>>,
+        /// Each audit record with its data.
+        records: RefCell<Vec<(String, serde_json::Value)>>,
         /// Telegram can't be reached: every send fails.
         down: Cell<bool>,
         /// Telegram takes this many sends, then refuses the rest.
@@ -1988,6 +2064,9 @@ mod tests {
                 allowed: RefCell::default(),
                 build_dir: None,
                 caps: Cell::default(),
+                tokens: RefCell::default(),
+                no_secret: RefCell::default(),
+                records: RefCell::default(),
                 down: Cell::new(false),
                 takes: Cell::new(None),
                 buttons: RefCell::default(),
@@ -2023,15 +2102,20 @@ mod tests {
                 self.buttons.borrow_mut().push(b.iter().map(|(_, data)| data.clone()).collect());
                 Ok(Some(500 + self.sent.borrow().len() as i64))
             };
-            let audit = |k: &str, _v: serde_json::Value| self.audit.borrow_mut().push(k.to_string());
-            let caps = || self.caps.get();
+            let audit = |k: &str, v: serde_json::Value| {
+                self.audit.borrow_mut().push(k.to_string());
+                self.records.borrow_mut().push((k.to_string(), v));
+            };
+            let tokens = || self.tokens.borrow().clone().unwrap_or_else(|| schedule::Tokens::single(self.caps.get(), Plan::Max5.profile()));
+            let secret = |id: &str| (!self.no_secret.borrow().iter().any(|n| n == id)).then(|| format!("secret-{id}"));
             let d = Deps {
                 store: &self.store,
                 runner,
                 repo: &self.repo,
                 github: &self.github,
                 profile: Plan::Max5.profile(),
-                caps: &caps,
+                tokens: &tokens,
+                secret: &secret,
                 now: &now,
                 paused: &paused,
                 work: &work,
@@ -2271,7 +2355,7 @@ mod tests {
             let notify = |_t: &str, _b: &[Button]| {};
             let audit = |_k: &str, _v: serde_json::Value| {};
             let deps = Deps {
-                store: &w.store, runner: &w.runner, repo: &w.repo, github: &w.github, profile: Plan::Max5.profile(), caps: &limits::Caps::default, now, paused: &paused, work: &work,
+                store: &w.store, runner: &w.runner, repo: &w.repo, github: &w.github, profile: Plan::Max5.profile(), tokens: &|| schedule::Tokens::single(limits::Caps::default(), Plan::Max5.profile()), secret: &|_| Some("s".into()), now, paused: &paused, work: &work,
                 ensure: &ensure, denied: &denied, reset: &reset, skills: &skills, llm: &failing, retro_llm: &failing, calibrate: &|| Ok(None), profile_file: &profile_file, notify: &notify, audit: &audit, build_dir: None,
             };
             tick(&deps).unwrap()
@@ -3010,6 +3094,129 @@ mod tests {
         assert_eq!(w.tick(), Tick::Sleeping { until: 1000.0 + BACKOFF_SECS });
         w.now.set(1000.0 + BACKOFF_SECS + 1.0);
         assert!(matches!(w.tick(), Tick::Ran { .. }));
+    }
+
+    fn tok(id: &str) -> schedule::Token {
+        schedule::Token { id: id.into(), name: id.into(), caps: limits::Caps::default(), profile: schedule::token_profile(Plan::Max5, false) }
+    }
+
+    fn use_tokens(w: &World, ids: &[&str], auto_switch: bool) {
+        *w.tokens.borrow_mut() = Some(schedule::Tokens { list: ids.iter().map(|id| tok(id)).collect(), auto_switch });
+    }
+
+    /// Claude refused the last run on `id`, until its 5-hour window resets at 5000.
+    fn full_until_5000(w: &World, id: &str) {
+        let l = limits::Limits { five_hour: Some(limits::Window { used_pct: 100.0, resets_at: 5000.0, allowed: false }), seven_day: None };
+        limits::save_reading(&w.store, id, &l).unwrap();
+    }
+
+    fn switches(w: &World) -> Vec<serde_json::Value> {
+        w.records.borrow().iter().filter(|(k, _)| k == "token.switched").map(|(_, v)| v.clone()).collect()
+    }
+
+    #[test]
+    fn with_one_default_token_the_run_gets_its_secret_and_nothing_switches() {
+        let w = World::new(vec![done(json!({}))]);
+        let id = w.add("Build login");
+        assert!(matches!(w.tick(), Tick::Ran { .. }));
+        assert_eq!(*w.runner.tokens.borrow(), ["secret-default"]);
+        assert_eq!(w.store.runs_for(id).unwrap()[0].token.as_deref(), Some("default"));
+        assert!(w.store.get("limits").unwrap().is_some(), "the old key is still written for old readers");
+        assert!(switches(&w).is_empty());
+    }
+
+    #[test]
+    fn a_spent_token_waits_with_switching_off_and_the_next_token_runs_with_it_on() {
+        let w = World::new(vec![done(json!({}))]);
+        use_tokens(&w, &["a", "b"], false);
+        w.store.put(IN_USE, r#"{"id": "a"}"#).unwrap();
+        full_until_5000(&w, "a");
+        let id = w.add("Build login");
+        assert!(matches!(w.tick(), Tick::Sleeping { until } if until > 5000.0));
+        assert!(w.runner.tokens.borrow().is_empty() && w.sent.borrow().is_empty());
+        use_tokens(&w, &["a", "b"], true);
+        assert_eq!(w.tick(), Tick::Ran { task: id, kind: Kind::Done });
+        assert_eq!(*w.runner.tokens.borrow(), ["secret-b"]);
+        assert_eq!(w.store.runs_for(id).unwrap()[0].token.as_deref(), Some("b"));
+        assert_eq!(switches(&w), [json!({ "from": "a", "to": "b", "why": "a: the 5-hour limit is used up", "auto": true, "task": id })]);
+        assert!(!w.records.borrow().iter().any(|(_, v)| v.to_string().contains("secret-")), "an audit record never holds a secret");
+        assert!(w.sent.borrow().is_empty(), "a switch needs no decision, so it isn't pushed");
+    }
+
+    #[test]
+    fn a_refusal_marks_only_its_token_and_the_work_goes_back_after_the_reset() {
+        let w = World::new(vec![vec![limit_line(1.0, "rejected")], done(json!({})), done(json!({}))]);
+        w.runner.no_bundle.set(true);
+        use_tokens(&w, &["a", "b"], true);
+        let id = w.add("Build login");
+        assert_eq!(w.tick(), Tick::Ran { task: id, kind: Kind::Limited });
+        assert!(limits::reading_on(&w.store, "a").refused());
+        assert_eq!(limits::reading_on(&w.store, "b"), limits::Limits::default());
+        assert_eq!(w.store.get("limits").unwrap(), None, "the old key belongs to the default token");
+        // The next tick runs the task on the next token at once.
+        assert_eq!(w.tick(), Tick::Ran { task: id, kind: Kind::Done });
+        assert_eq!(*w.runner.tokens.borrow(), ["secret-a", "secret-b"]);
+        // Once the first token's window resets, the work goes back to it.
+        full_until_5000(&w, "a");
+        w.now.set(6000.0);
+        let next = w.add("Build signup");
+        assert_eq!(w.tick(), Tick::Ran { task: next, kind: Kind::Done });
+        assert_eq!(w.runner.tokens.borrow().last().map(String::as_str), Some("secret-a"));
+        let back = switches(&w).pop().unwrap();
+        assert_eq!((back["from"].as_str(), back["to"].as_str(), back["auto"].as_bool()), (Some("b"), Some("a"), Some(true)));
+    }
+
+    #[test]
+    fn a_skipped_token_or_one_without_a_secret_is_never_used() {
+        let w = World::new(vec![done(json!({}))]);
+        let j = json!({"claude_tokens": [{"id": "a", "name": "a", "use": false}, {"id": "b", "name": "b"}, {"id": "c", "name": "c"}]});
+        *w.tokens.borrow_mut() = Some(schedule::tokens_from(&j, &limits::Caps::default(), Plan::Max5, &|_| true));
+        w.no_secret.borrow_mut().push("b".into());
+        w.add("Build login");
+        assert!(matches!(w.tick(), Tick::Ran { .. }));
+        assert_eq!(*w.runner.tokens.borrow(), ["secret-c"]);
+    }
+
+    #[test]
+    fn with_no_token_stored_only_work_that_needs_none_runs() {
+        let w = World::new(vec![]);
+        use_tokens(&w, &[], true);
+        w.add("Build login");
+        assert!(matches!(w.tick(), Tick::Sleeping { .. }));
+        assert!(w.runner.of("claude").is_empty());
+    }
+
+    /// A runner that moves another token to the top of the order while a worker runs.
+    struct SwitchDuringRun<'a> {
+        w: &'a World,
+    }
+
+    impl Runner for SwitchDuringRun<'_> {
+        fn run(&self, c: &str, dir: &str, command: &[String], with_token: bool, line: &mut dyn FnMut(&str)) -> anyhow::Result<i32> {
+            self.w.runner.run(c, dir, command, with_token, line)
+        }
+
+        fn run_as(&self, c: &str, dir: &str, command: &[String], token: Option<&str>, line: &mut dyn FnMut(&str)) -> anyhow::Result<i32> {
+            if token.is_some() {
+                use_tokens(self.w, &["b", "a"], false);
+            }
+            self.w.runner.run_as(c, dir, command, token, line)
+        }
+    }
+
+    #[test]
+    fn a_running_worker_keeps_its_token_and_the_next_task_gets_the_new_one() {
+        let w = World::new(vec![done(json!({})), done(json!({}))]);
+        w.runner.no_bundle.set(true);
+        use_tokens(&w, &["a", "b"], false);
+        let first = w.add("Build login");
+        assert_eq!(w.tick_with(&SwitchDuringRun { w: &w }), Tick::Ran { task: first, kind: Kind::Done });
+        assert_eq!(w.store.runs_for(first).unwrap()[0].token.as_deref(), Some("a"));
+        assert!(limits::reading_on(&w.store, "a").five_hour.is_some(), "the reading goes to the run's own token");
+        let second = w.add("Build signup");
+        assert_eq!(w.tick(), Tick::Ran { task: second, kind: Kind::Done });
+        assert_eq!(*w.runner.tokens.borrow(), ["secret-a", "secret-b"]);
+        assert_eq!(w.store.runs_for(second).unwrap()[0].token.as_deref(), Some("b"));
     }
 
     #[test]

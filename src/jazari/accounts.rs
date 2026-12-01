@@ -11,22 +11,19 @@
 //! A setup from before saved entries has one `default` entry of each kind, which reads the old
 //! services, so nothing changes for it.
 //!
-//! [`pick`] decides which token the next task runs on, from plain readings of each token's
-//! usage. It never decides in the middle of a run: a running worker keeps its token.
+//! The scheduler ([`super::schedule::choose`]) decides which token the next task runs on, from
+//! each token's own readings and budget. It never decides in the middle of a run: a running
+//! worker keeps its token.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::HashMap;
 
 /// The id of the entry that a setup from before saved entries has.
 pub const DEFAULT: &str = "default";
 
-/// A window at this percent or more counts as full before a task starts, so a run rarely hits
-/// the limit in the middle and loses its uncommitted work.
+/// On an account that only jazari uses, a window at this percent or more counts as full before a
+/// task starts, so a run rarely hits the limit in the middle and loses its uncommitted work.
 pub const FULL_PCT: f64 = 95.0;
-
-/// How long a full token with no known reset time is skipped before jazari tries it again.
-pub const BACKOFF_SECS: f64 = 15.0 * 60.0;
 
 fn yes() -> bool {
     true
@@ -251,155 +248,19 @@ pub fn remove_bot(bots: &mut Vec<TelegramBot>, active: &str, name: &str) -> anyh
     Ok(bots.remove(i))
 }
 
-// ---------- choosing the token for the next task ----------
+// ---------- the token in use ----------
 
-/// What jazari knows of one token's usage. Each part is optional: a token with no reading yet can
-/// start a task, and its first run gives a reading.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Reading {
-    /// When the reading was taken.
-    pub at: f64,
-    /// Percent of the 5-hour window used.
-    pub used_5h: Option<f64>,
-    /// Percent of the 7-day window used.
-    pub used_7d: Option<f64>,
-    pub resets_5h: Option<f64>,
-    pub resets_7d: Option<f64>,
-    /// The token's own cap is reached, until this time.
-    pub capped_until: Option<f64>,
-    /// Claude refused a run on this token; no run before this time.
-    pub refused_until: Option<f64>,
-}
-
-/// Until when a token can't start a task, or None when it can now. A window at [`FULL_PCT`] or
-/// more is full until it resets. A window whose reset time has passed is not full, even with an
-/// old reading: that is how a token comes back after its reset.
-pub fn full_until(r: &Reading, now: f64) -> Option<f64> {
-    let mut until: Option<f64> = None;
-    let mut block = |t: f64| {
-        if t > now {
-            until = Some(until.map_or(t, |u| u.max(t)));
-        }
-    };
-    if let Some(t) = r.refused_until {
-        block(t);
-    }
-    if let Some(t) = r.capped_until {
-        block(t);
-    }
-    for (used, resets) in [(r.used_5h, r.resets_5h), (r.used_7d, r.resets_7d)] {
-        if used.is_some_and(|u| u >= FULL_PCT) {
-            // With no reset time, the token rests for a while after the reading, then is tried again.
-            block(resets.unwrap_or(r.at + BACKOFF_SECS));
-        }
-    }
-    until
-}
-
-/// Which token the next task runs on.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Pick {
-    /// Run on this token. `auto` says that automatic switching chose it because the tokens before
-    /// it are full; `why` says so in words.
-    Use { id: String, auto: bool, why: String },
-    /// No token can start a task now. `id` is the token that frees first, at `until`.
-    Wait { id: String, until: f64, why: String },
-    /// No token is saved with "use" on.
-    NoToken,
-}
-
-/// The clock time of a timestamp, as notes show it.
-fn clock(ts: f64) -> String {
-    super::store::clock(ts)
-}
-
-/// Picks the token for the next task, before the task starts. Only tokens with "use" on count,
-/// in their order.
-/// - Automatic switching off: the first token only. When it is full, jazari waits for it.
-/// - On: the first token that is not full. When all are full, jazari waits for the one that
-///   frees first.
-///
-/// There is no flapping, because a token leaves only at this decision and comes back only after
-/// its own reset time (or [`BACKOFF_SECS`] when that is unknown). And switching back needs no
-/// rule of its own: once the first token's window resets, it is first again.
-pub fn pick(tokens: &[ClaudeToken], readings: &HashMap<String, Reading>, now: f64, auto_switch: bool) -> Pick {
-    let usable: Vec<&ClaudeToken> = tokens.iter().filter(|t| t.use_it).collect();
-    let Some(first) = usable.first() else { return Pick::NoToken };
-    let until = |t: &ClaudeToken| readings.get(&t.id).and_then(|r| full_until(r, now));
-    let first_full = until(first);
-    let Some(first_until) = first_full else { return Pick::Use { id: first.id.clone(), auto: false, why: format!("{} is first in the order", first.name) } };
-    if !auto_switch {
-        return Pick::Wait { id: first.id.clone(), until: first_until, why: format!("{} is full until {}, and automatic switching is off", first.name, clock(first_until)) };
-    }
-    if let Some(t) = usable.iter().skip(1).find(|t| until(t).is_none()) {
-        return Pick::Use { id: t.id.clone(), auto: true, why: format!("{} is full until {}", first.name, clock(first_until)) };
-    }
-    let (t, at) = usable.iter().filter_map(|t| until(t).map(|u| (t, u))).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap_or((first, first_until));
-    Pick::Wait { id: t.id.clone(), until: at, why: format!("every Claude token is full; {} frees first, at {}", t.name, clock(at)) }
-}
-
-/// The token a run uses: its id, which the store and the audit record keep, and its secret,
-/// which only the run's environment gets. The supervisor's pick before each task reads every
-/// field; until then only the secret is read.
-#[allow(dead_code)]
-pub struct RunToken {
-    pub id: String,
-    pub name: String,
-    pub secret: String,
-    /// Automatic switching chose it.
-    pub auto: bool,
-    pub why: String,
-}
-
-/// What the supervisor does before a task: run it on a token, or wait.
-#[allow(dead_code)]
-pub enum ForRun {
-    Run(RunToken),
-    Wait { until: f64, why: String },
-}
-
-/// [`active_token_for_run`] with the settings and the secret lookup given, for tests.
-pub fn token_for_run(j: &Value, secret: &dyn Fn(&str) -> Option<String>, readings: &HashMap<String, Reading>, now: f64) -> anyhow::Result<ForRun> {
-    // A token with no secret stored can't run anything, so it counts as "don't use".
-    let mut tokens = claude_tokens(j);
-    let secrets: HashMap<String, String> = tokens.iter().filter(|t| t.use_it).filter_map(|t| secret(&t.id).map(|s| (t.id.clone(), s))).collect();
-    for t in &mut tokens {
-        t.use_it = t.use_it && secrets.contains_key(&t.id);
-    }
-    match pick(&tokens, readings, now, auto_switch(j)) {
-        Pick::Use { id, auto, why } => {
-            let name = tokens.iter().find(|t| t.id == id).map(|t| t.name.clone()).unwrap_or_else(|| id.clone());
-            let secret = secrets.get(&id).cloned().unwrap_or_default();
-            Ok(ForRun::Run(RunToken { id, name, secret, auto, why }))
-        }
-        Pick::Wait { until, why, .. } => Ok(ForRun::Wait { until, why }),
-        Pick::NoToken => anyhow::bail!(
-            "no Claude login token for the workers: run `claude setup-token`, then `jazari build claude add <name>` (or {})",
-            super::secrets::how_to_add(super::secrets::CLAUDE_TOKEN)
-        ),
-    }
-}
-
-/// THE SUPERVISOR'S SEAM. The token for the next task, from `settings.json` and the Keychain.
-/// `readings` holds each token's latest usage, keyed by token id; an empty map means "no
-/// reading", and every token then counts as free, so the first usable token in the order runs.
-///
-/// The supervisor calls this just before each task, passes the secret to that run only
-/// (`worker::run_with`), and stores the id with the run. A running worker keeps its token.
-pub fn active_token_for_run(readings: &HashMap<String, Reading>, now: f64) -> anyhow::Result<ForRun> {
-    token_for_run(&settings(), &|id| super::secrets::get(&super::secrets::claude_token_service(id)), readings, now)
-}
-
-/// The token for jazari's own model calls on the host (sorting messages, discussions, the
-/// checks of the judges, learning, the retro), so all of jazari's usage is on its own tokens.
-/// None when no token is stored: the call then uses the founder's own Claude Code login, as
-/// before saved tokens.
+/// The secret of the token in use for jazari's own model calls on the host (sorting messages,
+/// discussions, the checks of the judges, learning, the retro), so all of jazari's usage is on its
+/// own tokens. The token in use is the one the supervisor would run the next task on now
+/// ([`super::schedule::Outlook::in_use`]), so both always agree. None when no token is stored: the
+/// call then uses the founder's own Claude Code login, as before saved tokens.
 #[cfg(not(test))]
 pub fn host_token() -> Option<String> {
-    match active_token_for_run(&HashMap::new(), crate::now()) {
-        Ok(ForRun::Run(t)) if !t.secret.is_empty() => Some(t.secret),
-        _ => None,
-    }
+    let tokens = super::schedule::saved();
+    let in_use = super::open().ok().and_then(|store| super::schedule::outlook(&store, &tokens, crate::now()).ok()?.in_use().map(|t| t.id.clone()));
+    let id = in_use.or_else(|| tokens.list.first().map(|t| t.id.clone()))?;
+    super::secrets::get(&super::secrets::claude_token_service(&id))
 }
 
 /// None in tests, so that a test never reads the Keychain or the real settings.
@@ -634,100 +495,6 @@ mod tests {
         vec![token("a"), token("b"), token("c")]
     }
 
-    fn full(until: f64) -> Reading {
-        Reading { at: 0.0, used_5h: Some(97.0), resets_5h: Some(until), ..Default::default() }
-    }
-
-    fn readings(list: &[(&str, Reading)]) -> HashMap<String, Reading> {
-        list.iter().map(|(id, r)| (id.to_string(), r.clone())).collect()
-    }
-
-    fn used(p: &Pick) -> Option<&str> {
-        match p {
-            Pick::Use { id, .. } => Some(id),
-            _ => None,
-        }
-    }
-
-    #[test]
-    fn the_first_usable_token_in_the_order_runs() {
-        let none = HashMap::new();
-        assert_eq!(used(&pick(&three(), &none, 100.0, false)), Some("a"));
-        let mut t = three();
-        t[0].use_it = false;
-        assert_eq!(used(&pick(&t, &none, 100.0, false)), Some("b"), "a token marked \"don't use\" is skipped");
-        for t in &mut t {
-            t.use_it = false;
-        }
-        assert_eq!(pick(&t, &none, 100.0, true), Pick::NoToken);
-        assert_eq!(pick(&[], &none, 100.0, true), Pick::NoToken);
-    }
-
-    #[test]
-    fn with_automatic_switching_off_a_full_token_waits_for_its_reset() {
-        let r = readings(&[("a", full(500.0))]);
-        match pick(&three(), &r, 100.0, false) {
-            Pick::Wait { id, until, .. } => assert_eq!((id.as_str(), until), ("a", 500.0)),
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn with_automatic_switching_on_the_next_free_token_runs() {
-        let r = readings(&[("a", full(500.0))]);
-        match pick(&three(), &r, 100.0, true) {
-            Pick::Use { id, auto, why } => {
-                assert_eq!((id.as_str(), auto), ("b", true));
-                assert!(why.starts_with("a is full until"), "{why}");
-            }
-            other => panic!("{other:?}"),
-        }
-        // A refused token is full until its refusal ends, and the next one after it runs.
-        let r = readings(&[("a", full(500.0)), ("b", Reading { refused_until: Some(300.0), ..Default::default() })]);
-        assert_eq!(used(&pick(&three(), &r, 100.0, true)), Some("c"));
-        // All full: wait for the one that frees first.
-        let r = readings(&[("a", full(500.0)), ("b", Reading { refused_until: Some(300.0), ..Default::default() }), ("c", full(900.0))]);
-        match pick(&three(), &r, 100.0, true) {
-            Pick::Wait { id, until, .. } => assert_eq!((id.as_str(), until), ("b", 300.0)),
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_window_at_95_percent_counts_as_full_before_the_task_starts() {
-        let at = |pct: f64| Reading { at: 0.0, used_5h: Some(pct), resets_5h: Some(500.0), ..Default::default() };
-        assert_eq!(full_until(&at(94.9), 100.0), None);
-        assert_eq!(full_until(&at(95.0), 100.0), Some(500.0));
-        let week = Reading { used_7d: Some(99.0), resets_7d: Some(9000.0), used_5h: Some(10.0), resets_5h: Some(500.0), ..Default::default() };
-        assert_eq!(full_until(&week, 100.0), Some(9000.0), "a full week is not freed by the 5-hour reset");
-        let capped = Reading { used_5h: Some(40.0), capped_until: Some(700.0), ..Default::default() };
-        assert_eq!(full_until(&capped, 100.0), Some(700.0), "a token at its own cap is full");
-    }
-
-    #[test]
-    fn the_first_token_comes_back_after_its_window_resets() {
-        // The reading is old: it still says 97%, but its window reset at 500.
-        let r = readings(&[("a", full(500.0))]);
-        assert_eq!(used(&pick(&three(), &r, 499.0, true)), Some("b"));
-        match pick(&three(), &r, 501.0, true) {
-            Pick::Use { id, auto, .. } => assert_eq!((id.as_str(), auto), ("a", false)),
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_token_never_flaps_before_its_reset() {
-        // Before each of many tasks the first token stays skipped until its reset, and the second
-        // token keeps the work; at the reset the work goes back once and stays.
-        let r = readings(&[("a", full(1000.0))]);
-        let picks: Vec<&str> = (0..20).map(|i| 100.0 + f64::from(i) * 100.0).map(|now| if used(&pick(&three(), &r, now, true)) == Some("a") { "a" } else { "b" }).collect();
-        let changes = picks.windows(2).filter(|w| w[0] != w[1]).count();
-        assert_eq!(changes, 1, "{picks:?}");
-        // A full window with no reset time rests for the back-off after the reading, not less.
-        let unknown = readings(&[("a", Reading { at: 100.0, used_5h: Some(99.0), ..Default::default() })]);
-        assert_eq!(used(&pick(&three(), &unknown, 100.0 + BACKOFF_SECS - 1.0, true)), Some("b"));
-        assert_eq!(used(&pick(&three(), &unknown, 100.0 + BACKOFF_SECS + 1.0, true)), Some("a"));
-    }
 
     #[test]
     fn an_old_setup_gets_one_default_entry_that_keeps_its_plan() {
@@ -749,34 +516,11 @@ mod tests {
         assert!(claude_tokens(&j).is_empty());
     }
 
-    #[test]
-    fn with_one_default_token_the_run_uses_the_old_service_and_nothing_else_changes() {
-        let j = json!({"plan": "pro"});
-        let asked = std::cell::RefCell::new(Vec::new());
-        let secret = |id: &str| {
-            asked.borrow_mut().push(super::super::secrets::claude_token_service(id));
-            Some("tok-1".to_string())
-        };
-        match token_for_run(&j, &secret, &HashMap::new(), 1.0).unwrap() {
-            ForRun::Run(t) => assert_eq!((t.id.as_str(), t.secret.as_str(), t.auto), (DEFAULT, "tok-1", false)),
-            ForRun::Wait { .. } => panic!("expected a run"),
-        }
-        assert_eq!(*asked.borrow(), ["jazari-claude-token"]);
-        // No token stored: the same error as before saved tokens, and the host calls keep the
-        // founder's own login.
-        let err = token_for_run(&j, &|_| None, &HashMap::new(), 1.0).err().unwrap().to_string();
-        assert!(err.contains("claude setup-token"), "{err}");
-    }
 
     #[test]
-    fn a_token_without_a_stored_secret_is_skipped() {
-        let mut j = json!({});
-        set_claude_tokens(&mut j, &three());
-        let secret = |id: &str| (id != "a").then(|| format!("secret-{id}"));
-        match token_for_run(&j, &secret, &HashMap::new(), 1.0).unwrap() {
-            ForRun::Run(t) => assert_eq!((t.id.as_str(), t.secret.as_str()), ("b", "secret-b")),
-            ForRun::Wait { .. } => panic!("expected a run"),
-        }
+    fn the_default_token_keeps_the_old_keychain_service() {
+        assert_eq!(super::super::secrets::claude_token_service(DEFAULT), "jazari-claude-token");
+        assert_ne!(super::super::secrets::claude_token_service("work"), "jazari-claude-token");
     }
 
     #[test]
