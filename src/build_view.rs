@@ -3,7 +3,7 @@
 //! commands. Reads and writes run on a worker thread, and each command line runs on its own
 //! thread. Both report through a channel read in `tick()`.
 
-use crate::jazari::commands::{self, Command, Ctx, Reply};
+use crate::jazari::commands::{self, About, Command, Ctx, Reply};
 use crate::jazari::dashboard::{Action, Db, NO_CHECK, Presence, Snapshot, TaskRow};
 use crate::jazari::shell::{self, Editor, Key, Outcome, Pick};
 use crate::prompt_view::TextBox;
@@ -141,6 +141,9 @@ pub struct BuildView {
     pub running: Option<String>,
     sent: Option<Sent>,
     pub reply: Option<ReplyBox>,
+    // chat view: the open discussion, over the whole view, and where it reads and writes.
+    pub chat: Option<crate::chat_view::ChatView>,
+    pub(crate) talk: Arc<dyn crate::chat_view::Talk>,
     run: Runner,
     tx: Sender<Action>,
     /// Where a command line's thread sends its reply.
@@ -184,6 +187,8 @@ impl BuildView {
             running: None,
             sent: None,
             reply: None,
+            chat: None,
+            talk: Arc::new(crate::chat_view::Live),
             run,
             tx,
             reply_tx,
@@ -237,6 +242,35 @@ impl BuildView {
                     }
                 }
             }
+        }
+        // chat view: its replies, and the task's state from the lists.
+        if let Some(chat) = self.chat.as_mut() {
+            chat.tick(&self.snap);
+        }
+        self.after_chat();
+    }
+
+    // chat view: opens the discussion that `about` names. `current` is the product that
+    // `About::Current` uses.
+    fn open_chat(&mut self, about: About, first: Option<String>, current: Option<String>) {
+        let ctx = Ctx { products: self.snap.products.iter().map(|p| p.name.clone()).collect(), current };
+        self.chat = Some(crate::chat_view::ChatView::open(about, first, ctx, self.checks, self.talk.clone(), self.run.clone()));
+        self.note = None;
+    }
+
+    // chat view: the mouse wheel scrolls its transcript. True when the chat took the wheel.
+    pub fn on_wheel(&mut self, down: bool) -> bool {
+        let Some(chat) = self.chat.as_mut() else { return false };
+        chat.on_wheel(down);
+        true
+    }
+
+    // chat view: closes it when it asked to, and shows its last note in the status line.
+    fn after_chat(&mut self) {
+        if let Some(chat) = self.chat.take_if(|c| c.leave)
+            && let Some(note) = chat.parting
+        {
+            self.note = Some(note);
         }
     }
 
@@ -385,7 +419,10 @@ impl BuildView {
 
     /// Pasted text goes into the command line or the answer box, on one line.
     pub fn on_paste(&mut self, text: &str) {
-        if self.line_open {
+        if let Some(chat) = self.chat.as_mut() {
+            // chat view
+            chat.on_paste(text);
+        } else if self.line_open {
             self.line.paste(text);
         } else if let Some(input) = self.input.as_mut() {
             for c in text.chars() {
@@ -421,6 +458,13 @@ impl BuildView {
             return;
         }
         let cmd = commands::parse(&line, &self.ctx());
+        // chat view: /discuss opens it, and its text is the first message.
+        if let Command::Discuss { about, text } = &cmd {
+            self.line_open = false;
+            let current = self.line_current();
+            self.open_chat(about.clone(), text.clone(), current);
+            return;
+        }
         if cmd == Command::Quit {
             self.line_open = false;
             self.note = Some(Ok(QUIT.into()));
@@ -494,6 +538,12 @@ impl BuildView {
 
     /// Handles a key; false means the view should close.
     pub fn on_key(&mut self, key: KeyEvent) -> bool {
+        // chat view: it takes every key while it is open.
+        if let Some(chat) = self.chat.as_mut() {
+            chat.on_key(key);
+            self.after_chat();
+            return true;
+        }
         if self.line_open {
             self.on_line_key(key);
             return true;
@@ -547,6 +597,17 @@ impl BuildView {
             }
             KeyCode::Enter => self.open_details(),
             KeyCode::Char('/') => self.open_line(),
+            // chat view: c discusses the selected task, C the product.
+            KeyCode::Char('c') => {
+                if let Some(t) = self.task() {
+                    let (id, product) = (t.id, t.product.clone());
+                    self.open_chat(About::Task(id), None, Some(product));
+                }
+            }
+            KeyCode::Char('C') => match self.selected_product().or_else(|| self.snap.current.clone()) {
+                Some(p) => self.open_chat(About::Product(p.clone()), None, Some(p)),
+                None => self.note = Some(Err("Select a product first.".into())),
+            },
             _ if self.busy.is_some() || self.running.is_some() => {}
             KeyCode::Char('a') => {
                 if let Some(t) = self.task().filter(|t| t.waits() && t.question.is_some()) {
@@ -620,6 +681,10 @@ impl BuildView {
     }
 
     pub fn keys(&self) -> Vec<(&'static str, &'static str)> {
+        // chat view
+        if let Some(chat) = &self.chat {
+            return chat.keys();
+        }
         if self.line_open {
             return vec![("enter", "run"), ("↑↓", "earlier lines"), ("esc", "close")];
         }
@@ -650,6 +715,7 @@ impl BuildView {
                 keys.push(("n", "deny"));
             }
         }
+        keys.push(("c/C", "discuss")); // chat view
         if self.details {
             keys.extend([("↑↓", "select"), ("J/K", "scroll details"), ("g/G", "top/bottom"), ("/", "command"), ("q/esc", "back to the list")]);
         } else {
@@ -725,7 +791,7 @@ impl BuildView {
     /// Whether the view holds a box, the command line or a second press that a stray key or wheel
     /// scroll shouldn't type into or confirm.
     pub fn asking(&self) -> bool {
-        self.input.is_some() || self.pending.is_some() || self.line_open
+        self.input.is_some() || self.pending.is_some() || self.line_open || self.chat.is_some()
     }
 }
 
@@ -1367,6 +1433,48 @@ mod tests {
         }
         v.on_key(code(KeyCode::Enter));
         assert!(text(&v).contains("by jazari. It picked the worker's recommended option"));
+    }
+
+    // chat view
+    #[test]
+    fn c_and_slash_discuss_open_the_chat_view_and_esc_comes_back() {
+        use crate::chat_view::tests::FakeTalk;
+        let (mut v, _, _) = BuildView::for_tests(snap(), true);
+        let talk = Arc::new(FakeTalk::default());
+        v.talk = talk.clone();
+        let opened = |v: &mut BuildView| {
+            let start = std::time::Instant::now();
+            while !v.chat.as_ref().is_some_and(|c| c.thread.is_some()) {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                v.tick();
+                std::thread::yield_now();
+            }
+        };
+        v.on_key(key('j'));
+        v.on_key(code(KeyCode::Enter));
+        assert!(v.keys().contains(&("c/C", "discuss")));
+        v.on_key(key('c'));
+        opened(&mut v);
+        assert!(v.asking(), "q and ? are typed into the chat");
+        assert_eq!(v.keys()[0], ("enter", "send"));
+        v.on_key(code(KeyCode::Esc));
+        assert!(v.chat.is_none() && v.details && v.task().map(|t| t.id) == Some(7), "back on the details");
+        v.on_key(code(KeyCode::Esc));
+        v.on_key(key('C'));
+        opened(&mut v);
+        v.on_key(code(KeyCode::Esc));
+        v.on_key(key('/'));
+        v.line.reset("/");
+        typed(&mut v, "discuss #9 what is left?");
+        v.on_key(code(KeyCode::Enter));
+        opened(&mut v);
+        let start = std::time::Instant::now();
+        while !talk.log.lock().unwrap().iter().any(|l| l == "say 9 what is left?") {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            v.tick();
+            std::thread::yield_now();
+        }
+        assert_eq!(talk.log.lock().unwrap()[..3], ["start Task(7) Some(\"shop\")", "start Product(\"shop\") Some(\"shop\")", "start Task(9) Some(\"shop\")"]);
     }
 
 }

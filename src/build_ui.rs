@@ -38,6 +38,11 @@ fn window(len: usize, selected: usize, height: usize) -> std::ops::Range<usize> 
 }
 
 pub fn draw(f: &mut Frame, area: Rect, v: &BuildView) {
+    // chat view: it covers the whole view while it is open.
+    if let Some(chat) = &v.chat {
+        crate::chat_ui::draw(f, area, chat);
+        return;
+    }
     let state = if v.snap.supervisor { Span::styled(" supervisor running ", Style::new().fg(Color::Green)) } else { dim(" supervisor stopped ") };
     let outer = Block::bordered()
         .border_type(BorderType::Rounded)

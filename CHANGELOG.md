@@ -22,6 +22,9 @@ GitHub release. Keep each bullet to one short line.
 - Disk cleanup: `c` asks Claude about the data-holding items after a `y`, because it uses Claude usage
 - Disk cleanup: `R` rescans (`r` still works for this release)
 - Prompt writer: `y` discards an unsaved draft, and any other key keeps it
+- Build view: `c` opens a chat about the selected task, and `C` a chat about the product
+- The chat view shows the discussion as a transcript, with an input box that is always ready
+- In the chat view, `alt+1`-`3` settles with a button, `ctrl+t` lists the discussions and `ctrl+d` closes one
 
 ## 1.1.7 - 2026-12-01
 
