@@ -3,7 +3,7 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## Unreleased
+## 1.1.8 - 2026-12-01
 
 - The pinned window lists only sessions that work or need you; idle and ended sessions are left out
 - The pinned window shows the machine and jazari's own use in two short lines, with context and the 5-hour limit at the bottom
