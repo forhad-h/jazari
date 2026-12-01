@@ -66,6 +66,7 @@ jazari dashboard. In the paired chat:
 | `/accept <id>`, `/ignore <id>` | Decide on a proposal: a new check, or a change from the team retro |
 | `/feedback`, `/prefer`, `/prefs`, `/forget` | Your preferences. See "It learns how you like the work" in Building products |
 | `/mode [product] normal\|autonomous`, `/autoanswer [product] on\|off` | How a product works, and who answers routine questions |
+| `/ci [product] on\|off` | Run the product's GitHub CI on each task branch before it merges. See "CI on GitHub" in [build.md](build.md). You turn it on only at your computer |
 | `/pause [30m\|2h\|1d]` and `/resume` | Pause product work: the supervisor starts no new task. Your own sessions are not affected |
 | `/limits`, `/plan` | The usage and your caps, and your Claude plan |
 | `/messages`, `/messages <id>` | Your recent messages and what came of each, or the full trail of one message |

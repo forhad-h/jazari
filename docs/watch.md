@@ -39,7 +39,7 @@ Keys in the session list:
 - `u` shows usage history.
 - `B` opens the Build view. It shows products, tasks and what jazari's workers ask you. It has a `/` command line for the build commands. See "Build view".
 - `,` opens settings, where you see every setting and change it. See "Settings view".
-- `D` opens disk cleanup. Inside it, `enter` removes. `A` removes all tier A. `J` asks Claude. `o` turns auto-clean on or off. `r` rescans.
+- `D` opens disk cleanup. Inside it, `enter` removes. On a report-only item, `enter` shows how to free it yourself. `A` removes all tier A. `J` asks Claude. `o` turns auto-clean on or off. `r` rescans.
 - `p` opens badges and share to LinkedIn.
 - `P` pins a status window on top of other apps (macOS).
 - `b` opens the agent board.
@@ -57,7 +57,7 @@ When the window is too narrow for every key hint, the footer ends with `? more`.
 The mouse wheel works like `↑↓` in every list and pane. To select text with the mouse, hold `Shift` while you drag. In macOS Terminal and iTerm2, hold `Option` instead.
 After `kill -9`, the dashboard cannot restore the terminal. Then mouse moves appear in the shell as text such as `35;32;21M`. Run `reset` to fix the terminal.
 In session details: `↑↓` scroll · `g`/`G` top/bottom · `esc` back.
-In session details also: `f` filter by event kind · `J`/`K` scroll the selected event's details.
+In session details also: `f` filter by event kind · `J`/`K` scroll the selected event's details. For a jazari team, `J`/`K` scroll the Roles box when the team has no run. When it has a run, `tab` moves `J`/`K` between the Roles box and the event's details.
 History lists the newest events first. By default, sessions that are working or waiting on you sit on top. The rest keep their place. So rows don't jump around as sessions run.
 
 ## Window on top
@@ -87,7 +87,7 @@ A session can type keys into the dashboard, so the view sorts changes by how saf
   - Turn off the skill timing check (see "Skills").
   - Set a later handoff warning or context block, or turn one of them off.
   - Pause jazari, or change whether a handoff ends the old session.
-  - Turn auto-clean on, because it then deletes caches on its own.
+  - Turn auto-clean or auto-clean tier B on, because it then deletes files on its own.
 
   On a computer without Touch ID (Linux and Windows), the view shows the command to run in a
   terminal instead.
@@ -318,11 +318,11 @@ When several Claude Code sessions work in one repo, jazari's coordination rules 
 
 - **Normal session**: one Claude Code session follows the prompts.
 - **Agent team**: the lead of an [agent team](https://code.claude.com/docs/en/agent-teams) follows them and passes them on. A teammate never sees the lead's system prompt. It sees only the project's CLAUDE.md, skills and MCP servers, and the spawn prompt the lead writes. So jazari writes a second file for the teammates. It tells the lead to start every spawn prompt with "read this file". The lead's file also tells it how to lead:
-  - Split the work.
-  - Spawn a teammate only when the work needs one.
+  - The lead manages and teammates do the work, so the lead's tokens go to planning and checking.
+  - Split the work and spawn a teammate for each task. The lead does a task itself only when it is a lookup or a change of a line or two.
   - Give each teammate its own files or worktree.
   - Shut a teammate down when it has no next task.
-  - Check each result before merging it.
+  - Check each result before merging it, and send a wrong result back to its teammate to fix.
 
   Coordination stays with the lead. Teammates coordinate through the team's task list and messages. The lead claims files on the board for them.
 

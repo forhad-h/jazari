@@ -31,6 +31,7 @@ jazari build messages                                                # your mess
 jazari build personas                                                # the roles workers take
 jazari build mode notes autonomous                                   # keep improving it after your tasks (or: normal)
 jazari build auto-answer notes off                                   # send every worker question to you (default: on)
+jazari build ci notes on                                             # run the product's GitHub CI on each task branch (default: off)
 jazari build feedback notes "Keep the screen text short"             # how you like the work; learned after a few times
 jazari build prefer all design "Primary buttons are green"           # a preference that applies at once
 jazari build prefs                                                   # what jazari learned about you
@@ -125,26 +126,56 @@ worker writes can run there. A branch with new commits passes these gates in ord
 
    Code without a checks script fails this gate. The commit that passes is pinned: every later stage judges
    it, and the merge uses exactly that commit.
-2. **The evaluator.** A separate, read-only judge with a fresh context scores the work against the builder's role
+2. **CI on GitHub**, only when the product has it on (see "CI on GitHub" after this list). jazari pushes the
+   task branch, and the next gate starts after the product's workflows pass on the pinned commit.
+3. **The evaluator.** A separate, read-only judge with a fresh context scores the work against the builder's role
    rubric (`assets/jazari/rubrics.md`):
    - every role is judged on: done as asked, claims match evidence, scope, and no secrets.
    - each kind of work adds its own criteria: code, plan, design, docs or security.
 
-   Each criterion is pass or fail, with evidence. jazari gives the harness's check output to the judge as evidence.
-   So a claim like "the tests pass" is verified, not believed. To pass:
+   Each criterion is pass or fail, with evidence. jazari gives the harness's check output and the CI result to the
+   judge as evidence. So a claim like "the tests pass" is verified, not believed. When CI on GitHub is off, the
+   judge is told so, and it does not ask for CI proof that a worker can't get. To pass:
    - every critical criterion must pass.
    - at least 80% of all criteria must pass.
    - the overall score must be 4 or 5.
-3. **Code review, then security review.** Both reviewers are read-only. Changes to `*.md` files only skip both
+4. **Code review, then security review.** Both reviewers are read-only. Changes to `*.md` files only skip both
    reviews. Any other change, `team/checks.sh` included, gets both.
-4. **The merge queue.** jazari builds the merge commit aside, and `team/checks.sh` runs again on the merged result.
+5. **The merge queue.** jazari builds the merge commit aside, and `team/checks.sh` runs again on the merged result.
    Only then does the base branch move. The base branch is `develop` when the repo has one, so `main` keeps
    only your releases. Without `develop`, it is `main`, then `master`.
 
 A failed gate sends a fix task back to the role that built the branch. The fix carries the findings, the failed
 criteria and the original spec. After three rounds the task waits for you. A merge that conflicts goes back to
-the builder. If your checkout of `main` has uncommitted changes, the merge waits until it is clean. jazari doesn't
-push.
+the builder. If your checkout of `main` has uncommitted changes, the merge waits until it is clean. jazari pushes nothing,
+except a task branch for CI on GitHub when you turn it on.
+
+**CI on GitHub.** Workers can't push, because they have no GitHub login and the proxy limits their network.
+So a worker can't prove that the product's GitHub workflows pass, for example a Windows job. Turn CI on for a
+product with `jazari build ci <product> on` (or `/ci on` in the build shell). Then jazari runs CI for the
+workers:
+
+1. A branch passes the checks and the secret scan. Then jazari pushes only that branch from your computer, with
+   a lease on that one branch: `git push --force-with-lease=refs/heads/jazari/task-N:<last pushed commit>
+   origin refs/heads/jazari/task-N:refs/heads/jazari/task-N`. No worker sees a token.
+2. On later ticks, jazari reads the runs for that branch and commit with `gh run list`, once a minute. The
+   supervisor does other work in the meantime.
+3. When every run passes, the evaluator starts with the result as evidence, and the merge can follow.
+   - A failed run sends a fix task to the builder. The fix carries the failed jobs and the end of their log
+     (`gh run view --log-failed`).
+   - Runs that don't finish within 45 minutes count as "CI timed out", and a fix task goes to the builder.
+4. After the merge, jazari deletes the remote task branch. It deletes the branch only if the branch still has
+   the commit that jazari pushed.
+
+jazari never pushes another branch, never opens or merges a pull request on GitHub, and never changes another
+remote branch. CI needs a GitHub `origin`, `gh` logged in (`gh auth login`), and a workflow that runs on pushes
+to `jazari/**` branches. Sometimes one of these is missing, or no run starts within 10 minutes. Then jazari
+continues without CI, tells the evaluator, and tells you on Telegram once a day. The merge of a commit waits
+for CI to pass. A commit that was evaluated before you turned CI on gets CI before its merge. `/ci off` works
+from Telegram too. `/ci on` needs Touch ID or the Mac password, and works only at your computer. Each push and result is in the
+audit record (`ci.pushed`, `ci.passed`, `ci.failed`, `ci.skipped`, `ci.deleted`). `/products` shows which
+products have CI on.
+
 
 **Quality per role.** Every judgment is recorded. `jazari build quality` shows, for each role and gate:
 - how often it ran.
@@ -265,7 +296,8 @@ criteria failed, and it proposes changes to the roles and the rubrics:
    failed. When nothing failed, jazari makes no call.
 2. **What:** one call on the plan's lead model reads the failed criteria per role. It also reads the scores and the
    lessons from rework. It proposes at most 3 small edits. An example is a new line for the Backend Engineer: "quote
-   the checks' output in your summary".
+   the checks' output in your summary". It leaves out `team/checks.sh` failures from before the current
+   jazari version, because an update can fix the harness or the tools in the worker image.
 3. **Fixed checks:** jazari drops an edit that weakens the team or doesn't fit. That is an edit that:
    - removes a criterion or a `[critical]` mark.
    - changes a heading (a role's tier or rubric) or the scoring rules.
@@ -382,6 +414,12 @@ jazari build limits --clear                    # remove all caps
 - a product on hold, or a supervisor that won't start or keeps failing.
 - an audit record that was changed.
 
+When a task fails 3 times in a row, jazari stops it and asks you how to go on. The question has three
+buttons: **Try again**, **Smaller steps** and **Explain the blocker**. jazari marks one of them as
+recommended. If the last run ended without a clear error, it recommends trying again. Otherwise, it
+recommends smaller steps. A worker's own background agents can wake it after its report. jazari then keeps
+that report, so the run does not count as failed.
+
 jazari does not send news. News is built, merged, sleeping until a limit resets, and preferences learned. Ask with `/status`,
 `/tasks` or `/prefs`, and the supervisor's output has all of it.
 
@@ -466,6 +504,12 @@ Keys:
 - `/` open the command line.
 - `esc` close the box, the details or the view.
 
+The task details use the same keys as session details in the dashboard. `↑↓`/`jk` select the
+previous or next task, and the details follow it. `J`/`K` scroll the details, `g`/`G` jump to the top
+or the bottom, and `pgup`/`pgdn` scroll a page. The bottom border shows which lines you see. `esc` or
+`enter` goes back to the list. The details stay on their task when the lists reload, and so does the
+selection.
+
 `1`–`4`, `y` and `d` need a second press of the same key, so one wrong key sends nothing.
 Every write that approves or speaks for you asks for Touch ID or your Mac password first. A deny
 needs no check. On Linux and Windows there is no such check. There the Build view can deny.
@@ -491,8 +535,8 @@ the build shell (`jazari build`) and Telegram. Examples are `/idea`, `/task`, `/
   and you can go on using the view in that time. Until the reply comes back, `esc` and `B` do not
   close the view, so the reply is not lost.
 - Some commands ask for Touch ID or the Mac password in the shell, and they ask for it here too.
-  These are answers, approvals, accepted proposals, new products, ideas, tasks, `/mode` and
-  `/autoanswer`. Without
+  These are answers, approvals, accepted proposals, new products, ideas, tasks, `/mode`,
+  `/autoanswer` and `/ci`. Without
   Touch ID, the view refuses them with the same message as the keys.
 - When a command fails, the line that you typed comes back in the command line.
   You can then change it. When the failed command was a choice, the choices stay, so the same number picks it
@@ -526,12 +570,15 @@ After the name, the row shows in grey how many tasks are queued and blocked. CON
 and TOKENS come from the run that the row shows. This run is the newest run that works now. If no
 run works, it is the newest run that waits for you. When the team has no such run, these columns are empty.
 
-`enter` opens the team's details:
+`enter` opens the team's details. A separate Roles box shows:
 
 - each role that ran or runs now, with `ACTIVE` or `IDLE`
 - its current task or its last task, with that task's status
-- the queued tasks and the blocked tasks, the first 3 of each, with what a blocked task waits for
-- the context, tokens and history of the run that the row shows, if there is one
+- every queued task and every blocked task, with what a blocked task waits for
+
+`J`/`K` scroll the Roles box. The row can show a run. Then the details under the Roles box also
+show the context, tokens and history of that run, and `tab` moves `J`/`K` between the Roles box and
+the details of the selected event.
 
 `B` shows every task.
 

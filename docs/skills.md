@@ -29,6 +29,14 @@ jazari's guard hook checks these steps in a session that was started with the sk
 - A long final reply blocks the end of the turn one time. The note tells Claude to load the skill and write the reply again. A message from jazari for the session comes first. The turn end is never blocked two times in a row.
 - At a prompt, Claude gets a note that names each `start` skill that is not loaded yet.
 
+A Skill tool call counts as a load at once. Claude Code writes the call to the transcript a few seconds
+later, so jazari does not wait for it. The check asks for a skill, but it never stops the work:
+
+- If Claude Code can't find the skill, jazari installs it from its library into `~/.claude/skills` first.
+- If jazari can't install it, the step continues, and Claude gets one warning that names the missing skill.
+- jazari refuses at most 2 steps for one skill in a session. If the skill is still not loaded after that,
+  the steps continue, with one warning.
+
 For a teammate of an agent team, jazari uses the teammate's own transcript. It uses the skills in the teammates' file that the spawn prompt names. Other subagents are not checked. When jazari can't read the launch set or the transcript, it checks nothing. A skill without `jazari-load-before` is never checked. Easy English lists `reply`, `commit`, `pr` and `markdown`. The **Skill timing check** row in the Settings view turns the check off.
 
 jazari ships one skill, **Easy English** (`easy-english`). It makes Claude write technical English that every reader understands on the first read, whatever their first language. It applies to commit messages, pull requests, comments, docs, UI text and long replies. It comes with a checker (`scripts/check.py`, Python 3 with no packages). The checker finds long sentences, idioms, noun stacks and words outside a B2 word list. Without Python 3 the skill skips the checker and applies its rules by hand.
