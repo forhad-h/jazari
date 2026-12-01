@@ -3,6 +3,12 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- `F` in disk cleanup frees all of tier A and tier B at once
+- `jazari watch clean --quick` frees all of tier A and tier B from the terminal
+- Automatic cleanup can start at the notice level: `jazari watch clean --auto-from notice`, or a row in the settings view
+
 ## 1.1.10 - 2026-12-01
 
 - The pinned window leaves a gap between the machine lines and the context line

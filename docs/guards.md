@@ -340,6 +340,12 @@ What keeps it safe:
   gives the number and size of the items in each tier, and says how many items may hold data.
   jazari still removes the items one at a time, with the same checks for each item. If an item is
   kept or fails, the view reports it with the reason and does not try it again.
+- The quick cleanup (`F` in `D`, or `jazari watch clean --quick`) removes every tier A and tier B
+  item in one step, without a question. These are the same items that automatic cleanup removes on
+  its own. It never includes tier C, report-only items or the folders that no item explains. Each
+  item still goes through the same checks right before it is deleted. The quick cleanup also takes
+  the same cleanup lock and is recorded in the same way. A Claude session must get the user's yes
+  before it runs `--quick`. The Telegram bridge can't run it.
 - Each action is recorded in the `cleanups` table of the usage history, with the bytes it freed.
   `D` and `jazari watch clean` show the total for the last 30 days. Docker Desktop's disk image may
   give space back only after Docker restarts.
@@ -348,11 +354,20 @@ What keeps it safe:
 jazari watch clean                     # the plan, by tier, with sizes and ids
 jazari watch clean --format json       # the same for a session (`claude` holds Claude's advice)
 jazari watch clean --tier-a            # remove every tier A item now
+jazari watch clean --quick             # remove every tier A and tier B item now
 jazari watch clean --run npm-cache ~/Projects/web/node_modules   # tier A or B items by id
 jazari watch clean --judge             # ask Claude about the tier C items
 jazari watch clean --auto-clean off    # don't clean tier A on its own at the warning level
 jazari watch clean --auto-clean-tier-b off   # don't go on to tier B on its own
+jazari watch clean --auto-from notice  # start automatic cleanup at the notice level
 ```
+
+Automatic cleanup starts at the warning level by default. With `--auto-from notice`, or the
+"Auto-clean starts at" row in the settings view (`,`), it starts at the notice level (80% used or
+30 GB free by default). It then also stops only after the disk is below the notice level. It still
+removes only tiers A and B. The setting is `disk.auto_clean_from` (`warning` or `notice`). In the
+settings view, the change to `notice` asks for Touch ID or your password, because jazari then
+deletes files sooner on its own.
 
 At the critical level, the guard still lets plain `jazari watch disk`, `jazari watch system` and
 `jazari watch clean` commands through. So a session can check and free space.
