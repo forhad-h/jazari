@@ -5,17 +5,17 @@ What jazari watches on your machine and what it does to protect it.
 ## Handoff warning and `jazari build handoff`
 
 When a session's context passes **80%** of the auto-compact point, jazari tells Claude once that
-the context is nearly full and asks it to hand off: write a handoff prompt a fresh session can start
-from (the goal, what is done, what is left, decisions, files changed, dead ends, how to check the
-work) and pass it to `jazari build handoff`. `install` registers this as a synchronous hook
-(`jazari watch context --hook`, a few ms) on `UserPromptSubmit` and `PostToolUse`, so the note also
-reaches a long turn between tool calls. The warning comes back after a compact or `/clear` brings
-the context below the threshold.
+the context is nearly full. It asks Claude to hand off. Claude writes a handoff prompt that a
+fresh session can start from. The prompt has the goal, what is done and what is left. It also has decisions,
+files changed, dead ends, and how to check the work. Claude passes it to `jazari build handoff`.
+`install` registers this as a synchronous hook (`jazari watch context --hook`, a few ms) on
+`UserPromptSubmit` and `PostToolUse`. So the note also reaches a long turn between tool calls. The
+warning comes back after a compact or `/clear` brings the context under the threshold.
 
 At **90%**, the handoff is required. The guard hook (`jazari guard --hook`) refuses every tool
 call except these:
 
-- Reading and searching files (Read, Grep, Glob and similar tools).
+- Tools that read and search files (Read, Grep, Glob and similar tools).
 - `git status`, `git diff` and `git log`.
 - `jazari watch context`, `status`, `system` and `say`.
 - The handoff itself: `jazari build handoff <<'EOF'`, with the delimiter in quotes.
@@ -35,18 +35,18 @@ jazari watch context --block off  # never refuse tool calls; only warn
 jazari watch context --allow 1fe6 # let this session go past the block until its next compact (asks first)
 ```
 
-Inside Claude Code (a Bash tool call or a hook), `jazari watch context` finds its own session; elsewhere
-pass `--session`.
+Inside Claude Code, `jazari watch context` finds its own session. That works in a Bash tool call or
+a hook. Elsewhere, pass `--session`.
 
-`jazari build handoff` saves the prompt and opens a new terminal that starts `claude` with it, in the
-session's folder. It tries, in order:
+`jazari build handoff` saves the prompt and opens a new terminal. The terminal starts `claude` with
+the prompt, in the session's folder. It tries these options in order:
 
-1. the terminal the session runs in: a new tmux window when inside tmux, otherwise a new Warp tab
-   (through a launch configuration), iTerm2 tab, Terminal.app window, Ghostty, WezTerm, kitty or
-   Windows Terminal tab;
-2. the system default: Terminal.app on macOS, `x-terminal-emulator` (or GNOME Terminal, Konsole,
-   Xfce Terminal, xterm) on Linux, a new console window on Windows;
-3. a detached tmux session, and prints the `tmux attach` command.
+1. The terminal the session runs in. Inside tmux, a new tmux window opens. Otherwise a new tab or
+   window opens. It opens in Warp (through a launch configuration), iTerm2, Terminal.app,
+   Ghostty, WezTerm, kitty or Windows Terminal.
+2. The system default. On macOS it is Terminal.app, and on Windows a new console window. On
+   Linux, it is `x-terminal-emulator`, or GNOME Terminal, Konsole, Xfce Terminal or xterm.
+3. A detached tmux session. jazari prints the `tmux attach` command.
 
 ```sh
 jazari build handoff <<'EOF'          # the prompt on stdin (or --file handoff.md)
@@ -65,40 +65,40 @@ jazari build handoff --pick off       # never let the model add prompts or skill
 The new session starts with prompts and skills from your library:
 
 1. The prompts and skills of the old session. jazari reads them from the name of the file that the
-   old session was started with (`--append-system-prompt-file`). On Windows, or when jazari can't
-   read the old session's command line, this part is empty.
+   old session was started with (`--append-system-prompt-file`). On Windows, this part is empty.
+   It is also empty when jazari can't read the old session's command line.
 2. Your ticked defaults (`jazari build rules`).
-3. Up to 3 more that a small model (Haiku, through `claude -p`) picks for the next step in the
-   handoff. The model sees each prompt's and skill's key, title and summary, never its text. It can
-   only add keys from your library, and it never removes one. If it fails or takes longer than
-   20 seconds, the session starts with parts 1 and 2 only.
+3. Up to 3 more that a small model picks for the next step in the handoff. The model is Haiku,
+   through `claude -p`. The model sees each prompt's and skill's key, title and summary, never its
+   text. It can only add keys from your library, and it never removes one. If it fails or takes
+   longer than 20 seconds, the session starts with parts 1 and 2 only.
 
 The new session's first reply lists the set, with the reason for each added key. The details view
 of the session in the dashboard (`Enter`) shows it too. Each pick is in `jazari watch actions`.
 
-Closing ends the old Claude Code process; inside tmux it closes the pane. In other terminals the tab
-stays open at its shell prompt. A session handed to a detached tmux session is never closed, since
-the new one isn't on screen yet. `install` offers to install tmux when it is missing (Homebrew on
-macOS, the system package manager on Linux), since it is the last fallback.
+Closing ends the old Claude Code process. Inside tmux, it closes the pane. In other terminals, the
+tab stays open at its shell prompt. A session handed to a detached tmux session is never closed,
+since the new one isn't on screen yet. `install` offers to install tmux when it is missing. It
+uses Homebrew on macOS and the system package manager on Linux. tmux is the last fallback.
 
 ## Disk guard and system meters
 
-A full disk can hang the machine: swap can't grow and Claude Code can't write its transcript.
+A full disk can hang the machine. Swap can't grow, and Claude Code can't write its transcript.
 `install` registers `jazari guard --hook` as a synchronous `PreToolUse` and `UserPromptSubmit` hook
-(about 7 ms), so every tool call of every running session checks free space first, whether or not
-the dashboard is open. It measures the volume that holds your home folder and the session's folder,
-and counts only space a process can write (not APFS purgeable space). The System panel and
+(about 7 ms). So every tool call of every running session checks free space first, whether or not
+the dashboard is open. The hook measures the volume that holds your home folder and the session's
+folder. It counts only space a process can write, not APFS purgeable space. The System panel and
 `jazari watch system` show free space the way Finder does, purgeable space included.
 
 | Level | Default | What happens |
 |---|---|---|
 | notice | 80% full or under 30 GB free | shown in the meters |
 | warning | 90% or 15 GB | Claude is told once to finish the step, start no large builds, pulls or installs, and write a handoff |
-| critical | 95% or 8 GB | the next tool call is refused and the session stops, with its state saved; `claude --resume <id>` continues it once space is freed |
+| critical | 95% or 8 GB | the next tool call is refused and the session stops, with its state saved. `claude --resume <id>` continues it once space is freed |
 | emergency | 98% or 3 GB | the watcher deletes its ballast and interrupts running sessions (SIGINT) |
 
-Each level fires at the percent or the free space, whichever comes first, so large disks aren't
-left with 100 GB "full". A warning comes back only after usage drops 2 points below the level. A
+Each level starts at the percent or the free space, whichever comes first. So large disks aren't
+left with 100 GB "full". A warning comes back only after usage drops 2 points under the level. A
 stopped session shows `halted: disk almost full` in the dashboard, with its resume command. Change
 a level in `~/.jazari/settings.json`, field by field:
 
@@ -115,33 +115,35 @@ jazari watch system --format json  # `ok` and `concerns` for a session deciding 
 ```
 
 The dashboard's bottom-right **System** panel shows the same CPU, memory, swap and disk
-meters, colored by how close each is to trouble, and what jazari itself uses. Swap turns
-yellow once it passes a quarter of RAM and red past half, however full its own bar is.
-CPU shows its idle capacity in cores, such as `7.2 of 8 cores idle`. Once the load average passes
-twice the core count, it takes that place in red, for example `load 35.7 · 3.6× cores`;
+meters. They are colored by how close each is to trouble. The panel also shows what jazari itself
+uses. Swap turns yellow once it passes a quarter of RAM and red past half, however full its own bar
+is. CPU shows its idle capacity in cores, such as `7.2 of 8 cores idle`. Once the load average
+passes twice the core count, it takes that place in red, for example `load 35.7 · 3.6× cores`.
 `jazari watch system` always shows the 1, 5 and 15 minute values.
 
 ## Background disk watcher
 
-The first session's `SessionStart` hook starts `jazari guard`, a small background process that
-checks the same volumes every 20 seconds, so a disk filled between tool calls (a build, an image
-pull) is caught too, with or without the dashboard. Only one runs at a time (`~/.jazari/claude/guard.pid`),
-and it exits once no session has run for 10 minutes. It needs no launchd or systemd unit.
+The first session's `SessionStart` hook starts `jazari guard`, a small background process. It
+checks the same volumes every 20 seconds. So it also catches a disk filled between tool calls, with or without the dashboard. A build or an
+image pull can fill a disk this way. Only one runs at a time
+(`~/.jazari/claude/guard.pid`), and it exits once no session has run for 10 minutes. It needs no
+launchd or systemd unit.
 
 - **Desktop notification and sound** once per crossing of notice, warning, critical and emergency.
 - **Cleanup** of rebuildable data from the warning level (see [Disk cleanup](#disk-cleanup)).
-- **Emergency stop**: at the emergency level it sends SIGINT (never a kill) to each running
-  session's Claude Code process, once per crossing, after checking the process is still Claude
-  Code. The dashboard marks the session `halted`; `claude --resume <id>` continues it. On Windows
-  it only notifies.
-- **Ballast** (off by default): `disk.ballast_gb` keeps a file of that size at `~/.jazari/ballast`,
-  written only while the disk stays under the warning level with it in place. At the emergency
-  level it is deleted first, so stopping sessions and cleaning up have room, and written again
-  once usage is back under warning.
-- **Phone notification** (off by default): from the warning level, once per crossing, to an
-  [ntfy](https://ntfy.sh) topic (`disk.ntfy`, the full topic URL) and/or a webhook (`disk.webhook`,
-  which gets a JSON POST of `level`, `used_pct`, `free_gb` and `text`). It is sent with `curl`
-  and carries only the level, percent full and GB free: no project names or paths.
+- **Emergency stop**: at the emergency level it sends SIGINT to each running session's Claude Code
+  process, once per crossing. It never sends a kill. First it checks the process. It must still
+  be Claude Code. The dashboard marks the session `halted`, and `claude --resume <id>` continues it.
+  On Windows it only notifies.
+- **Ballast** (off by default): `disk.ballast_gb` keeps a file of that size at `~/.jazari/ballast`.
+  jazari writes it only while the disk stays under the warning level with it in place. At the
+  emergency level, jazari deletes it first, so stopping sessions and cleaning up have room. It is
+  written again once usage is back under warning.
+- **Phone notification** (off by default): it starts from the warning level, once per crossing. It
+  goes to an [ntfy](https://ntfy.sh) topic (`disk.ntfy`, the full topic URL) and/or a webhook
+  (`disk.webhook`). The webhook gets a JSON POST of `level`, `used_pct`, `free_gb` and `text`.
+  jazari sends it with `curl`. It carries only the level, percent full and GB free. It has no
+  project names or paths.
 
 ```json
 { "disk": { "ballast_gb": 5, "ntfy": "https://ntfy.sh/<your-topic>", "webhook": "https://example.com/hook" } }
@@ -151,18 +153,18 @@ and it exits once no session has run for 10 minutes. It needs no launchd or syst
 
 ## Memory and CPU guard
 
-The same hook reads memory, swap and the load average before each tool call and prompt, so a
-machine running out of memory or buried in work is caught before it stops responding.
+The same hook reads memory, swap and the load average before each tool call and prompt. So it
+catches a machine that runs out of memory or is buried in work, before it stops responding.
 
 | Level | Default | What happens |
 |---|---|---|
-| strained | 90% of memory used, or a load over twice the cores | each session is told once to hold off builds, test runs, installs and containers |
-| critical | 95% of memory used while swapping, or a load over four times the cores | heavy commands (`cargo build`, `npm install`, `docker build`, `make`, `pytest` and the like) are refused with "run `jazari watch system --wait`, then try again"; light work and the session go on |
+| strained | 90% of memory used, or a load over twice the cores | each session is told once to pause builds, test runs, installs and containers |
+| critical | 95% of memory used while swapping, or a load over four times the cores | heavy commands are refused with "run `jazari watch system --wait`, then try again". Examples are `cargo build`, `npm install`, `docker build`, `make` and `pytest`. Light work and the session go on |
 
-`jazari watch system --wait` returns once memory and CPU have room again, or after 110 seconds (under the
-Bash tool's two-minute limit) so the session can wait again or carry on with light work. The
-background watcher notifies you once each time the level rises. Change the limits under
-`resources` in `~/.jazari/settings.json`, or set `"guard": false` there to only warn:
+`jazari watch system --wait` returns once memory and CPU have room again. It also returns after 110
+seconds, which is under the Bash tool's two-minute limit. Then the session can wait again or carry
+on with light work. The background watcher notifies you once each time the level rises. Change the
+limits under `resources` in `~/.jazari/settings.json`. Set `"guard": false` there to only warn:
 
 ```json
 { "resources": { "memory_strained_pct": 85, "memory_critical_pct": 95, "load_strained_per_core": 2, "load_critical_per_core": 4 } }
@@ -213,38 +215,43 @@ answer and close is in `jazari watch actions`, and `jazari watch pause` stops th
 
 ## Disk cleanup
 
-`D` in the dashboard (or `jazari watch clean`) lists what can be removed, measured on disk, in three tiers.
-jazari already knows which projects have live sessions and when each was last active, so "idle"
-comes from that rather than file times, which installs and git keep refreshing.
+`D` in the dashboard (or `jazari watch clean`) lists what can be removed, measured on disk, in three
+tiers. jazari already knows which projects have live sessions and when each was last active. So
+"idle" comes from that, not from file times, which installs and git keep refreshing.
 
 | Tier | What | How it is removed |
 |---|---|---|
-| **A** rebuilt automatically, no data | npm, npx, Yarn, pip, uv, Go, Gradle and Cargo caches, Homebrew downloads, Xcode DerivedData, Docker build cache; `.next`, `.turbo`, `.parcel-cache` and Cargo `target/` in projects with no session for a day | on its own once the disk reaches the warning level (and at critical even with auto-clean off), at most every 30 minutes, then one notification saying what was freed |
-| **B** rebuilt, but slow to get back | `node_modules` in projects idle 14 days, Docker images no container uses, pnpm store, Maven repository, Claude Code worktrees whose branch is merged and clean | after one confirmation |
-| **C** holds data | backup copies next to their original (`src.bak-1119`, `app-backup`, `site_old`), Docker volumes no container uses, each container stopped over 7 days (its own files can hold data); worktrees with changes or unmerged commits are listed but never removed | one at a time from `D`, after a confirmation that says it can't be brought back |
+| **A** rebuilt automatically, no data | npm, npx, Yarn, pip, uv, Go, Gradle and Cargo caches, Homebrew downloads, Xcode DerivedData, Docker build cache. Also `.next`, `.turbo`, `.parcel-cache` and Cargo `target/` in projects with no session for a day | on its own once the disk reaches the warning level. At critical it runs even with auto-clean off. It runs at most every 30 minutes, then sends one notification saying what was freed |
+| **B** rebuilt, but slow to get back | `node_modules` in projects idle 14 days, Docker images no container uses, pnpm store and Maven repository. Also Claude Code worktrees whose branch is merged and clean | after one confirmation |
+| **C** holds data | backup copies next to their original (`src.bak-1119`, `app-backup`, `site_old`) and Docker volumes no container uses. Also each container stopped over 7 days, because its own files can hold data. Worktrees with changes or unmerged commits are listed but never removed | one at a time from `D`, after a confirmation that says it can't be brought back |
 
-`J` in the view (`jazari watch clean --judge`) asks Claude whether each tier C item can go. It gets
-names, sizes, ages and top-level entry names, with the home folder written as `~`, never file
-contents, and answers keep, suggest or safe with a reason, shown on the item and in the
-confirmation. It only advises; jazari does the removing. The run is isolated like the prompt
-writer (`--safe-mode`, no tools, no transcript) and tries Sonnet, then Opus, then your default
-model (`models.clean_judge` in the settings changes the first).
+`J` in the view (`jazari watch clean --judge`) asks Claude whether each tier C item can go. Claude
+gets names, sizes, ages and top-level entry names. The home folder is written as `~`. Claude never
+gets file contents. It answers keep, suggest or safe with a reason. The reason shows on the item
+and in the confirmation. It only advises. jazari does the removing. The run is isolated like the
+prompt writer: `--safe-mode`, no tools, no transcript. It tries Sonnet, then Opus, then your
+default model. `models.clean_judge` in the settings changes the first.
 
 What keeps it safe:
 
-- Every removal is one of a fixed set of actions (delete one of a fixed list of folder names,
-  `docker builder|image prune`, `docker volume rm <name>`, `docker rm <id>`, `git worktree remove`
-  without `--force`). No model writes a command that runs.
-- Right before deleting, each folder is checked again: it still exists, it is a plain folder (not
-  a link, and no link in its path), it is inside the home or temp folder and at least two levels
-  down, it isn't in `.git`, `.ssh` or `.env*`, no session runs in its project, and the tool that
-  uses a cache isn't running. Build output removed on its own must be ignored by git or marked by
-  Cargo. A backup is removed only while the folder it copies still exists.
-- Folders are deleted outright (moving them to the Trash frees nothing) with Rust's standard
-  library, never `rm -rf` through a shell.
-- Each action is recorded in the `cleanups` table of the usage history, with the bytes it freed;
-  `D` and `jazari watch clean` show the total for the last 30 days. Docker Desktop's disk image may give
-  space back only after Docker restarts.
+- Every removal is one of a fixed set of actions. These are: delete one of a fixed list of folder
+  names, `docker builder|image prune`, `docker volume rm <name>`, `docker rm <id>`, and
+  `git worktree remove` without `--force`. No model writes a command that runs.
+- Right before deleting, jazari checks each folder again:
+  - It still exists.
+  - It is a plain folder, not a link, and no link is in its path.
+  - It is inside the home or temp folder and at least two levels down.
+  - It isn't in `.git`, `.ssh` or `.env*`.
+  - No session runs in its project.
+  - The tool that uses a cache isn't running.
+
+  Build output removed on its own must be ignored by git or marked by Cargo. A backup is removed
+  only while the folder it copies still exists.
+- Folders are deleted outright with Rust's standard library, never `rm -rf` through a shell.
+  Moving them to the Trash frees nothing.
+- Each action is recorded in the `cleanups` table of the usage history, with the bytes it freed.
+  `D` and `jazari watch clean` show the total for the last 30 days. Docker Desktop's disk image may
+  give space back only after Docker restarts.
 
 ```sh
 jazari watch clean                     # the plan, by tier, with sizes and ids
@@ -255,44 +262,45 @@ jazari watch clean --judge             # ask Claude about the tier C items
 jazari watch clean --auto-clean off    # don't clean tier A on its own at the warning level
 ```
 
-At the critical level the guard still lets plain `jazari watch disk`, `jazari watch system` and `jazari watch clean`
-commands through, so a session can check and free space.
+At the critical level, the guard still lets plain `jazari watch disk`, `jazari watch system` and
+`jazari watch clean` commands through. So a session can check and free space.
 
 ## Command check
 
 Claude Code runs the commands and code a model writes. The same `jazari guard --hook` checks each
-tool call for well-known dangerous shapes before it runs, and either asks you in the permission
-prompt or refuses the call (Claude is told why and not to retry).
+tool call for well-known dangerous shapes before it runs. It either asks you in the permission
+prompt or refuses the call. When it refuses, Claude is told why and not to retry.
 
 Refused:
 
-- deleting the home folder, the filesystem root or a system folder (`rm -rf ~`, `rm -rf /*`,
-  `rm -rf $HOME`, `find / -delete`)
-- writing onto a disk device or erasing one (`dd of=/dev/disk2`, `diskutil eraseDisk`, `mkfs`)
-- reading secrets and sending data out in the same command: `~/.ssh`, `~/.aws`, `~/.gnupg`, `.env`
-  files, the keychain (`security find-generic-password`), browser profiles and cookies, together
-  with `curl`, `wget`, `nc`, `scp`/`rsync` to a host or `/dev/tcp`
+- Commands that delete the home folder, the filesystem root or a system folder: `rm -rf ~`, `rm -rf /*`,
+  `rm -rf $HOME`, `find / -delete`.
+- Commands that write onto a disk device or erase one: `dd of=/dev/disk2`, `diskutil eraseDisk`, `mkfs`.
+- Reading secrets and sending data out in the same command. The secrets are `~/.ssh`, `~/.aws`,
+  `~/.gnupg`, `.env` files, the keychain (`security find-generic-password`), and browser profiles
+  and cookies. The sending tools are `curl`, `wget`, `nc`, `scp`/`rsync` to a host, or `/dev/tcp`.
 
 Asked about:
 
-- running downloads: `curl … | sh` (or `bash`, `python`, `node`), `bash <(curl …)`,
-  `sh -c "$(curl …)"`, and downloading a file then running it in the same command
-- decoding and running hidden data: `base64 -d | sh`, `eval` of decoded data, `python -c` with
-  `exec(b64decode(…))`, `node -e` with `eval(Buffer.from(…, 'base64'))`
-- persistence: writing to `~/Library/LaunchAgents`, `/Library/LaunchDaemons`, `crontab`, shell
-  startup files (`.zshrc`, `.bashrc`, `.bash_profile`, `.profile`) or `~/.ssh/authorized_keys`
-- weakening security: `spctl --master-disable`, `csrutil disable`, removing the quarantine mark
-  (`xattr -d com.apple.quarantine`), `chmod 777` on a system or home folder, a password piped into
-  `sudo -S`
-- remote shells: `nc -e`, `bash -i >& /dev/tcp/…`, `socat … EXEC:`
-- file writes (`Write`, `Edit`, `MultiEdit`) with the same execution shapes, persistence paths, and
-  package install hooks that download, decode or `eval` (`package.json` `preinstall`, `install`,
-  `postinstall`, `prepare`; `setup.py`; `build.rs`). Writing a file never gets more than a question.
-- package names one letter away from a popular package in `npm`/`pnpm`/`yarn`/`bun add`,
-  `pip install`, `uv add` and `cargo add` (`reqeusts`, `expresss`, `lodahs`), with the name you
-  probably meant
+- Commands that run downloads: `curl … | sh` (or `bash`, `python`, `node`), `bash <(curl …)`,
+  `sh -c "$(curl …)"`. Also a command that downloads a file and runs it.
+- Commands that decode and run hidden data: `base64 -d | sh`, `eval` of decoded data, `python -c` with
+  `exec(b64decode(…))`, `node -e` with `eval(Buffer.from(…, 'base64'))`.
+- Persistence: writing to `~/Library/LaunchAgents`, `/Library/LaunchDaemons`, `crontab`, shell
+  startup files (`.zshrc`, `.bashrc`, `.bash_profile`, `.profile`) or `~/.ssh/authorized_keys`.
+- Commands that weaken security: `spctl --master-disable`, `csrutil disable`, `chmod 777` on a system or home
+  folder, and a password piped into `sudo -S`. Removing the quarantine mark is also asked about:
+  `xattr -d com.apple.quarantine`.
+- Remote shells: `nc -e`, `bash -i >& /dev/tcp/…`, `socat … EXEC:`.
+- File writes (`Write`, `Edit`, `MultiEdit`) with the same execution shapes or persistence paths.
+  Package install hooks that download, decode or `eval` count too. These are the `preinstall`,
+  `install`, `postinstall` and `prepare` entries in `package.json`, `setup.py` and `build.rs`.
+  Writing a file never gets more than a question.
+- Package names one letter away from a popular package in `npm`/`pnpm`/`yarn`/`bun add`,
+  `pip install`, `uv add` and `cargo add`. Examples are `reqeusts`, `expresss` and `lodahs`. The
+  question shows the name you probably meant.
 
-Each finding is logged; `jazari watch risk` lists the recent ones.
+jazari logs each finding. `jazari watch risk` lists the recent ones.
 
 ```sh
 jazari watch risk                               # whether the check is on, and recent findings
@@ -308,54 +316,58 @@ jazari watch risk --scanner clamdscan           # scan fresh files before they r
 
 Two optional checks are off by default, because they run other programs:
 
-- **OSV lookups** (`"osv": true`): the names of packages being installed are sent to
-  `https://api.osv.dev` with `curl` (1.2 second limit, side by side). A package listed as malicious (an advisory
-  whose id starts with `MAL-`) is refused. Nothing leaves the machine unless you turn this on.
-- **Malware scanner** (`"scanner": "clamdscan"` or `"clamscan"`): when a command runs or sources a
-  file changed in the last 10 minutes in the session's folder, `~/Downloads` or a temporary folder
-  (`./install.sh`, `bash setup.sh`, `python file.py`), that file alone is handed to ClamAV (1.5 seconds for all files, no
-  shell). A detection is refused with the signature name; a timeout or error lets the
-  call through. Set it up with `brew install clamav` and `freshclam` Use `clamdscan` with the `clamd` daemon
-  running: `clamscan` loads its signatures on every call and seldom finishes in time. Commercial engines, Bitdefender for example, have no free
-  command-line scanner jazari can call on macOS.
+- **OSV lookups** (`"osv": true`): jazari sends the names of packages being installed to
+  `https://api.osv.dev` with `curl`. The limit is 1.2 seconds, and the lookups run side by side.
+  jazari refuses a package that OSV lists as malicious. Its advisory id starts with `MAL-`. Nothing
+  leaves the machine unless you turn this on.
+- **Malware scanner** (`"scanner": "clamdscan"` or `"clamscan"`): a command can run or source a
+  file that changed in the last 10 minutes. The file may be in the session's folder, `~/Downloads`
+  or a temporary folder. Examples are `./install.sh`, `bash setup.sh` and `python file.py`. Then
+  jazari hands that file alone to ClamAV. The limit is 1.5 seconds for all files, and no shell is
+  used. jazari refuses a detection and names the signature. A timeout or error lets the
+  call through. Set it up with `brew install clamav` and `freshclam`. Use `clamdscan` with the
+  `clamd` daemon running. `clamscan` loads its signatures on every call and seldom finishes in
+  time. Commercial engines have no free command-line scanner that jazari can call on macOS.
+  Bitdefender is one example.
 
-Limits: the patterns catch the common and the careless cases. Code written to hide what it does,
-a script that fetches its payload later, or a command split across several tool calls can get past
-them, and a refused command can be reached another way. Claude Code's `/sandbox`, which limits what
-commands can read, write and reach on the network, is the stronger layer; this check sits in front
-of it, not in place of it.
+Limits: the patterns catch the common and the careless cases. Some things can get past them. Code written to
+hide what it does can get past them. So can a script that fetches its payload later. So can a
+command split across several tool calls. A refused command can also be reached another way. Claude Code's
+`/sandbox` limits what commands can read, write and reach on the network. It is the stronger layer.
+This check sits in front of it, not in place of it.
 
 ## Safety net for jazari's own actions
 
-jazari changes things outside its own reports: it messages, stops, interrupts and ends sessions,
-removes caches, changes settings and updates itself. Every one of those goes through one gate:
+jazari changes things outside its own reports. It messages, stops, interrupts and ends sessions.
+It removes caches, changes settings and updates itself. Every one of those goes through one gate:
 
-- **Who asked** is recorded with each action: you in the dashboard or a terminal, a Claude Code
-  session (by its id), the background watcher, or a hook. A message one session sends another
-  reaches it marked as not from you, so Claude weighs it instead of following it.
-- **A session asks you first.** Before a session runs a jazari command that stops, interrupts or
-  ends a session, removes cleanup items with `--run`, changes a guard or setting, pauses jazari,
-  updates or installs it, the hook shows Claude Code's permission prompt with the reason. Edits to
+- **Who asked** is recorded with each action. It can be you in the dashboard or a terminal. It can be a
+  Claude Code session (by its id), the background watcher, or a hook. A message one session sends
+  another reaches it marked as not from you. So Claude weighs it instead of following it.
+- **A session asks you first.** Some jazari commands make the hook show Claude Code's permission
+  prompt, with the reason. These are the commands that stop, interrupt or end a session. They also remove
+  cleanup items with `--run`, change a guard or setting, pause jazari, or update or install it. Edits to
   jazari's data folder by a session ask too. Only the commands that the shell runs count. So a
-  here-document body or a commit message that names `~/.jazari` does not ask. Reading status,
-  `say`, `tell` with a message, a handoff of its own session and `jazari watch clean --tier-a` run
-  without asking.
-- **No double fire.** The same interrupt can't hit a session twice within 30 seconds (a second
-  Ctrl-C quits Claude Code), nor the same end-session within a minute, even from two dashboards.
+  here-document body or a commit message that names `~/.jazari` does not ask. These run
+  without asking: reading status,
+  `say`, `tell` with a message, a handoff of its own session and `jazari watch clean --tier-a`.
+- **No double run.** The same interrupt can't hit a session twice within 30 seconds. A second
+  Ctrl-C quits Claude Code. The same end-session can't repeat within a minute, even from two
+  dashboards.
 - **Checked at the last moment.** Before an interrupt or end, the process must still be Claude
-  Code and older than the session's run; `node` counts only when it runs Claude Code. Ending a
-  session after a handoff reads its process from jazari's records, never from arguments, and
-  closes a tmux pane only when the pane holds that session. A session can only end itself.
-- **Limits on messages.** Control characters are dropped, a message is cut at 2,000 characters,
-  and no more than 20 wait for one session.
+  Code and older than the session's run. `node` counts only when it runs Claude Code. Ending a
+  session after a handoff reads its process from jazari's records, never from arguments. It closes
+  a tmux pane only when the pane holds that session. A session can only end itself.
+- **Limits on messages.** jazari drops control characters. It cuts a message at 2,000 characters.
+  No more than 20 messages wait for one session.
 - **One cleanup at a time.** Cleanups from the dashboard, the command line and the automatic one
   share a lock.
-- **`jazari watch pause`** (`--for 30m`, `2h`, `1d`) holds everything jazari does on its own:
-  interrupting sessions at the disk emergency, ending a session after a handoff, automatic
-  cleanups and automatic updates. Warnings, the command check and what you ask for still work.
+- **`jazari watch pause`** (`--for 30m`, `2h`, `1d`) holds everything jazari does on its own.
+  This covers interrupting sessions at the disk emergency, ending a session after a handoff,
+  automatic cleanups and automatic updates. Warnings, the command check and what you ask for still work.
 - **`JAZARI_DRY_RUN=1`** makes every action report what it would do and do nothing.
 - **`jazari watch actions`** (`-n 50`, `--format json`) lists what jazari did, refused, held or
-  dry-ran, with who asked and why, from `actions.jsonl` in jazari's data folder.
+  dry-ran. It shows who asked and why. The list comes from `actions.jsonl` in jazari's data folder.
 
-`jazari watch disk --guard off` now also stops the background watcher from interrupting sessions at the
-emergency level, as it says; it only warns.
+`jazari watch disk --guard off` now also stops the background watcher from interrupting sessions at
+the emergency level, as it says. The watcher only warns.
