@@ -6,6 +6,7 @@ GitHub release. Keep each bullet to one short line.
 ## Unreleased
 
 - The pinned window leaves a gap between the machine lines and the context line
+- Disk cleanup shows the result of a removal only when it is done, never next to the spinner
 
 ## 1.1.9 - 2026-12-01
 
