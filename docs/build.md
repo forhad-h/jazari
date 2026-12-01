@@ -410,7 +410,8 @@ and jazari says so when it builds that image.
   It also keeps 25% of the 7-day window for them.
   So it stops at 70% and 75% of the account's use. Bigger plans get more turns per task, not a smaller share.
 - It also sleeps if a window refused the run.
-- It sleeps when it is ahead of an even pace through the week.
+- It sleeps when it is ahead of an even pace through the week. This weekly pace applies only when the work
+  can't move to another token. That is the case with one token, or with automatic switching off (see Claude tokens).
 - A task refused for usage goes back in the queue without counting as a failure.
 - `jazari build limits` shows the last reading, your caps, jazari's own tokens and whether it would start a task.
 
@@ -419,17 +420,26 @@ and the supervisor reads them before each task, so a change needs no restart.
 
 ```sh
 jazari build limits --max-5h 40 --max-7d 30    # stop when the account has used 40% of the 5-hour or 30% of the 7-day window
-jazari build limits --max-tokens-5h 2M         # stop when jazari's own runs have used 2M tokens in this 5-hour window
+jazari build limits --max-tokens-5h 2M         # stop when jazari has used 2M tokens in this 5-hour window
 jazari build limits --max-7d off               # remove one cap
 jazari build limits --clear                    # remove all caps
 ```
 
 - The window percentages count the whole account: your own sessions and jazari's runs together. So a percent cap
   limits the total. It replaces the plan's share for that window, and the weekly pace spreads that cap over the week.
-- A token cap counts only jazari's task runs. It adds up the input and output tokens of the runs that ended in
-  the current window. Cached reads are not counted. jazari's other small model calls are not counted either:
-  learning your preferences, lessons from rework and the team retro. jazari cannot measure its own share as a percentage,
-  because Claude reports only the total for the account.
+- A token cap counts all of jazari's own use, and nothing of your own sessions. It adds up the input and output
+  tokens in the current window from two sources:
+  - the task runs that ended in the window.
+  - jazari's own small model calls on your computer. These calls sort your messages, run discussions and check the
+    judges. They also learn your preferences, draw lessons from rework and run the team retro. Each call is kept in the `host_calls` table
+    with the token that it ran on and what it was for.
+
+  Cached reads are not counted. jazari cannot measure its own share as a percentage, because Claude reports only
+  the total for the account.
+- A run that crashed or timed out gives no final report. Only the final report adds up a run's tokens. So
+  jazari adds up the usage of the model messages that it saw before the run stopped (`runs.counted` is `partial`).
+  If it saw none, the run's estimate counts in the budget in their place (`runs.counted` is `estimate`). These
+  runs are not used for later estimates.
 - jazari checks the caps before it starts each task. It does not stop a task that is running. So a long task
   can go past a token cap, and the next task waits. The audit record gets `budget.overshoot` with the numbers.
 - When a cap stops work, the sleep reason names that cap. For example: "5-hour usage is 41%, and your 5-hour cap
@@ -562,8 +572,15 @@ jazari build claude auto-switch on               # use the next token when the f
 token budget") looks at each token on its own. A token can't run a task in these cases:
 
 - Claude refused the last run on it. Without a reset time, the token rests for 15 minutes.
-- A usage window is past the reserve, past the token's percent cap or ahead of the weekly pace.
+- A usage window is at the point where work stops on the token. On an account that only jazari uses,
+  this point is 95%. On an account that your own sessions use too, it is the plan's reserve. A percent
+  cap of the token replaces either one.
 - The token is at its token cap, or the next task does not fit in the budget that is left on it.
+
+These are the hard limits. Only a hard limit moves the work to another token. A token that is ahead
+of the weekly pace keeps the work. With automatic switching on and more than one token, the weekly
+pace does not slow the work either. The work changes tokens only at a hard limit. Without
+this rule, several tokens could swap the work about every 30 minutes.
 
 Then the scheduler picks the token and the task together:
 

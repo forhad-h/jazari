@@ -253,19 +253,21 @@ pub fn remove_bot(bots: &mut Vec<TelegramBot>, active: &str, name: &str) -> anyh
 /// The secret of the token in use for jazari's own model calls on the host (sorting messages,
 /// discussions, the checks of the judges, learning, the retro), so all of jazari's usage is on its
 /// own tokens. The token in use is the one the supervisor would run the next task on now
-/// ([`super::schedule::Outlook::in_use`]), so both always agree. None when no token is stored: the
-/// call then uses the founder's own Claude Code login, as before saved tokens.
+/// ([`super::schedule::Outlook::in_use`]), so both always agree. Gives the token's id and its
+/// secret. None when no token is stored: the call then uses the founder's own Claude Code login,
+/// as before saved tokens.
 #[cfg(not(test))]
-pub fn host_token() -> Option<String> {
+pub fn host_token() -> Option<(String, String)> {
     let tokens = super::schedule::saved();
     let in_use = super::open().ok().and_then(|store| super::schedule::outlook(&store, &tokens, crate::now()).ok()?.in_use().map(|t| t.id.clone()));
     let id = in_use.or_else(|| tokens.list.first().map(|t| t.id.clone()))?;
-    super::secrets::get(&super::secrets::claude_token_service(&id))
+    let secret = super::secrets::get(&super::secrets::claude_token_service(&id))?;
+    Some((id, secret))
 }
 
 /// None in tests, so that a test never reads the Keychain or the real settings.
 #[cfg(test)]
-pub fn host_token() -> Option<String> {
+pub fn host_token() -> Option<(String, String)> {
     None
 }
 

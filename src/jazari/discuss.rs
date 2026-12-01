@@ -199,7 +199,7 @@ pub fn live_store() -> anyhow::Result<Store> {
 
 /// The model call that a founder turn makes: no tools, JSON only, at most [`TIMEOUT_SECS`].
 pub fn live_model(system: &str, prompt: &str, schema: &str) -> anyhow::Result<Value> {
-    super::llm::claude(&super::llm::Ask { system, prompt, schema, model: super::llm::MID, effort: "low", timeout: std::time::Duration::from_secs(TIMEOUT_SECS) })
+    super::llm::claude(&super::llm::Ask { kind: "discuss", system, prompt, schema, model: super::llm::MID, effort: "low", timeout: std::time::Duration::from_secs(TIMEOUT_SECS) })
 }
 
 /// Records the founder's turn, asks the model, and records and returns jazari's reply.
