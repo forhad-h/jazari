@@ -9,6 +9,7 @@ GitHub release. Keep each bullet to one short line.
 - At the disk warning level, jazari goes on to tier B (unused Docker images, idle node_modules) when tier A is not enough
 - With automatic cleanup on, the disk warning lets sessions go on with their work, without a handoff
 - `jazari watch clean --auto-clean-tier-b on|off` and a Settings row turn automatic tier B cleanup on or off
+- Disk cleanup: `enter` on a report-only item shows if it is safe to delete, what happens, and how to free it yourself
 
 ## 1.1.6 - 2026-12-01
 

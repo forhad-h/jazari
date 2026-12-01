@@ -34,6 +34,8 @@ pub struct CleanView {
     pub verdicts: serde_json::Map<String, serde_json::Value>,
     /// Claude is being asked right now.
     pub judging: bool,
+    /// The guide (safe? if deleted, how) shows under the list for a selected report-only item.
+    pub guide_open: bool,
     rx: Option<Receiver<Msg>>,
     judge_rx: Option<Receiver<Msg>>,
 }
@@ -51,6 +53,7 @@ impl CleanView {
             freed_30d: crate::clean::freed_last_30_days(crate::now()),
             verdicts: crate::clean_judge::load(),
             judging: false,
+            guide_open: false,
             rx: None,
             judge_rx: None,
         };
@@ -155,9 +158,20 @@ impl CleanView {
             freed_30d: None,
             verdicts: Default::default(),
             judging: false,
+            guide_open: false,
             rx: None,
             judge_rx: None,
         }
+    }
+
+    /// The guide to show under the list: the selected item's, when it is report-only and open.
+    pub fn guide(&self) -> Option<crate::clean::Guide> {
+        let item = self.items.get(self.selected).filter(|i| i.tier == Tier::Info && self.guide_open)?;
+        crate::clean::guide(&item.id)
+    }
+
+    fn info_selected(&self) -> bool {
+        self.items.get(self.selected).is_some_and(|i| i.tier == Tier::Info)
     }
 
     pub fn busy(&self) -> bool {
@@ -204,6 +218,7 @@ impl CleanView {
                     self.log = vec!["couldn't save the auto-clean setting".into()];
                 }
             }
+            KeyCode::Enter | KeyCode::Char('x') if self.info_selected() => self.guide_open = !self.guide_open,
             KeyCode::Enter | KeyCode::Char('x') if !self.busy() => match self.items.get(self.selected) {
                 Some(item) if item.action == crate::clean::Action::None => self.log = vec![format!("{}: jazari only reports this ({})", item.what, item.note)],
                 Some(_) => self.confirm = Some(Confirm::One(self.selected)),
@@ -219,9 +234,14 @@ impl CleanView {
         if self.confirm.is_some() {
             return vec![("y", "remove"), ("any key", "keep")];
         }
+        let enter = match (self.info_selected(), self.guide_open) {
+            (true, false) => "how to free it",
+            (true, true) => "hide how",
+            _ => "remove",
+        };
         vec![
             ("↑↓", "select"),
-            ("enter", "remove"),
+            ("enter", enter),
             ("A", "all tier A"),
             ("J", "ask Claude"),
             ("o", if self.auto { "auto-clean: on" } else { "auto-clean: off" }),
@@ -273,6 +293,27 @@ mod tests {
         assert_eq!(v.confirm, Some(Confirm::TierA));
         assert!(v.on_key(KeyCode::Esc), "esc answers the question first");
         assert!(!v.on_key(KeyCode::Esc));
+    }
+
+    #[test]
+    fn enter_on_a_report_only_item_shows_how_to_free_it() {
+        let mut info = item("nvm:v18.0.0", Tier::Info);
+        info.action = Action::None;
+        let mut v = view(vec![item("a", Tier::A), info]);
+        assert_eq!(v.keys()[1], ("enter", "remove"));
+        v.on_key(KeyCode::Down);
+        assert_eq!(v.keys()[1], ("enter", "how to free it"));
+        assert_eq!(v.guide(), None, "closed until enter");
+        v.scanning = true;
+        v.on_key(KeyCode::Enter);
+        assert_eq!(v.confirm, None, "report-only items never ask to remove");
+        assert!(v.guide().unwrap().how.contains("nvm uninstall v18.0.0"), "it opens even while busy");
+        assert_eq!(v.keys()[1], ("enter", "hide how"));
+        v.on_key(KeyCode::Up);
+        assert_eq!(v.guide(), None, "only report-only items have a guide");
+        v.on_key(KeyCode::Down);
+        v.on_key(KeyCode::Enter);
+        assert_eq!(v.guide(), None);
     }
 
     #[test]
