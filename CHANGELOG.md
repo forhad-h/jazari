@@ -3,7 +3,7 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## Unreleased
+## 1.1.9 - 2026-12-01
 
 - `D` opens the same disk cleanup view again while it still removes items, so the queue and progress stay
 - Disk cleanup: `y` on a report-only item copies its command or path
