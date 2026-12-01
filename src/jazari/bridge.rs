@@ -519,6 +519,7 @@ mod tests {
             | Command::Task { .. }
             | Command::Jobs
             | Command::RunJob { .. }
+            | Command::Manage { .. }
             | Command::Tasks(_)
             | Command::Answer { .. }
             | Command::Decide { .. }
