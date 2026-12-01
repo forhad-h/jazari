@@ -863,6 +863,7 @@ mod tests {
             question: question.map(str::to_string),
             approval: approval.map(str::to_string),
             answered_by: None,
+            answered: None,
             updated: 0.0,
         }
     }

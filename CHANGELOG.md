@@ -25,6 +25,17 @@ GitHub release. Keep each bullet to one short line.
 - Build view: `c` opens a chat about the selected task, and `C` a chat about the product
 - The chat view shows the discussion as a transcript, with an input box that is always ready
 - In the chat view, `alt+1`-`3` settles with a button, `ctrl+t` lists the discussions and `ctrl+d` closes one
+- Telegram: every card about a task has a 💬 Discuss button; a discussion never approves or answers by itself
+- Telegram: a normal message goes into the discussion that you used in the last 30 minutes, with a header and a Done button
+- Telegram: a reply to a discussion's reply or to an approval card goes into a discussion
+- Telegram: a card or reply that you decide with a button loses its buttons and says what you chose and when
+- Telegram: a second tap on an old button shows a short note and sends no new message
+- Telegram: a discussion shows 👀 on your message while it thinks, with no extra message
+- Telegram: question cards say "Or reply to this card with your answer"
+- An answer from the dashboard, the shell, the command line or jazari also updates the Telegram card and says where it came from
+- A task answers only once: a second answer from any place says "Already answered …" and changes nothing
+- An old card's button never answers a newer question of the same task
+- The Build view shows where a task's last answer came from, for example "Answered from Telegram"
 
 ## 1.1.7 - 2026-12-01
 

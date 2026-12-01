@@ -192,6 +192,9 @@ fn draw_details(f: &mut Frame, area: Rect, t: &TaskRow, v: &BuildView) {
     }
     if let Some(who) = &t.answered_by {
         lines.push(Line::from(vec![label("answered"), Span::raw(format!("by {who}. It picked the worker's recommended option, shown in the brief."))]));
+    } else if let (Some(a), false) = (&t.answered, t.waits()) {
+        // The last answer from any place, such as Telegram.
+        lines.push(Line::from(vec![label("answered"), Span::raw(a.clone())]));
     }
     if let Some(a) = &t.approval {
         lines.push(Line::default());

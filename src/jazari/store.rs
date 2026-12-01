@@ -170,6 +170,25 @@ CREATE TABLE IF NOT EXISTS discussion_turns (
     at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS discussion_turns_of ON discussion_turns(discussion, id);
+CREATE TABLE IF NOT EXISTS answers (
+    id INTEGER PRIMARY KEY,
+    task INTEGER NOT NULL,
+    what TEXT NOT NULL,
+    asked TEXT,
+    text TEXT NOT NULL,
+    source TEXT NOT NULL,
+    at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS answers_of ON answers(task, id);
+CREATE TABLE IF NOT EXISTS chat_links (
+    chat_message_id INTEGER PRIMARY KEY,
+    message INTEGER,
+    task INTEGER,
+    discussion INTEGER,
+    body TEXT NOT NULL DEFAULT '',
+    buttons TEXT NOT NULL DEFAULT '[]',
+    at REAL NOT NULL
+);
 ";
 
 /// Columns added to other tables after their first schema: (table, column, definition).
@@ -331,6 +350,95 @@ pub struct DiscussionTurn {
     pub text: String,
     pub settle: String,
     pub at: f64,
+}
+
+/// An answer or a decision on a task, and where it came from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Answer {
+    pub task: i64,
+    /// `answer`, `approve` or `deny`.
+    pub what: String,
+    /// Redacted. For a decision, `Approved` or `Denied`.
+    pub text: String,
+    /// `telegram`, `dashboard`, `terminal`, `session` or `jazari`.
+    pub source: String,
+    pub at: f64,
+}
+
+impl Answer {
+    /// Where the answer came from, in words: "in Telegram", "by jazari".
+    pub fn place(&self) -> &'static str {
+        match self.source.as_str() {
+            "telegram" => "in Telegram",
+            "dashboard" => "in the dashboard",
+            "terminal" => "at the computer",
+            "session" => "from a Claude Code session",
+            "jazari" => "by jazari",
+            _ => "elsewhere",
+        }
+    }
+
+    /// The line on a card that this answer closed: `✅ Answered in the dashboard: Try again · 14:02`.
+    pub fn line(&self) -> String {
+        match self.what.as_str() {
+            "approve" => format!("✅ Approved {} · {}", self.place(), clock(self.at)),
+            "deny" => format!("❌ Denied {} · {}", self.place(), clock(self.at)),
+            _ => format!("✅ Answered {}: {} · {}", self.place(), crate::hook::truncate(&self.text, 60), clock(self.at)),
+        }
+    }
+
+    /// What the Build view shows about it: `Answered from Telegram: Try again · 14:02`.
+    pub fn origin_line(&self) -> String {
+        let from = match self.source.as_str() {
+            "telegram" => "from Telegram",
+            "dashboard" => "in the dashboard",
+            "terminal" => "at the computer",
+            "session" => "from a Claude Code session",
+            "jazari" => "by jazari",
+            _ => "elsewhere",
+        };
+        let verb = match self.what.as_str() {
+            "approve" => "Approved",
+            "deny" => "Denied",
+            _ => "Answered",
+        };
+        let text = if self.what == "answer" { format!(": {}", crate::hook::truncate(&self.text, 80)) } else { String::new() };
+        format!("{verb} {from}{text} · {}", clock(self.at))
+    }
+}
+
+/// Local time as `HH:MM`.
+pub fn clock(ts: f64) -> String {
+    chrono::DateTime::from_timestamp(ts as i64, 0).map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string()).unwrap_or_default()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The place that answers come from in tests, which have no real one.
+    pub static TEST_SOURCE: std::cell::RefCell<String> = std::cell::RefCell::new("terminal".into());
+}
+
+/// Where this process's answers come from: the place that `main` or the bridge set.
+fn answer_source() -> String {
+    #[cfg(test)]
+    return TEST_SOURCE.with(|s| s.borrow().clone());
+    #[cfg(not(test))]
+    crate::act::origin().key().to_string()
+}
+
+/// What one of jazari's chat replies belongs to, so a tap on it or a Telegram reply to it reaches
+/// the same item.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChatLink {
+    pub chat_message_id: i64,
+    /// The ledger message that this reply acknowledges.
+    pub message: Option<i64>,
+    pub task: Option<i64>,
+    pub discussion: Option<i64>,
+    /// What the reply shows under its status line.
+    pub body: String,
+    /// The reply's buttons: (label, command).
+    pub buttons: Vec<(String, String)>,
 }
 
 fn discussion_from(r: &rusqlite::Row) -> rusqlite::Result<Discussion> {
@@ -621,18 +729,14 @@ impl Store {
     /// queue with fresh attempts. A task that jazari answered by itself also takes a reply while
     /// it is still queued, so the founder can change jazari's answer before the work goes on.
     pub fn reply(&self, id: i64, reply: &str, now: f64) -> anyhow::Result<Task> {
+        self.ensure_waiting(id)?;
         let t = self.task(id)?.ok_or_else(|| anyhow::anyhow!("no task #{id}"))?;
         if t.answered_by.is_some() && t.status == "queued" {
             let brief = format!("{}\nThe founder changed that answer to: {}", t.brief, reply.trim());
             self.conn.execute("UPDATE tasks SET brief = ?2, answered_by = NULL, updated = ?3 WHERE id = ?1", params![id, brief.trim(), now])?;
+            self.add_answer(id, "answer", None, reply, &answer_source(), now)?;
             return Ok(t);
         }
-        anyhow::ensure!(
-            t.status == "blocked",
-            "task #{id} is {}, not waiting for you{}",
-            t.status,
-            if t.answered_by.is_some() { " (jazari answered it, and the work has gone on)" } else { "" }
-        );
         let hard: bool = self.conn.query_row("SELECT hard_line FROM tasks WHERE id = ?1", [id], |r| r.get(0))?;
         let question = t.question.as_deref().unwrap_or("");
         // A hard line needs a recommended option; without one it can't be followed, so it is ignored.
@@ -651,11 +755,60 @@ impl Store {
             None => format!("The founder replied: {}", reply.trim()),
         };
         let brief = format!("{}\n\n{asked}{said}", t.brief);
-        self.conn.execute(
-            "UPDATE tasks SET status = 'queued', brief = ?2, question = NULL, approval = NULL, attempts = 0, answered_by = NULL, updated = ?3 WHERE id = ?1",
-            params![id, brief.trim(), now],
-        )?;
+        self.atomically(|| {
+            // Only the question that waited when the answer was given takes it: a question asked
+            // meanwhile by another process keeps waiting.
+            let n = self.conn.execute(
+                "UPDATE tasks SET status = 'queued', brief = ?2, question = NULL, approval = NULL, attempts = 0, answered_by = NULL, updated = ?3
+                 WHERE id = ?1 AND status = 'blocked' AND question IS ?4 AND approval IS ?5",
+                params![id, brief.trim(), now, t.question, t.approval],
+            )?;
+            anyhow::ensure!(n == 1, "task #{id} asked something new meanwhile. Read its question again and answer that");
+            // An approval's reply is the decision's word: "Approved" or "Denied".
+            let (what, text) = match &t.approval {
+                Some(_) => {
+                    let word = reply.split('.').next().unwrap_or(reply).trim();
+                    (if word.eq_ignore_ascii_case("denied") { "deny" } else { "approve" }, word.to_string())
+                }
+                None => ("answer", reply.trim().to_string()),
+            };
+            self.add_answer(id, what, t.question.as_deref().or(t.approval.as_deref()), &text, &answer_source(), now)
+        })?;
         Ok(t)
+    }
+
+    /// Fails unless the task waits for the founder's answer or approval now. A task that was
+    /// answered already says where, when and how, so a second answer from another place changes
+    /// nothing. A task that jazari answered by itself still takes the founder's own answer.
+    pub fn ensure_waiting(&self, id: i64) -> anyhow::Result<()> {
+        let t = self.task(id)?.ok_or_else(|| anyhow::anyhow!("no task #{id}"))?;
+        if t.status == "blocked" || (t.answered_by.is_some() && t.status == "queued") {
+            return Ok(());
+        }
+        if let Some(a) = self.last_answer(id)? {
+            anyhow::bail!("Already answered {} at {}: {}. Nothing changed", a.place(), clock(a.at), a.text);
+        }
+        anyhow::bail!(
+            "task #{id} is {}, not waiting for you{}",
+            t.status,
+            if t.answered_by.is_some() { " (jazari answered it, and the work has gone on)" } else { "" }
+        )
+    }
+
+    fn add_answer(&self, task: i64, what: &str, asked: Option<&str>, text: &str, source: &str, now: f64) -> anyhow::Result<()> {
+        let text = super::telegram::redact(text.trim());
+        self.conn.execute("INSERT INTO answers (task, what, asked, text, source, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![task, what, asked, text, source, now])?;
+        Ok(())
+    }
+
+    /// The newest answer or decision on a task, from any place.
+    pub fn last_answer(&self, task: i64) -> anyhow::Result<Option<Answer>> {
+        Ok(self
+            .conn
+            .query_row("SELECT task, what, text, source, at FROM answers WHERE task = ?1 ORDER BY id DESC LIMIT 1", [task], |r| {
+                Ok(Answer { task: r.get(0)?, what: r.get(1)?, text: r.get(2)?, source: r.get(3)?, at: r.get(4)? })
+            })
+            .optional()?)
     }
 
     /// jazari's own answer to a blocked task's question: the worker's recommended option. The
@@ -668,7 +821,7 @@ impl Store {
             "UPDATE tasks SET status = 'queued', brief = ?2, question = NULL, approval = NULL, attempts = 0, answered_by = 'jazari', auto_answers = auto_answers + 1, updated = ?3 WHERE id = ?1",
             params![id, brief.trim(), now],
         )?;
-        Ok(())
+        self.add_answer(id, "answer", t.question.as_deref(), label, "jazari", now)
     }
 
     /// Whether jazari may answer routine worker questions for a product. On unless turned off.
@@ -1086,6 +1239,26 @@ impl Store {
         self.touch_discussion(discussion, None, now)
     }
 
+    /// Records what a chat reply belongs to, in place of an earlier record for it.
+    pub fn link_chat_message(&self, l: &ChatLink, now: f64) -> anyhow::Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO chat_links (chat_message_id, message, task, discussion, body, buttons, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![l.chat_message_id, l.message, l.task, l.discussion, l.body, serde_json::to_string(&l.buttons)?, now],
+        )?;
+        Ok(())
+    }
+
+    /// What the chat reply `chat_message_id` belongs to, when jazari recorded it.
+    pub fn chat_link(&self, chat_message_id: i64) -> anyhow::Result<Option<ChatLink>> {
+        Ok(self
+            .conn
+            .query_row("SELECT chat_message_id, message, task, discussion, body, buttons FROM chat_links WHERE chat_message_id = ?1", [chat_message_id], |r| {
+                let buttons: String = r.get(5)?;
+                Ok(ChatLink { chat_message_id: r.get(0)?, message: r.get(1)?, task: r.get(2)?, discussion: r.get(3)?, body: r.get(4)?, buttons: serde_json::from_str(&buttons).unwrap_or_default() })
+            })
+            .optional()?)
+    }
+
     /// A discussion's turns, oldest first.
     pub fn discussion_turns(&self, discussion: i64) -> anyhow::Result<Vec<DiscussionTurn>> {
         let mut st = self.conn.prepare("SELECT who, text, settle, at FROM discussion_turns WHERE discussion = ?1 ORDER BY id")?;
@@ -1255,7 +1428,7 @@ mod tests {
         s.auto_answer(id, "utils", 7.0).unwrap();
         s.set_status(id, "running", None, None, 8.0).unwrap();
         let err = s.reply(id, "helpers", 9.0).unwrap_err().to_string();
-        assert!(err.contains("jazari answered it"), "{err}");
+        assert!(err.starts_with("Already answered by jazari at "), "{err}");
         assert_eq!(s.task(id).unwrap().unwrap().auto_answers, 2);
     }
 

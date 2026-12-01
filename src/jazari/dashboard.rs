@@ -41,13 +41,22 @@ pub struct TaskRow {
     pub approval: Option<String>,
     /// `jazari` when jazari answered the question by itself.
     pub answered_by: Option<String>,
+    /// The last answer or decision on the task, and where it came from:
+    /// `Answered from Telegram: Try again · 14:02`.
+    pub answered: Option<String>,
     /// Unix time the task last changed, for example when a run of it started.
     pub updated: f64,
 }
 
 impl TaskRow {
     fn of(t: store::Task) -> Self {
-        TaskRow { id: t.id, product: t.product, role: t.role, title: t.title, status: t.status, summary: t.summary, brief: t.brief, branch: t.branch, question: t.question, approval: t.approval, answered_by: t.answered_by, updated: t.updated }
+        TaskRow { id: t.id, product: t.product, role: t.role, title: t.title, status: t.status, summary: t.summary, brief: t.brief, branch: t.branch, question: t.question, approval: t.approval, answered_by: t.answered_by, answered: None, updated: t.updated }
+    }
+
+    /// The row with its last answer, read from the store.
+    fn read(s: &store::Store, t: store::Task) -> anyhow::Result<Self> {
+        let answered = s.last_answer(t.id)?.map(|a| a.origin_line());
+        Ok(TaskRow { answered, ..TaskRow::of(t) })
     }
 
     /// Whether the task waits for the founder: a question or an approval.
@@ -201,7 +210,7 @@ impl Db {
     /// The products' names and every task, without the usage reading that [`Db::snapshot`] adds.
     pub fn work(&self) -> anyhow::Result<(Vec<String>, Vec<TaskRow>)> {
         let products = self.store.products()?.into_iter().map(|p| p.name).collect();
-        Ok((products, self.store.tasks(None, 1000)?.into_iter().map(TaskRow::of).collect()))
+        Ok((products, self.store.tasks(None, 1000)?.into_iter().map(|t| TaskRow::read(&self.store, t)).collect::<anyhow::Result<_>>()?))
     }
 
     pub fn snapshot(&self, now: f64) -> anyhow::Result<Snapshot> {
@@ -243,6 +252,10 @@ impl Db {
 
     fn apply(&self, a: &Action) -> anyhow::Result<String> {
         let s = &self.store;
+        // A task answered meanwhile in another place (Telegram, the shell) says so and changes
+        // nothing.
+        let (Action::Answer { task, .. } | Action::Pick { task, .. } | Action::Approve { task } | Action::Deny { task }) = a;
+        s.ensure_waiting(*task)?;
         match a {
             Action::Answer { task, text } => {
                 anyhow::ensure!(!text.trim().is_empty(), "type an answer");
@@ -260,7 +273,7 @@ impl Db {
 }
 
 fn snapshot_with(s: &store::Store, profile: &limits::Profile, caps: &limits::Caps, now: f64) -> anyhow::Result<Snapshot> {
-    let tasks: Vec<TaskRow> = s.tasks(None, 1000)?.into_iter().map(TaskRow::of).collect();
+    let tasks: Vec<TaskRow> = s.tasks(None, 1000)?.into_iter().map(|t| TaskRow::read(s, t)).collect::<anyhow::Result<_>>()?;
     let count = |p: &str, status: &str| tasks.iter().filter(|t| t.product == p && t.status == status).count();
     let products = s
         .products()?
@@ -443,6 +456,29 @@ mod tests {
         let record = |act: &crate::act::Action, outcome: &str, _: &str| log.borrow_mut().push(format!("{} {} {outcome}", act.kind.key(), act.target));
         let result = d.run_logged(a, &|_| check, &|_| Ok(()), &record);
         (result, log.into_inner())
+    }
+
+    #[test]
+    fn an_answer_from_telegram_shows_in_the_row_and_a_second_answer_here_is_refused() {
+        let d = db();
+        let id = task(&d, "t");
+        d.store.wait_for_founder(id, Some(QUESTION), None, 0.0).unwrap();
+        store::TEST_SOURCE.with(|s| *s.borrow_mut() = "telegram".into());
+        d.store.reply(id, "Raise the limit to 10", 1000.0).unwrap();
+        store::TEST_SOURCE.with(|s| *s.borrow_mut() = "terminal".into());
+        let at = store::clock(1000.0);
+        let row = d.work().unwrap().1.into_iter().find(|t| t.id == id).unwrap();
+        assert_eq!(row.answered.as_deref(), Some(format!("Answered from Telegram: Raise the limit to 10 · {at}").as_str()));
+        let e = d.run(&Action::Pick { task: id, label: "Remove it".into() }, &yes).unwrap_err();
+        assert_eq!(e, format!("Already answered in Telegram at {at}: Raise the limit to 10. Nothing changed"));
+        // An approval decided in Telegram is not decided again here.
+        let a = task(&d, "deploy");
+        d.store.wait_for_founder(a, None, Some("deploy: to production"), 0.0).unwrap();
+        store::TEST_SOURCE.with(|s| *s.borrow_mut() = "telegram".into());
+        super::super::decide(&d.store, a, true).unwrap();
+        store::TEST_SOURCE.with(|s| *s.borrow_mut() = "terminal".into());
+        let e = d.run(&Action::Deny { task: a }, &yes).unwrap_err();
+        assert!(e.starts_with("Already answered in Telegram at ") && e.contains(": Approved."), "{e}");
     }
 
     #[test]

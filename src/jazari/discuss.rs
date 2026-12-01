@@ -137,6 +137,38 @@ pub fn open(store: &Store) -> anyhow::Result<Option<Thread>> {
     Ok(store.discussions(true, 1)?.into_iter().next().map(Thread::from))
 }
 
+/// How long after its last turn an open discussion still takes the founder's plain messages in
+/// Telegram: 30 minutes.
+pub const FOLLOW_SECS: f64 = 1800.0;
+
+/// The open discussion that a plain message goes on with: the current one, while it changed in
+/// the last [`FOLLOW_SECS`].
+pub fn following(store: &Store, now: f64) -> anyhow::Result<Option<Thread>> {
+    Ok(open(store)?.filter(|t| now - t.updated <= FOLLOW_SECS))
+}
+
+impl Thread {
+    /// What `/discuss` names to go on with this discussion: its task, or its product.
+    pub fn about(&self) -> About {
+        match self.task {
+            Some(t) => About::Task(t),
+            None => About::Product(self.product.clone()),
+        }
+    }
+
+    /// One line that says which discussion a reply belongs to: `💬 #24 · Fix the login`.
+    pub fn header(&self) -> String {
+        let name = match self.task {
+            Some(t) => {
+                let title = self.title.strip_prefix(&format!("#{t}")).unwrap_or(&self.title).trim();
+                if title.is_empty() { format!("#{t}") } else { format!("#{t} · {title}") }
+            }
+            None => format!("{} · the whole product", self.product),
+        };
+        format!("💬 {name}")
+    }
+}
+
 /// The discussions, the most recently changed first.
 pub fn threads(store: &Store, limit: usize) -> anyhow::Result<Vec<Thread>> {
     Ok(store.discussions(false, limit)?.into_iter().map(Thread::from).collect())
