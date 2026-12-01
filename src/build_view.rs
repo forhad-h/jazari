@@ -117,6 +117,12 @@ pub struct BuildView {
     pub sel_product: usize,
     pub sel_task: usize,
     pub details: bool,
+    /// The task that the open details show. The details stay on it when the lists reload.
+    pub shown: Option<i64>,
+    /// Rows scrolled in the details.
+    pub scroll: u16,
+    /// The last row that scrolling can bring to the top of the details, set when they are drawn.
+    pub scroll_max: std::cell::Cell<u16>,
     pub input: Option<Input>,
     pub pending: Option<Pending>,
     /// A write was sent and its result hasn't come back yet.
@@ -165,6 +171,9 @@ impl BuildView {
             sel_product: 0,
             sel_task: 0,
             details: false,
+            shown: None,
+            scroll: 0,
+            scroll_max: std::cell::Cell::new(0),
             input: None,
             pending: None,
             busy: None,
@@ -190,9 +199,23 @@ impl BuildView {
                     if !self.loaded && s.needs_you().is_empty() {
                         self.focus = Pane::Products;
                     }
+                    // A reload can add, remove or reorder rows: the selection stays on the same
+                    // product and task, not on the same row.
+                    let needs = self.snap.needs_you().get(self.sel_needs).map(|t| t.id);
+                    let product = self.product().map(|p| p.name.clone());
+                    let task = self.product_tasks().get(self.sel_task).map(|t| t.id);
                     self.snap = s;
                     self.error = None;
                     self.loaded = true;
+                    if let Some(i) = needs.and_then(|id| self.snap.needs_you().iter().position(|t| t.id == id)) {
+                        self.sel_needs = i;
+                    }
+                    if let Some(i) = product.and_then(|name| self.snap.products.iter().position(|p| p.name == name)) {
+                        self.sel_product = i;
+                    }
+                    if let Some(i) = task.and_then(|id| self.product_tasks().iter().position(|t| t.id == id)) {
+                        self.sel_task = i;
+                    }
                     self.clamp();
                 }
                 Msg::Snapshot(Err(e)) => {
@@ -233,8 +256,14 @@ impl BuildView {
         self.product().map(|p| self.snap.tasks_of(&p.name)).unwrap_or_default()
     }
 
-    /// The task the keys act on: the selected one in Needs you or in Tasks.
+    /// The task the keys act on: the one the open details show, else the selected one in Needs
+    /// you or in Tasks.
     pub fn task(&self) -> Option<&TaskRow> {
+        if self.details
+            && let Some(id) = self.shown
+        {
+            return self.snap.tasks.iter().find(|t| t.id == id);
+        }
         match self.focus {
             Pane::Needs => self.snap.needs_you().get(self.sel_needs).copied(),
             Pane::Tasks => self.product_tasks().get(self.sel_task).copied(),
@@ -268,6 +297,29 @@ impl BuildView {
             return;
         }
         self.pending = Some(Pending { key, action, prompt });
+    }
+
+    /// Opens the details of the selected task, at the top.
+    fn open_details(&mut self) {
+        self.shown = self.task().map(|t| t.id);
+        self.details = self.shown.is_some();
+        self.scroll = 0;
+    }
+
+    fn close_details(&mut self) {
+        (self.details, self.shown, self.scroll) = (false, None, 0);
+    }
+
+    /// Opens the details of a task that waits for the founder, selected in Needs you.
+    pub fn show_waiting(&mut self, id: i64) {
+        if let Some(i) = self.snap.needs_you().iter().position(|t| t.id == id) {
+            (self.focus, self.sel_needs) = (Pane::Needs, i);
+            self.open_details();
+        }
+    }
+
+    fn scroll_by(&mut self, d: i32) {
+        self.scroll = (i32::from(self.scroll) + d).clamp(0, self.scroll_max.get().into()) as u16;
     }
 
     fn move_by(&mut self, d: isize) {
@@ -464,7 +516,14 @@ impl BuildView {
             return true;
         }
         match code {
-            KeyCode::Esc if self.details => self.details = false,
+            KeyCode::Esc | KeyCode::Enter if self.details => self.close_details(),
+            // In the details, the arrows scroll the text. Esc goes back to the list to select another task.
+            KeyCode::Down | KeyCode::Char('j') if self.details => self.scroll_by(1),
+            KeyCode::Up | KeyCode::Char('k') if self.details => self.scroll_by(-1),
+            KeyCode::PageDown | KeyCode::Char(' ') if self.details => self.scroll_by(PAGE.into()),
+            KeyCode::PageUp if self.details => self.scroll_by(-i32::from(PAGE)),
+            KeyCode::Home if self.details => self.scroll = 0,
+            KeyCode::End if self.details => self.scroll = self.scroll_max.get(),
             // Closing the view would lose the reply, so it stays open until the reply is in.
             KeyCode::Esc | KeyCode::Char('B') if self.running.is_some() => self.note = Some(Err(STILL_RUNNING.into())),
             KeyCode::Esc | KeyCode::Char('B') => return false,
@@ -476,9 +535,9 @@ impl BuildView {
                     Pane::Products => Pane::Tasks,
                     Pane::Tasks => Pane::Needs,
                 };
-                self.details = false;
+                self.close_details();
             }
-            KeyCode::Enter => self.details = self.task().is_some() && !self.details,
+            KeyCode::Enter => self.open_details(),
             KeyCode::Char('/') => self.open_line(),
             _ if self.busy.is_some() || self.running.is_some() => {}
             KeyCode::Char('a') => {
@@ -569,9 +628,11 @@ impl BuildView {
             keys.extend([("/", "command"), ("esc", "close")]);
             return keys;
         }
-        let mut keys = vec![("↑↓", "select"), ("tab", "pane")];
+        let mut keys = if self.details { vec![("↑↓ pgup pgdn", "scroll"), ("esc", "back to the list")] } else { vec![("↑↓", "select"), ("tab", "pane")] };
         if let Some(t) = self.task() {
-            keys.push(("enter", "details"));
+            if !self.details {
+                keys.push(("enter", "details"));
+            }
             if self.checks && t.waits() && t.question.is_some() {
                 keys.extend([("a", "answer"), ("1-4", "pick")]);
             }
@@ -582,7 +643,10 @@ impl BuildView {
                 keys.push(("d", "deny"));
             }
         }
-        keys.extend([("/", "command"), ("esc", "back")]);
+        keys.push(("/", "command"));
+        if !self.details {
+            keys.push(("esc", "back"));
+        }
         keys
     }
 
@@ -749,6 +813,52 @@ mod tests {
         let (v, _, _) = BuildView::for_tests(snap(), true);
         assert_eq!(v.focus, Pane::Needs);
         assert_eq!(v.task().map(|t| t.id), Some(3));
+    }
+
+    #[test]
+    fn open_details_stay_on_their_task_and_the_arrows_scroll_them() {
+        let (mut v, _, tx) = BuildView::for_tests(snap(), true);
+        v.on_key(code(KeyCode::Down));
+        assert_eq!(v.task().map(|t| t.id), Some(7));
+        v.on_key(code(KeyCode::Enter));
+        assert!(v.details && v.keys().contains(&("↑↓ pgup pgdn", "scroll")));
+        v.scroll_max.set(5);
+        v.on_key(code(KeyCode::Down));
+        v.on_key(code(KeyCode::Down));
+        assert_eq!((v.scroll, v.task().map(|t| t.id)), (2, Some(7)), "the arrows scroll and keep the task");
+        v.on_key(code(KeyCode::PageDown));
+        assert_eq!(v.scroll, 5, "scrolling stops at the last row");
+        // A reload adds a task that waits and comes first: the details stay on #7.
+        let mut more = snap();
+        more.tasks.push(row(1, "blocked", Some("Which name?"), None));
+        tx.send(Msg::Snapshot(Ok(more))).unwrap();
+        v.tick();
+        assert_eq!(v.task().map(|t| t.id), Some(7));
+        v.on_key(code(KeyCode::Esc));
+        assert!(!v.details && v.scroll == 0);
+        assert_eq!(v.task().map(|t| t.id), Some(7), "the list selection followed the task to its new row");
+    }
+
+    #[test]
+    fn a_summary_that_is_the_question_shows_once() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut s = snap();
+        s.tasks[0].summary = "I added a test for the stderr change.".into();
+        s.tasks[0].question = Some(s.tasks[0].summary.clone());
+        let (mut v, _, tx) = BuildView::for_tests(s.clone(), true);
+        v.on_key(code(KeyCode::Down));
+        v.on_key(code(KeyCode::Enter));
+        let shown = |v: &BuildView| {
+            let mut t = Terminal::new(TestBackend::new(110, 33)).unwrap();
+            t.draw(|f| crate::build_ui::draw(f, f.area(), v)).unwrap();
+            let buf = t.backend().buffer().clone();
+            (0..33).map(|y| (0..110).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n")
+        };
+        assert_eq!(shown(&v).matches("stderr change").count(), 2, "the Needs you row and the question, but no summary");
+        s.tasks[0].question = Some("Which provider?".into());
+        tx.send(Msg::Snapshot(Ok(s))).unwrap();
+        v.tick();
+        assert_eq!(shown(&v).matches("stderr change").count(), 1, "a different question keeps the summary");
     }
 
     #[test]

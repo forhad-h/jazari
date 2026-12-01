@@ -5,6 +5,8 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- In the Build view's task details, the arrow keys scroll the text, and the details stay on their task when the lists reload
+- Task details no longer show the summary a second time when it is also the question
 - A worker run keeps its report when its background agents wake it again afterwards, so it no longer fails with "no summary"
 - A task that failed 3 times asks how to go on with three choices, and one is marked as recommended
 - A task title like "Day 1.2: split the README" becomes "Split the README (day 1, step 2)"

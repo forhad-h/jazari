@@ -1361,9 +1361,8 @@ impl App {
             build.tick();
             if build.loaded
                 && let Some(task) = self.build_select.take()
-                && let Some(i) = build.snap.needs_you().iter().position(|t| t.id == task)
             {
-                (build.focus, build.sel_needs, build.details) = (crate::build_view::Pane::Needs, i, true);
+                build.show_waiting(task);
             }
         }
         if let Some(found) = self.workers.as_mut().and_then(workers::Watch::poll) {
