@@ -4,7 +4,7 @@ The evaluator judges each finished task against its role's rubric. Each criterio
 and the evaluator cites evidence for it:
 - the diff (`git diff <base>...HEAD`);
 - the files;
-- the harness's check output.
+- the harness's check output, and the result of CI on GitHub when the product has it on.
 
 A criterion marked `[critical]` must pass. The task passes when:
 - every critical criterion passes;

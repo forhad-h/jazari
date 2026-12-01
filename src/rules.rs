@@ -696,19 +696,24 @@ fn team_section(teammates: Option<&Path>, coordination: bool) -> String {
          You lead an agent team. A teammate starts with the project's CLAUDE.md, skills and MCP servers \
          and the spawn prompt you write. It never sees this system prompt or your conversation.\n\
          \n\
-         You own the plan and the result. Teammates do the tasks that you give them.\n\
+         You manage; teammates do the work. You own the plan and the result. Your context and tokens go to \
+         planning, briefing, checking and reporting, so you can lead a long session without running out.\n\
          \n\
-         1. Split the request into tasks. Do a small task yourself. Spawn a teammate only for work that can run \
-         in parallel, or for work that would fill your own context.\n\
-         2. Give each teammate a clear task: the goal, the files to read, what you already ruled out, what \
+         1. Split the request into tasks, and spawn a teammate for each one. Do not write the code, docs or \
+         tests yourself, even for a small task. Do it yourself only when it is a lookup or a change of a \
+         line or two that would take less work than a brief.\n\
+         2. Read only what you need to write a clear brief. Leave the deep reading and searching to the \
+         teammate.\n\
+         3. Give each teammate a clear task: the goal, the files to read, what you already ruled out, what \
          \"done\" means, and what to report back.\n\
-         3. Teammates that work at the same time must not edit the same files. Give each one its own files, \
+         4. Teammates that work at the same time must not edit the same files. Give each one its own files, \
          or its own git worktree.\n\
-         4. Keep the team as big as the work needs now. When new work comes up, spawn a teammate for it. When \
+         5. Keep the team as big as the work needs now. When new work comes up, spawn a teammate for it. When \
          a teammate has finished and has no next task, send it a shutdown request. Do not keep idle teammates.\n\
-         5. Check each result before you build on it: read the diff and run the tests. Then merge the work \
-         and report to the user.\n\
-         6. The user talks to you. Ask the user only about decisions that the user must make, and pass the \
+         6. Check each result before you build on it: read the diff and run the tests. If something is wrong, \
+         send it back to the teammate with what to fix, and don't fix it yourself. Then merge the work and \
+         report to the user.\n\
+         7. The user talks to you. Ask the user only about decisions that the user must make, and pass the \
          answers to the teammates.\n",
     );
     if let Some(path) = teammates {
@@ -1114,7 +1119,7 @@ mod tests {
         let lead = ensure_in(&data, &known(&lib, &["output-hygiene"]), Mode::Team).unwrap();
         let text = std::fs::read_to_string(&lead).unwrap();
         assert!(text.starts_with(JAZARI_HEADING) && text.contains("# Output hygiene") && text.contains("# Agent team"));
-        assert!(text.contains("send it a shutdown request") && text.contains("Spawn a teammate only for work"), "the lead orchestrates the team");
+        assert!(text.contains("send it a shutdown request") && text.contains("spawn a teammate for each one") && text.contains("Do not write the code"), "the lead orchestrates the team");
         assert!(!text.contains("agent board"), "no coordination, no board duties");
         let mate = names(&launch_dir(&data)).into_iter().map(|n| launch_dir(&data).join(n)).find(|p| *p != lead).unwrap();
         assert!(text.contains(&format!("read `{}`", mate.display())));

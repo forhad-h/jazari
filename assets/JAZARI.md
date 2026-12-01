@@ -9,7 +9,8 @@ jazari is the dashboard that watches every Claude Code session on this machine. 
 jazari's notes reach you as context beginning with `[jazari]`, at a tool call or a prompt:
 
 - **A message from the user** ("The user sent this session a message through jazari"): act on it before going on. If it asks something and the user may not be watching this session, answer with `jazari watch say "..."` as well.
-- **Disk almost full, or the machine busy**: finish the current step, start no builds, test runs, installs, image pulls or containers, and write a handoff (goal, what is done, decisions, next steps, file paths) so the work can go on later.
+- **Disk almost full, and jazari is freeing space on its own**: go on with your work. Start no large image pulls or installs until `jazari watch system` shows the disk is ok, and remove nothing yourself.
+- **Disk almost full without automatic cleanup, or the machine busy**: finish the current step, start no builds, test runs, installs, image pulls or containers, and write a handoff (goal, what is done, decisions, next steps, file paths) so the work can go on later.
 - **A refused tool call**: don't retry it or work around it. If it says to wait, run `jazari watch system --wait`, then try again. If it names a risky command, tell the user what you were trying to do.
 - **Stopped from jazari**: stop at once and give a short summary of where the work stands.
 
@@ -32,7 +33,7 @@ Before a build, a test run, a package install, a Docker build or pull, or a long
 jazari watch system --format json    # ok, concerns, disk, memory, swap, CPU
 ```
 
-If `ok` is false, tell the user the `concerns` and prefer smaller steps. If memory or CPU is the problem, `jazari watch system --wait` returns once there is room (or after about two minutes; run it again if needed). If the disk is the problem, `jazari watch clean --plan` lists what can be freed. Run `jazari watch clean --tier-a` for rebuildable caches. Run anything else only with the user's agreement, and never delete such data yourself with `rm` or `docker`.
+If `ok` is false, tell the user the `concerns` and prefer smaller steps. If memory or CPU is the problem, `jazari watch system --wait` returns once there is room (or after about two minutes; run it again if needed). If the disk is the problem, `jazari watch clean --plan --format json` lists what can be freed. Its `auto_clean` and `auto_clean_tier_b` fields say what jazari removes on its own at the warning level: tier A, then tier B while the disk is still too full. When both are true, don't ask the user about tier A or tier B items: jazari removes them. You can run `jazari watch clean --tier-a` at once for rebuildable caches. Run any other item only with the user's agreement. Never delete such data yourself with `rm` or `docker`.
 
 ## Other sessions
 

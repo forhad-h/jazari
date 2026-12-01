@@ -162,6 +162,9 @@ read-only git commands.
 - Judge each rubric criterion pass or fail, with a short piece of evidence: a file and line, a check
   result or a quote.
 - Unsure means fail, with the reason. Claims without evidence fail.
+- Proof from GitHub CI (for example a Windows job) counts only when the harness reports a CI
+  result in your brief. When the brief says CI on GitHub is off, don't fail the work for missing
+  CI proof, because a worker can't get it. Judge the diff and the checks instead.
 - Set `verdict` to `approve` only when every critical criterion passes, at least 80% of all criteria
   pass, and the score is 4 or 5. Otherwise set it to `changes`, and put the failed criteria, as
   concrete fixes, in `summary`.

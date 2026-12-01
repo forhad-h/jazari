@@ -72,7 +72,7 @@ jazari watch focus       # free memory: choose apps to close (macOS; see "Free m
 
 Restart running Claude Code sessions after `install` so they pick up the hooks.
 
-Keys: `↑↓`/`jk` select · `enter` session details (with its subagents) · `o` read the session's last reply on the whole screen (`y` copies it, `t` sends the session a message) · `y` copy the session name in quotes and its id (`"fix login" (1234…)`) · `t` send the session a message (`ctrl+v` in the box pastes an image) · `x` stop it before its next tool call · `X` interrupt it now · `r` answer the session's permission prompt, question or plan, with an option or your own text (`e`); a question opens full screen with its tabs, option descriptions and previews (after `jazari watch answer --on`) · for a jazari team row (in the `jazari` group), `r` opens its oldest waiting question in the Build view and `x` stops the run that works now (see "jazari's teams in the session list") · `u` usage history · `B` Build view: products, tasks, what jazari's workers ask you, and a `/` command line for the build commands (see "Build view") · `,` settings: see every setting and change it (see "Settings view") · `D` disk cleanup (`enter` remove, `A` all tier A, `J` ask Claude, `o` auto-clean on/off, `r` rescan) · `p` badges and share to LinkedIn · `P` pin a status window on top of other apps (macOS) · `b` agent board · `c` copy a launch command with your choice of prompts and skills, for a session or an agent team, or only the prompts' file path to paste into a running session; the selected session's project set is ticked, and `s` saves the ticks as that project's set; write your own (`n` new prompt or skill, `e` edit, `d` delete, `v` versions, `u` undo a delete) · `n` write a new prompt from a rough idea · `a` show/hide ended sessions · `w` show/hide jazari's team rows · `m` alerts on/off · `s` cycle sort column (status → project → context → time → tokens) · `S` reverse sort · `?` all keys of the current view · `q` quit.
+Keys: `↑↓`/`jk` select · `enter` session details (with its subagents) · `o` read the session's last reply on the whole screen (`y` copies it, `t` sends the session a message) · `y` copy the session name in quotes and its id (`"fix login" (1234…)`) · `t` send the session a message (`ctrl+v` in the box pastes an image) · `x` stop it before its next tool call · `X` interrupt it now · `r` answer the session's permission prompt, question or plan, with an option or your own text (`e`); a question opens full screen with its tabs, option descriptions and previews (after `jazari watch answer --on`) · for a jazari team row (in the `jazari` group), `r` opens its oldest waiting question in the Build view and `x` stops the run that works now (see "jazari's teams in the session list") · `u` usage history · `B` Build view: products, tasks, what jazari's workers ask you, and a `/` command line for the build commands (see "Build view") · `,` settings: see every setting and change it (see "Settings view") · `D` disk cleanup (`enter` remove, or on a report-only item show how to free it yourself, `A` all tier A, `J` ask Claude, `o` auto-clean on/off, `r` rescan) · `p` badges and share to LinkedIn · `P` pin a status window on top of other apps (macOS) · `b` agent board · `c` copy a launch command with your choice of prompts and skills, for a session or an agent team, or only the prompts' file path to paste into a running session; the selected session's project set is ticked, and `s` saves the ticks as that project's set; write your own (`n` new prompt or skill, `e` edit, `d` delete, `v` versions, `u` undo a delete) · `n` write a new prompt from a rough idea · `a` show/hide ended sessions · `w` show/hide jazari's team rows · `m` alerts on/off · `s` cycle sort column (status → project → context → time → tokens) · `S` reverse sort · `?` all keys of the current view · `q` quit.
 When the window is too narrow for every key hint, the footer ends with `? more`. `?` opens a box with every key of the current view and what each key does. `esc` or `?` closes the box. In a text box, `?` is text, the same as any other letter.
 The mouse wheel works like `↑↓` in every list and pane; to select text with the mouse, hold `Shift` (`Option` in macOS Terminal and iTerm2) while you drag.
 After `kill -9`, the dashboard cannot restore the terminal. Then mouse moves appear in the shell as text such as `35;32;21M`. Run `reset` to fix the terminal.
@@ -107,7 +107,7 @@ A session can type keys into the dashboard, so the view sorts changes by how saf
   - turning off the skill timing check (see "Skills")
   - a later handoff warning or context block, or turning one of them off
   - pausing jazari, and any change to whether a handoff ends the old session
-  - turning auto-clean on, because it then deletes caches on its own
+  - turning auto-clean or auto-clean tier B on, because it then deletes files on its own
 
   On a computer without Touch ID (Linux and Windows), the view shows the command to run in a
   terminal instead.
@@ -267,7 +267,7 @@ and counts only space a process can write (not APFS purgeable space). The System
 | Level | Default | What happens |
 |---|---|---|
 | notice | 80% full or under 30 GB free | shown in the meters |
-| warning | 90% or 15 GB | Claude is told once to finish the step, start no large builds, pulls or installs, and write a handoff |
+| warning | 90% or 15 GB | jazari frees space on its own (see [Disk cleanup](#disk-cleanup)), and Claude is told once to go on but start no large pulls or installs. With auto-clean off, Claude is told to finish the step and write a handoff |
 | critical | 95% or 8 GB | the next tool call is refused and the session stops, with its state saved; `claude --resume <id>` continues it once space is freed |
 | emergency | 98% or 3 GB | the watcher deletes its ballast and interrupts running sessions (SIGINT) |
 
@@ -552,6 +552,7 @@ jazari dashboard. In the paired chat:
 | `/accept <id>`, `/ignore <id>` | Decide on a proposal: a new check, or a change from the team retro |
 | `/feedback`, `/prefer`, `/prefs`, `/forget` | Your preferences (see "It learns how you like the work" in Building products) |
 | `/mode [product] normal\|autonomous`, `/autoanswer [product] on\|off` | How a product works, and who answers routine questions |
+| `/ci [product] on\|off` | Run the product's GitHub CI on each task branch before it merges (see "CI on GitHub"). You turn it on only at your computer |
 | `/pause [30m\|2h\|1d]` and `/resume` | Pause product work: the supervisor starts no new task. Your own sessions are not affected |
 | `/limits`, `/plan` | The usage and your caps, and your Claude plan |
 | `/messages`, `/messages <id>` | Your recent messages and what came of each, or the full trail of one message |
@@ -682,6 +683,7 @@ jazari build messages                                                # your mess
 jazari build personas                                                # the roles workers take
 jazari build mode notes autonomous                                   # keep improving it after your tasks (or: normal)
 jazari build auto-answer notes off                                   # send every worker question to you (default: on)
+jazari build ci notes on                                             # run the product's GitHub CI on each task branch (default: off)
 jazari build feedback notes "Keep the screen text short"             # how you like the work; learned after a few times
 jazari build prefer all design "Primary buttons are green"           # a preference that applies at once
 jazari build prefs                                                   # what jazari learned about you
@@ -776,26 +778,55 @@ worker writes can run there. A branch with new commits passes these gates in ord
 
    Code without a checks script fails this gate. The commit that passes is pinned: every later stage judges
    it, and the merge uses exactly that commit.
-2. **The evaluator.** A separate, read-only judge with a fresh context scores the work against the builder's role
+2. **CI on GitHub**, only when the product has it on (see "CI on GitHub" after this list). jazari pushes the
+   task branch, and the next gate starts after the product's workflows pass on the pinned commit.
+3. **The evaluator.** A separate, read-only judge with a fresh context scores the work against the builder's role
    rubric (`assets/jazari/rubrics.md`):
    - every role is judged on: done as asked, claims match evidence, scope, and no secrets;
    - each kind of work adds its own criteria: code, plan, design, docs or security.
 
-   Each criterion is pass or fail, with evidence. The harness's check output is given to the judge as evidence,
-   so a claim like "the tests pass" is verified, not believed. To pass:
+   Each criterion is pass or fail, with evidence. The harness's check output and the CI result are given to the
+   judge as evidence, so a claim like "the tests pass" is verified, not believed. When CI on GitHub is off, the
+   judge is told so, and it does not ask for CI proof that a worker can't get. To pass:
    - every critical criterion must pass;
    - at least 80% of all criteria must pass;
    - the overall score must be 4 or 5.
-3. **Code review, then security review.** Both reviewers are read-only. Changes to `*.md` files only skip both
+4. **Code review, then security review.** Both reviewers are read-only. Changes to `*.md` files only skip both
    reviews; any other change, `team/checks.sh` included, gets both.
-4. **The merge queue.** The merge commit is built aside, `team/checks.sh` runs again on the merged result, and
+5. **The merge queue.** The merge commit is built aside, `team/checks.sh` runs again on the merged result, and
    only then does the base branch move. The base branch is `develop` when the repo has one, so `main` keeps
    only your releases. Without `develop`, it is `main`, then `master`.
 
 A failed gate sends a fix task back to the role that built the branch. The fix carries the findings, the failed
 criteria and the original spec. After three rounds the task waits for you. A merge that conflicts goes back to
-the builder. If your checkout of `main` has uncommitted changes, the merge waits until it is clean. jazari doesn't
-push.
+the builder. If your checkout of `main` has uncommitted changes, the merge waits until it is clean. jazari pushes nothing,
+except a task branch for CI on GitHub when you turn it on.
+
+**CI on GitHub.** Workers can't push, because they have no GitHub login and the proxy limits their network.
+So a worker can't prove that the product's GitHub workflows pass, for example a Windows job. Turn CI on for a
+product with `jazari build ci <product> on` (or `/ci on` in the build shell). Then jazari runs CI for the
+workers:
+
+1. A branch passes the checks and the secret scan. Then jazari pushes only that branch from your computer, with
+   a lease on that one branch: `git push --force-with-lease=refs/heads/jazari/task-N:<last pushed commit>
+   origin refs/heads/jazari/task-N:refs/heads/jazari/task-N`. No worker sees a token.
+2. On later ticks, jazari reads the runs for that branch and commit with `gh run list`, once a minute. The
+   supervisor does other work in the meantime.
+3. When every run passes, the evaluator starts with the result as evidence, and the merge can follow.
+   - A failed run sends a fix task to the builder. The fix carries the failed jobs and the end of their log
+     (`gh run view --log-failed`).
+   - Runs that don't finish within 45 minutes count as "CI timed out", and a fix task goes to the builder.
+4. After the merge, jazari deletes the remote task branch. It deletes the branch only if the branch still has
+   the commit that jazari pushed.
+
+jazari never pushes another branch, never opens or merges a pull request on GitHub, and never changes another
+remote branch. CI needs a GitHub `origin`, `gh` logged in (`gh auth login`), and a workflow that runs on pushes
+to `jazari/**` branches. Sometimes one of these is missing, or no run starts within 10 minutes. Then jazari
+continues without CI, tells the evaluator, and tells you on Telegram once a day. The merge of a commit waits
+for CI to pass. A commit that was evaluated before you turned CI on gets CI before its merge. `/ci off` works
+from Telegram too. `/ci on` needs Touch ID or the Mac password, and works only at your computer. Each push and result is in the
+audit record (`ci.pushed`, `ci.passed`, `ci.failed`, `ci.skipped`, `ci.deleted`). `/products` shows which
+products have CI on.
 
 **Quality per role.** Every judgment is recorded. `jazari build quality` shows, for each role and gate:
 - how often it ran;
@@ -1146,8 +1177,8 @@ the build shell (`jazari build`) and Telegram, for example `/idea`, `/task`, `/n
   and you can go on using the view in that time. Until the reply comes back, `esc` and `B` do not
   close the view, so the reply is not lost.
 - Some commands ask for Touch ID or the Mac password in the shell, and they ask for it here too.
-  These are answers, approvals, accepted proposals, new products, ideas, tasks, `/mode` and
-  `/autoanswer`. Without
+  These are answers, approvals, accepted proposals, new products, ideas, tasks, `/mode`,
+  `/autoanswer` and `/ci`. Without
   Touch ID, the view refuses them with the same message as the keys.
 - When a command fails, the line that you typed comes back in the command line, so that you can
   change it. When the failed command was a choice, the choices stay, so the same number picks it
@@ -1228,8 +1259,23 @@ comes from that rather than file times, which installs and git keep refreshing.
 | Tier | What | How it is removed |
 |---|---|---|
 | **A** rebuilt automatically, no data | npm, npx, Yarn, pip, uv, Go, Gradle and Cargo caches, Homebrew downloads, Xcode DerivedData, Docker build cache; `.next`, `.turbo`, `.parcel-cache` and Cargo `target/` in projects with no session for a day | on its own once the disk reaches the warning level (and at critical even with auto-clean off), at most every 30 minutes, then one notification saying what was freed |
-| **B** rebuilt, but slow to get back | `node_modules` in projects idle 14 days, Docker images no container uses, pnpm store, Maven repository, Claude Code worktrees whose branch is merged and clean | after one confirmation |
+| **B** rebuilt, but slow to get back | `node_modules` in projects idle 14 days, Docker images no container uses, pnpm store, Maven repository, Claude Code worktrees whose branch is merged and clean, old Claude Code versions | on its own after tier A, while the disk is still at the warning level: the largest first, one at a time, until the disk is below the warning level. With auto-clean tier B off, after one confirmation |
 | **C** holds data | backup copies next to their original (`src.bak-1119`, `app-backup`, `site_old`), Docker volumes no container uses, each container stopped over 7 days (its own files can hold data); worktrees with changes or unmerged commits are listed but never removed | one at a time from `D`, after a confirmation that says it can't be brought back |
+
+A fourth group, **Report only**, lists space that belongs to an app or tool: Claude desktop's VM
+image, Claude Code transcripts, iOS simulators, the Trash, Node versions from nvm, Rust
+toolchains, Time Machine local snapshots and the largest app caches (for example Google,
+ms-playwright or an app's `ShipIt` update cache). jazari never deletes these items. Select one
+and press `enter` to see a short guide in a box under the list:
+
+- **safe?** yes, yes with a condition (for example "with the app quit"), or no.
+- **if deleted:** what comes back on its own and what is lost.
+- **how:** the exact way to free it yourself, all of it or by date. Examples:
+  `cleanupPeriodDays` in `~/.claude/settings.json` or a `find ... -mtime +30 -delete` command for
+  transcripts, and `nvm uninstall <version>` after you check `.nvmrc` and `engines` in your projects.
+
+`jazari watch clean` prints the same three lines under each report-only item, and
+`--format json` gives them as `safe`, `effect` and `how`.
 
 `J` in the view (`jazari watch clean --judge`) asks Claude whether each tier C item can go. It gets
 names, sizes, ages and top-level entry names, with the home folder written as `~`, never file
@@ -1261,6 +1307,7 @@ jazari watch clean --tier-a            # remove every tier A item now
 jazari watch clean --run npm-cache ~/Projects/web/node_modules   # tier A or B items by id
 jazari watch clean --judge             # ask Claude about the tier C items
 jazari watch clean --auto-clean off    # don't clean tier A on its own at the warning level
+jazari watch clean --auto-clean-tier-b off   # don't go on to tier B on its own
 ```
 
 At the critical level the guard still lets plain `jazari watch disk`, `jazari watch system` and `jazari watch clean`
@@ -1419,7 +1466,7 @@ When several Claude Code sessions work in one repo, jazari's coordination rules 
 `c` opens a picker of prompts: the ones jazari ships, **Coordination** (above) and **Output hygiene** (keeps the request, who asked and how the work was done out of code, commits, PRs and docs), and your own. Add your own as `.md` files in `~/.jazari/prompts/`; the first `# ` heading is its title and the first line of text its summary. Each row is tagged `[built-in]` or `[yours]`. Tick prompts with `space` or their number and press `enter`, then choose what the command starts:
 
 - **Normal session**: one Claude Code session follows the prompts.
-- **Agent team**: the lead of an [agent team](https://code.claude.com/docs/en/agent-teams) follows them and passes them on. A teammate never sees the lead's system prompt, only the project's CLAUDE.md, skills and MCP servers and the spawn prompt the lead writes, so jazari writes a second file for the teammates and tells the lead to start every spawn prompt with "read this file". The lead's file also tells it how to lead: split the work, spawn a teammate only when the work needs one, give each teammate its own files or worktree, shut a teammate down when it has no next task, and check each result before merging it. Coordination stays with the lead: teammates coordinate through the team's task list and messages, and the lead claims files on the board for them.
+- **Agent team**: the lead of an [agent team](https://code.claude.com/docs/en/agent-teams) follows them and passes them on. A teammate never sees the lead's system prompt, only the project's CLAUDE.md, skills and MCP servers and the spawn prompt the lead writes, so jazari writes a second file for the teammates and tells the lead to start every spawn prompt with "read this file". The lead's file also tells it how to lead. The lead manages and teammates do the work, so the lead's tokens go to planning and checking: it splits the work and spawns a teammate for each task, and does a task itself only when it is a lookup or a change of a line or two. It gives each teammate its own files or worktree, shuts a teammate down when it has no next task, checks each result before merging it, and sends a wrong result back to its teammate to fix. Coordination stays with the lead: teammates coordinate through the team's task list and messages, and the lead claims files on the board for them.
 
 Press `enter` to copy the command. Your choice is remembered, so next time `c`, `enter`, `enter` is enough.
 

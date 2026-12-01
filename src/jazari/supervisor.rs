@@ -10,11 +10,14 @@
 //!    - the base branch's `team/checks.sh`, run in the container on a fresh clone of the
 //!      branch, so a worker can't weaken the gate it is judged by;
 //!    - a secret scan of the diff.
-//! 2. **The evaluator.** A fresh, read-only judge scores the work against the builder's role
-//!    rubric, with the check output as evidence.
-//! 3. **Code review**, then **security review.** Both are read-only. Documentation-only (`*.md`)
+//! 2. **CI on GitHub**, only for a product that turns it on. The host pushes the task branch,
+//!    and the next gate starts once the product's workflows have passed on it (see
+//!    [`super::ci`]). A failure goes back to the builder like a failed check.
+//! 3. **The evaluator.** A fresh, read-only judge scores the work against the builder's role
+//!    rubric, with the check output and the CI result as evidence.
+//! 4. **Code review**, then **security review.** Both are read-only. Documentation-only (`*.md`)
 //!    changes skip them, and any change to `checks.sh` gets both.
-//! 4. **The merge queue.** The approved commit (pinned when the checks passed, not the branch
+//! 5. **The merge queue.** The approved commit (pinned when the checks passed, not the branch
 //!    name) is merged aside. The checks run again on the merged result, and only then does the
 //!    default branch move.
 //!
@@ -23,6 +26,7 @@
 //! moves up to the plan's lead model.
 
 use super::card::Card;
+use super::ci::{self, GitHub};
 use super::git::{Stage, Staged};
 use super::limits::{self, Decision, Profile};
 use super::personas::{self, Tier};
@@ -164,6 +168,8 @@ pub struct Deps<'a> {
     pub store: &'a Store,
     pub runner: &'a dyn Runner,
     pub repo: &'a dyn Repo,
+    /// Pushes task branches and reads their CI runs, for products with CI on GitHub turned on.
+    pub github: &'a dyn GitHub,
     pub profile: Profile,
     /// The founder's usage caps, read again on each tick so a change needs no restart.
     pub caps: &'a dyn Fn() -> limits::Caps,
@@ -425,8 +431,9 @@ fn easy_english(d: &Deps, container: &str, work: &Path, dir: &str, docs: &[Strin
 struct Gates {
     /// What to fix, when a gate failed.
     failure: Option<String>,
-    /// The evidence handed to the evaluator.
-    report: String,
+    /// The evidence handed to the evaluator: the part up to the checks' result, and the part
+    /// after it. The result of CI on GitHub goes between them.
+    evidence: (String, String),
     docs: bool,
     /// The commit the gates passed: the one every later stage judges and the merge uses.
     head: Option<String>,
@@ -480,13 +487,214 @@ fn gates(d: &Deps, task: &Task, container: &str, repo: &Path, work: &Path, base:
     } else {
         format!("\n\nAdvice, not evidence: the Easy English checker's hints on the changed docs. Judge the meaning yourself.\n```\n{plain}\n```")
     };
-    let report = format!(
-        "Evidence the harness gathered itself (trust this over the worker's claims):\n- `{CHECKS}`: {status}\n- secret scan: {}\n- changed files: {}\n```\n{}\n```{plain}",
-        if secrets.is_empty() { "clean" } else { "credentials found" },
-        crate::hook::truncate(&files.join(", "), 600),
-        checks.log
+    let evidence = (
+        format!("Evidence the harness gathered itself (trust this over the worker's claims):\n- `{CHECKS}`: {status}"),
+        format!(
+            "\n- secret scan: {}\n- changed files: {}\n```\n{}\n```{plain}",
+            if secrets.is_empty() { "clean" } else { "credentials found" },
+            crate::hook::truncate(&files.join(", "), 600),
+            checks.log
+        ),
     );
-    Gates { failure, report, docs, head }
+    Gates { failure, evidence, docs, head }
+}
+
+// ---------- CI on GitHub ----------
+
+/// What the evaluator reads when a product has CI on GitHub turned off.
+const CI_OFF: &str = "off for this product. The harness runs no CI on other systems, and a worker can't push or open a pull request. So don't ask for proof from GitHub CI: judge by the checks above and the diff.";
+
+/// A pushed commit whose CI runs are still read on later ticks.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+struct CiWait {
+    /// The work task when the evaluator waits, or the last judge's task when the merge waits.
+    task: i64,
+    branch: String,
+    title: String,
+    head: String,
+    pushed: f64,
+    checked: f64,
+    /// The evaluator's brief before and after the CI line, when the evaluator waits for CI.
+    /// None: the merge waits for it.
+    eval: Option<(String, String)>,
+}
+
+fn ci_waits(store: &Store) -> Vec<CiWait> {
+    store.get("ci_waits").ok().flatten().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+fn set_ci_waits(store: &Store, list: &[CiWait]) -> anyhow::Result<()> {
+    store.put("ci_waits", &serde_json::to_string(list)?)
+}
+
+fn add_ci_wait(store: &Store, w: CiWait) -> anyhow::Result<()> {
+    let mut list = ci_waits(store);
+    list.retain(|x| x.branch != w.branch);
+    list.push(w);
+    set_ci_waits(store, &list)
+}
+
+/// Whether CI has settled for a commit: it passed, or it was skipped with a note.
+fn ci_settled(store: &Store, head: &str) -> bool {
+    matches!(store.get(&format!("ci_result:{head}")).ok().flatten().as_deref(), Some("passed" | "skipped"))
+}
+
+/// What came of starting CI for a commit.
+#[derive(Debug, PartialEq)]
+enum CiStart {
+    /// The product has CI on GitHub turned off.
+    Off,
+    /// CI can't run. The reason.
+    Skipped(String),
+    /// The branch is on GitHub, and its runs are read on later ticks.
+    Pushed,
+}
+
+/// Starts CI on GitHub for a task branch at `head`, when the product has it on. Only the task
+/// branch is pushed, from the host repo. When CI can't run, the work goes on without it, and the
+/// founder hears once a day, because only they can fix it.
+fn ci_push(d: &Deps, task: &Task, repo: &Path, branch: &str, head: Option<&str>) -> anyhow::Result<CiStart> {
+    let Some(head) = head else { return Ok(CiStart::Off) };
+    if !d.store.ci_on(&task.product)? {
+        return Ok(CiStart::Off);
+    }
+    let Some(slug) = d.github.origin(repo) else { return ci_skip(d, task, head, "the repo has no GitHub `origin` remote") };
+    if let Some(why) = d.github.gh_problem() {
+        return ci_skip(d, task, head, &why);
+    }
+    let key = format!("ci_pushed:{branch}");
+    let lease = d.store.get(&key)?.filter(|s| !s.is_empty());
+    if lease.as_deref() != Some(head) {
+        if let Err(e) = d.github.push(repo, branch, lease.as_deref()) {
+            return ci_skip(d, task, head, &format!("the push of `{branch}` failed: {e}"));
+        }
+        d.store.put(&key, head)?;
+    }
+    (d.audit)("ci.pushed", json!({ "task": task.id, "product": task.product, "branch": branch, "commit": head, "repo": slug }));
+    Ok(CiStart::Pushed)
+}
+
+/// Records that CI was skipped for a commit, and tells the founder once a day per product.
+fn ci_skip(d: &Deps, task: &Task, head: &str, why: &str) -> anyhow::Result<CiStart> {
+    d.store.put(&format!("ci_result:{head}"), "skipped")?;
+    (d.audit)("ci.skipped", json!({ "task": task.id, "product": task.product, "commit": head, "why": why }));
+    let card = Card::new("⚙️", format!("CI on GitHub can't run for {}", task.product), format!("jazari went on without it for task #{}: {why}.", task.id))
+        .why("CI on GitHub is on for this product, but only you can fix this. Until then, work merges after the local checks alone.")
+        .detail(format!("To stop CI instead, type /ci {} off.", task.product));
+    once(d, &format!("ci-skip:{}:{}", task.product, ((d.now)() / 86_400.0) as i64), &card); // push: CI on GitHub can't run until the founder fixes gh, the remote or the workflow
+    Ok(CiStart::Skipped(why.to_string()))
+}
+
+/// Reads the CI runs of each pushed commit, at most once a minute each, and acts on the result:
+/// - passed: the evaluator starts, or the merge goes on;
+/// - failed or timed out: a fix task goes back to the builder;
+/// - no run started: CI is skipped with a note.
+fn poll_ci(d: &Deps) -> anyhow::Result<()> {
+    let list = ci_waits(d.store);
+    if list.is_empty() {
+        return Ok(());
+    }
+    let now = (d.now)();
+    let mut left = Vec::new();
+    for mut w in list.clone() {
+        if now - w.checked < ci::POLL_SECS {
+            left.push(w);
+            continue;
+        }
+        w.checked = now;
+        let Some(task) = d.store.task(w.task)? else { continue };
+        let Some(product) = d.store.product(&task.product)? else { continue };
+        let repo = PathBuf::from(&product.repo);
+        if d.repo.head(&repo, &format!("refs/heads/{}", w.branch)).as_deref() != Some(w.head.as_str()) {
+            // A later fix moved the branch: its commits have their own gates.
+            (d.audit)("stage.skipped", json!({ "task": task.id, "branch": w.branch, "approved": w.head }));
+            continue;
+        }
+        let Some(slug) = d.github.origin(&repo) else {
+            ci_skip(d, &task, &w.head, "the repo has no GitHub `origin` remote")?;
+            after_ci(d, &task, &w, "skipped: the repo has no GitHub `origin` remote")?;
+            continue;
+        };
+        let state = match d.github.runs(&repo, &slug, &w.branch, &w.head) {
+            Ok(runs) => ci::state(&runs, now - w.pushed),
+            Err(_) if now - w.pushed >= ci::TIMEOUT_SECS => ci::State::TimedOut(Vec::new()),
+            Err(e) => {
+                note(&Card::new("⚠️", format!("Couldn't read CI for {}", w.branch), capital(&e.to_string())).detail("jazari tries again in a minute."));
+                ci::State::Waiting
+            }
+        };
+        let short = w.head[..w.head.len().min(10)].to_string();
+        match state {
+            ci::State::Waiting => left.push(w),
+            ci::State::Passed(names) => {
+                d.store.put(&format!("ci_result:{}", w.head), "passed")?;
+                (d.audit)("ci.passed", json!({ "task": task.id, "branch": w.branch, "commit": w.head, "workflows": names }));
+                after_ci(d, &task, &w, &format!("passed on GitHub at {short} ({})", names.join(", ")))?;
+            }
+            ci::State::NoRun => {
+                let why = format!("no workflow run started for `{}` within {} minutes. Make the workflow run on pushes to `jazari/**` branches", w.branch, (ci::NO_RUN_SECS / 60.0) as i64);
+                ci_skip(d, &task, &w.head, &why)?;
+                after_ci(d, &task, &w, &format!("skipped: {why}"))?;
+            }
+            ci::State::Failed(run) => {
+                let (jobs, log) = d.github.failure(&repo, &slug, run.id);
+                let jobs_text = if jobs.is_empty() { String::new() } else { format!(" Failed jobs: {}.", jobs.join(", ")) };
+                (d.audit)("ci.failed", json!({ "task": task.id, "branch": w.branch, "commit": w.head, "workflow": run.name, "run": run.id, "jobs": jobs }));
+                d.store.put(&format!("ci_result:{}", w.head), "failed")?;
+                judged(d, &task, "ci", false, None, &format!("CI on GitHub failed: {}", run.name))?;
+                let findings = format!(
+                    "CI on GitHub failed for `{}` at {short}. The workflow \"{}\" ended with `{}`.{jobs_text}\nThe end of the failed jobs' log:\n```\n{}\n```\nMake it pass. The harness pushes your branch and runs CI again after the checks pass. Don't ask the founder to push or to open a pull request.",
+                    w.branch,
+                    run.name,
+                    run.conclusion,
+                    super::telegram::redact(&log)
+                );
+                fix(d, &task, &w.branch, &w.title, &findings)?;
+            }
+            ci::State::TimedOut(open) => {
+                let open_text = if open.is_empty() { String::new() } else { format!(" Still not finished: {}.", open.join(", ")) };
+                (d.audit)("ci.failed", json!({ "task": task.id, "branch": w.branch, "commit": w.head, "why": "timed out", "open": open }));
+                d.store.put(&format!("ci_result:{}", w.head), "timed out")?;
+                judged(d, &task, "ci", false, None, "CI on GitHub timed out")?;
+                let findings = format!(
+                    "CI timed out: the CI runs on GitHub for `{}` at {short} did not finish within {} minutes.{open_text} Look for a test or a step that hangs or waits for input, and make CI finish in time.",
+                    w.branch,
+                    (ci::TIMEOUT_SECS / 60.0) as i64
+                );
+                fix(d, &task, &w.branch, &w.title, &findings)?;
+            }
+        }
+    }
+    // Keep the waits that a merge above added while the list was read.
+    let seen: Vec<(String, String)> = list.iter().map(|w| (w.branch.clone(), w.head.clone())).collect();
+    left.extend(ci_waits(d.store).into_iter().filter(|w| !seen.contains(&(w.branch.clone(), w.head.clone()))));
+    set_ci_waits(d.store, &left)
+}
+
+/// Goes on after CI settled well: the evaluator starts with CI's result as evidence, or the
+/// waiting merge goes on.
+fn after_ci(d: &Deps, task: &Task, w: &CiWait, line: &str) -> anyhow::Result<()> {
+    match &w.eval {
+        Some((before, after)) => {
+            stage_task(d, task, &w.branch, "evaluator", &format!("Evaluate: {}", feature(&w.title)), &format!("{before}\n- CI on GitHub: {line}{after}"), "eval", Some(&w.head))?;
+        }
+        None => merge_or_park(d, task, &w.branch, &w.head, &w.title)?,
+    }
+    Ok(())
+}
+
+/// After a merge, deletes the task branch that jazari pushed to GitHub. Only that branch, and only
+/// while it still points at the commit that jazari pushed.
+fn ci_cleanup(d: &Deps, task: &Task, repo: &Path, branch: &str) {
+    let key = format!("ci_pushed:{branch}");
+    let Some(sha) = d.store.get(&key).ok().flatten().filter(|s| !s.is_empty()) else { return };
+    match d.github.delete(repo, branch, &sha) {
+        Ok(()) => {
+            let _ = d.store.put(&key, "");
+            (d.audit)("ci.deleted", json!({ "task": task.id, "branch": branch, "commit": sha }));
+        }
+        Err(e) => (d.audit)("ci.delete_failed", json!({ "task": task.id, "branch": branch, "commit": sha, "why": e.to_string() })),
+    }
 }
 
 // ---------- merges ----------
@@ -571,6 +779,19 @@ fn merge(d: &Deps, task: &Task, branch: &str, head: &str, title: &str) -> anyhow
         (d.audit)("merge.skipped", json!({ "task": task.id, "branch": branch, "approved": head, "why": "the branch moved after approval" }));
         return Ok(Merged::Handled);
     }
+    // With CI on GitHub on, the merge waits until CI passed on this commit. A commit that has no
+    // CI result yet, for example because CI was turned on after its evaluation, gets CI now.
+    if d.store.ci_on(&task.product)? && !ci_settled(d.store, head) {
+        if ci_waits(d.store).iter().any(|w| w.head == head) {
+            return Ok(Merged::Handled);
+        }
+        if ci_push(d, task, &repo, branch, Some(head))? == CiStart::Pushed {
+            let now = (d.now)();
+            add_ci_wait(d.store, CiWait { task: task.id, branch: branch.into(), title: title.into(), head: head.into(), pushed: now, checked: now, eval: None })?;
+            note(&Card::new("⏳", format!("Waiting for CI: {title}"), "The work is approved. It merges once CI on GitHub passes."));
+            return Ok(Merged::Handled);
+        }
+    }
     let base = d.repo.default_branch(&repo)?;
     match d.repo.stage(&repo, &base, head, &format!("Merge {branch}: {title}"))? {
         Stage::Ready(staged) => {
@@ -591,6 +812,7 @@ fn merge(d: &Deps, task: &Task, branch: &str, head: &str, title: &str) -> anyhow
             let sha = d.repo.advance(&repo, &base, &staged)?;
             d.store.land_branch(branch)?;
             (d.audit)("merge", json!({ "task": task.id, "branch": branch, "approved": head, "base": base, "commit": sha }));
+            ci_cleanup(d, task, &repo, branch);
             note(&Card::new("🚀", format!("Merged: {title}"), format!("It is now on {base}.")).detail(format!("{branch} · {}", &sha[..sha.len().min(10)])));
             lessons_landed(d, branch);
             learn_from_rework(d, task, branch);
@@ -717,6 +939,7 @@ pub fn tick(d: &Deps) -> anyhow::Result<Tick> {
         return Ok(Tick::Paused);
     }
     retry_merges(d)?;
+    poll_ci(d)?;
     let now = (d.now)();
     if let Some(until) = d.store.get("backoff_until")?.and_then(|t| t.parse::<f64>().ok()).filter(|t| *t > now) {
         announce_sleep(d, until, "a usage limit refused the last run", &format!("backoff:{until:.0}"));
@@ -930,6 +1153,30 @@ fn fix(d: &Deps, task: &Task, branch: &str, title: &str, findings: &str) -> anyh
     Ok(id)
 }
 
+/// Queues the next stage of a branch (an evaluation or a review) for the commit `head`.
+#[allow(clippy::too_many_arguments)]
+fn stage_task(d: &Deps, task: &Task, branch: &str, role: &str, title: &str, brief: &str, kind: &str, head: Option<&str>) -> anyhow::Result<i64> {
+    let owner = owner(task);
+    d.store.add_task(
+        &NewTask {
+            product: &task.product,
+            role,
+            title,
+            brief,
+            priority: task.priority + 1,
+            parent: Some(task.id),
+            kind,
+            branch: Some(branch),
+            owner_role: Some(&owner),
+            round: task.round,
+            after: None,
+            spec: &task.spec,
+            head,
+        },
+        (d.now)(),
+    )
+}
+
 /// When a branch needed fixes before it merged, draws a lesson from what the gates found, and
 /// queues a task that writes the product's lessons into its repo once enough have gathered.
 fn learn_from_rework(d: &Deps, task: &Task, branch: &str) {
@@ -1100,26 +1347,7 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
     }
     let name = format!("#{} {}", task.id, task.title);
     let owner = owner(task);
-    let next = |role: &str, title: String, brief: &str, kind: &str, head: Option<&str>| {
-        s.add_task(
-            &NewTask {
-                product: &task.product,
-                role,
-                title: &title,
-                brief,
-                priority: task.priority + 1,
-                parent: Some(task.id),
-                kind,
-                branch: Some(branch),
-                owner_role: Some(&owner),
-                round: task.round,
-                after: None,
-                spec: &task.spec,
-                head,
-            },
-            now,
-        )
-    };
+    let next = |role: &str, title: String, brief: &str, kind: &str, head: Option<&str>| stage_task(d, task, branch, role, &title, brief, kind, head);
     match o.kind {
         Kind::Done => {
             s.put(&repeat_key(task.id), "")?;
@@ -1167,16 +1395,21 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
                         (d.audit)("gate.failed", json!({ "task": task.id, "branch": branch, "why": crate::hook::truncate(&f, 300) }));
                         fix(d, task, branch, &task.title, &f)?;
                     }
-                    Some(Gates { failure: None, report, docs, head }) => {
-                        let brief = format!(
-                            "Judge task #{} by the {} (`{owner}`).\n\nThe spec:\n{}\n\nWhat the worker claims:\n{}\n\n{report}{}",
-                            task.id,
-                            personas::find(&owner).title,
-                            task.spec,
-                            o.summary,
-                            if docs { "\n\nThis change is documentation only." } else { "" }
-                        );
-                        next("evaluator", format!("Evaluate: {}", feature(&task.title)), &brief, "eval", head.as_deref())?;
+                    Some(Gates { failure: None, evidence: (checked, rest), docs, head }) => {
+                        let before = format!("Judge task #{} by the {} (`{owner}`).\n\nThe spec:\n{}\n\nWhat the worker claims:\n{}\n\n{checked}", task.id, personas::find(&owner).title, task.spec, o.summary);
+                        let after = format!("{rest}{}", if docs { "\n\nThis change is documentation only." } else { "" });
+                        let repo = PathBuf::from(s.product(&task.product)?.map(|p| p.repo).unwrap_or_default());
+                        let ci = match ci_push(d, task, &repo, branch, head.as_deref())? {
+                            CiStart::Off => CI_OFF.to_string(),
+                            CiStart::Skipped(why) => format!("skipped: {why}"),
+                            CiStart::Pushed => {
+                                let head = head.clone().unwrap_or_default();
+                                add_ci_wait(s, CiWait { task: task.id, branch: branch.into(), title: task.title.clone(), head, pushed: now, checked: now, eval: Some((before, after)) })?;
+                                note(&Card::new("✅", format!("Built: {name}"), o.summary.clone()).detail("The checks passed. Next: CI on GitHub, then evaluation and reviews.").detail(more.trim()));
+                                return end(d, task, o, branch);
+                            }
+                        };
+                        next("evaluator", format!("Evaluate: {}", feature(&task.title)), &format!("{before}\n- CI on GitHub: {ci}{after}"), "eval", head.as_deref())?;
                         note(&Card::new("✅", format!("Built: {name}"), o.summary.clone()).detail("The checks passed. Next: evaluation and reviews.").detail(more.trim()));
                     }
                 },
@@ -1375,6 +1608,7 @@ mod tests {
             "supervisor.rs: helper; each caller gives its reason",
             "supervisor.rs: helper; each caller gives its reason",
             "supervisor.rs: a worker needs a host that only the founder can allow",
+            "supervisor.rs: CI on GitHub can't run until the founder fixes gh, the remote or the workflow",
             "supervisor.rs: a product is on hold, and Docker or the repo may need the founder",
             "supervisor.rs: a task keeps failing, and the team needs the founder's guidance",
             "supervisor.rs: a proposal the founder accepts or ignores",
@@ -1549,10 +1783,63 @@ mod tests {
         }
     }
 
+    /// GitHub for tests: it records each push and delete as the git arguments it would run.
+    struct FakeGitHub {
+        /// None: the repo has no GitHub `origin`.
+        slug: RefCell<Option<String>>,
+        problem: RefCell<Option<String>>,
+        pushes: RefCell<Vec<Vec<String>>>,
+        deletes: RefCell<Vec<Vec<String>>>,
+        /// What each read of the runs returns, in order; the last one repeats.
+        runs: RefCell<Vec<Vec<ci::Run>>>,
+        reads: Cell<usize>,
+        failure: RefCell<(Vec<String>, String)>,
+    }
+
+    impl Default for FakeGitHub {
+        fn default() -> Self {
+            FakeGitHub {
+                slug: RefCell::new(Some("acme/shop".into())),
+                problem: RefCell::default(),
+                pushes: RefCell::default(),
+                deletes: RefCell::default(),
+                runs: RefCell::default(),
+                reads: Cell::new(0),
+                failure: RefCell::default(),
+            }
+        }
+    }
+
+    impl GitHub for FakeGitHub {
+        fn origin(&self, _r: &Path) -> Option<String> {
+            self.slug.borrow().clone()
+        }
+        fn gh_problem(&self) -> Option<String> {
+            self.problem.borrow().clone()
+        }
+        fn push(&self, _r: &Path, branch: &str, lease: Option<&str>) -> anyhow::Result<()> {
+            self.pushes.borrow_mut().push(super::super::git::push_args(branch, lease, false)?);
+            Ok(())
+        }
+        fn delete(&self, _r: &Path, branch: &str, sha: &str) -> anyhow::Result<()> {
+            self.deletes.borrow_mut().push(super::super::git::push_args(branch, Some(sha), true)?);
+            Ok(())
+        }
+        fn runs(&self, _r: &Path, _slug: &str, _b: &str, _sha: &str) -> anyhow::Result<Vec<ci::Run>> {
+            self.reads.set(self.reads.get() + 1);
+            let mut r = self.runs.borrow_mut();
+            Ok(if r.len() > 1 { r.remove(0) } else { r.first().cloned().unwrap_or_default() })
+        }
+        fn failure(&self, _r: &Path, _slug: &str, _run: i64) -> (Vec<String>, String) {
+            self.failure.borrow().clone()
+        }
+    }
+
     struct World {
         store: Store,
         runner: Script,
         repo: FakeRepo,
+        github: FakeGitHub,
         now: Cell<f64>,
         paused: Cell<bool>,
         resets: Cell<u32>,
@@ -1585,6 +1872,7 @@ mod tests {
                 store,
                 runner,
                 repo,
+                github: FakeGitHub::default(),
                 now: Cell::new(1000.0),
                 paused: Cell::new(false),
                 resets: Cell::new(0),
@@ -1630,6 +1918,7 @@ mod tests {
                 store: &self.store,
                 runner: &self.runner,
                 repo: &self.repo,
+                github: &self.github,
                 profile: Plan::Max5.profile(),
                 caps: &caps,
                 now: &now,
@@ -1841,7 +2130,7 @@ mod tests {
             let notify = |_t: &str, _b: &[Button]| {};
             let audit = |_k: &str, _v: serde_json::Value| {};
             let deps = Deps {
-                store: &w.store, runner: &w.runner, repo: &w.repo, profile: Plan::Max5.profile(), caps: &limits::Caps::default, now, paused: &paused, work: &work,
+                store: &w.store, runner: &w.runner, repo: &w.repo, github: &w.github, profile: Plan::Max5.profile(), caps: &limits::Caps::default, now, paused: &paused, work: &work,
                 ensure: &ensure, denied: &denied, reset: &reset, skills: &skills, llm: &failing, retro_llm: &failing, calibrate: &|| Ok(None), profile_file: &profile_file, notify: &notify, audit: &audit, build_dir: None,
             };
             tick(&deps).unwrap()
@@ -1989,6 +2278,141 @@ mod tests {
         w.tick();
         let fix = w.next();
         assert!(fix.title == "Fix: Login" && fix.brief.contains("no longer merges cleanly") && fix.role == "frontend-engineer");
+    }
+
+    fn ci_run(name: &str, status: &str, conclusion: &str) -> ci::Run {
+        ci::Run { id: 42, name: name.into(), status: status.into(), conclusion: conclusion.into() }
+    }
+
+    fn push_of(lease: Option<&str>) -> Vec<String> {
+        crate::jazari::git::push_args("jazari/task-1", lease, false).unwrap()
+    }
+
+    fn task_titled(w: &World, title: &str) -> Task {
+        w.store.tasks(None, 100).unwrap().into_iter().find(|t| t.title == title).unwrap_or_else(|| panic!("no task {title}"))
+    }
+
+    #[test]
+    fn with_ci_off_nothing_is_pushed_and_the_evaluator_asks_for_no_ci_proof() {
+        let w = World::new(vec![done(json!({})), approve(), approve(), approve()]);
+        w.add("Build login");
+        w.tick();
+        let eval = w.next();
+        assert!(eval.brief.contains("- `team/checks.sh`: passed (the base branch's script)\n- CI on GitHub: off for this product"), "{}", eval.brief);
+        assert!(eval.brief.contains("don't ask for proof from GitHub CI"));
+        for _ in 0..3 {
+            w.tick();
+        }
+        assert_eq!(w.repo.merged.borrow().len(), 1);
+        assert!(w.github.pushes.borrow().is_empty() && w.github.deletes.borrow().is_empty() && w.github.reads.get() == 0, "nothing reached GitHub");
+    }
+
+    #[test]
+    fn with_ci_on_only_the_task_branch_is_pushed_and_evaluation_and_merge_wait_for_ci_to_pass() {
+        let w = World::new(vec![done(json!({})), approve(), approve(), approve()]);
+        w.store.set_ci("shop", true).unwrap();
+        *w.github.runs.borrow_mut() = vec![vec![ci_run("CI", "in_progress", "")], vec![ci_run("CI", "completed", "success")]];
+        w.add("Build login");
+        w.tick();
+        assert_eq!(*w.github.pushes.borrow(), vec![push_of(None)], "only refs/heads/jazari/task-1, with a lease that it is new");
+        assert_eq!(push_of(None)[5], "refs/heads/jazari/task-1:refs/heads/jazari/task-1");
+        assert_eq!(w.store.next_task().unwrap(), None, "the evaluator waits for CI");
+        assert!(w.audit.borrow().contains(&"ci.pushed".to_string()));
+        w.now.set(w.now.get() + 10.0);
+        assert_eq!(w.tick(), Tick::Idle);
+        assert_eq!(w.github.reads.get(), 0, "the runs are read at most once a minute");
+        w.now.set(w.now.get() + ci::POLL_SECS);
+        assert_eq!(w.tick(), Tick::Idle, "CI still runs, and the tick doesn't wait for it");
+        w.now.set(w.now.get() + ci::POLL_SECS);
+        w.tick();
+        let eval = task_titled(&w, "Evaluate: Build login");
+        assert_eq!(eval.head.as_deref(), Some("sha1"));
+        assert!(eval.brief.contains("- `team/checks.sh`: passed (the base branch's script)\n- CI on GitHub: passed on GitHub at sha1 (CI)"), "{}", eval.brief);
+        assert!(w.audit.borrow().contains(&"ci.passed".to_string()));
+        w.tick();
+        w.tick();
+        assert_eq!(*w.repo.merged.borrow(), vec!["abc123def456"], "CI passed on the approved commit, so it merges");
+        assert_eq!(w.github.pushes.borrow().len(), 1, "nothing else was pushed");
+        assert_eq!(*w.github.deletes.borrow(), vec![crate::jazari::git::push_args("jazari/task-1", Some("sha1"), true).unwrap()], "the remote task branch is deleted after the merge");
+        assert!(!w.said("CI"), "CI results are news, not decisions: {:?}", w.sent.borrow());
+    }
+
+    #[test]
+    fn a_ci_failure_sends_a_fix_with_the_failed_jobs_and_the_log_tail() {
+        let w = World::new(vec![done(json!({})), done(json!({}))]);
+        w.store.set_ci("shop", true).unwrap();
+        *w.github.runs.borrow_mut() = vec![vec![ci_run("CI", "completed", "failure")]];
+        *w.github.failure.borrow_mut() = (vec!["test (windows-latest)".into()], "…link check: docs\\guide.md not found".into());
+        w.add("Build login");
+        w.tick();
+        w.now.set(w.now.get() + ci::POLL_SECS);
+        w.tick();
+        let fix = task_titled(&w, "Fix: Build login");
+        assert_eq!((fix.round, fix.branch.as_deref(), fix.role.as_str()), (1, Some("jazari/task-1"), "backend-engineer"));
+        assert!(fix.brief.contains("CI on GitHub failed for `jazari/task-1`") && fix.brief.contains("Failed jobs: test (windows-latest)."), "{}", fix.brief);
+        assert!(fix.brief.contains("docs\\guide.md not found") && fix.brief.contains("Don't ask the founder to push"));
+        assert!(w.store.tasks(None, 100).unwrap().iter().all(|t| t.kind != "eval"), "no evaluator ran on a red CI");
+        assert!(w.audit.borrow().contains(&"ci.failed".to_string()));
+        // The fix ran in the same tick: its new commit is pushed over the one jazari pushed before.
+        assert_eq!(*w.github.pushes.borrow(), vec![push_of(None), push_of(Some("sha1"))]);
+    }
+
+    #[test]
+    fn ci_is_skipped_with_a_note_without_a_github_origin_or_a_ready_gh() {
+        for (slug, problem, why) in [(None, None, "the repo has no GitHub `origin` remote"), (Some("acme/shop"), Some("the GitHub CLI (`gh`) is not logged in"), "is not logged in")] {
+            let w = World::new(vec![done(json!({}))]);
+            w.store.set_ci("shop", true).unwrap();
+            *w.github.slug.borrow_mut() = slug.map(String::from);
+            *w.github.problem.borrow_mut() = problem.map(String::from);
+            w.add("Build login");
+            w.tick();
+            assert!(w.github.pushes.borrow().is_empty());
+            let eval = w.next();
+            assert!(eval.brief.contains("- CI on GitHub: skipped: ") && eval.brief.contains(why), "{}", eval.brief);
+            assert!(w.audit.borrow().contains(&"ci.skipped".to_string()));
+            assert!(w.said("CI on GitHub can't run for shop"), "only the founder can fix it, so it is pushed");
+        }
+    }
+
+    #[test]
+    fn ci_that_starts_no_run_is_skipped_and_ci_that_never_ends_times_out() {
+        let w = World::new(vec![done(json!({})), approve()]);
+        w.store.set_ci("shop", true).unwrap();
+        w.add("Build login");
+        w.tick();
+        w.now.set(w.now.get() + ci::NO_RUN_SECS);
+        w.tick();
+        let eval = task_titled(&w, "Evaluate: Build login");
+        assert!(eval.brief.contains("CI on GitHub: skipped: no workflow run started for `jazari/task-1` within 10 minutes"), "{}", eval.brief);
+        assert!(w.said("pushes to `jazari/**` branches"), "the founder must change the workflow");
+
+        let w = World::new(vec![done(json!({}))]);
+        w.store.set_ci("shop", true).unwrap();
+        *w.github.runs.borrow_mut() = vec![vec![ci_run("CI", "in_progress", "")]];
+        w.add("Build login");
+        w.tick();
+        w.now.set(w.now.get() + ci::TIMEOUT_SECS);
+        w.tick();
+        let fix = task_titled(&w, "Fix: Build login");
+        assert!(fix.brief.starts_with("CI timed out") && fix.brief.contains("within 45 minutes. Still not finished: CI."), "{}", fix.brief);
+        assert!(ci_waits(&w.store).is_empty());
+    }
+
+    #[test]
+    fn a_merge_waits_for_ci_when_ci_was_turned_on_after_the_evaluation() {
+        let w = World::new(vec![approve()]);
+        w.repo.heads.borrow_mut().insert("jazari/task-1".into(), "h".into());
+        w.store.add_task(&judge_task("security", "Security review: Login", "h"), 0.0).unwrap();
+        w.store.set_ci("shop", true).unwrap();
+        *w.github.runs.borrow_mut() = vec![vec![ci_run("CI", "completed", "success")]];
+        w.tick();
+        assert!(w.repo.merged.borrow().is_empty(), "approved, but CI hasn't passed on this commit");
+        assert_eq!(*w.github.pushes.borrow(), vec![push_of(None)]);
+        w.now.set(w.now.get() + ci::POLL_SECS);
+        w.tick();
+        assert_eq!(w.repo.merged.borrow().len(), 1);
+        assert_eq!(w.github.deletes.borrow().len(), 1);
+        assert!(pending(&w.store).is_empty() && ci_waits(&w.store).is_empty());
     }
 
     #[test]

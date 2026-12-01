@@ -828,9 +828,24 @@ pub fn freed_last_30_days(now: f64) -> Option<u64> {
 
 /// Turns automatic tier A cleanup on or off.
 pub fn set_auto(on: bool) -> anyhow::Result<()> {
+    set_disk("auto_clean", on)
+}
+
+/// Turns automatic tier B cleanup on or off.
+pub fn set_auto_b(on: bool) -> anyhow::Result<()> {
+    set_disk("auto_clean_tier_b", on)
+}
+
+fn set_disk(key: &str, on: bool) -> anyhow::Result<()> {
     let mut disk = crate::settings::get("disk").and_then(|v| v.as_object().cloned()).unwrap_or_default();
-    disk.insert("auto_clean".into(), json!(on));
+    disk.insert(key.into(), json!(on));
     crate::settings::set("disk", serde_json::Value::Object(disk))
+}
+
+/// Whether automatic cleanup goes on to tier B when tier A was not enough (on unless turned off).
+/// It needs automatic cleanup itself to be on.
+pub fn auto_b_enabled() -> bool {
+    crate::disk::Config::load().clean_b
 }
 
 // ---------- automatic cleanup ----------
@@ -884,7 +899,9 @@ impl Drop for CleanLock {
     }
 }
 
-/// `jazari watch clean --auto`: tier A only, then one notification saying what was freed.
+/// `jazari watch clean --auto`: tier A, then, while the disk is still at the warning level and
+/// automatic tier B cleanup is on, the tier B items from the largest down. It stops as soon as the
+/// disk is below the warning level. Then one notification says what was freed.
 fn auto() -> anyhow::Result<()> {
     let cfg = crate::disk::Config::load();
     let home = dirs::home_dir().unwrap_or_default();
@@ -899,7 +916,11 @@ fn auto() -> anyhow::Result<()> {
     let env = Env::real();
     let items = plan(&env);
     let tier_a: Vec<&Item> = items.iter().filter(|i| i.tier == Tier::A).collect();
-    let results = run_all(&tier_a, &env, true);
+    let mut results = run_all(&tier_a, &env, true);
+    if auto_enabled() && cfg.clean_b {
+        let still_full = || crate::disk::measure(&home).is_some_and(|r| cfg.thresholds.level(&r) >= crate::disk::Level::Warning);
+        results.extend(tier_b_while(&items, still_full, |item| run_and_record(item, &env, true)));
+    }
     drop(lock);
     let done: Vec<String> = results
         .iter()
@@ -912,6 +933,20 @@ fn auto() -> anyhow::Result<()> {
         crate::alerts::notify(&format!("jazari freed about {}", fmt_bytes(total)), &format!("{}{now}", done.join(", ")));
     }
     Ok(())
+}
+
+/// Runs the tier B items from the largest down while `full` says the disk still needs space.
+fn tier_b_while(items: &[Item], full: impl Fn() -> bool, mut run: impl FnMut(&Item) -> Outcome) -> Vec<(String, u64, Outcome)> {
+    let mut b: Vec<&Item> = items.iter().filter(|i| i.tier == Tier::B).collect();
+    b.sort_by_key(|i| std::cmp::Reverse(i.bytes));
+    let mut out = Vec::new();
+    for item in b {
+        if !full() {
+            break;
+        }
+        out.push((item.what.clone(), item.bytes, run(item)));
+    }
+    out
 }
 
 // ---------- Claude Code versions, scratch folders, and what jazari only reports ----------
@@ -1039,7 +1074,7 @@ fn report_items(env: &Env) -> Vec<Item> {
         }
     };
     let size = |p: PathBuf| if p.is_dir() { dir_size(&p) } else { 0 };
-    report("claude-vm-bundles", "Claude desktop's VM image".into(), size(home.join("Library/Application Support/Claude/vm_bundles")), "managed by the Claude app; never delete it by hand");
+    report("claude-vm-bundles", "Claude desktop's VM image".into(), size(home.join("Library/Application Support/Claude/vm_bundles")), "managed by the Claude app; quit it before you delete it");
     report(
         "claude-transcripts",
         "Claude Code transcripts".into(),
@@ -1099,6 +1134,85 @@ fn report_items(env: &Env) -> Vec<Item> {
     out
 }
 
+/// What to know before freeing a report-only item yourself. jazari never runs any of it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Guide {
+    /// Whether it is safe to delete: yes, yes with a condition, or no.
+    pub safe: String,
+    /// What happens after: what comes back on its own and what is lost.
+    pub effect: String,
+    /// The exact way to free it, all of it or by date.
+    pub how: String,
+}
+
+/// The guide for a report-only item, by its id.
+pub fn guide(id: &str) -> Option<Guide> {
+    let g = |safe: &str, effect: &str, how: &str| Some(Guide { safe: safe.into(), effect: effect.into(), how: how.into() });
+    if let Some(v) = id.strip_prefix("nvm:") {
+        return g(
+            &format!("yes, if no project needs Node {v}"),
+            &format!("projects that pin {v} fail until `nvm install {v}` puts it back"),
+            &format!("check `.nvmrc` and `engines` in package.json of your projects, then `nvm uninstall {v}`"),
+        );
+    }
+    if let Some(t) = id.strip_prefix("rustup:") {
+        return g(
+            "yes, if no project pins it",
+            "a project that pins it downloads it again on its next build",
+            &format!("check `rust-toolchain.toml` in your projects, then `rustup toolchain uninstall {t}`"),
+        );
+    }
+    if let Some(name) = id.strip_prefix("app-cache:") {
+        if name == "ms-playwright" {
+            return g(
+                "yes; keep only browsers your tests still use",
+                "`npx playwright install` downloads the browsers again (several hundred MB each)",
+                "`npx playwright uninstall --all`, or delete old browser folders in ~/Library/Caches/ms-playwright",
+            );
+        }
+        if name.ends_with(".ShipIt") {
+            return g(
+                "yes, with the app quit",
+                "it holds a downloaded update; the app downloads it again",
+                &format!("quit the app, then delete ~/Library/Caches/{name}"),
+            );
+        }
+        return g(
+            "yes, with the app quit",
+            "the app fills it again as it runs; its first start may be slower; no data is lost",
+            &format!("clear it in the app's settings, or quit the app and delete ~/Library/Caches/{name}"),
+        );
+    }
+    match id {
+        "claude-vm-bundles" => g(
+            "yes, with Claude desktop quit; never while it runs",
+            "Claude desktop downloads the image again (several GB) when a task needs it; files inside the VM are lost",
+            "quit Claude desktop, then delete ~/Library/Application Support/Claude/vm_bundles",
+        ),
+        "claude-transcripts" => g(
+            "yes for old ones; recent ones are needed to resume sessions",
+            "deleted sessions can't be resumed or read again; nothing rebuilds them",
+            "set `cleanupPeriodDays` (default 30) in ~/.claude/settings.json, or `find ~/.claude/projects -name '*.jsonl' -mtime +30 -delete`",
+        ),
+        "ios-simulators" => g(
+            "yes for unavailable ones; the others hold test apps and their data",
+            "deleted simulators lose their apps and data; Xcode can create new ones",
+            "`xcrun simctl delete unavailable`; Xcode > Settings > Components removes whole runtimes",
+        ),
+        "trash" => g(
+            "yes, if nothing in it is still needed",
+            "the files are deleted permanently",
+            "empty the Trash in Finder; Finder > Settings > Advanced removes items after 30 days",
+        ),
+        "time-machine-snapshots" => g(
+            "yes; backups on the Time Machine disk stay",
+            "you can't restore from these local snapshots; macOS makes new ones",
+            "`tmutil thinlocalsnapshots / 999999999999 4`, or `tmutil deletelocalsnapshots <date>` for one date",
+        ),
+        _ => None,
+    }
+}
+
 // ---------- daily scan ----------
 
 /// The plan is measured on its own at most this often when the dashboard opens.
@@ -1134,7 +1248,7 @@ fn removable(items: &[Item]) -> u64 {
 #[derive(Args)]
 pub struct CleanArgs {
     /// Show the plan without running anything (what `jazari watch clean` does on its own).
-    #[arg(long, conflicts_with_all = ["run", "tier_a", "judge", "auto_clean"])]
+    #[arg(long, conflicts_with_all = ["run", "tier_a", "judge", "auto_clean", "auto_clean_tier_b"])]
     plan: bool,
     /// Run these items (ids from the plan); tier C is never run.
     #[arg(long, num_args = 1..)]
@@ -1145,6 +1259,10 @@ pub struct CleanArgs {
     /// Turn automatic tier A cleanup at the warning level on or off.
     #[arg(long, value_parser = ["on", "off"])]
     auto_clean: Option<String>,
+    /// Turn automatic tier B cleanup on or off: after tier A, while the disk is still at the
+    /// warning level.
+    #[arg(long, value_parser = ["on", "off"])]
+    auto_clean_tier_b: Option<String>,
     /// Ask Claude whether each data-holding item (tier C) can go; it only advises.
     #[arg(long)]
     judge: bool,
@@ -1164,6 +1282,11 @@ pub fn run(a: CleanArgs) -> anyhow::Result<()> {
         println!("{}", auto_label(on == "on"));
         return Ok(());
     }
+    if let Some(on) = a.auto_clean_tier_b {
+        set_auto_b(on == "on")?;
+        println!("{}", auto_b_label(on == "on"));
+        return Ok(());
+    }
     let env = Env::real();
     let items = plan(&env);
     if a.tier_a || !a.run.is_empty() {
@@ -1172,7 +1295,10 @@ pub fn run(a: CleanArgs) -> anyhow::Result<()> {
             match items.iter().find(|i| &i.id == id) {
                 None => eprintln!("{id}: not in the plan (run `jazari watch clean` to list items)"),
                 Some(i) if i.tier == Tier::C => eprintln!("{id}: holds data; remove it from the dashboard (`D`), one item at a time"),
-                Some(i) if i.tier == Tier::Info => eprintln!("{id}: jazari only reports this; {}", i.note),
+                Some(i) if i.tier == Tier::Info => {
+                    let how = guide(&i.id).map_or(i.note.clone(), |g| g.how);
+                    eprintln!("{id}: jazari only reports this; {how}");
+                }
                 Some(_) => {}
             }
         }
@@ -1204,17 +1330,9 @@ pub fn run(a: CleanArgs) -> anyhow::Result<()> {
         Format::Json => {
             let out = json!({
                 "auto_clean": auto_enabled(),
+                "auto_clean_tier_b": auto_b_enabled(),
                 "freed_last_30_days_bytes": freed_30d,
-                "items": items.iter().map(|i| json!({
-                    "id": i.id,
-                    "tier": i.tier.key(),
-                    "what": i.what,
-                    "bytes": i.bytes,
-                    "gb": (i.bytes as f64 / GB * 10.0).round() / 10.0,
-                    "note": i.note,
-                    "claude": crate::clean_judge::lookup(&verdicts, i).map(|v| json!({ "call": v.call, "reason": v.reason })),
-                    "path": match &i.action { Action::RemoveDir { path, .. } => Some(path.display().to_string()), _ => None },
-                })).collect::<Vec<_>>(),
+                "items": items.iter().map(|i| item_json(i, crate::clean_judge::lookup(&verdicts, i))).collect::<Vec<_>>(),
             });
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
@@ -1236,8 +1354,12 @@ pub fn run(a: CleanArgs) -> anyhow::Result<()> {
                 let total: u64 = list.iter().map(|i| i.bytes).sum();
                 println!("\n{head}: {}", fmt_bytes(total));
                 for i in list {
-                    let note = if i.note.is_empty() { String::new() } else { format!("  ({})", i.note) };
+                    let guide = if i.tier == Tier::Info { guide(&i.id) } else { None };
+                    let note = if i.note.is_empty() || guide.is_some() { String::new() } else { format!("  ({})", i.note) };
                     println!("  {:>9}  {}  [{}]{note}", fmt_bytes(i.bytes), i.what, i.id);
+                    if let Some(g) = guide {
+                        println!("             safe? {}\n             if deleted: {}\n             how: {}", g.safe, g.effect, g.how);
+                    }
                     if let Some(v) = crate::clean_judge::lookup(&verdicts, i) {
                         println!("             Claude: {} · {}", v.call, v.reason);
                     }
@@ -1255,6 +1377,34 @@ pub fn run(a: CleanArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// One plan item for `--format json`. Report-only items also carry `safe`, `effect` and `how`.
+fn item_json(i: &Item, verdict: Option<crate::clean_judge::Verdict>) -> serde_json::Value {
+    let mut v = json!({
+        "id": i.id,
+        "tier": i.tier.key(),
+        "what": i.what,
+        "bytes": i.bytes,
+        "gb": (i.bytes as f64 / GB * 10.0).round() / 10.0,
+        "note": i.note,
+        "claude": verdict.map(|v| json!({ "call": v.call, "reason": v.reason })),
+        "path": match &i.action { Action::RemoveDir { path, .. } => Some(path.display().to_string()), _ => None },
+    });
+    if let Some(g) = guide(&i.id).filter(|_| i.tier == Tier::Info) {
+        v["safe"] = json!(g.safe);
+        v["effect"] = json!(g.effect);
+        v["how"] = json!(g.how);
+    }
+    v
+}
+
+pub fn auto_b_label(on: bool) -> String {
+    if on {
+        "Auto-clean tier B: on. When tier A is not enough, jazari also removes tier B items, the largest first, until the disk is below the warning level (`jazari watch clean --auto-clean-tier-b off`).".into()
+    } else {
+        "Auto-clean tier B: off. Tier B items are removed only when you run them (`jazari watch clean --auto-clean-tier-b on`).".into()
+    }
+}
+
 pub fn auto_label(on: bool) -> String {
     if on {
         "Auto-clean: on. Tier A is cleaned on its own when the disk reaches the warning level (`jazari watch clean --auto-clean off`).".into()
@@ -1266,6 +1416,21 @@ pub fn auto_label(on: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_tier_b_goes_from_the_largest_and_stops_when_there_is_room() {
+        let item = |id: &str, tier, bytes| Item { id: id.into(), tier, what: id.into(), bytes, action: Action::None, note: String::new() };
+        let items = vec![item("small-b", Tier::B, 1), item("a", Tier::A, 99), item("big-b", Tier::B, 50), item("mid-b", Tier::B, 10), item("c", Tier::C, 500)];
+        let ran = std::cell::RefCell::new(Vec::new());
+        // The disk needs room before the first two items only.
+        let out = tier_b_while(&items, || ran.borrow().len() < 2, |i| {
+            ran.borrow_mut().push(i.id.clone());
+            Outcome::Done { freed: i.bytes }
+        });
+        assert_eq!(*ran.borrow(), ["big-b", "mid-b"], "tier B only, the largest first, and it stops when there is room");
+        assert_eq!(out.len(), 2);
+        assert!(tier_b_while(&items, || false, |_| unreachable!()).is_empty());
+    }
 
     struct Tree(PathBuf);
     impl Drop for Tree {
@@ -1683,5 +1848,40 @@ mod tests {
         }
         let n = dir_size(&t.0.join("d"));
         assert!((100_000..200_000).contains(&n), "{n}");
+    }
+
+    #[test]
+    fn every_report_only_kind_has_a_short_guide() {
+        let ids = [
+            "claude-vm-bundles", "claude-transcripts", "ios-simulators", "trash", "time-machine-snapshots",
+            "nvm:v18.20.4", "rustup:nightly-aarch64-apple-darwin", "app-cache:Google", "app-cache:ms-playwright",
+            "app-cache:com.microsoft.VSCode.ShipIt",
+        ];
+        for id in ids {
+            let g = guide(id).unwrap_or_else(|| panic!("{id} has no guide"));
+            for part in [&g.safe, &g.effect, &g.how] {
+                assert!(!part.is_empty() && part.len() <= 130, "{id}: {part:?} is not one short line");
+            }
+            assert!(g.safe.starts_with("yes") || g.safe.starts_with("no"), "{id}: {}", g.safe);
+        }
+        assert!(guide("nvm:v18.20.4").unwrap().how.contains("nvm uninstall v18.20.4"));
+        assert!(guide("nvm:v18.20.4").unwrap().how.contains(".nvmrc"));
+        assert!(guide("claude-transcripts").unwrap().how.contains("cleanupPeriodDays"));
+        assert!(guide("claude-transcripts").unwrap().how.contains("-mtime +30"));
+        assert!(guide("app-cache:ms-playwright").unwrap().how.contains("npx playwright uninstall --all"));
+        assert!(guide("app-cache:Google").unwrap().safe.contains("quit"));
+        assert_eq!(guide("npm-cache"), None);
+    }
+
+    #[test]
+    fn json_gives_report_only_items_their_guide() {
+        let item = |id: &str, tier| Item { id: id.into(), tier, what: id.into(), bytes: 2_000_000_000, action: Action::None, note: "n".into() };
+        let info = item_json(&item("nvm:v20.1.0", Tier::Info), None);
+        assert_eq!(info["safe"], "yes, if no project needs Node v20.1.0");
+        assert!(info["effect"].as_str().unwrap().contains("nvm install v20.1.0"));
+        assert!(info["how"].as_str().unwrap().contains("nvm uninstall v20.1.0"));
+        assert_eq!((info["tier"].as_str(), info["note"].as_str(), info["gb"].as_f64()), (Some("info"), Some("n"), Some(2.0)));
+        let a = item_json(&item("npm-cache", Tier::A), None);
+        assert!(a.get("safe").is_none() && a.get("how").is_none(), "only report-only items carry a guide");
     }
 }

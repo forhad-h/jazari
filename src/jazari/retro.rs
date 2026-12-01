@@ -95,9 +95,9 @@ pub fn due(store: &Store, plan: Plan, now: f64) -> anyhow::Result<bool> {
     Ok(now >= retry_at && now - last >= interval(plan) && store.evals_since(last)?.len() >= MIN_NEW)
 }
 
-/// The stages that run `team/checks.sh` in the worker image. Their results also depend on jazari:
-/// on how the harness runs the script and on the tools that the image has.
-const CHECKS_STAGES: [&str; 2] = ["checks", "merge"];
+/// The stages that run `team/checks.sh` in the worker image, and CI on GitHub. Their results also
+/// depend on jazari: on how the harness runs the checks and on the tools that the image has.
+const CHECKS_STAGES: [&str; 3] = ["checks", "merge", "ci"];
 
 /// Notes the jazari version that judges the work, and since when it does. A new version can fix
 /// the harness or the worker image, so the retro reads checks results only from that time on.
