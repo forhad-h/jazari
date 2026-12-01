@@ -13,6 +13,13 @@
 //! skill for that moment is not loaded, the step is refused (or the turn end is blocked one time),
 //! and the reason tells Claude to load the skill first.
 //!
+//! The check asks, but it never stops the work for good:
+//! - A `Skill` tool call counts as a load at once. Claude Code writes the transcript a few seconds
+//!   late, so the next step would otherwise still be refused.
+//! - A skill that Claude Code can't find is installed from jazari's library first.
+//! - When the skill can't be installed, or is still not loaded after [`MAX_ASKS`] requests, the
+//!   step goes on, and Claude gets one warning that names the missing skill.
+//!
 //! The check never blocks on unknown data. If the launch set or the transcript can't be read, the
 //! hook does nothing. The launch set and the scan position are kept per session in
 //! `<data dir>/claude/skill-check/`, so most hook calls neither walk processes nor read the whole
@@ -444,7 +451,16 @@ struct Cache {
     offset: u64,
     #[serde(default)]
     loaded: Vec<String>,
+    /// How many times each skill was asked for with a refusal or a blocked turn end.
+    #[serde(default)]
+    asked: std::collections::BTreeMap<String, u32>,
+    /// The skills that the session was already warned about.
+    #[serde(default)]
+    warned: Vec<String>,
 }
+
+/// The most refusals for one skill in one session. After them, the steps go on without it.
+pub const MAX_ASKS: u32 = 2;
 
 /// What the check reads, replaced in tests.
 pub struct Env<'a> {
@@ -458,6 +474,10 @@ pub struct Env<'a> {
     pub main_skills: &'a dyn Fn() -> Option<Vec<String>>,
     /// The `SKILL.md` of a skill in the library.
     pub skill_md: &'a dyn Fn(&str) -> Option<String>,
+    /// Whether Claude Code can load the skill: a copy is in its skills folders for this folder.
+    pub available: &'a dyn Fn(&str, Option<&Path>) -> bool,
+    /// Installs the skill from jazari's library into Claude Code's skills folder.
+    pub install: &'a dyn Fn(&str) -> bool,
 }
 
 /// Files older than this belong to sessions that ended long ago.
@@ -469,8 +489,9 @@ fn valid_id(id: &str) -> bool {
 
 /// The check for one hook call, with the real settings, processes and files.
 pub fn check(raw: &Value) -> Option<Outcome> {
+    let skill_call = raw["hook_event_name"] == "PreToolUse" && raw["tool_name"] == "Skill";
     // The moment comes first: it costs nothing for most tool calls, which are no moment.
-    let moment = moment_of(raw)?;
+    let moment = if skill_call { None } else { Some(moment_of(raw)?) };
     let on = crate::settings::skill_check;
     let skill_md = |key: &str| crate::skills::skill_md_of(key);
     let data = crate::data_dir();
@@ -481,8 +502,77 @@ pub fn check(raw: &Value) -> Option<Outcome> {
         launch: std::path::absolute(&launch).unwrap_or(launch),
         main_skills: &main_skills,
         skill_md: &skill_md,
+        available: &available,
+        install: &install,
     };
-    decide(&env, raw, moment)
+    match moment {
+        Some(moment) => decide(&env, raw, moment),
+        None => {
+            loading(&env, raw);
+            None
+        }
+    }
+}
+
+/// Whether a copy of the skill is in `~/.claude/skills` or in a `.claude/skills` folder of `cwd`
+/// or a folder above it.
+fn available(key: &str, cwd: Option<&Path>) -> bool {
+    let personal = crate::skills::claude_skills_dir();
+    let has = |root: &Path| root.join(key).join(crate::skills::SKILL_MD).is_file();
+    has(&personal) || cwd.is_some_and(|cwd| cwd.ancestors().any(|dir| has(&dir.join(".claude").join("skills"))))
+}
+
+fn install(key: &str) -> bool {
+    crate::skills::find(key).is_some_and(|skill| crate::skills::provide_in(&crate::skills::claude_skills_dir(), &skill).is_ok())
+}
+
+/// The transcript that a hook call belongs to, and the file that keeps its cache. None for a
+/// session or agent id that can't be a file name.
+fn place(env: &Env, raw: &Value) -> Option<(Option<String>, PathBuf, PathBuf)> {
+    let session = raw["session_id"].as_str().filter(|s| valid_id(s))?;
+    let main = raw["transcript_path"].as_str().map(PathBuf::from)?;
+    let agent = match raw.get("agent_id") {
+        None | Some(Value::Null) => None,
+        Some(a) => Some(a.as_str().filter(|a| valid_id(a))?.to_string()),
+    };
+    let transcript = match &agent {
+        Some(id) => raw["agent_transcript_path"]
+            .as_str()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| crate::transcript::subagent_dir(&main).join(format!("agent-{id}.jsonl"))),
+        None => main,
+    };
+    let file = env.dir.join(match &agent {
+        Some(a) => format!("{session}.{a}.json"),
+        None => format!("{session}.json"),
+    });
+    Some((agent, transcript, file))
+}
+
+fn load_cache(file: &Path) -> Cache {
+    std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+/// A `Skill` tool call: the skill counts as loaded from now on. The scan of the transcript finds
+/// the same call later, when Claude Code has written it.
+pub fn loading(env: &Env, raw: &Value) {
+    if !(env.on)() {
+        return;
+    }
+    let Some(name) = raw["tool_input"]["skill"].as_str().map(|n| n.trim().trim_start_matches('/')).filter(|n| !n.is_empty()) else { return };
+    let Some((_, transcript, file)) = place(env, raw) else { return };
+    let before = load_cache(&file);
+    let mut cache = before.clone();
+    let path = transcript.to_string_lossy().into_owned();
+    if cache.transcript != path {
+        cache = Cache { skills: cache.skills, transcript: path, ..Cache::default() };
+    }
+    if !cache.loaded.iter().any(|n| n == name) {
+        cache.loaded.push(name.to_string());
+    }
+    if cache != before {
+        save(&env.dir, &file, &cache);
+    }
 }
 
 /// The check for one hook call whose moment is known.
@@ -490,24 +580,8 @@ pub fn decide(env: &Env, raw: &Value, moment: Moment) -> Option<Outcome> {
     if !(env.on)() {
         return None;
     }
-    let session = raw["session_id"].as_str().filter(|s| valid_id(s))?;
-    let main = raw["transcript_path"].as_str().map(PathBuf::from)?;
-    let agent = match raw.get("agent_id") {
-        None | Some(Value::Null) => None,
-        Some(a) => Some(a.as_str().filter(|a| valid_id(a))?),
-    };
-    let transcript = match agent {
-        Some(id) => raw["agent_transcript_path"]
-            .as_str()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| crate::transcript::subagent_dir(&main).join(format!("agent-{id}.jsonl"))),
-        None => main,
-    };
-    let file = env.dir.join(match agent {
-        Some(a) => format!("{session}.{a}.json"),
-        None => format!("{session}.json"),
-    });
-    let before: Cache = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let (agent, transcript, file) = place(env, raw)?;
+    let before = load_cache(&file);
     let mut cache = before.clone();
     let skills = match cache.skills.clone() {
         Some(s) => s,
@@ -529,15 +603,61 @@ pub fn decide(env: &Env, raw: &Value, moment: Moment) -> Option<Outcome> {
             cache = Cache { skills: cache.skills, transcript: path, ..Cache::default() };
         }
         cache.offset = scan(&transcript, cache.offset, &mut cache.loaded)?;
-        need.into_iter().filter(|k| !is_loaded(&cache.loaded, k)).cloned().collect()
+        need.into_iter().filter(|k| !is_loaded(&cache.loaded, k)).cloned().collect::<Vec<String>>()
+    };
+    let cwd = raw["cwd"].as_str().map(Path::new);
+    // Ask for the skills that Claude Code can load, after installing the ones it can't find.
+    // Go on without the others, with one warning each.
+    let (mut ask, mut installed, mut unavailable, mut ignored) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for key in missing {
+        let asked = cache.asked.get(&key).copied().unwrap_or(0);
+        if moment != Moment::Start && asked >= MAX_ASKS {
+            ignored.push(key);
+        } else if (env.available)(&key, cwd) {
+            ask.push(key);
+        } else if (env.install)(&key) {
+            installed.push(key.clone());
+            ask.push(key);
+        } else {
+            unavailable.push(key);
+        }
+    }
+    let result = if !ask.is_empty() {
+        if moment != Moment::Start {
+            for key in &ask {
+                *cache.asked.entry(key.clone()).or_default() += 1;
+            }
+        }
+        Some(outcome(moment, &ask, &installed))
+    } else {
+        unavailable.retain(|k| !cache.warned.contains(k));
+        ignored.retain(|k| !cache.warned.contains(k));
+        cache.warned.extend(unavailable.iter().chain(&ignored).cloned());
+        warning(moment, &unavailable, &ignored)
     };
     if cache != before {
         save(&env.dir, &file, &cache);
     }
-    if missing.is_empty() {
+    result
+}
+
+/// One warning for the skills that the session goes on without. None at a turn end, which takes
+/// no note, and when there is nothing new to warn about.
+fn warning(moment: Moment, unavailable: &[String], ignored: &[String]) -> Option<Outcome> {
+    if moment == Moment::Reply || (unavailable.is_empty() && ignored.is_empty()) {
         return None;
     }
-    Some(outcome(moment, &missing))
+    let mut parts = Vec::new();
+    if !unavailable.is_empty() {
+        parts.push(format!(
+            "Claude Code can't find {}, and jazari couldn't install it. Tell the user that it is missing; `jazari build skill sync` installs it.",
+            names(unavailable)
+        ));
+    }
+    if !ignored.is_empty() {
+        parts.push(format!("{} is still not loaded after {MAX_ASKS} requests, so jazari stops asking for it.", names(ignored)));
+    }
+    Some(Outcome::Note(format!("[jazari] This step continues without a skill that it needs. {}", parts.join(" "))))
 }
 
 fn save(dir: &Path, file: &Path, cache: &Cache) {
@@ -571,9 +691,14 @@ fn names(keys: &[String]) -> String {
     }
 }
 
-fn outcome(moment: Moment, missing: &[String]) -> Outcome {
+fn outcome(moment: Moment, missing: &[String], installed: &[String]) -> Outcome {
     let skills = names(missing);
     let it = if missing.len() == 1 { "it" } else { "them" };
+    let new = if installed.is_empty() {
+        String::new()
+    } else {
+        format!(" jazari just installed {}, and Claude Code lists a new skill a few seconds later.", names(installed))
+    };
     let write = match moment {
         Moment::Commit => "write the commit message",
         Moment::Pr => "write the PR or issue text",
@@ -583,15 +708,15 @@ fn outcome(moment: Moment, missing: &[String]) -> Outcome {
     };
     match moment {
         Moment::Start => Outcome::Note(format!(
-            "[jazari] This session must use {skills} from its first step. Load {it} with the Skill tool now, before you start the task."
+            "[jazari] This session must use {skills} from its first step.{new} Load {it} with the Skill tool now, before you start the task."
         )),
         Moment::Reply => Outcome::Block(format!(
-            "[jazari] This reply is long prose, and this session must write such text with {skills}. Load {it} with the Skill tool \
+            "[jazari] This reply is long prose, and this session must write such text with {skills}.{new} Load {it} with the Skill tool \
              now, then {write} by {it}."
         )),
         _ => Outcome::Deny(format!(
-            "[jazari] This step needs {skills}, which this session has not loaded. Load {it} with the Skill tool first, {write} by {it}, \
-             then run this step again."
+            "[jazari] This step needs {skills}, which this session has not loaded.{new} Load {it} with the Skill tool first, {write} by {it}, \
+             then run this step again. If the Skill tool can't find {it}, tell the user and run the step again: jazari asks at most {MAX_ASKS} times."
         )),
     }
 }
@@ -752,6 +877,11 @@ mod tests {
         }
 
         fn run(&self, raw: &Value, on: bool, skills: Option<Vec<String>>) -> Option<Outcome> {
+            self.run_with(raw, on, skills, true, false)
+        }
+
+        /// `found`: whether Claude Code has the skill. `installs`: whether installing it works.
+        fn run_with(&self, raw: &Value, on: bool, skills: Option<Vec<String>>, found: bool, installs: bool) -> Option<Outcome> {
             let on = move || on;
             let main = move || skills.clone();
             let md = |key: &str| match key {
@@ -760,7 +890,21 @@ mod tests {
                 "plain" => Some("---\nname: plain\ndescription: d\n---\n".to_string()),
                 _ => None,
             };
-            let env = Env { on: &on, dir: self.dir.join("cache"), launch: self.dir.join("launch"), main_skills: &main, skill_md: &md };
+            let available = move |_: &str, _: Option<&Path>| found;
+            let install = move |_: &str| installs;
+            let env = Env {
+                on: &on,
+                dir: self.dir.join("cache"),
+                launch: self.dir.join("launch"),
+                main_skills: &main,
+                skill_md: &md,
+                available: &available,
+                install: &install,
+            };
+            if raw["tool_name"] == "Skill" {
+                loading(&env, raw);
+                return None;
+            }
             decide(&env, raw, moment_of(raw)?)
         }
     }
@@ -794,6 +938,46 @@ mod tests {
         let boundary = line(json!({"type": "system", "subtype": "compact_boundary"}));
         std::fs::write(&f.transcript, format!("{}{boundary}", std::fs::read_to_string(&f.transcript).unwrap())).unwrap();
         assert!(matches!(f.run(&commit(&f), true, ee()), Some(Outcome::Deny(_))));
+    }
+
+    #[test]
+    fn a_skill_call_counts_before_the_transcript_shows_it() {
+        let f = Fixture::new("call", "");
+        assert!(matches!(f.run(&commit(&f), true, ee()), Some(Outcome::Deny(_))));
+        // Claude Code has not written the call to the transcript yet.
+        let mut call = f.raw("PreToolUse");
+        call["tool_name"] = json!("Skill");
+        call["tool_input"] = json!({"skill": "easy-english"});
+        assert_eq!(f.run(&call, true, ee()), None);
+        assert_eq!(f.run(&commit(&f), true, ee()), None, "the step goes through at once");
+        // The same call in the transcript later changes nothing.
+        std::fs::write(&f.transcript, skill_call("easy-english")).unwrap();
+        assert_eq!(f.run(&commit(&f), true, ee()), None);
+    }
+
+    #[test]
+    fn a_step_goes_on_with_one_warning_after_the_last_request() {
+        let f = Fixture::new("asks", "");
+        for _ in 0..MAX_ASKS {
+            assert!(matches!(f.run(&commit(&f), true, ee()), Some(Outcome::Deny(_))));
+        }
+        let Some(Outcome::Note(note)) = f.run(&commit(&f), true, ee()) else { panic!("no warning") };
+        assert!(note.contains("continues without") && note.contains("the easy-english skill") && note.contains("stops asking"), "{note}");
+        assert_eq!(f.run(&commit(&f), true, ee()), None, "the warning comes once");
+    }
+
+    #[test]
+    fn a_missing_skill_is_installed_or_named_in_a_warning() {
+        let f = Fixture::new("install", "");
+        let Some(Outcome::Deny(reason)) = f.run_with(&commit(&f), true, ee(), false, true) else { panic!("not refused") };
+        assert!(reason.contains("jazari just installed the easy-english skill"), "{reason}");
+        let g = Fixture::new("noinstall", "");
+        let Some(Outcome::Note(note)) = g.run_with(&commit(&g), true, ee(), false, false) else { panic!("no warning") };
+        assert!(note.contains("can't find the easy-english skill") && note.contains("jazari build skill sync"), "{note}");
+        assert_eq!(g.run_with(&commit(&g), true, ee(), false, false), None, "the warning comes once");
+        let mut raw = g.raw("Stop");
+        raw["last_assistant_message"] = json!("One. Two. Three. Four. Five.");
+        assert_eq!(g.run_with(&raw, true, ee(), false, false), None, "a turn end is never blocked for a skill that can't be loaded");
     }
 
     #[test]

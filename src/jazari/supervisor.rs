@@ -989,6 +989,7 @@ fn propose_check(d: &Deps, product: &str) -> anyhow::Result<()> {
 fn judged(d: &Deps, task: &Task, stage: &str, passed: bool, score: Option<i64>, failed: &str) -> anyhow::Result<()> {
     let owner = owner(task);
     let version = super::evals::version(&personas::find(&owner));
+    super::retro::note_version(d.store, env!("CARGO_PKG_VERSION"), (d.now)())?;
     d.store.add_eval(task.id, &owner, stage, passed, score, failed, (d.now)(), &version)
 }
 
@@ -1247,11 +1248,14 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
             let why = o.summary.clone();
             let attempts = s.bump_attempts(task.id)?;
             if attempts >= MAX_ATTEMPTS {
-                let q = format!("It failed {attempts} times. Last error: {why}");
-                s.wait_for_founder(task.id, Some(&q), None, now)?;
-                let card = Card::new("⛔", format!("#{} failed {attempts} times", task.id), format!("{} is set aside until you say how to go on.", task.title))
-                    .why(format!("Last error: {why}"))
-                    .reply(format!("/answer {} <what to do>", task.id));
+                let ask = failed_ask(attempts, &why);
+                s.wait_for_founder(task.id, Some(&ask.stored()), None, now)?;
+                let card = Card::new("⛔", format!("#{} {}: failed {attempts} times", task.id, task.title), ask.question.clone())
+                    .why(ask.why.clone())
+                    .choices(ask.options.clone(), ask.recommend.clone())
+                    .task(task.id)
+                    .question(ask.stored())
+                    .reply(format!("tap a button, or /answer {} <what the team should do next>", task.id));
                 say(d, &card); // push: a task is set aside until the founder says how to go on
             } else {
                 s.set_status(task.id, "queued", Some(&why), None, now)?;
@@ -1267,6 +1271,32 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
         }
     }
     end(d, task, o, branch)
+}
+
+/// The question for a task that failed [`MAX_ATTEMPTS`] times: what happened, and three ways to
+/// go on. A run that ended without a clear error is often a one-off, so trying again comes first.
+/// Otherwise smaller steps come first, because the same work failed every time.
+fn failed_ask(attempts: i64, why: &str) -> worker::Ask {
+    let choice = |label: &str, effect: &str| super::card::Choice { label: label.into(), effect: effect.into() };
+    let options = vec![
+        choice("Try again", "The team runs the task again as it is."),
+        choice("Smaller steps", "The team splits the task into smaller steps and does the first one now."),
+        choice("Explain the blocker", "The team changes no code. It writes down what blocks the task and asks you one exact question."),
+    ];
+    let lower = why.to_lowercase();
+    let one_off = ["without its report", "without a result", "unknown error", "timed out", "timeout", "crash"].iter().any(|w| lower.contains(w));
+    let recommend = if one_off {
+        ("Try again".to_string(), "The last run ended without a clear error, so the work itself may be fine.".to_string())
+    } else {
+        ("Smaller steps".to_string(), format!("The same work failed {attempts} times, so a smaller step is more likely to pass."))
+    };
+    worker::Ask {
+        question: format!("This task failed {attempts} times in a row, and jazari stopped retrying it. How should the team go on?"),
+        why: format!("The last run ended like this: {why}"),
+        options,
+        recommend: Some(recommend),
+        hard_line: false,
+    }
 }
 
 /// Copies the founder's replies into the audit record. The CLI, the bridge and the dashboard store
@@ -2180,7 +2210,11 @@ mod tests {
         w.tick();
         assert_eq!(w.store.task(id).unwrap().unwrap().status, "blocked");
         assert_eq!(w.tick(), Tick::Idle);
-        assert!(w.last().contains("failed 3 times"));
+        assert!(w.last().contains("failed 3 times") && w.last().contains("How should the team go on?"), "{}", w.last());
+        let q = w.store.task(id).unwrap().unwrap().question.unwrap();
+        assert!(q.contains("\n1. Try again: ") && q.contains("\n2. Smaller steps: ") && q.contains("\n3. Explain the blocker: "), "{q}");
+        assert!(q.ends_with("Recommended: Try again"), "a run without a result is likely a one-off: {q}");
+        assert!(failed_ask(3, "cargo test failed: 2 tests").stored().ends_with("Recommended: Smaller steps"));
         w.paused.set(true);
         assert_eq!(w.tick(), Tick::Paused);
     }

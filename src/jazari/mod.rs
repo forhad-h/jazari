@@ -1174,7 +1174,9 @@ fn save_audit_head(record: &std::path::Path) {
 /// A stop asked for by SIGTERM (launchd stopping the service) or SIGINT (Ctrl-C). The supervisor
 /// finishes the task it is on, saves the audit head and exits. A second signal stops it at once.
 mod stop_signal {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
+    #[cfg(unix)]
+    use std::sync::atomic::Ordering;
 
     pub static ASKED: AtomicBool = AtomicBool::new(false);
 

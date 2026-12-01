@@ -41,6 +41,8 @@ pub const DEFAULT_WAIT_SECS: u64 = 120;
 pub const MAX_WAIT_SECS: u64 = 600;
 /// How long the user has to confirm an answer with Touch ID or the password.
 pub const CONFIRM_SECS: u64 = 120;
+/// Only the Unix socket reads with a timeout.
+#[cfg_attr(not(unix), allow(dead_code))]
 const POLL: Duration = Duration::from_millis(500);
 /// The most text of a command, a file's content or a change that a request carries.
 const MAX_DETAIL_CHARS: usize = 6000;
@@ -404,7 +406,9 @@ fn answered_at_desk(ev: &Value, session: &str) -> bool {
         )
 }
 
-/// What the hook reads from the dashboard.
+/// What the hook reads from the dashboard. Only the Unix socket makes these, so on other systems
+/// they exist only for the tests.
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, PartialEq)]
 enum Recv {
     Line(Vec<u8>),
@@ -608,12 +612,17 @@ fn run_hook(on: fn() -> bool, stdin: &mut dyn std::io::Read, stdout: &mut dyn st
 
 /// The dashboard's side: the socket server, and the hook's side of the connection.
 pub mod server {
-    use super::{Answer, Conn, Recv, Request};
+    #[cfg(unix)]
+    use super::Recv;
+    use super::{Answer, Conn, Request};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    #[cfg(unix)]
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{Receiver, Sender};
 
     /// The most hook connections the dashboard serves at once.
+    #[cfg(unix)]
     const MAX_CONNECTIONS: usize = 32;
 
     /// A prompt waiting in the dashboard, with the way back to its hook.

@@ -141,6 +141,10 @@ pub struct App {
     pub history_filter: HistoryFilter,
     /// Lines scrolled in the selected history event's detail pane.
     pub detail_scroll: u16,
+    /// Lines scrolled in a team's Roles box in session details.
+    pub roles_scroll: u16,
+    /// `J`/`K` scroll a team's Roles box, not the event's details (`tab` switches).
+    pub roles_focus: bool,
     pub compact_window: Option<u64>,
     pub tick: u64,
     pub hooks_installed: bool,
@@ -720,6 +724,8 @@ impl App {
             history_scroll: 0,
             history_filter: HistoryFilter::default(),
             detail_scroll: 0,
+            roles_scroll: 0,
+            roles_focus: false,
             compact_window: crate::model::auto_compact_window(),
             tick: 0,
             hooks_installed,
@@ -833,6 +839,8 @@ impl App {
             self.view = view;
             self.history_scroll = 0;
             self.detail_scroll = 0;
+            self.roles_scroll = 0;
+            self.roles_focus = false;
         }
     }
 
@@ -1310,6 +1318,18 @@ impl App {
         self.detail_scroll = (self.detail_scroll as i32 + delta).clamp(0, lines as i32) as u16;
     }
 
+    /// Whether `J`/`K` scroll the selected team's Roles box: always when the team has no run, and
+    /// so no history, else after `tab`.
+    pub fn scrolls_roles(&self) -> bool {
+        self.selected_session().and_then(|s| s.team()).is_some_and(|t| t.lead.is_none() || self.roles_focus)
+    }
+
+    /// Scrolls a team's Roles box, stopping at its last line.
+    fn scroll_roles(&mut self, delta: i32) {
+        let lines = self.selected_session().and_then(|s| s.team()).map_or(0, |t| t.roles.len().max(1) + t.queued.len().max(1) + t.blocked.len().max(1));
+        self.roles_scroll = (self.roles_scroll as i32 + delta).clamp(0, lines.saturating_sub(1) as i32) as u16;
+    }
+
     fn scroll(&mut self, delta: isize) {
         let len = self.selected_session().map_or(0, |s| self.history(s).len());
         let max = len.saturating_sub(1) as isize;
@@ -1341,9 +1361,8 @@ impl App {
             build.tick();
             if build.loaded
                 && let Some(task) = self.build_select.take()
-                && let Some(i) = build.snap.needs_you().iter().position(|t| t.id == task)
             {
-                (build.focus, build.sel_needs, build.details) = (crate::build_view::Pane::Needs, i, true);
+                build.show_waiting(task);
             }
         }
         if let Some(found) = self.workers.as_mut().and_then(workers::Watch::poll) {
@@ -1803,8 +1822,13 @@ impl App {
                 self.history_scroll = 0;
                 self.detail_scroll = 0;
             }
+            (View::History, KeyCode::Char('J')) if self.scrolls_roles() => self.scroll_roles(3),
+            (View::History, KeyCode::Char('K')) if self.scrolls_roles() => self.scroll_roles(-3),
             (View::History, KeyCode::Char('J')) => self.scroll_detail(3),
             (View::History, KeyCode::Char('K')) => self.scroll_detail(-3),
+            (View::History, KeyCode::Tab) if self.selected_session().and_then(|s| s.team()).is_some_and(|t| t.lead.is_some()) => {
+                self.roles_focus = !self.roles_focus;
+            }
             (View::History, KeyCode::Esc | KeyCode::Enter | KeyCode::Left | KeyCode::Char('h')) => self.view = View::List,
             (View::History, KeyCode::Down | KeyCode::Char('j')) => self.scroll(1),
             (View::History, KeyCode::Up | KeyCode::Char('k')) => self.scroll(-1),

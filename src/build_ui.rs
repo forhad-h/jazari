@@ -71,7 +71,7 @@ pub fn draw(f: &mut Frame, area: Rect, v: &BuildView) {
         let [left, right] = Layout::horizontal([Constraint::Percentage(30), Constraint::Percentage(70)]).areas(panes);
         draw_products(f, left, v);
         match v.task().filter(|_| v.details) {
-            Some(t) => draw_details(f, right, t),
+            Some(t) => draw_details(f, right, t, v),
             None => draw_tasks(f, right, v),
         }
     }
@@ -173,7 +173,7 @@ fn draw_tasks(f: &mut Frame, area: Rect, v: &BuildView) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-fn draw_details(f: &mut Frame, area: Rect, t: &TaskRow) {
+fn draw_details(f: &mut Frame, area: Rect, t: &TaskRow, v: &BuildView) {
     let b = block(&format!("#{} · {}", t.id, t.product), true).padding(ratatui::widgets::Padding::horizontal(1));
     let inner = b.inner(area);
     f.render_widget(b, area);
@@ -203,7 +203,9 @@ fn draw_details(f: &mut Frame, area: Rect, t: &TaskRow) {
             )));
         }
     }
-    if !t.summary.is_empty() {
+    // A worker that stops without its own question asks with its summary: then it shows once.
+    let asked = t.question.as_deref().is_some_and(|q| q.trim().starts_with(t.summary.trim()));
+    if !t.summary.is_empty() && !asked {
         lines.push(Line::default());
         lines.push(Line::from(vec![label("summary"), Span::raw(t.summary.clone())]));
     }
@@ -211,7 +213,19 @@ fn draw_details(f: &mut Frame, area: Rect, t: &TaskRow) {
         lines.push(Line::default());
         lines.extend(t.brief.lines().map(|l| Line::from(dim(l.to_string()))));
     }
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    let text = Paragraph::new(lines).wrap(Wrap { trim: false });
+    // Scrolling stops when the last row reaches the bottom of the box.
+    let rows = text.line_count(inner.width).min(u16::MAX.into()) as u16;
+    let max = rows.saturating_sub(inner.height);
+    v.scroll_max.set(max);
+    let scroll = v.scroll.min(max);
+    if max > 0 {
+        let last = (scroll + inner.height).min(rows);
+        let more = format!(" lines {}–{last} of {rows} · J/K scroll ", scroll + 1);
+        let at = Rect { x: area.x + area.width.saturating_sub(more.chars().count() as u16 + 2), y: area.y + area.height - 1, width: more.chars().count() as u16, height: 1 };
+        f.render_widget(Paragraph::new(Line::from(dim(more))), at);
+    }
+    f.render_widget(text.scroll((scroll, 0)), inner);
 }
 
 fn draw_input(f: &mut Frame, area: Rect, input: &crate::build_view::Input) {

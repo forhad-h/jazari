@@ -3,6 +3,18 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## 1.1.6 - 2026-12-01
+
+- In the Build view's task details, `J`/`K` scroll and `g`/`G` jump, as in session details, and the details stay on their task when the lists reload
+- Task details no longer show the summary a second time when it is also the question
+- A worker run keeps its report when its background agents wake it again afterwards, so it no longer fails with "no summary"
+- A task that failed 3 times asks how to go on with three choices, and one is marked as recommended
+- A task title like "Day 1.2: split the README" becomes "Split the README (day 1, step 2)"
+- A skill counts as loaded as soon as Claude calls the Skill tool, so the next step is no longer refused
+- The skill check installs a missing skill, asks at most 2 times, and then lets the work go on with a warning
+- A product's details show its roles and tasks in their own Roles box, which `J`/`K` scroll
+- The team retro leaves out checks failures from before the current jazari version, so it doesn't propose fixes for solved problems
+
 ## 1.1.5 - 2026-11-30
 
 - The session list puts a blank line above jazari's worker group, so the two groups stand apart
