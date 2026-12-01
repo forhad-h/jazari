@@ -389,27 +389,6 @@ impl CleanView {
         Some(crate::clean::summary_line(used, &all))
     }
 
-    /// The space map section: a waiting line while the home folder is walked, then one line per
-    /// folder. Empty until the first plan is in.
-    pub fn map_lines(&self) -> Vec<String> {
-        if let Some(since) = self.mapping_since {
-            return vec![format!("Mapping the disk… {}s", since.elapsed().as_secs())];
-        }
-        if self.used.is_none() && self.items.is_empty() {
-            return Vec::new();
-        }
-        if self.map.is_empty() {
-            return vec!["No folder of 1 GB or more outside the plan.".into()];
-        }
-        self.map
-            .iter()
-            .map(|i| {
-                let note = if i.note.is_empty() { String::new() } else { format!("  · {}", i.note) };
-                format!("{:>9}  {}{note}", crate::clean::fmt_bytes(i.bytes), i.what)
-            })
-            .collect()
-    }
-
     #[cfg(test)]
     pub fn for_tests(items: Vec<Item>) -> Self {
         CleanView {
@@ -795,7 +774,6 @@ mod tests {
         let v = scanned(vec![], scan);
         assert_eq!(v.mapping_since, None);
         assert_eq!(v.map.iter().map(|i| i.what.as_str()).collect::<Vec<_>>(), vec!["~/Big", "smaller folders and files in the home folder"]);
-        assert_eq!(v.map_lines()[0], "  30.0 GB  ~/Big");
         assert_eq!(
             v.summary().unwrap(),
             "Used 200.0 GB · found by jazari 1.0 GB · not explained 199.0 GB (31.0 GB in the home folder, 168.0 GB outside it)"
@@ -814,7 +792,7 @@ mod tests {
         });
         let mut v = scanned(vec![], scan);
         assert_eq!(v.items.len(), 1, "the plan shows before the walk ends");
-        assert!(v.map_lines()[0].starts_with("Mapping the disk… "), "{:?}", v.map_lines());
+        assert!(v.mapping_since.is_some(), "the walk is still running");
         assert!(!v.summary().unwrap().contains("home folder"), "no split until the map is in");
         v.on_key(KeyCode::Char('R'));
         assert!(!v.scanning, "a rescan waits for the walk");
@@ -823,7 +801,7 @@ mod tests {
             v.tick();
             std::thread::yield_now();
         }
-        assert_eq!(v.map_lines(), vec!["   5.0 GB  ~/Big", "   2.0 GB  ~/Small"], "largest first");
+        assert_eq!(v.map.iter().map(|i| i.what.as_str()).collect::<Vec<_>>(), vec!["~/Big", "~/Small"], "largest first");
         assert!(v.summary().unwrap().contains("(7.0 GB in the home folder"));
         v.on_key(KeyCode::Char('R'));
         assert!(v.scanning, "R scans and walks again");

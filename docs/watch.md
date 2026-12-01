@@ -44,7 +44,7 @@ Keys in the session list:
 - `u` shows usage history.
 - `B` opens the Build view. It shows products, tasks and what jazari's workers ask you. It has a `/` command line for the build commands. See "Build view".
 - `,` opens settings, where you see every setting and change it. See "Settings view".
-- `D` opens disk cleanup. The top line says how much disk is used, how much jazari found, and how much is not explained. Inside it, `enter` removes the selected item. `space` ticks an item, and `a` ticks or unticks its whole group. With items ticked, `enter` asks one question for all of them, and `esc` clears the ticks. Removals run in the background, so you can move, tick and remove more while they run. On a report-only item, `enter` shows how to free it yourself, and `y` copies its command or path. `A` removes all tier A. `c` asks Claude. `o` turns auto-clean on or off. `R` rescans and maps the folders that no item explains.
+- `D` opens disk cleanup. The top line says how much disk is used, how much jazari found, and how much is not explained. Inside it, `enter` removes the selected item. `space` ticks an item, and `a` ticks or unticks its whole group. With items ticked, `enter` asks one question for all of them, and `esc` clears the ticks. Removals run in the background, so you can move, tick and remove more while they run. On a report-only item, `enter` shows how to free it yourself, and `y` copies its command or path. `A` removes all tier A. `c` asks Claude. `o` turns auto-clean on or off. `R` rescans. The view lists only what can be freed; `jazari watch clean` also lists the large folders that no item explains.
 - `p` opens badges and share to LinkedIn.
 - `P` pins a status window on top of other apps (macOS).
 - `b` opens the agent board.

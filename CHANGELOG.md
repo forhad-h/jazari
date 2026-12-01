@@ -10,6 +10,7 @@ GitHub release. Keep each bullet to one short line.
 - With automatic switching on, a Claude token keeps the work until it hits a hard limit; being ahead of the weekly pace no longer moves work
 - jazari's own model calls (sorting, discussions, judge checks, learning, retro) count against its token caps
 - A task run that crashed or timed out counts the tokens it showed, or its estimate when it showed none
+- The disk cleanup view lists only what can be freed; the "Not explained" folders stay in `jazari watch clean`
 
 ## 1.1.9 - 2026-12-01
 
