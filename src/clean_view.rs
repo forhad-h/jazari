@@ -459,6 +459,25 @@ impl CleanView {
         self.items.iter().filter(|i| i.tier == Tier::A && !self.pending(&i.id)).cloned().collect()
     }
 
+    /// What `F` frees: every tier A and tier B item that is not already on its way out.
+    fn quick(&self) -> Vec<Item> {
+        crate::clean::quick_set(&self.items).into_iter().filter(|i| !self.pending(&i.id)).cloned().collect()
+    }
+
+    /// `F`: frees tiers A and B at once, without a question. These are the items automatic
+    /// cleanup removes on its own, so the batch starts right away and its first line says what
+    /// goes.
+    fn free_now(&mut self) {
+        let items = self.quick();
+        if items.is_empty() {
+            self.log = vec!["nothing in tier A or B to free".into()];
+            return;
+        }
+        let line = format!("freeing {}…", crate::clean::quick_line(&items.iter().collect::<Vec<_>>()));
+        self.enqueue(items);
+        self.log = vec![line];
+    }
+
     /// Ticks or unticks every item of the selected item's group: all of them, unless all are
     /// ticked already.
     fn tick_group(&mut self) {
@@ -539,6 +558,7 @@ impl CleanView {
                 None => {}
             },
             KeyCode::Char('A') if !self.scanning && !self.tier_a().is_empty() => self.confirm = Some(Confirm::TierA),
+            KeyCode::Char('F') if !self.scanning => self.free_now(),
             _ => {}
         }
         true
@@ -569,7 +589,7 @@ impl CleanView {
             (true, true, true) => "hide how",
             _ => "remove",
         };
-        let mut keys = vec![("↑↓", "select"), ("enter", enter), ("space", "tick"), ("a", "tick group")];
+        let mut keys = vec![("↑↓", "select"), ("enter", enter), ("F", "free space now (A+B)"), ("space", "tick"), ("a", "tick group")];
         if self.info_selected() {
             keys.push(("y", "copy how"));
         }
@@ -1009,6 +1029,41 @@ mod tests {
         );
         assert_eq!(ids(&v), vec!["keep", "fail"], "kept and failed rows stay");
         assert!(v.ticked.is_empty(), "and are not ticked again, so nothing is retried");
+    }
+
+    #[test]
+    fn f_frees_tiers_a_and_b_at_once_and_skips_waiting_items() {
+        let mut info = item("info", Tier::Info);
+        info.action = Action::None;
+        let mut v = view(vec![item("a1", Tier::A), item("a2", Tier::A), item("b1", Tier::B), item("b2", Tier::B), item("c", Tier::C), info]);
+        assert_eq!(v.keys()[2], ("F", "free space now (A+B)"), "among the first keys");
+        let (go, seen) = gated(&mut v);
+        // a2 is already on its way out.
+        v.on_key(KeyCode::Down);
+        v.on_key(KeyCode::Enter);
+        v.on_key(KeyCode::Char('y'));
+        v.on_key(KeyCode::Char('F'));
+        assert_eq!(v.confirm, None, "no question");
+        assert_eq!(v.log, vec!["freeing 3.0 GB: 1 in A (1.0 GB, rebuilds itself), 2 in B (2.0 GB, slow to get back)…".to_string()]);
+        assert_eq!(v.progress.total, 4, "a2 is not queued twice");
+        assert!(v.progress_line().is_some());
+        (0..4).for_each(|_| go.send(()).unwrap());
+        until(&mut v, |v| !v.running);
+        assert_eq!(*seen.lock().unwrap(), vec!["a2", "a1", "b1", "b2"]);
+        assert_eq!(ids(&v), vec!["c", "info"], "tier C and report-only rows stay");
+        assert_eq!(v.after_scan, Some(vec!["removed 4 items (4.0 GB freed)".to_string()]));
+    }
+
+    #[test]
+    fn f_says_so_when_tiers_a_and_b_are_empty() {
+        let mut v = view(vec![item("c", Tier::C)]);
+        v.on_key(KeyCode::Char('F'));
+        assert!(!v.running && v.confirm.is_none());
+        assert_eq!(v.log, vec!["nothing in tier A or B to free".to_string()]);
+        let mut v = view(vec![item("a", Tier::A)]);
+        v.scanning = true;
+        v.on_key(KeyCode::Char('F'));
+        assert!(!v.running, "F waits while the plan is measured");
     }
 
     #[test]

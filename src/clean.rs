@@ -1466,9 +1466,15 @@ pub fn set_auto_b(on: bool) -> anyhow::Result<()> {
     set_disk("auto_clean_tier_b", on)
 }
 
-fn set_disk(key: &str, on: bool) -> anyhow::Result<()> {
+/// Sets the disk level at which automatic cleanup starts: the warning level, or the earlier
+/// notice level.
+pub fn set_auto_from(level: crate::disk::Level) -> anyhow::Result<()> {
+    set_disk("auto_clean_from", level.key())
+}
+
+fn set_disk(key: &str, value: impl Into<serde_json::Value>) -> anyhow::Result<()> {
     let mut disk = crate::settings::get("disk").and_then(|v| v.as_object().cloned()).unwrap_or_default();
-    disk.insert(key.into(), json!(on));
+    disk.insert(key.into(), value.into());
     crate::settings::set("disk", serde_json::Value::Object(disk))
 }
 
@@ -1486,15 +1492,33 @@ pub fn auto_enabled() -> bool {
     crate::settings::get("disk").and_then(|d| d.get("auto_clean").and_then(serde_json::Value::as_bool)).unwrap_or(true)
 }
 
+/// The disk level at which automatic cleanup starts: warning unless set to the earlier notice.
+pub fn auto_from() -> crate::disk::Level {
+    auto_from_setting(crate::settings::get("disk").as_ref())
+}
+
+fn auto_from_setting(disk: Option<&serde_json::Value>) -> crate::disk::Level {
+    match disk.and_then(|d| d.get("auto_clean_from")).and_then(serde_json::Value::as_str) {
+        Some("notice") => crate::disk::Level::Notice,
+        _ => crate::disk::Level::Warning,
+    }
+}
+
+/// Whether automatic cleanup starts at this disk level: from `from` up with auto-clean on, and at
+/// the critical level either way.
+fn auto_due(level: crate::disk::Level, from: crate::disk::Level, on: bool) -> bool {
+    level >= crate::disk::Level::Critical || (on && level >= from)
+}
+
 fn stamp_path() -> PathBuf {
     crate::claude_data_dir().join("clean-auto.stamp")
 }
 
-/// Called by the guard hook: starts a detached automatic cleanup when the disk is at the warning
-/// level (critical without auto-clean) and none ran in the last half hour. One stat when not due.
+/// Called by the guard hook: starts a detached automatic cleanup when the disk is at the level set
+/// for it (warning or notice; critical without auto-clean) and none ran in the last half hour. One
+/// stat when not due.
 pub fn maybe_start(level: crate::disk::Level) {
-    use crate::disk::Level;
-    if level < Level::Warning || (level < Level::Critical && !auto_enabled()) || crate::act::paused() {
+    if !auto_due(level, auto_from(), auto_enabled()) || crate::act::paused() {
         return;
     }
     let stamp = stamp_path();
@@ -1529,14 +1553,16 @@ impl Drop for CleanLock {
     }
 }
 
-/// `jazari watch clean --auto`: tier A, then, while the disk is still at the warning level and
-/// automatic tier B cleanup is on, the tier B items from the largest down. It stops as soon as the
-/// disk is below the warning level. Then one notification says what was freed.
+/// `jazari watch clean --auto`: tier A, then, while the disk is still at the level set for
+/// automatic cleanup (warning or notice) and automatic tier B cleanup is on, the tier B items from
+/// the largest down. It stops as soon as the disk is below that level. Then one notification says
+/// what was freed.
 fn auto() -> anyhow::Result<()> {
     let cfg = crate::disk::Config::load();
     let home = dirs::home_dir().unwrap_or_default();
     let level = crate::disk::measure(&home).map(|r| cfg.thresholds.level(&r)).unwrap_or_default();
-    if level < crate::disk::Level::Warning || (level < crate::disk::Level::Critical && !auto_enabled()) {
+    let from = auto_from();
+    if !auto_due(level, from, auto_enabled()) {
         return Ok(());
     }
     if crate::act::paused() {
@@ -1548,7 +1574,7 @@ fn auto() -> anyhow::Result<()> {
     let tier_a: Vec<&Item> = items.iter().filter(|i| i.tier == Tier::A).collect();
     let mut results = run_all(&tier_a, &env, true);
     if auto_enabled() && cfg.clean_b {
-        let still_full = || crate::disk::measure(&home).is_some_and(|r| cfg.thresholds.level(&r) >= crate::disk::Level::Warning);
+        let still_full = || crate::disk::measure(&home).is_some_and(|r| cfg.thresholds.level(&r) >= from);
         results.extend(tier_b_while(&items, still_full, |item| run_and_record(item, &env, true)));
     }
     drop(lock);
@@ -1903,6 +1929,48 @@ pub fn daily_scan() -> Option<std::sync::mpsc::Receiver<u64>> {
     Some(rx)
 }
 
+/// What the quick cleanup frees: every tier A item, then every tier B item, in plan order. Never
+/// tier C, and never a row that jazari only reports.
+pub fn quick_set(items: &[Item]) -> Vec<&Item> {
+    let mut set: Vec<&Item> = items.iter().filter(|i| matches!(i.tier, Tier::A | Tier::B) && i.action != Action::None).collect();
+    set.sort_by_key(|i| i.tier);
+    set
+}
+
+/// "12.4 GB: 3 in A (1.1 GB, rebuilds itself), 2 in B (11.3 GB, slow to get back)".
+pub fn quick_line(items: &[&Item]) -> String {
+    let total: u64 = items.iter().map(|i| i.bytes).sum();
+    let parts: Vec<String> = [(Tier::A, "rebuilds itself"), (Tier::B, "slow to get back")]
+        .into_iter()
+        .filter_map(|(tier, how)| {
+            let of: Vec<&&Item> = items.iter().filter(|i| i.tier == tier).collect();
+            let bytes: u64 = of.iter().map(|i| i.bytes).sum();
+            (!of.is_empty()).then(|| format!("{} in {} ({}, {how})", of.len(), tier.key(), fmt_bytes(bytes)))
+        })
+        .collect();
+    format!("{}: {}", fmt_bytes(total), parts.join(", "))
+}
+
+/// One removed, kept or failed line for each item of a run.
+fn print_outcomes(results: &[(String, u64, Outcome)]) {
+    for (what, bytes, outcome) in results {
+        match outcome {
+            Outcome::Done { freed } => println!("removed  {what} ({}, disk gained {})", fmt_bytes(*bytes), fmt_bytes(*freed)),
+            Outcome::Kept(why) => println!("kept     {what}: {why}"),
+            Outcome::Failed(e) => println!("failed   {what}: {e}"),
+        }
+    }
+}
+
+/// "Total: removed 4 items (12.0 GB) · kept 1 · failed 0".
+fn total_line(results: &[(String, u64, Outcome)]) -> String {
+    let removed: Vec<u64> = results.iter().filter(|(_, _, o)| matches!(o, Outcome::Done { .. })).map(|(_, b, _)| *b).collect();
+    let kept = results.iter().filter(|(_, _, o)| matches!(o, Outcome::Kept(_))).count();
+    let failed = results.iter().filter(|(_, _, o)| matches!(o, Outcome::Failed(_))).count();
+    let plural = if removed.len() == 1 { "item" } else { "items" };
+    format!("Total: removed {} {plural} ({}) · kept {kept} · failed {failed}", removed.len(), fmt_bytes(removed.iter().sum()))
+}
+
 /// What tiers A and B hold together: what can go without looking inside.
 fn removable(items: &[Item]) -> u64 {
     items.iter().filter(|i| matches!(i.tier, Tier::A | Tier::B)).map(|i| i.bytes).sum()
@@ -1913,7 +1981,7 @@ fn removable(items: &[Item]) -> u64 {
 #[derive(Args)]
 pub struct CleanArgs {
     /// Show the plan without running anything (what `jazari watch clean` does on its own).
-    #[arg(long, conflicts_with_all = ["run", "tier_a", "judge", "auto_clean", "auto_clean_tier_b"])]
+    #[arg(long, conflicts_with_all = ["run", "tier_a", "quick", "judge", "auto_clean", "auto_clean_tier_b", "auto_from"])]
     plan: bool,
     /// Run these items (ids from the plan); tier C is never run.
     #[arg(long, num_args = 1..)]
@@ -1921,6 +1989,9 @@ pub struct CleanArgs {
     /// Run every tier A item (data that is rebuilt automatically).
     #[arg(long)]
     tier_a: bool,
+    /// Free the safe space now: every tier A and tier B item, never tier C or report-only items.
+    #[arg(long, conflicts_with_all = ["run", "tier_a", "judge", "auto_clean", "auto_clean_tier_b", "auto_from"])]
+    quick: bool,
     /// Turn automatic tier A cleanup at the warning level on or off.
     #[arg(long, value_parser = ["on", "off"])]
     auto_clean: Option<String>,
@@ -1928,6 +1999,10 @@ pub struct CleanArgs {
     /// warning level.
     #[arg(long, value_parser = ["on", "off"])]
     auto_clean_tier_b: Option<String>,
+    /// The disk level at which automatic cleanup starts: warning (the default) or the earlier
+    /// notice level.
+    #[arg(long, value_parser = ["notice", "warning"])]
+    auto_from: Option<String>,
     /// Ask Claude whether each data-holding item (tier C) can go; it only advises.
     #[arg(long)]
     judge: bool,
@@ -1944,7 +2019,7 @@ pub fn run(a: CleanArgs) -> anyhow::Result<()> {
     }
     if let Some(on) = a.auto_clean {
         set_auto(on == "on")?;
-        println!("{}", auto_label(on == "on"));
+        println!("{}", auto_label(on == "on", auto_from()));
         return Ok(());
     }
     if let Some(on) = a.auto_clean_tier_b {
@@ -1952,12 +2027,31 @@ pub fn run(a: CleanArgs) -> anyhow::Result<()> {
         println!("{}", auto_b_label(on == "on"));
         return Ok(());
     }
+    if let Some(from) = a.auto_from {
+        let level = if from == "notice" { crate::disk::Level::Notice } else { crate::disk::Level::Warning };
+        set_auto_from(level)?;
+        println!("{}", auto_label(auto_enabled(), level));
+        return Ok(());
+    }
     let mut env = Env::real();
-    if !a.tier_a && a.run.is_empty() && !a.judge {
+    if !a.tier_a && !a.quick && a.run.is_empty() && !a.judge {
         env.space_limit = Some(SPACE_LIMIT);
         env.space_cache = Some(space_cache_path());
     }
     let items = plan(&env);
+    if a.quick {
+        let chosen = quick_set(&items);
+        if chosen.is_empty() {
+            println!("Nothing in tier A or B to free.");
+            return Ok(());
+        }
+        println!("Freeing {}", quick_line(&chosen));
+        let Some(_lock) = CleanLock::take() else { anyhow::bail!("another cleanup is running; try again when it finishes") };
+        let results = run_all(&chosen, &env, false);
+        print_outcomes(&results);
+        println!("{}", total_line(&results));
+        return Ok(());
+    }
     if a.tier_a || !a.run.is_empty() {
         let mut chosen: Vec<&Item> = items.iter().filter(|i| (a.tier_a && i.tier == Tier::A) || a.run.contains(&i.id)).collect();
         for id in &a.run {
@@ -1973,13 +2067,7 @@ pub fn run(a: CleanArgs) -> anyhow::Result<()> {
         }
         chosen.retain(|i| matches!(i.tier, Tier::A | Tier::B));
         let Some(_lock) = CleanLock::take() else { anyhow::bail!("another cleanup is running; try again when it finishes") };
-        for (what, bytes, outcome) in run_all(&chosen, &env, false) {
-            match outcome {
-                Outcome::Done { freed } => println!("removed  {what} ({}, disk gained {})", fmt_bytes(bytes), fmt_bytes(freed)),
-                Outcome::Kept(why) => println!("kept     {what}: {why}"),
-                Outcome::Failed(e) => println!("failed   {what}: {e}"),
-            }
-        }
+        print_outcomes(&run_all(&chosen, &env, false));
         return Ok(());
     }
 
@@ -2008,6 +2096,7 @@ pub fn run(a: CleanArgs) -> anyhow::Result<()> {
                 "not_explained_bytes": used.map(|u| u.saturating_sub(found)),
                 "auto_clean": auto_enabled(),
                 "auto_clean_tier_b": auto_b_enabled(),
+                "auto_clean_from": auto_from().key(),
                 "freed_last_30_days_bytes": freed_30d,
                 "items": items.iter().map(|i| item_json(i, crate::clean_judge::lookup(&verdicts, i))).collect::<Vec<_>>(),
             });
@@ -2022,7 +2111,7 @@ pub fn run(a: CleanArgs) -> anyhow::Result<()> {
             }
             let heads = [
                 (Tier::A, "A  safe to remove: it rebuilds itself and no data is lost (`jazari watch clean --tier-a`)"),
-                (Tier::B, "B  safe to remove, but slow to get back: it is downloaded or built again (`jazari watch clean --run <id>`)"),
+                (Tier::B, "B  safe to remove, but slow to get back: it is downloaded or built again (`jazari watch clean --run <id>`; `--quick` frees all of A and B)"),
                 (Tier::C, "C  may hold your data: check each one, then remove it from the dashboard (`D`); `--judge` asks Claude"),
                 (Tier::Info, "Report only: jazari never removes these; free them in the app that owns them (see how:)"),
                 (Tier::Unknown, "Not explained: large folders that no group above covers; jazari only lists them"),
@@ -2049,7 +2138,7 @@ pub fn run(a: CleanArgs) -> anyhow::Result<()> {
             if items.is_empty() {
                 println!("Nothing to clean.");
             }
-            println!("\n{}", auto_label(auto_enabled()));
+            println!("\n{}", auto_label(auto_enabled(), auto_from()));
             if let Some(n) = freed_30d.filter(|n| *n > 0) {
                 println!("Freed in the last 30 days: {}", fmt_bytes(n));
             }
@@ -2089,9 +2178,9 @@ pub fn auto_b_label(on: bool) -> String {
     }
 }
 
-pub fn auto_label(on: bool) -> String {
+pub fn auto_label(on: bool, from: crate::disk::Level) -> String {
     if on {
-        "Auto-clean: on. Tier A is cleaned on its own when the disk reaches the warning level (`jazari watch clean --auto-clean off`).".into()
+        format!("Auto-clean: on. Tier A is cleaned on its own when the disk reaches the {} level (`jazari watch clean --auto-clean off`).", from.key())
     } else {
         "Auto-clean: off. Tier A is still cleaned at the critical level (`jazari watch clean --auto-clean on`).".into()
     }
@@ -2100,6 +2189,77 @@ pub fn auto_label(on: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn quick_item(id: &str, tier: Tier, gb: u64) -> Item {
+        let action = Action::RemoveDir { path: "/nowhere/_cacache".into(), kind: DirKind::Cache { tools: &[] } };
+        Item { id: id.into(), tier, what: id.into(), bytes: gb * 100_000_000, action, note: String::new() }
+    }
+
+    #[test]
+    fn the_quick_cleanup_takes_tiers_a_and_b_and_nothing_else() {
+        let mut report_b = quick_item("report-b", Tier::B, 9);
+        report_b.action = Action::None;
+        let items = vec![
+            quick_item("b1", Tier::B, 50),
+            quick_item("c", Tier::C, 80),
+            quick_item("a1", Tier::A, 4),
+            quick_item("info", Tier::Info, 30),
+            quick_item("space", Tier::Unknown, 70),
+            report_b,
+            quick_item("b2", Tier::B, 63),
+            quick_item("a2", Tier::A, 7),
+        ];
+        let set = quick_set(&items);
+        assert_eq!(set.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["a1", "a2", "b1", "b2"], "tier A first, then B; never C, report-only or the space map");
+        assert_eq!(quick_line(&set), "12.4 GB: 2 in A (1.1 GB, rebuilds itself), 2 in B (11.3 GB, slow to get back)");
+        assert_eq!(quick_line(&set[..1]), "400 MB: 1 in A (400 MB, rebuilds itself)");
+        assert!(quick_set(&[quick_item("c", Tier::C, 1)]).is_empty());
+    }
+
+    #[test]
+    fn the_total_line_counts_what_was_removed_kept_and_failed() {
+        let results = vec![
+            ("a".to_string(), 1_000_000_000, Outcome::Done { freed: 900 }),
+            ("b".to_string(), 2_000_000_000, Outcome::Done { freed: 0 }),
+            ("c".to_string(), 5, Outcome::Kept("in use".into())),
+            ("d".to_string(), 5, Outcome::Failed("denied".into())),
+        ];
+        assert_eq!(total_line(&results), "Total: removed 2 items (3.0 GB) · kept 1 · failed 1");
+    }
+
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(flatten)]
+        clean: CleanArgs,
+    }
+
+    #[test]
+    fn quick_cannot_be_mixed_with_other_actions() {
+        use clap::Parser;
+        let a = Cli::try_parse_from(["clean", "--quick"]).unwrap().clean;
+        assert!(a.quick && a.run.is_empty() && !a.tier_a);
+        for other in [&["--plan"][..], &["--run", "x"], &["--tier-a"], &["--judge"], &["--auto-clean", "on"], &["--auto-clean-tier-b", "off"], &["--auto-from", "notice"]] {
+            let args = ["clean", "--quick"].into_iter().chain(other.iter().copied());
+            assert!(Cli::try_parse_from(args).is_err(), "--quick with {other:?}");
+        }
+        assert!(Cli::try_parse_from(["clean", "--quick", "--yes"]).is_err(), "it runs at once, with no question to skip");
+        assert!(Cli::try_parse_from(["clean", "--auto-from", "soon"]).is_err());
+    }
+
+    #[test]
+    fn automatic_cleanup_starts_at_the_level_set_for_it() {
+        use crate::disk::Level;
+        assert_eq!(auto_from_setting(None), Level::Warning, "warning unless set");
+        assert_eq!(auto_from_setting(Some(&json!({"auto_clean_from": "notice"}))), Level::Notice);
+        assert_eq!(auto_from_setting(Some(&json!({"auto_clean_from": "critical"}))), Level::Warning, "only notice moves it");
+        assert!(!auto_due(Level::Notice, Level::Warning, true));
+        assert!(auto_due(Level::Warning, Level::Warning, true));
+        assert!(auto_due(Level::Notice, Level::Notice, true));
+        assert!(!auto_due(Level::Ok, Level::Notice, true));
+        assert!(!auto_due(Level::Warning, Level::Notice, false), "auto-clean off waits for critical");
+        assert!(auto_due(Level::Critical, Level::Warning, false));
+        assert!(auto_label(true, Level::Notice).contains("reaches the notice level"));
+    }
 
     #[test]
     fn y_copies_the_command_else_the_path_else_the_line() {

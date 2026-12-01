@@ -37,6 +37,8 @@ pub struct Snapshot {
     pub skill_check: bool,
     pub auto_clean: bool,
     pub auto_clean_b: bool,
+    /// The disk level at which automatic cleanup starts: warning, or the earlier notice.
+    pub auto_clean_from: crate::disk::Level,
     pub focus_auto: bool,
     pub answer_on: bool,
     pub answer_wait: u64,
@@ -73,6 +75,7 @@ impl Snapshot {
             skill_check: crate::settings::skill_check(),
             auto_clean: crate::clean::auto_enabled(),
             auto_clean_b: crate::clean::auto_b_enabled(),
+            auto_clean_from: crate::clean::auto_from(),
             focus_auto: crate::focus::Settings::load().auto,
             answer_on: crate::answer::enabled(),
             answer_wait: crate::answer::wait_secs(),
@@ -107,6 +110,7 @@ pub enum Id {
     SkillCheck,
     AutoClean,
     AutoCleanB,
+    AutoCleanFrom,
     DiskLimits,
     FocusAuto,
     Answer,
@@ -148,6 +152,7 @@ pub const ROWS: &[Row] = &[
     Row { id: Id::SkillCheck, area: "Skills", name: "Skill timing check", help: "A skill can list the steps that it must be loaded before: a commit, a PR, a .md file or a long final reply. jazari refuses such a step until the session has loaded the skill. Turning it off asks for Touch ID or your password." },
     Row { id: Id::AutoClean, area: "Disk", name: "Auto-clean tier A", help: "Removes caches that rebuild on their own when the disk reaches the warning level. At the critical level jazari removes them either way. Turning it on asks for Touch ID or your password." },
     Row { id: Id::AutoCleanB, area: "Disk", name: "Auto-clean tier B", help: "When tier A is not enough, also removes items that are slow to get back but hold no data, such as unused Docker images and the node_modules of idle projects. It goes from the largest and stops when the disk is below the warning level. It needs auto-clean tier A. Turning it on asks for Touch ID or your password." },
+    Row { id: Id::AutoCleanFrom, area: "Disk", name: "Auto-clean starts at", help: "The disk level at which auto-clean starts: the warning level (by default 90% used or 15 GB free) or the earlier notice level (by default 80% used or 30 GB free). Auto-clean removes only tiers A and B, and it stops once the disk is below this level. Making it start earlier asks for Touch ID or your password." },
     Row { id: Id::DiskLimits, area: "Disk", name: "Disk limits", help: "The warning and critical levels, the reserve file and the ntfy and webhook addresses. Edit the `disk` key in settings.json." },
     Row { id: Id::FocusAuto, area: "Focus", name: "Ask to close apps", help: "When memory reaches the warning level, jazari asks on Telegram which apps to close (macOS)." },
     Row { id: Id::Answer, area: "Answering from the dashboard", name: "Answer prompts here", help: "Lets the `r` key answer a session's permission prompt or question. Only you can change it, from a terminal outside Claude Code." },
@@ -183,6 +188,7 @@ pub enum Write {
     SkillCheck(bool),
     AutoClean(bool),
     AutoCleanB(bool),
+    AutoCleanFrom(crate::disk::Level),
     FocusAuto(bool),
     AutoSwitch(bool),
 }
@@ -233,6 +239,7 @@ pub fn value(id: Id, s: &Snapshot) -> String {
         Id::SkillCheck => on_off(s.skill_check).into(),
         Id::AutoClean => on_off(s.auto_clean).into(),
         Id::AutoCleanB => on_off(s.auto_clean_b).into(),
+        Id::AutoCleanFrom => if s.auto_clean_from == crate::disk::Level::Notice { "notice level (earlier)" } else { "warning level" }.into(),
         Id::DiskLimits => "settings.json".into(),
         Id::FocusAuto => on_off(s.focus_auto).into(),
         Id::Answer => if !cfg!(unix) { "macOS and Linux only" } else { on_off(s.answer_on) }.into(),
@@ -272,6 +279,7 @@ pub fn next(id: Id, s: &Snapshot) -> Option<Write> {
         Id::SkillCheck => Write::SkillCheck(!s.skill_check),
         Id::AutoClean => Write::AutoClean(!s.auto_clean),
         Id::AutoCleanB => Write::AutoCleanB(!s.auto_clean_b),
+        Id::AutoCleanFrom => Write::AutoCleanFrom(if s.auto_clean_from == crate::disk::Level::Notice { crate::disk::Level::Warning } else { crate::disk::Level::Notice }),
         Id::FocusAuto => Write::FocusAuto(!s.focus_auto),
         Id::AutoSwitch => Write::AutoSwitch(!s.auto_switch),
         _ => return None,
@@ -296,6 +304,8 @@ pub fn needs_presence(w: Write, s: &Snapshot) -> bool {
         Write::Pause | Write::HandoffClose(_) => true,
         // Auto-clean deletes files on its own, so turning it on is the change that needs the check.
         Write::AutoClean(on) | Write::AutoCleanB(on) => on,
+        // Starting earlier lets it delete more on its own, so that is the change that needs the check.
+        Write::AutoCleanFrom(level) => level == crate::disk::Level::Notice,
         // It can move jazari's work to another account, so turning it on needs the check.
         Write::AutoSwitch(on) => on,
         Write::Warn(p) => later(s.warn, p),
@@ -324,6 +334,7 @@ pub fn write_command(w: Write) -> String {
         Write::HandoffClose(on) => format!("jazari build handoff --auto-close {}", on_off(on)),
         Write::AutoClean(on) => format!("press o in the disk view to turn auto-clean {}", on_off(on)),
         Write::AutoCleanB(on) => format!("jazari watch clean --auto-clean-tier-b {}", on_off(on)),
+        Write::AutoCleanFrom(level) => format!("jazari watch clean --auto-from {}", level.key()),
         Write::FocusAuto(on) => format!("jazari watch focus --auto {}", on_off(on)),
         Write::AutoSwitch(on) => format!("jazari build claude auto-switch {}", on_off(on)),
         Write::Alerts(_) => "press m in the list".into(),
@@ -389,6 +400,7 @@ fn apply(w: Write) -> anyhow::Result<()> {
         Write::SkillCheck(on) => crate::settings::set_skill_check(on),
         Write::AutoClean(on) => crate::clean::set_auto(on),
         Write::AutoCleanB(on) => crate::clean::set_auto_b(on),
+        Write::AutoCleanFrom(level) => crate::clean::set_auto_from(level),
         Write::FocusAuto(on) => {
             let mut s = crate::focus::Settings::load();
             s.auto = on;
@@ -511,6 +523,7 @@ fn after(id: Id, w: Write, s: &Snapshot) -> String {
         Write::SkillCheck(v) => s.skill_check = v,
         Write::AutoClean(v) => s.auto_clean = v,
         Write::AutoCleanB(v) => s.auto_clean_b = v,
+        Write::AutoCleanFrom(v) => s.auto_clean_from = v,
         Write::FocusAuto(v) => s.focus_auto = v,
         Write::AutoSwitch(v) => s.auto_switch = v,
     }
@@ -755,6 +768,14 @@ mod tests {
         assert_eq!(next(Id::ClaudeTokens, &safe()), None, "tokens are chosen from a terminal");
         assert!(!needs_presence(Write::AutoClean(false), &safe()));
         assert!(needs_presence(Write::AutoCleanB(true), &safe()) && !needs_presence(Write::AutoCleanB(false), &safe()));
+        use crate::disk::Level;
+        assert_eq!(next(Id::AutoCleanFrom, &safe()), Some(Write::AutoCleanFrom(Level::Notice)));
+        assert!(needs_presence(Write::AutoCleanFrom(Level::Notice), &safe()), "starting earlier deletes more on its own");
+        assert!(!needs_presence(Write::AutoCleanFrom(Level::Warning), &safe()));
+        assert_eq!(write_command(Write::AutoCleanFrom(Level::Notice)), "jazari watch clean --auto-from notice");
+        let early = Snapshot { auto_clean_from: Level::Notice, ..safe() };
+        assert_eq!(value(Id::AutoCleanFrom, &early), "notice level (earlier)");
+        assert_eq!(next(Id::AutoCleanFrom, &early), Some(Write::AutoCleanFrom(Level::Warning)));
     }
 
     #[test]

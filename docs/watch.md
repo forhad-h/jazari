@@ -14,6 +14,7 @@ jazari update      # install the latest version (shows current → latest and wh
 jazari watch status      # live sessions: status, activity, context left and usage limits ("No live Claude Code sessions." when none)
 jazari watch report      # token usage by day, session, skill, project, model and agent
 jazari watch clean       # find caches and build output that can be rebuilt, and remove them safely
+jazari watch clean --quick   # free tiers A and B now, in one step
 jazari watch disk        # free disk space and the levels where sessions are warned and stopped
 jazari watch system      # disk, memory, swap and CPU in one reading
 jazari watch usage-guard # the 5-hour and 7-day usage, and when sessions are warned and refused work
@@ -44,7 +45,7 @@ Keys in the session list:
 - `u` shows usage history.
 - `B` opens the Build view. It shows products, tasks and what jazari's workers ask you. It has a `/` command line for the build commands. See "Build view".
 - `,` opens settings, where you see every setting and change it. See "Settings view".
-- `D` opens disk cleanup. The top line says how much disk is used, how much jazari found, and how much is not explained. Inside it, `enter` removes the selected item. `space` ticks an item, and `a` ticks or unticks its whole group. With items ticked, `enter` asks one question for all of them, and `esc` clears the ticks. Removals run in the background, so you can move, tick and remove more while they run. On a report-only item, `enter` shows how to free it yourself, and `y` copies its command or path. `A` removes all tier A. `c` asks Claude. `o` turns auto-clean on or off. `R` rescans. The view lists only what can be freed; `jazari watch clean` also lists the large folders that no item explains.
+- `D` opens disk cleanup. The top line says how much disk is used, how much jazari found, and how much is not explained. Inside it, `F` frees space now: it removes every tier A and tier B item at once, without a question, and the first line says how much goes from each tier. `enter` removes the selected item. `space` ticks an item, and `a` ticks or unticks its whole group. With items ticked, `enter` asks one question for all of them, and `esc` clears the ticks. Removals run in the background, so you can move, tick and remove more while they run. On a report-only item, `enter` shows how to free it yourself, and `y` copies its command or path. `A` removes all tier A. `c` asks Claude. `o` turns auto-clean on or off. `R` rescans. The view lists only what can be freed; `jazari watch clean` also lists the large folders that no item explains.
 - `p` opens badges and share to LinkedIn.
 - `P` pins a status window on top of other apps (macOS).
 - `b` opens the agent board.
@@ -96,6 +97,7 @@ A session can type keys into the dashboard, so the view sorts changes by how saf
   - Set a later usage limit warning or block, or turn one of them off.
   - Pause jazari, or change whether a handoff ends the old session.
   - Turn auto-clean or auto-clean tier B on, because it then deletes files on its own.
+  - Make auto-clean start at the earlier notice level, because it then deletes files sooner.
 
   On a computer without Touch ID (Linux and Windows), the view shows the command to run in a
   terminal instead.
