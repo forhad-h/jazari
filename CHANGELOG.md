@@ -5,6 +5,9 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- jazari estimates each task's tokens from earlier runs and starts only work that fits in its token caps
+- A task that doesn't fit waits for the reset with a reason; smaller tasks and urgent fixes can go first
+- `/limits`, `/status` and the Build view show the token budget left, the next reset and why a task waits
 - Build view: a "Now" line says what the supervisor does, and each task shows its step or why it is blocked or failed
 - Build view: `esc` and `B` leave the view while a `/` command runs; its reply shows when you open the view again
 - An empty session list shows a "Next" block: the Build view, `jazari build new` and `jazari build telegram pair`

@@ -192,7 +192,7 @@ CREATE TABLE IF NOT EXISTS chat_links (
 ";
 
 /// Columns added to other tables after their first schema: (table, column, definition).
-const LATER_COLUMNS: [(&str, &str, &str); 12] = [
+const LATER_COLUMNS: [(&str, &str, &str); 14] = [
     // The run that used a founder's reply, and what came of it: `changed` or `no_effect`.
     ("replies", "run", "INTEGER"),
     ("replies", "effect", "TEXT"),
@@ -208,6 +208,10 @@ const LATER_COLUMNS: [(&str, &str, &str); 12] = [
     ("messages", "ack_buttons", "TEXT NOT NULL DEFAULT '[]'"),
     ("messages", "version", "INTEGER NOT NULL DEFAULT 0"),
     ("messages", "synced", "INTEGER NOT NULL DEFAULT 0"),
+    // The tokens the scheduler expected a run to use, to compare with what it used.
+    ("runs", "estimate", "INTEGER"),
+    // The Claude token a run used; NULL is the default token.
+    ("runs", "token", "TEXT"),
 ];
 
 /// Columns added after the first schema, so older databases gain them.
@@ -495,6 +499,21 @@ pub struct Run {
     pub cache_read: i64,
     pub used_5h: Option<f64>,
     pub used_7d: Option<f64>,
+    /// The tokens the scheduler expected the run to use, when it made an estimate.
+    pub estimate: Option<i64>,
+    /// The Claude token the run used; None is the default token.
+    pub token: Option<String>,
+}
+
+/// What one finished run of a task cost, for estimating the next ones: the task's kind and role,
+/// whether it was a fix, the input and output tokens it used, and the length of its brief.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CostSample {
+    pub kind: String,
+    pub role: String,
+    pub fix: bool,
+    pub tokens: u64,
+    pub brief_len: usize,
 }
 
 /// One gate judgment of a task, from the `evals` table.
@@ -866,19 +885,21 @@ impl Store {
     }
 
     /// The next task, skipping the products listed (held after a failure to set them up).
+    #[cfg(test)]
     pub fn next_task_except(&self, held: &[String]) -> anyhow::Result<Option<Task>> {
+        Ok(self.ready_tasks_except(held)?.into_iter().next())
+    }
+
+    /// Every task that may start now, in queue order: queued, its `after_task` landed, and its
+    /// product not in `held`. Blocked, cancelled and running tasks are never in it.
+    pub fn ready_tasks_except(&self, held: &[String]) -> anyhow::Result<Vec<Task>> {
         let mut st = self.conn.prepare(&format!(
             "SELECT {TASK_COLUMNS} FROM tasks WHERE status = 'queued'
              AND (after_task IS NULL OR after_task IN (SELECT id FROM tasks WHERE landed = 1))
              ORDER BY priority DESC, id"
         ))?;
-        let mut rows = st.query_map([], task_from)?;
-        while let Some(t) = rows.next().transpose()? {
-            if !held.contains(&t.product) {
-                return Ok(Some(t));
-            }
-        }
-        Ok(None)
+        let rows = st.query_map([], task_from)?.collect::<Result<Vec<Task>, _>>()?;
+        Ok(rows.into_iter().filter(|t| !held.contains(&t.product)).collect())
     }
 
     /// A task's work is on the default branch (or it had nothing to merge).
@@ -967,9 +988,9 @@ impl Store {
     /// Records a finished run and returns its id.
     pub fn add_run(&self, r: &Run) -> anyhow::Result<i64> {
         self.conn.execute(
-            "INSERT INTO runs (task, started, ended, outcome, session, input, output, cache_read, used_5h, used_7d)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![r.task, r.started, r.ended, r.outcome, r.session, r.input, r.output, r.cache_read, r.used_5h, r.used_7d],
+            "INSERT INTO runs (task, started, ended, outcome, session, input, output, cache_read, used_5h, used_7d, estimate, token)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![r.task, r.started, r.ended, r.outcome, r.session, r.input, r.output, r.cache_read, r.used_5h, r.used_7d, r.estimate, r.token],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -1123,16 +1144,56 @@ impl Store {
 
     /// The input and output tokens of the worker runs that ended at `t` or later. Cached reads are
     /// not counted.
+    #[cfg(test)]
     pub fn tokens_since(&self, t: f64) -> anyhow::Result<u64> {
         let n: i64 = self.conn.query_row("SELECT COALESCE(SUM(MAX(input, 0) + MAX(output, 0)), 0) FROM runs WHERE ended >= ?1", [t], |r| r.get(0))?;
         Ok(n.max(0) as u64)
     }
 
+    /// [`Store::tokens_since`] for the runs on one Claude token. A run recorded without a token
+    /// ran on the default one.
+    pub fn tokens_since_on(&self, t: f64, token: &str) -> anyhow::Result<u64> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(MAX(input, 0) + MAX(output, 0)), 0) FROM runs WHERE ended >= ?1 AND COALESCE(token, ?3) = ?2",
+            params![t, token, super::limits::DEFAULT_TOKEN],
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as u64)
+    }
+
     /// A task's worker runs, oldest first.
     pub fn runs_for(&self, task: i64) -> anyhow::Result<Vec<Run>> {
-        let mut st = self.conn.prepare("SELECT task, started, ended, outcome, session, input, output, cache_read, used_5h, used_7d FROM runs WHERE task = ?1 ORDER BY id")?;
+        let mut st = self.conn.prepare("SELECT task, started, ended, outcome, session, input, output, cache_read, used_5h, used_7d, estimate, token FROM runs WHERE task = ?1 ORDER BY id")?;
         let rows = st.query_map([task], |r| {
-            Ok(Run { task: r.get(0)?, started: r.get(1)?, ended: r.get(2)?, outcome: r.get(3)?, session: r.get(4)?, input: r.get(5)?, output: r.get(6)?, cache_read: r.get(7)?, used_5h: r.get(8)?, used_7d: r.get(9)? })
+            Ok(Run {
+                task: r.get(0)?,
+                started: r.get(1)?,
+                ended: r.get(2)?,
+                outcome: r.get(3)?,
+                session: r.get(4)?,
+                input: r.get(5)?,
+                output: r.get(6)?,
+                cache_read: r.get(7)?,
+                used_5h: r.get(8)?,
+                used_7d: r.get(9)?,
+                estimate: r.get(10)?,
+                token: r.get(11)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// What the newest `limit` runs cost, newest first. A run that a usage limit refused, or that
+    /// reported no tokens, says nothing about cost, so it is left out.
+    pub fn cost_history(&self, limit: usize) -> anyhow::Result<Vec<CostSample>> {
+        let mut st = self.conn.prepare(
+            "SELECT t.kind, t.role, t.kind = 'work' AND t.round > 0, MAX(r.input, 0) + MAX(r.output, 0), LENGTH(t.brief)
+             FROM runs r JOIN tasks t ON t.id = r.task
+             WHERE r.outcome != 'limited' AND r.input + r.output > 0
+             ORDER BY r.id DESC LIMIT ?1",
+        )?;
+        let rows = st.query_map([limit as i64], |r| {
+            Ok(CostSample { kind: r.get(0)?, role: r.get(1)?, fix: r.get(2)?, tokens: r.get::<_, i64>(3)?.max(0) as u64, brief_len: r.get::<_, i64>(4)?.max(0) as usize })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -1591,5 +1652,51 @@ mod tests {
         assert_eq!(s.tokens_since(0.0).unwrap(), 4655);
         assert_eq!(s.tokens_since(200.0).unwrap(), 3455, "a run that ended exactly at the start counts");
         assert_eq!(s.tokens_since(301.0).unwrap(), 0);
+        // Per Claude token: a run recorded without one counts as the default token's.
+        s.add_run(&Run { task: id, ended: 400.0, input: 7, token: Some("work".into()), ..Default::default() }).unwrap();
+        s.add_run(&Run { task: id, ended: 400.0, input: 3, token: Some("default".into()), ..Default::default() }).unwrap();
+        assert_eq!(s.tokens_since_on(300.0, "default").unwrap(), 3 + 55);
+        assert_eq!(s.tokens_since_on(300.0, "work").unwrap(), 7);
+        assert_eq!(s.runs_for(id).unwrap().last().unwrap().token.as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn cost_history_gives_each_run_s_tokens_with_its_task_and_keeps_the_estimate() {
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        let work = s.add_task(&NewTask { product: "shop", role: "engineer", title: "Build it", brief: "abcd", ..Default::default() }, 0.0).unwrap();
+        let fix = s.add_task(&NewTask { product: "shop", role: "engineer", title: "Fix: it", kind: "work", round: 1, ..Default::default() }, 0.0).unwrap();
+        let eval = s.add_task(&NewTask { product: "shop", role: "evaluator", title: "Evaluate: it", kind: "eval", round: 1, ..Default::default() }, 0.0).unwrap();
+        s.add_run(&Run { task: work, input: 1000, output: 200, estimate: Some(5000), ..Default::default() }).unwrap();
+        s.add_run(&Run { task: fix, input: 300, output: 30, outcome: "done".into(), ..Default::default() }).unwrap();
+        s.add_run(&Run { task: eval, input: 0, output: 0, outcome: "failed".into(), ..Default::default() }).unwrap();
+        s.add_run(&Run { task: eval, input: 900, output: 1, outcome: "limited".into(), ..Default::default() }).unwrap();
+        s.add_run(&Run { task: eval, input: 400, output: 50, outcome: "done".into(), ..Default::default() }).unwrap();
+        let h = s.cost_history(10).unwrap();
+        let row = |kind: &str, role: &str, fix: bool, tokens: u64, brief_len: usize| CostSample { kind: kind.into(), role: role.into(), fix, tokens, brief_len };
+        // Newest first; a refused run and a run with no tokens are left out; a judge of round 1 is not a fix.
+        assert_eq!(h, vec![row("eval", "evaluator", false, 450, 0), row("work", "engineer", true, 330, 0), row("work", "engineer", false, 1200, 4)]);
+        assert_eq!(s.cost_history(1).unwrap().len(), 1);
+        assert_eq!(s.runs_for(work).unwrap()[0].estimate, Some(5000));
+    }
+
+    #[test]
+    fn ready_tasks_are_in_queue_order_without_held_products_or_tasks_that_wait() {
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        s.add_product("blog", "/b", 0.0).unwrap();
+        let add = |product: &str, title: &str, priority: i64, after: Option<i64>| {
+            s.add_task(&NewTask { product, role: "engineer", title, priority, after, ..Default::default() }, 0.0).unwrap()
+        };
+        let low = add("shop", "low", 0, None);
+        let high = add("shop", "high", 5, None);
+        let blog = add("blog", "blog", 1, None);
+        let later = add("shop", "later", 9, Some(low));
+        let gone = add("shop", "gone", 9, None);
+        s.cancel(gone, 1.0).unwrap();
+        let ids = |held: &[String]| s.ready_tasks_except(held).unwrap().iter().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!(ids(&[]), vec![high, blog, low], "{later} waits for {low} to land");
+        assert_eq!(ids(&["blog".to_string()]), vec![high, low]);
+        assert_eq!(s.next_task_except(&[]).unwrap().map(|t| t.id), Some(high));
     }
 }
