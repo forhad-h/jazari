@@ -25,6 +25,7 @@ mod hook;
 mod install;
 mod jazari;
 mod jsonl;
+mod keys;
 mod launch;
 mod live;
 mod model;

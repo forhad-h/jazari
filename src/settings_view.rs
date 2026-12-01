@@ -381,7 +381,7 @@ impl SettingsView {
     /// Handles a key; false closes the view.
     pub fn on_key(&mut self, code: KeyCode) -> bool {
         match code {
-            KeyCode::Esc | KeyCode::Char(',') | KeyCode::Left | KeyCode::Char('h') => return false,
+            KeyCode::Esc | KeyCode::Char('q' | ',') | KeyCode::Left | KeyCode::Char('h') => return false,
             KeyCode::Down | KeyCode::Char('j') => self.selected = (self.selected + 1).min(ROWS.len() - 1),
             KeyCode::Up | KeyCode::Char('k') => self.selected = self.selected.saturating_sub(1),
             KeyCode::Home | KeyCode::Char('g') => self.selected = 0,
@@ -433,7 +433,7 @@ impl SettingsView {
     }
 
     pub fn keys(&self) -> Vec<(&'static str, &'static str)> {
-        vec![("↑↓", "select"), ("enter", "change"), ("g/G", "top/bottom"), ("esc", "back")]
+        vec![("↑↓", "select"), ("enter", "change"), ("g/G", "top/bottom"), ("q/esc", "back")]
     }
 }
 

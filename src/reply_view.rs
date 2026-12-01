@@ -56,7 +56,7 @@ impl ReplyView {
 
     pub fn on_key(&mut self, code: KeyCode) -> Key {
         match code {
-            KeyCode::Esc | KeyCode::Char('o' | 'h') | KeyCode::Left => return Key::Close,
+            KeyCode::Esc | KeyCode::Char('q' | 'o' | 'h') | KeyCode::Left => return Key::Close,
             KeyCode::Char('y') => return Key::Copy,
             KeyCode::Char('t') => return Key::Message,
             KeyCode::Down | KeyCode::Char('j') => self.scroll_by(1),
@@ -81,7 +81,7 @@ impl ReplyView {
             ("g/G", "top/bottom".into()),
             ("y", "copy reply".into()),
             ("t", t.into()),
-            ("esc", "back".into()),
+            ("q/esc", "back".into()),
         ]
     }
 }
