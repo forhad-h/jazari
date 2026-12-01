@@ -437,11 +437,11 @@ impl ChatView {
         }
         let ctx = self.ctx();
         let cmd = commands::parse(&line, &ctx);
-        if cmd.needs_presence() && !self.checks {
+        if cmd.requires_presence() && !self.checks {
             self.note = Some(Err(NO_CHECK.into()));
             return false;
         }
-        self.running = Some(if cmd.needs_presence() { PRESENCE.into() } else { format!("Running {}…", crate::hook::truncate(&line, 60)) });
+        self.running = Some(if cmd.needs_presence() && self.checks { PRESENCE.into() } else { format!("Running {}…", crate::hook::truncate(&line, 60)) });
         self.note = None;
         let (run, tx) = (self.run.clone(), self.tx.clone());
         std::thread::spawn(move || {
@@ -707,10 +707,15 @@ pub(crate) mod tests {
         typed(&mut v, "ok");
         v.on_key(code(KeyCode::Enter));
         until(&mut v, |v| v.thinking.is_none());
-        v.on_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT));
-        assert!(v.running.is_none());
+        v.on_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::ALT));
+        assert!(v.running.is_none(), "an idea needs the check");
         assert_eq!(v.status(), Some((NO_CHECK.into(), true)));
         assert!(lines.lock().unwrap().is_empty());
+        // An answer goes on to the runner, which sends it and records it in the actions log.
+        v.on_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT));
+        assert_ne!(v.running.as_deref(), Some(PRESENCE));
+        until(&mut v, |v| v.running.is_none());
+        assert_eq!(lines.lock().unwrap().first().map(String::as_str), Some("/answer 24 Stripe [shop]"));
     }
 
     #[test]
