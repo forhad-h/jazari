@@ -30,6 +30,8 @@ pub struct Snapshot {
     pub paused: bool,
     pub warn: Option<u32>,
     pub block: Option<u32>,
+    pub usage_warn: Option<u32>,
+    pub usage_block: Option<u32>,
     pub handoff_pick: bool,
     pub handoff_close: bool,
     pub skill_check: bool,
@@ -43,6 +45,11 @@ pub struct Snapshot {
     pub generator_model: String,
     pub judge_model: Option<String>,
     pub plan: String,
+    /// The saved Claude tokens, the one in use first.
+    pub claude_tokens: String,
+    pub auto_switch: bool,
+    /// The Telegram bot in use.
+    pub telegram_bot: String,
 }
 
 impl Snapshot {
@@ -59,6 +66,8 @@ impl Snapshot {
             paused: crate::act::paused(),
             warn: crate::settings::context_warning(),
             block: crate::settings::context_block(),
+            usage_warn: crate::settings::usage_warning(),
+            usage_block: crate::settings::usage_block(),
             handoff_pick: crate::handoff::pick_on(),
             handoff_close: crate::handoff::auto_close(),
             skill_check: crate::settings::skill_check(),
@@ -71,6 +80,9 @@ impl Snapshot {
             generator_model: crate::settings::generator_model(),
             judge_model: crate::settings::get("models").and_then(|m| m["clean_judge"].as_str().map(str::to_string)).filter(|m| !m.trim().is_empty()),
             plan: crate::jazari::plan_label().to_string(),
+            claude_tokens: crate::jazari::accounts::tokens_line(&crate::jazari::accounts::settings()),
+            auto_switch: crate::jazari::accounts::auto_switch(&crate::jazari::accounts::settings()),
+            telegram_bot: crate::jazari::accounts::bot_line(&crate::jazari::accounts::settings()),
         }
     }
 }
@@ -88,6 +100,8 @@ pub enum Id {
     Pause,
     Warn,
     Block,
+    UsageWarn,
+    UsageBlock,
     HandoffPick,
     HandoffClose,
     SkillCheck,
@@ -101,8 +115,11 @@ pub enum Id {
     GeneratorModel,
     JudgeModel,
     Plan,
+    ClaudeTokens,
+    AutoSwitch,
     AutoAnswer,
     Telegram,
+    TelegramBot,
 }
 
 pub struct Row {
@@ -126,6 +143,8 @@ pub const ROWS: &[Row] = &[
     Row { id: Id::Block, area: "Context and handoff", name: "Context block", help: "Refuses a session's tool calls at this share of the auto-compact point until it hands off. Each press makes it earlier, then off. Turning it off asks for Touch ID or your password." },
     Row { id: Id::HandoffPick, area: "Context and handoff", name: "Handoff picks skills", help: "A small model adds prompts and skills for the next step to a session that starts from a handoff." },
     Row { id: Id::HandoffClose, area: "Context and handoff", name: "Handoff ends old session", help: "A handoff ends the old session after the new one opens. Any change asks for Touch ID or your password, because it decides whether jazari ends sessions." },
+    Row { id: Id::UsageWarn, area: "Usage limit", name: "Usage limit warning", help: "Tells each session once to write a handoff when the 5-hour or 7-day usage window reaches this percent. Each press makes it earlier, then off. Turning it off asks for Touch ID or your password." },
+    Row { id: Id::UsageBlock, area: "Usage limit", name: "Usage limit block", help: "Refuses tool calls except reading, searching and the handoff when a usage window reaches this percent, until it resets. Each press makes it earlier, then off. Turning it off asks for Touch ID or your password." },
     Row { id: Id::SkillCheck, area: "Skills", name: "Skill timing check", help: "A skill can list the steps that it must be loaded before: a commit, a PR, a .md file or a long final reply. jazari refuses such a step until the session has loaded the skill. Turning it off asks for Touch ID or your password." },
     Row { id: Id::AutoClean, area: "Disk", name: "Auto-clean tier A", help: "Removes caches that rebuild on their own when the disk reaches the warning level. At the critical level jazari removes them either way. Turning it on asks for Touch ID or your password." },
     Row { id: Id::AutoCleanB, area: "Disk", name: "Auto-clean tier B", help: "When tier A is not enough, also removes items that are slow to get back but hold no data, such as unused Docker images and the node_modules of idle projects. It goes from the largest and stops when the disk is below the warning level. It needs auto-clean tier A. Turning it on asks for Touch ID or your password." },
@@ -137,8 +156,11 @@ pub const ROWS: &[Row] = &[
     Row { id: Id::GeneratorModel, area: "Models", name: "Prompt writer", help: "The model that writes a prompt from a rough idea (`n`). Edit `generator_model` in settings.json." },
     Row { id: Id::JudgeModel, area: "Models", name: "Cleanup advice", help: "The model that `J` asks about data in the disk view. Edit `models.clean_judge` in settings.json." },
     Row { id: Id::Plan, area: "Build", name: "Claude plan", help: "Your Claude plan. jazari's workers keep part of the usage window free for you, based on it." },
+    Row { id: Id::ClaudeTokens, area: "Build", name: "Claude tokens", help: "The Claude login tokens that jazari's work runs on, in the order of use. The first one runs the next task. A running task keeps its token." },
+    Row { id: Id::AutoSwitch, area: "Build", name: "Auto-switch tokens", help: "When the first token's usage window is full, the next task runs on the next token, and the work goes back once the window resets. Turning it on asks for Touch ID or your password." },
     Row { id: Id::AutoAnswer, area: "Build", name: "Auto-answer", help: "Per product: jazari answers a worker's routine question with the worker's recommended option." },
     Row { id: Id::Telegram, area: "Build", name: "Telegram bridge", help: "Lets you give commands from your paired Telegram chat. Pair a chat first, then run the bridge." },
+    Row { id: Id::TelegramBot, area: "Build", name: "Telegram bot", help: "The saved bot that jazari talks through. A switch moves the open cards to the new bot." },
 ];
 
 /// A change the view saves.
@@ -154,18 +176,25 @@ pub enum Write {
     Resume,
     Warn(Option<u32>),
     Block(Option<u32>),
+    UsageWarn(Option<u32>),
+    UsageBlock(Option<u32>),
     HandoffPick(bool),
     HandoffClose(bool),
     SkillCheck(bool),
     AutoClean(bool),
     AutoCleanB(bool),
     FocusAuto(bool),
+    AutoSwitch(bool),
 }
 
 /// The handoff warning's steps, each one earlier than the one before it.
 const WARN_STEPS: &[u32] = &[90, 80, 70];
 /// The context block's steps, each one earlier than the one before it.
 const BLOCK_STEPS: &[u32] = &[95, 90, 80];
+/// The usage limit warning's steps.
+const USAGE_WARN_STEPS: &[u32] = &[95, 90, 80];
+/// The usage limit block's steps.
+const USAGE_BLOCK_STEPS: &[u32] = &[99, 98, 95];
 
 /// The next step of a percent setting: off, then each step from the latest to the earliest, then
 /// off again. Every move is stricter except the one back to off.
@@ -197,6 +226,8 @@ pub fn value(id: Id, s: &Snapshot) -> String {
         Id::Pause => if s.paused { "paused" } else { "running" }.into(),
         Id::Warn => pct_label(s.warn),
         Id::Block => pct_label(s.block),
+        Id::UsageWarn => pct_label(s.usage_warn),
+        Id::UsageBlock => pct_label(s.usage_block),
         Id::HandoffPick => on_off(s.handoff_pick).into(),
         Id::HandoffClose => on_off(s.handoff_close).into(),
         Id::SkillCheck => on_off(s.skill_check).into(),
@@ -214,6 +245,9 @@ pub fn value(id: Id, s: &Snapshot) -> String {
         Id::GeneratorModel => s.generator_model.clone(),
         Id::JudgeModel => s.judge_model.clone().unwrap_or_else(|| "default".into()),
         Id::Plan => s.plan.clone(),
+        Id::ClaudeTokens => s.claude_tokens.clone(),
+        Id::AutoSwitch => on_off(s.auto_switch).into(),
+        Id::TelegramBot => s.telegram_bot.clone(),
         Id::AutoAnswer => "per product".into(),
         Id::Telegram => String::new(),
     }
@@ -231,12 +265,15 @@ pub fn next(id: Id, s: &Snapshot) -> Option<Write> {
         Id::Pause => if s.paused { Write::Resume } else { Write::Pause },
         Id::Warn => Write::Warn(next_pct(s.warn, WARN_STEPS)),
         Id::Block => Write::Block(next_pct(s.block, BLOCK_STEPS)),
+        Id::UsageWarn => Write::UsageWarn(next_pct(s.usage_warn, USAGE_WARN_STEPS)),
+        Id::UsageBlock => Write::UsageBlock(next_pct(s.usage_block, USAGE_BLOCK_STEPS)),
         Id::HandoffPick => Write::HandoffPick(!s.handoff_pick),
         Id::HandoffClose => Write::HandoffClose(!s.handoff_close),
         Id::SkillCheck => Write::SkillCheck(!s.skill_check),
         Id::AutoClean => Write::AutoClean(!s.auto_clean),
         Id::AutoCleanB => Write::AutoCleanB(!s.auto_clean_b),
         Id::FocusAuto => Write::FocusAuto(!s.focus_auto),
+        Id::AutoSwitch => Write::AutoSwitch(!s.auto_switch),
         _ => return None,
     })
 }
@@ -259,8 +296,12 @@ pub fn needs_presence(w: Write, s: &Snapshot) -> bool {
         Write::Pause | Write::HandoffClose(_) => true,
         // Auto-clean deletes files on its own, so turning it on is the change that needs the check.
         Write::AutoClean(on) | Write::AutoCleanB(on) => on,
+        // It can move jazari's work to another account, so turning it on needs the check.
+        Write::AutoSwitch(on) => on,
         Write::Warn(p) => later(s.warn, p),
         Write::Block(p) => later(s.block, p),
+        Write::UsageWarn(p) => later(s.usage_warn, p),
+        Write::UsageBlock(p) => later(s.usage_block, p),
         Write::Alerts(_) | Write::LaunchMode(_) | Write::Resume | Write::HandoffPick(_) | Write::FocusAuto(_) => false,
     }
 }
@@ -277,11 +318,14 @@ pub fn write_command(w: Write) -> String {
         Write::Resume => "jazari watch resume".into(),
         Write::Warn(p) => format!("jazari watch context --warn {}", p.map_or("off".into(), |p| p.to_string())),
         Write::Block(p) => format!("jazari watch context --block {}", p.map_or("off".into(), |p| p.to_string())),
+        Write::UsageWarn(p) => format!("jazari watch usage-guard --warn {}", p.map_or("off".into(), |p| p.to_string())),
+        Write::UsageBlock(p) => format!("jazari watch usage-guard --block {}", p.map_or("off".into(), |p| p.to_string())),
         Write::HandoffPick(on) => format!("jazari build handoff --pick {}", on_off(on)),
         Write::HandoffClose(on) => format!("jazari build handoff --auto-close {}", on_off(on)),
         Write::AutoClean(on) => format!("press o in the disk view to turn auto-clean {}", on_off(on)),
         Write::AutoCleanB(on) => format!("jazari watch clean --auto-clean-tier-b {}", on_off(on)),
         Write::FocusAuto(on) => format!("jazari watch focus --auto {}", on_off(on)),
+        Write::AutoSwitch(on) => format!("jazari build claude auto-switch {}", on_off(on)),
         Write::Alerts(_) => "press m in the list".into(),
         Write::LaunchMode(_) => "choose it in the c picker".into(),
     }
@@ -292,12 +336,14 @@ pub fn command(id: Id) -> Option<&'static str> {
     Some(match id {
         Id::Scanner => "jazari watch risk --scanner clamdscan|clamscan|off",
         Id::DiskLimits => "jazari watch disk (shows the limits)",
-        Id::Answer => "jazari watch answer --on|--off",
-        Id::AnswerWait => "jazari watch answer --wait <10-600>",
+        Id::Answer => "jazari watch answering on|off",
+        Id::AnswerWait => "jazari watch answering --wait <10-600>",
         Id::Retention => "jazari watch retention <days>|forever",
         Id::GeneratorModel => "\"generator_model\" in settings.json",
         Id::JudgeModel => "\"models\": { \"clean_judge\": ... } in settings.json",
         Id::Plan => "jazari build plan pro|max5|max20",
+        Id::ClaudeTokens => "jazari build claude tokens|use|order",
+        Id::TelegramBot => "jazari build telegram bots|use",
         Id::AutoAnswer => "jazari build auto-answer <product> on|off",
         Id::Telegram => "jazari build telegram pair, then jazari build bridge",
         _ => return None,
@@ -336,6 +382,8 @@ fn apply(w: Write) -> anyhow::Result<()> {
         Write::Resume => crate::act::resume().map(|_| ()),
         Write::Warn(p) => crate::settings::set_context_warning(p),
         Write::Block(p) => crate::settings::set_context_block(p),
+        Write::UsageWarn(p) => crate::settings::set_usage_warning(p),
+        Write::UsageBlock(p) => crate::settings::set_usage_block(p),
         Write::HandoffPick(on) => crate::settings::set(crate::handoff::PICK_SETTING, json!(on)),
         Write::HandoffClose(on) => crate::settings::set(crate::handoff::CLOSE_SETTING, json!(on)),
         Write::SkillCheck(on) => crate::settings::set_skill_check(on),
@@ -345,6 +393,11 @@ fn apply(w: Write) -> anyhow::Result<()> {
             let mut s = crate::focus::Settings::load();
             s.auto = on;
             s.save()
+        }
+        Write::AutoSwitch(on) => {
+            let mut j = crate::jazari::accounts::settings();
+            j["claude_auto_switch"] = json!(on);
+            crate::jazari::accounts::save(j)
         }
     }
 }
@@ -381,7 +434,7 @@ impl SettingsView {
     /// Handles a key; false closes the view.
     pub fn on_key(&mut self, code: KeyCode) -> bool {
         match code {
-            KeyCode::Esc | KeyCode::Char(',') | KeyCode::Left | KeyCode::Char('h') => return false,
+            KeyCode::Esc | KeyCode::Char('q' | ',') | KeyCode::Left | KeyCode::Char('h') => return false,
             KeyCode::Down | KeyCode::Char('j') => self.selected = (self.selected + 1).min(ROWS.len() - 1),
             KeyCode::Up | KeyCode::Char('k') => self.selected = self.selected.saturating_sub(1),
             KeyCode::Home | KeyCode::Char('g') => self.selected = 0,
@@ -433,7 +486,7 @@ impl SettingsView {
     }
 
     pub fn keys(&self) -> Vec<(&'static str, &'static str)> {
-        vec![("↑↓", "select"), ("enter", "change"), ("g/G", "top/bottom"), ("esc", "back")]
+        vec![("↑↓", "select"), ("enter", "change"), ("g/G", "top/bottom"), ("q/esc", "back")]
     }
 }
 
@@ -451,12 +504,15 @@ fn after(id: Id, w: Write, s: &Snapshot) -> String {
         Write::Resume => s.paused = false,
         Write::Warn(v) => s.warn = v,
         Write::Block(v) => s.block = v,
+        Write::UsageWarn(v) => s.usage_warn = v,
+        Write::UsageBlock(v) => s.usage_block = v,
         Write::HandoffPick(v) => s.handoff_pick = v,
         Write::HandoffClose(v) => s.handoff_close = v,
         Write::SkillCheck(v) => s.skill_check = v,
         Write::AutoClean(v) => s.auto_clean = v,
         Write::AutoCleanB(v) => s.auto_clean_b = v,
         Write::FocusAuto(v) => s.focus_auto = v,
+        Write::AutoSwitch(v) => s.auto_switch = v,
     }
     value(id, &s)
 }
@@ -519,7 +575,7 @@ pub fn draw(f: &mut Frame, area: Rect, v: &SettingsView) {
         };
         lines.push(Line::from(vec![
             Span::styled(format!("   {:<name_w$}", row.name), style),
-            Span::styled(format!("{val:<value_w$}"), Style::new().fg(color)),
+            Span::styled(format!("{:<value_w$}", crate::hook::truncate(val, value_w - 2)), Style::new().fg(color)),
             dim(hint(row.id, &v.snap, v.env.presence)),
         ]));
     }
@@ -582,7 +638,7 @@ mod tests {
     }
 
     fn safe() -> Snapshot {
-        Snapshot { alerts: true, command_check: true, osv: false, disk_guard: true, resources_guard: true, warn: Some(80), block: Some(90), ..Snapshot::default() }
+        Snapshot { alerts: true, command_check: true, osv: false, disk_guard: true, resources_guard: true, warn: Some(80), block: Some(90), usage_warn: Some(90), usage_block: Some(98), ..Snapshot::default() }
     }
 
     fn select(v: &mut SettingsView, id: Id) {
@@ -655,7 +711,7 @@ mod tests {
         select(&mut v, Id::Answer);
         v.on_key(KeyCode::Enter);
         assert!(v.pending.is_none());
-        assert_eq!(v.note.as_deref(), Some("Change it from a terminal: jazari watch answer --on|--off"));
+        assert_eq!(v.note.as_deref(), Some("Change it from a terminal: jazari watch answering on|off"));
         assert!(f.writes.lock().unwrap().is_empty() && f.asked.lock().unwrap().is_empty());
     }
 
@@ -672,6 +728,17 @@ mod tests {
     }
 
     #[test]
+    fn the_usage_block_gets_earlier_for_free_and_only_off_or_later_asks() {
+        let s = safe();
+        assert_eq!(next(Id::UsageBlock, &s), Some(Write::UsageBlock(Some(95))));
+        assert_eq!(next(Id::UsageWarn, &s), Some(Write::UsageWarn(Some(80))));
+        assert!(!needs_presence(Write::UsageBlock(Some(95)), &s));
+        assert!(needs_presence(Write::UsageBlock(Some(99)), &s) && needs_presence(Write::UsageBlock(None), &s));
+        assert!(needs_presence(Write::UsageWarn(None), &s) && !needs_presence(Write::UsageWarn(Some(90)), &Snapshot { usage_warn: None, ..s.clone() }));
+        assert_eq!(write_command(Write::UsageBlock(None)), "jazari watch usage-guard --block off");
+    }
+
+    #[test]
     fn pausing_asks_and_resuming_does_not() {
         assert!(needs_presence(Write::Pause, &safe()));
         assert!(!needs_presence(Write::Resume, &safe()));
@@ -681,6 +748,11 @@ mod tests {
         assert!(!needs_presence(Write::Osv(true), &safe()));
         assert!(needs_presence(Write::SkillCheck(false), &safe()) && !needs_presence(Write::SkillCheck(true), &safe()));
         assert!(needs_presence(Write::AutoClean(true), &safe()), "auto-clean deletes files on its own");
+        assert!(needs_presence(Write::AutoSwitch(true), &safe()), "automatic switching moves work to another account");
+        assert!(!needs_presence(Write::AutoSwitch(false), &safe()));
+        assert_eq!(write_command(Write::AutoSwitch(true)), "jazari build claude auto-switch on");
+        assert_eq!(next(Id::AutoSwitch, &safe()), Some(Write::AutoSwitch(true)));
+        assert_eq!(next(Id::ClaudeTokens, &safe()), None, "tokens are chosen from a terminal");
         assert!(!needs_presence(Write::AutoClean(false), &safe()));
         assert!(needs_presence(Write::AutoCleanB(true), &safe()) && !needs_presence(Write::AutoCleanB(false), &safe()));
     }

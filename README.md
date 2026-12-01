@@ -71,7 +71,7 @@ Restart running Claude Code sessions after `install` so that they load the hooks
 
 ```sh
 jazari build new notes "A private, end-to-end encrypted notes app"   # a new product
-jazari build run                                                     # start the supervisor
+jazari build supervisor                                              # start the supervisor (or: jazari build, the build shell)
 jazari build status                                                  # products, tasks, usage, disk and memory
 ```
 
@@ -87,6 +87,7 @@ jazari build status                                                  # products,
 | `x` | stop the session before its next tool call |
 | `u` | usage history |
 | `B` | Build view: products, tasks and questions |
+| `c` / `C` | in the Build view: chat about the selected task / the product |
 | `,` | settings |
 | `D` | disk cleanup |
 | `?` | every key of the current view |

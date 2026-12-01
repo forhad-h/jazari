@@ -90,8 +90,10 @@ fn jazari_settings() -> Value {
 /// plan's reserve for its window. For example, a 5-hour cap of 40 stops work when the account
 /// has used 40% of the 5-hour window. A token cap limits only jazari's own runs: it adds up the
 /// input and output tokens of jazari's task runs in the current window. jazari's other small model
-/// calls (learning preferences, lessons from rework, the team retro) are not counted. The caps are
-/// checked before each task starts, so a long task can go past a token cap.
+/// calls (learning preferences, lessons from rework, the team retro) are not counted. The token
+/// caps are jazari's budget: before a task starts, the scheduler ([`super::schedule`]) compares the
+/// task's estimated cost with the tokens left. A running task is never stopped, so a task that
+/// costs more than its estimate can still go past a cap; the overshoot is recorded.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Caps {
     pub max_5h_pct: Option<u32>,
@@ -103,7 +105,7 @@ pub struct Caps {
 const CAP_KEYS: [&str; 4] = ["max_5h_pct", "max_7d_pct", "max_tokens_5h", "max_tokens_7d"];
 
 impl Caps {
-    fn from_settings(j: &Value) -> Caps {
+    pub fn from_settings(j: &Value) -> Caps {
         let pct = |k: &str| j[k].as_u64().filter(|n| (1..=100).contains(n)).map(|n| n as u32);
         let tokens = |k: &str| j[k].as_u64().filter(|n| *n > 0);
         Caps { max_5h_pct: pct("max_5h_pct"), max_7d_pct: pct("max_7d_pct"), max_tokens_5h: tokens("max_tokens_5h"), max_tokens_7d: tokens("max_tokens_7d") }
@@ -202,30 +204,139 @@ fn window_start(w: Option<Window>, span: f64, now: f64) -> f64 {
     }
 }
 
-/// Adds up the input and output tokens of the task runs that ended in each window. Cached reads
-/// and jazari's other small model calls are not counted.
+/// The Claude token that work runs on when only one is set up. Runs recorded without a token
+/// count as this one.
+pub const DEFAULT_TOKEN: &str = "default";
+
+/// [`spent_on`] the default token.
+#[cfg(test)]
 pub fn spent(store: &Store, l: &Limits, now: f64) -> anyhow::Result<Spent> {
+    spent_on(store, l, DEFAULT_TOKEN, now)
+}
+
+/// Adds up the input and output tokens of the task runs on one Claude token that ended in each
+/// window. Cached reads and jazari's other small model calls are not counted.
+pub fn spent_on(store: &Store, l: &Limits, token: &str, now: f64) -> anyhow::Result<Spent> {
     Ok(Spent {
-        tokens_5h: store.tokens_since(window_start(l.five_hour, FIVE_HOURS, now))?,
-        tokens_7d: store.tokens_since(window_start(l.seven_day, SEVEN_DAYS, now))?,
+        tokens_5h: store.tokens_since_on(window_start(l.five_hour, FIVE_HOURS, now), token)?,
+        tokens_7d: store.tokens_since_on(window_start(l.seven_day, SEVEN_DAYS, now), token)?,
     })
 }
 
-/// The last usage reading that a run reported.
+/// A value kept per Claude token: `<name>:<token>`. The default token also reads the key from
+/// before there were tokens (`<name>`) while its own key is missing.
+fn get_for(store: &Store, name: &str, token: &str) -> Option<String> {
+    let own = store.get(&format!("{name}:{token}")).ok().flatten();
+    if own.is_some() || token != DEFAULT_TOKEN {
+        return own;
+    }
+    store.get(name).ok().flatten()
+}
+
+/// Writes a value kept per Claude token. For the default token the old key is written too, for
+/// the readers that know only it.
+fn put_for(store: &Store, name: &str, token: &str, value: &str) -> anyhow::Result<()> {
+    store.put(&format!("{name}:{token}"), value)?;
+    if token == DEFAULT_TOKEN {
+        store.put(name, value)?;
+    }
+    Ok(())
+}
+
+/// The last usage reading that a run on `token` reported.
+pub fn reading_on(store: &Store, token: &str) -> Limits {
+    get_for(store, "limits", token).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+pub fn save_reading(store: &Store, token: &str, l: &Limits) -> anyhow::Result<()> {
+    put_for(store, "limits", token, &serde_json::to_string(l)?)
+}
+
+/// Until when work on `token` waits after a refusal that gave no reset time.
+pub fn backoff_until(store: &Store, token: &str) -> Option<f64> {
+    get_for(store, "backoff_until", token).and_then(|t| t.parse().ok())
+}
+
+pub fn set_backoff(store: &Store, token: &str, until: f64) -> anyhow::Result<()> {
+    put_for(store, "backoff_until", token, &until.to_string())
+}
+
+/// One window of jazari's own token budget: the founder's token cap, the tokens jazari's runs
+/// used in the window, and when the window resets (None: no current reading, so the window is
+/// the last 5 hours or 7 days, and tokens leave it bit by bit).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Room {
+    pub cap: u64,
+    pub used: u64,
+    pub resets: Option<f64>,
+}
+
+impl Room {
+    pub fn left(&self) -> u64 {
+        self.cap.saturating_sub(self.used)
+    }
+
+    /// The share of the cap that is left, in percent.
+    pub fn left_pct(&self) -> f64 {
+        if self.cap == 0 { 0.0 } else { self.left() as f64 * 100.0 / self.cap as f64 }
+    }
+}
+
+/// jazari's token budget in each window. A window without a token cap has no budget: it limits
+/// nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Budget {
+    pub five_hour: Option<Room>,
+    pub seven_day: Option<Room>,
+}
+
+impl Budget {
+    /// The capped windows, with their names.
+    pub fn rooms(&self) -> impl Iterator<Item = (&'static str, Room)> {
+        [("5-hour", self.five_hour), ("7-day", self.seven_day)].into_iter().filter_map(|(n, r)| r.map(|r| (n, r)))
+    }
+}
+
+/// The budget from the caps, what jazari's runs used, and the last reading's reset times.
+pub fn budget_of(l: &Limits, caps: &Caps, spent: &Spent, now: f64) -> Budget {
+    let resets = |w: Option<Window>| w.filter(|w| w.resets_at > now).map(|w| w.resets_at);
+    Budget {
+        five_hour: caps.max_tokens_5h.map(|cap| Room { cap, used: spent.tokens_5h, resets: resets(l.five_hour) }),
+        seven_day: caps.max_tokens_7d.map(|cap| Room { cap, used: spent.tokens_7d, resets: resets(l.seven_day) }),
+    }
+}
+
+/// The budget on a Claude token now. Without token caps there is none; when jazari's tokens
+/// can't be read, the budget is left out, as [`check_token`] leaves out the token caps.
+pub fn budget(store: &Store, caps: &Caps, token: &str, now: f64) -> Budget {
+    if caps.max_tokens_5h.is_none() && caps.max_tokens_7d.is_none() {
+        return Budget::default();
+    }
+    let l = reading_on(store, token);
+    spent_on(store, &l, token, now).map(|s| budget_of(&l, caps, &s, now)).unwrap_or_default()
+}
+
+/// The last usage reading that a run on the default token reported.
 pub fn reading(store: &Store) -> Limits {
-    store.get("limits").ok().flatten().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    reading_on(store, DEFAULT_TOKEN)
 }
 
 /// Whether jazari may start work now: the last reading, the plan, the founder's caps and the
 /// tokens that jazari's runs used. The supervisor passes [`caps`] on each tick, so a change to
 /// the caps takes effect without a restart. When jazari's tokens can't be read, the token caps
 /// are left out of this decision.
+#[cfg(test)]
 pub fn check(store: &Store, p: &Profile, caps: &Caps, now: f64) -> Decision {
-    let l = reading(store);
+    check_token(store, p, caps, DEFAULT_TOKEN, now)
+}
+
+/// [`check`] on one Claude token: its own reading and the tokens of its own runs.
+pub fn check_token(store: &Store, p: &Profile, caps: &Caps, token: &str, now: f64) -> Decision {
+    let l = reading_on(store, token);
     if caps.max_tokens_5h.is_none() && caps.max_tokens_7d.is_none() {
         return decide_capped(&l, p, caps, &Spent::default(), now);
     }
-    match spent(store, &l, now) {
+    match spent_on(store, &l, token, now) {
         Ok(spent) => decide_capped(&l, p, caps, &spent, now),
         Err(e) => {
             eprintln!("jazari: can't read jazari's own tokens, so the token caps are skipped this time: {e:#}");

@@ -159,7 +159,7 @@ impl AnswerView {
         if self.typing.is_some() {
             return self.on_typing_key(code);
         }
-        if code == KeyCode::Esc {
+        if matches!(code, KeyCode::Esc | KeyCode::Char('q')) {
             return Key::Close;
         }
         if self.req.is_plan() {
@@ -252,7 +252,7 @@ impl AnswerView {
 
     /// The footer's key hints.
     pub fn keys(&self) -> Vec<(&'static str, String)> {
-        let leave = ("esc", "leave it to the terminal".to_string());
+        let leave = ("q/esc", "leave it to the terminal".to_string());
         if self.typing.is_some() {
             return if self.req.is_plan() {
                 vec![("enter", "send the note and keep planning".into()), ("esc", "back".into())]
@@ -810,7 +810,7 @@ mod tests {
     fn a_plan_is_approved_two_ways_or_sent_back() {
         let mut v = AnswerView::open("s1", "app".into(), plan_req(), 1, true);
         let keys: Vec<&str> = v.keys().iter().map(|(k, _)| *k).collect();
-        assert_eq!(keys, ["y", "A", "e", "n", "esc"]);
+        assert_eq!(keys, ["y", "A", "e", "n", "q/esc"]);
         assert_eq!(v.on_key(KeyCode::Char('1')), Key::Stay, "a plan has no options");
         assert_eq!(v.on_key(KeyCode::Char('y')), Key::Send(Answer::ApprovePlan { accept_edits: false }));
         assert_eq!(v.on_key(KeyCode::Char('A')), Key::Send(Answer::ApprovePlan { accept_edits: true }));
@@ -844,7 +844,7 @@ mod tests {
             assert_eq!(v.on_key(KeyCode::Char(k)), Key::Stay, "{k}");
         }
         let keys: Vec<&str> = v.keys().iter().map(|(k, _)| *k).collect();
-        assert_eq!(keys, ["n", "esc"]);
+        assert_eq!(keys, ["n", "q/esc"]);
         assert_eq!(v.on_key(KeyCode::Char('n')), Key::Send(Answer::Deny));
     }
 
@@ -861,9 +861,9 @@ mod tests {
             assert_eq!(v.on_key(k), Key::Stay, "{k:?}");
         }
         assert!(v.reviewing() && v.chosen.is_empty() && !v.typing());
-        assert_eq!(v.keys(), vec![("←", "back to the questions".to_string()), ("esc", "leave it to the terminal".to_string())]);
+        assert_eq!(v.keys(), vec![("←", "back to the questions".to_string()), ("q/esc", "leave it to the terminal".to_string())]);
         v.on_key(KeyCode::Left);
-        assert_eq!(v.keys(), vec![("↑↓", "move".to_string()), ("←→", "questions".to_string()), ("esc", "leave it to the terminal".to_string())]);
+        assert_eq!(v.keys(), vec![("↑↓", "move".to_string()), ("←→", "questions".to_string()), ("q/esc", "leave it to the terminal".to_string())]);
         assert_eq!(v.on_key(KeyCode::Esc), Key::Close);
     }
 }

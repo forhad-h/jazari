@@ -9,19 +9,23 @@ reviews and merges them. It asks you only for decisions and approvals.
 
 ```sh
 jazari build new notes "A private, end-to-end encrypted notes app"   # a new repo, planned by the Chief of Staff
-jazari build idea notes "Add sharing a note by link"                 # a new idea for an existing product
+jazari build idea --product notes "Add sharing a note by link"       # a new idea (without --product: the current product)
 jazari build product add shop ~/code/shop                            # or bring a repo you already have
 jazari build products                                                # the products, and which one is current
-jazari build use shop                                                # the product that the shell and Telegram use by default
-jazari build task shop "Add rate limiting to login" --role backend-engineer --priority 2
-jazari build run-job red-team shop                                   # run a scheduled job now, as a normal task (alone: list the jobs)
+jazari build use shop                                                # the product that commands use when they name none
+jazari build task "Add rate limiting to login" --role backend-engineer --priority 2
+jazari build job red-team shop                                       # run a scheduled job now, as a normal task (alone: list the jobs)
 jazari build plan max5                                               # pro, max5 or max20: how hard it works
 jazari build limits --max-5h 40 --max-7d 30                          # cap jazari's share of the usage windows
-jazari build run                                                     # the supervisor; --once runs at most one task
+jazari build supervisor                                              # the supervisor; --once runs at most one task
 jazari build service install supervisor                              # macOS: run it in the background, from login
-jazari build status                                                  # products, tasks, usage, disk and memory
-jazari build tasks                                                   # the queue, and what waits for you
-jazari build pause 2h                                                # start no new task for 2 hours (resume: start again)
+jazari build status                                                  # products, tasks, usage, disk and memory (--format json)
+jazari build tasks                                                   # the queue, and what waits for you (--format json)
+jazari build cancel 12                                               # cancel a task; a running task's worker stops
+jazari build retry 12                                                # queue a failed or cancelled task again
+jazari build top 12                                                  # move a queued task to the top of its product's queue
+jazari build ask "why did task 40 fail?"                             # ask about the work
+jazari build pause --for 2h                                          # start no new task for 2 hours (resume: start again)
 jazari build answer 12 "Use Twilio"                                  # answer a task's question
 jazari build approve 14                                              # decide on a deploy, spend or contact
 jazari build deny 14                                                 # or deny it
@@ -29,7 +33,7 @@ jazari build report 12                                               # what jaza
 jazari build reports                                                 # every task report, newest first
 jazari build messages                                                # your messages to jazari and what came of each (41: one message's trail)
 jazari build personas                                                # the roles workers take
-jazari build mode notes autonomous                                   # keep improving it after your tasks (or: normal)
+jazari build mode notes autonomous                                   # keep improving it after your tasks (or: normal; without notes: the current product)
 jazari build auto-answer notes off                                   # send every worker question to you (default: on)
 jazari build ci notes on                                             # run the product's GitHub CI on each task branch (default: off)
 jazari build feedback notes "Keep the screen text short"             # how you like the work; learned after a few times
@@ -40,7 +44,28 @@ jazari build retro                                                   # the team 
 jazari build accept 3                                                # accept proposal #3 (or: ignore 3)
 ```
 
-In a terminal, `jazari build run` shows a status line under its messages. The line has a spinner and
+The old names still work for this release: `jazari build run` (now `supervisor`) and
+`jazari build run-job` (now `job`). In the build shell and Telegram, `/run` still works as `/job`.
+
+**Which product a command uses.** The command line forms of `idea`, `task`, `mode`, `feedback`,
+`auto-answer` and `ci` take the product as an option or as the first word. Without a product, they
+use the current product (`jazari build use`). A first word that names the current product is the
+product. If the first word names another product, jazari does not guess:
+
+- In the build shell and Telegram, jazari asks "Is 'shop' the product?" with two buttons. One
+  button queues the rest of the text for that product. The other button queues the whole text for
+  the current product.
+- On the command line, jazari prints both command lines with `--product`, and queues nothing.
+
+A product name that does not exist gets the list of products, for example:
+`No product named 'webb'. Products: web, notes.`
+
+**What to run next.** After a command that starts work, jazari names the next command, for example
+`Next: jazari build tasks shows the queue.` The supervisor starts the tasks. If it is not running,
+`status`, `new`, `idea`, `task`, `job` and `retry` say so. To start it, run `jazari build supervisor`.
+To start it at login, run `jazari build service install supervisor`.
+
+In a terminal, `jazari build supervisor` shows a status line under its messages. The line has a spinner and
 the task that runs now. When no task runs, it says why the supervisor waits. It also shows how long
 that has taken. The background
 service writes to a log, so it shows no status line.
@@ -56,7 +81,7 @@ jazari build · shop (normal) · supervisor running · #42 qa-engineer: Test the
 › _
 ```
 
-- The shell starts the supervisor, the same as `jazari build run`, and prints its messages over the
+- The shell starts the supervisor, the same as `jazari build supervisor`, and prints its messages over the
   input line. If a supervisor already runs (the background service or another terminal), the shell
   starts no second one. Your commands still reach that supervisor, and the shell prints each task
   that starts to wait for you.
@@ -65,8 +90,10 @@ jazari build · shop (normal) · supervisor running · #42 qa-engineer: Test the
 - Type the same commands as in Telegram. `/help` lists them. A normal message is sorted as in
   Telegram. You type the number of a choice, such as `1` for "Queue it".
 - The shell asks for Touch ID or the Mac password first.
-  It applies to an answer, an approval, an accepted proposal or new work. The Build view in the dashboard does the same.
-  It asks for its keys and for its command line. A deny needs no check.
+  It applies to an answer, an approval, an accepted proposal, new work and `/retry`. The Build view in the dashboard does the same.
+  It asks for its keys and for its command line. A deny, `/cancel` and `/top` need no check.
+  On a computer that can't ask for Touch ID or the password, an answer is sent without the check,
+  and the actions log (`jazari watch actions`) records it. An approval and new work are still refused there.
 - `/quit` or Ctrl-D leaves after the running task finishes. Press Ctrl-D again to stop at once: the
   task then goes back in the queue. Ctrl-C clears the input line.
 - When the input is not a terminal, the shell runs each line as a command and starts no supervisor:
@@ -77,7 +104,8 @@ jazari build · shop (normal) · supervisor running · #42 qa-engineer: Test the
 
 **Before the first run:** save a long-lived Claude login token for the workers. Run `claude setup-token`,
 then on macOS save the token with `security add-generic-password -a "$USER" -s jazari-claude-token -w`.
-Elsewhere, set `JAZARI_CLAUDE_TOKEN`. Docker must be running. New products' repos go in
+Elsewhere, set `JAZARI_CLAUDE_TOKEN`. You can also save it with `jazari build claude add <name>`
+(see Claude tokens). Docker must be running. New products' repos go in
 `~/.jazari/build/products/`. When `JAZARI_HOME` is set, they go under it. You can also use the folder set by
 `jazari.products_dir` in `settings.json`.
 
@@ -199,7 +227,7 @@ matched to its size, so a small edit costs little or nothing:
   First, a criterion is added, removed or re-weighted. Second, a role's tier or rubric changes.
   Third, more than a third of the text changes. Fourth, it is the first check.
 
-A judge that approves one of the planted defects blocks `jazari build run`. Such defects include missing tests
+A judge that approves one of the planted defects blocks `jazari build supervisor`. Such defects include missing tests
 behind a "tests pass" claim, SQL injection and scope creep. They also include a committed key, a vague plan and poor contrast.
 They also include a wrong command in docs and an unproven security finding. `--skip-evals` overrides the block. jazari tags live judgments
 with the role's prompt version. If a changed role passes clearly less often than its earlier versions, jazari
@@ -218,13 +246,13 @@ tells you.
 Use `jazari build new <name> <idea> --autonomous`, `jazari build mode <product> autonomous|normal`, or
 `/mode` in Telegram.
 
-**Run a job now.** `/run <job> [product]` queues one of these jobs at once, as a normal task for the product.
-It works in any mode. Without a product, it uses the current product. For example, `/run red-team` starts a
+**Run a job now.** `/job <job> [product]` queues one of these jobs at once, as a normal task for the product.
+It works in any mode. Without a product, it uses the current product. For example, `/job red-team` starts a
 red-team attack on the current product. jazari then counts the job as run, so the schedule does not queue it
-again before its next interval. `/run` alone lists the jobs: `bugs`, `dependencies`, `red-team`, `ux`,
+again before its next interval. `/job` alone lists the jobs: `bugs`, `dependencies`, `red-team`, `ux`,
 `performance`, `docs` and `next`. It works in the build shell, in the Build view's command line and in
 Telegram. In the shell and the Build view, it asks for Touch ID or the Mac password, like `/task`. On the
-command line, use `jazari build run-job <job> [product]`.
+command line, use `jazari build job <job> [product]`.
 
 **What needs you.** Every message jazari sends you is a short card in Easy English:
 1. an icon and a title.
@@ -403,9 +431,39 @@ jazari build limits --clear                    # remove all caps
   learning your preferences, lessons from rework and the team retro. jazari cannot measure its own share as a percentage,
   because Claude reports only the total for the account.
 - jazari checks the caps before it starts each task. It does not stop a task that is running. So a long task
-  can go past a token cap, and the next task waits.
+  can go past a token cap, and the next task waits. The audit record gets `budget.overshoot` with the numbers.
 - When a cap stops work, the sleep reason names that cap. For example: "5-hour usage is 41%, and your 5-hour cap
   is 40%".
+
+**Scheduling by the token budget.** The token caps are jazari's budget. Before a task starts, jazari estimates
+what the task will cost. Then it starts only work that fits in the tokens that are left.
+
+- The estimate comes from earlier runs of the same kind and role. A fix is compared only with other fixes.
+  jazari takes the 75th percentile: 3 of 4 earlier runs used no more than the estimate. It needs 3 runs of the
+  role. With fewer, it uses runs of the same kind by any role. Without any runs, it uses 40k tokens for work.
+  It uses 30k for a fix, an evaluation or a review. A brief that is longer than usual raises the estimate by up to half.
+  A shorter brief lowers it by up to a fifth.
+- Each run records its estimate next to the tokens that it used, so the next estimates learn from it.
+- 10% of each token cap is kept for urgent work. Urgent work is a fix that a branch needs before it can be
+  merged, and a task that you answered.
+- Tasks still go by priority (`/top`), then by age. A task that waits for another task, waits for your answer,
+  or was cancelled never starts. If the first task does not fit, it waits with a reason, and a smaller task
+  behind it can start. Here is an example of a reason:
+  "#12 waits for the 5-hour window: needs ~120k, 40k left after the 90k kept for urgent work, resets Tue 15:30".
+- When 20% of a cap or less is left, the budget is low. Then the cheapest of the tasks with the same priority
+  goes first, and the team retro waits. The budget stays low until 30% is left again, so it does not switch on
+  and off after every run.
+- A task that has waited 6 hours and still does not fit stops other work from going ahead of it. Urgent work
+  can still start. So the waiting task gets the room after the window resets, and no task waits forever.
+- A task bigger than a whole window waits for a fresh window, and then it starts.
+- Work that needs no tokens never waits for the budget. This work is the merge queue and CI on GitHub. It is
+  also a review whose branch moved, because jazari skips that review without a run. The checks and the secret scan run right after a worker run, and
+  they need no tokens either.
+- `/limits`, `/status` and the Build view show the budget that is left and when each window resets. They also
+  show why the next task waits.
+- The budget is kept per Claude token (see Claude tokens). Each token has its own usage reading, its own
+  refusals, its own caps and its own budget. A run counts only toward the budget of the token that it ran on.
+  With only the `default` token, everything works as it did before saved tokens.
 
 **Telling you.** When Telegram is paired, jazari sends you a message only when you must decide or act:
 - a question, or a deploy, spend or contact to approve.
@@ -459,6 +517,91 @@ jazari build report 12 --refresh    # build it again from the current data
 jazari build reports --product shop # list the reports
 ```
 
+## Claude tokens
+
+jazari's work runs on the Claude login tokens that you save. Each token is the long-lived token
+from `claude setup-token`. The first token is saved as `default`. It uses the Keychain name
+`jazari-claude-token` (or `JAZARI_CLAUDE_TOKEN`), so a setup from an older version keeps working
+with no change.
+
+```sh
+jazari build claude tokens                       # the saved tokens, in the order of use
+jazari build claude add work --plan max20        # save a token: paste it, it is not shown
+jazari build claude use work                     # move it to the top of the order
+jazari build claude order work default           # set the order: the named tokens first
+jazari build claude skip work on                 # "don't use": jazari skips it (off uses it again)
+jazari build claude remove work                  # remove it and its secret
+jazari build claude auto-switch on               # use the next token when the first one is full
+```
+
+- The secret goes to the Keychain as `jazari-claude-token.<id>`. On other systems, set
+  `JAZARI_CLAUDE_TOKEN_<ID>`. `settings.json` keeps only the names, the order and the choices
+  (`jazari.claude_tokens`, `jazari.claude_auto_switch`).
+- `add --mine` marks a token whose account your own Claude Code sessions use too.
+- Each token has its own plan and caps. A token's entry in `jazari.claude_tokens` can have
+  `"plan": "max20"` and `"caps": {"max_5h_pct": 70, "max_tokens_5h": 900000}`. The `default`
+  token uses `jazari.plan` and the caps that `jazari build limits` sets.
+- The plan keeps 30% of the 5-hour window and 25% of the 7-day window for your own sessions. jazari
+  keeps this reserve only on a token marked `--mine`. On a token that only jazari uses, work can use
+  up to 95% of each window, or up to the token's own caps.
+- Only tokens that have "use" on and a stored secret count. jazari reads the tokens again before
+  each task, so a change takes effect at the next task, with no restart. A running task keeps its
+  token to its end, even when you change the tokens while it runs.
+- jazari's own model calls on your computer run on the token in use. The token in use is the token
+  that the next task would run on now. These calls sort your messages, answer discussions, check
+  the judges, learn your preferences and run the team retro. So all of jazari's usage is on its own
+  tokens. When you store no token, these calls use your own Claude Code login.
+- These changes ask for Touch ID or your password: `add`, `use`, `order`, `remove`, `skip … off`
+  and `auto-switch on`. `skip … on` and `auto-switch off` only make jazari use less, so they need
+  no check. On a computer without Touch ID, the commands run as typed. jazari then asks you before
+  a Claude Code session runs them.
+- Telegram can't list or change the tokens. The Settings view shows the token in use and has a
+  row for automatic switching.
+
+**How the scheduler picks the token.** Before each task, the scheduler (see "Scheduling by the
+token budget") looks at each token on its own. A token can't run a task in these cases:
+
+- Claude refused the last run on it. Without a reset time, the token rests for 15 minutes.
+- A usage window is past the reserve, past the token's percent cap or ahead of the weekly pace.
+- The token is at its token cap, or the next task does not fit in the budget that is left on it.
+
+Then the scheduler picks the token and the task together:
+
+1. If a task can run on the first token in the order, it runs there.
+2. If not, and automatic switching is on, it runs on the next token in the order that can run it.
+3. If no token can run it, jazari waits. With automatic switching off, it waits for the first
+   token. With it on, it waits for the token that frees first. The note says why.
+
+**Automatic switching** is off unless you turn it on. A token that can't run a task stays passed
+over until its own window resets. Then it is first again, so the work goes back to it. A token
+changes at most one time per reset, so the work does not move back and forth.
+
+**What you see.** A switch needs no decision from you, so jazari does not send it to Telegram.
+
+- The audit record gets `token.switched` with `from`, `to`, `why` and `auto`. It holds the ids of
+  the tokens, never a secret. A return to the first token after an automatic switch counts as
+  automatic too.
+- Each run stores the id of its token (`runs.token`). Each token's usage reading and refusal are
+  kept under its own id (`limits:<id>`, `backoff_until:<id>`). For the `default` token, jazari also
+  writes the older keys `limits` and `backoff_until`, so older readers keep working.
+- With more than one token, `/status`, `/limits` and the Build view name the token in use. They
+  show one line per token, with its usage, the budget that is left, the reset time, and until when
+  it waits. With only the `default` token, they show what they showed before.
+
+## Discussions
+
+A discussion lets you ask follow-up questions about one task or one product, and then decide. The
+build shell, the Build view and Telegram share the same discussions. `/discuss #24` opens the
+discussion about task 24, `/discuss` the one about the current product, and `/discuss <text>` asks
+in the current discussion. Each question makes one Sonnet call with no tools. The model reads the
+task or the product's `team/` files as data, never as instructions.
+
+When you seem ready, the reply offers up to 3 ways to settle as buttons. Each button is an
+`/answer`, `/idea`, `/task`, `/feedback` or `/prefer` command, and jazari drops any other command.
+So a discussion never approves a deploy, a spend or a contact. A button runs like a typed command.
+After the command works, jazari marks the discussion as settled. `/threads` lists the discussions,
+and `/done` closes the current one (`/done settled` marks it settled).
+
 ## jazari manifest
 
 `jazari manifest` prints a short description of jazari, in Markdown. It lists:
@@ -475,10 +618,10 @@ Two parts of jazari send the manifest to Claude:
 
 - The prompt and skill generator (`n` in the dashboard) gets the whole manifest in one case.
   Your idea, its name or your feedback must say "jazari", such as "a prompt about jazari's red-teaming".
-  Then the draft uses the exact names, such as the `red-team` role and `/run red-team`.
+  Then the draft uses the exact names, such as the `red-team` role and `/job red-team`.
   The generator does not ask you for them. Other ideas don't get the manifest.
 - A plain message to jazari, in Telegram or in the build shell, gets the commands and the jobs. So a
-  question such as "how do I start red-teaming?" gets an answer that names `/run red-team`.
+  question such as "how do I start red-teaming?" gets an answer that names `/job red-team`.
 
 ## Build view
 
@@ -486,10 +629,23 @@ Two parts of jazari send the manifest to Claude:
 questions that workers ask you. Each product's team also shows in the session list. See
 "jazari's teams in the session list".
 
+- **Now:** what the supervisor does now. It names the task that runs, its step and how long it has run.
+  When no task runs, it says why the next queued task waits, for example a usage limit. It also says when no task is
+  queued, when only your answers are missing, and when the supervisor is stopped.
 - **Needs you:** every blocked task with a question or an approval, oldest first.
 - **Products:** each product's mode, and how many tasks run, wait for you or wait in the queue.
 - **Tasks:** the selected product's tasks, in the same order as `jazari build tasks`. A task whose
   question jazari answered by itself shows "answered by jazari", so you can check the answer.
+  After its title, each task shows its step or its reason. A running task shows its step
+  (building, reviewing or evaluating), the review round, the try number after a failed run, and
+  how long it has run. For example: `reviewing, round 2, try 2, running for 4m`. A blocked task
+  shows what it waits for. A failed task shows the first line of its summary.
+  The details show the same text on a `now` or `reason` line.
+  The details of an answered task show the last answer and where it came from, for example
+  `Answered from Telegram: Try again · 14:02`.
+- An answer applies only once. If you answer a task that was answered already in another place,
+  such as Telegram, the Build view says `Already answered in Telegram at 14:02: Try again` and
+  changes nothing.
 - **Status line:** whether the supervisor runs, and the 5-hour and 7-day usage.
 
 Keys:
@@ -500,21 +656,25 @@ Keys:
 - `a` type an answer.
 - `1`–`4` pick an offered option.
 - `y` approve.
-- `d` deny.
+- `n` deny. `d` also denies in this release.
 - `/` open the command line.
-- `esc` close the box, the details or the view.
+- `c` discuss the selected task. `C` discuss the selected product.
+- `esc` or `q` close the box or the details. In the lists, `esc`, `q` and `B` go back to the
+  session list.
+- `?` list every key of the view.
 
 The task details use the same keys as session details in the dashboard. `↑↓`/`jk` select the
 previous or next task, and the details follow it. `J`/`K` scroll the details, `g`/`G` jump to the top
 or the bottom, and `pgup`/`pgdn` scroll a page. The bottom border shows which lines you see. `esc` or
-`enter` goes back to the list. The details stay on their task when the lists reload, and so does the
+`q` goes back to the list. `enter` does nothing in the details. The details stay on their task when the lists reload, and so does the
 selection.
 
-`1`–`4`, `y` and `d` need a second press of the same key, so one wrong key sends nothing.
-Every write that approves or speaks for you asks for Touch ID or your Mac password first. A deny
-needs no check. On Linux and Windows there is no such check. There the Build view can deny.
-Its command line runs only the commands that read, such as `/status`, `/help` and `/messages`. Use
-`jazari build ...` in a terminal for the rest.
+`1`–`4` picks an option with one key, and then Touch ID confirms it. `y` and `n` ask first: `y`
+confirms, and any other key cancels. Every write that approves or speaks for you asks for Touch ID
+or your Mac password first. A deny needs no check. On a computer without Touch ID (Linux and
+Windows), the Build view refuses approvals. It still sends answers and picked options, and it
+records them in the actions log. Its command line refuses the other commands that need the check,
+such as `/new`, `/idea` and `/task`. Use `jazari build ...` in a terminal for them.
 
 **Command line.** `/` opens a command line at the bottom of the view. It runs the same commands as
 the build shell (`jazari build`) and Telegram. Examples are `/idea`, `/task`, `/new`, `/mode`,
@@ -532,10 +692,10 @@ the build shell (`jazari build`) and Telegram. Examples are `/idea`, `/task`, `/
   closes it. When a reply offers choices, such as "Queue it" for a normal message, `1`–`9` picks one.
   While the box is open, `a`, `y`, `d` and the digits do not act on the task behind it.
 - jazari sorts a normal message without `/` as in Telegram. The sorting can take up to 30 seconds,
-  and you can go on using the view in that time. Until the reply comes back, `esc` and `B` do not
-  close the view, so the reply is not lost.
+  and you can go on using the view in that time. `esc` and `B` still leave the view while a
+  command runs. The command keeps running, and the reply shows when you open the Build view again.
 - Some commands ask for Touch ID or the Mac password in the shell, and they ask for it here too.
-  These are answers, approvals, accepted proposals, new products, ideas, tasks, `/mode`,
+  These are answers, approvals, accepted proposals, new products, ideas, tasks, `/retry`, `/mode`,
   `/autoanswer` and `/ci`. Without
   Touch ID, the view refuses them with the same message as the keys.
 - When a command fails, the line that you typed comes back in the command line.
@@ -543,6 +703,42 @@ the build shell (`jazari build`) and Telegram. Examples are `/idea`, `/task`, `/
   again. The view uses the same code as the `jazari build` commands, and it sends
 nothing to Telegram. When build questions wait, the session list's footer shows their count next
 to `B`.
+
+**Chat view.** The chat view shows one discussion (see "Discussions") over the whole Build view.
+You can open it in three ways:
+
+- `c` opens the discussion about the selected task, in Needs you, in Tasks or in the details.
+- `C` opens the discussion about the whole product, from anywhere in the Build view.
+- `/discuss` in the command line opens it too. `/discuss #24 why?` opens the discussion about task
+  24 and sends "why?" as the first message.
+
+The title says what the discussion is about. Two examples are `💬 #24 · Fix the login · blocked:
+waits for your answer` and `💬 shop · project`. Your turns are on the right, and jazari's replies are on
+the left, with the newest turn at the bottom. The view follows the newest turn until you scroll up.
+
+The input box at the bottom is always ready for typing. `enter` sends your message. jazari can take
+up to 90 seconds to reply. In that time the view shows "jazari is thinking…", and you can scroll and
+type your next message. You send the next message after the reply is in.
+
+When jazari offers ways to settle, they show as numbered buttons under its last reply.
+`alt+1`–`3` picks one. `ctrl+1`–`3` also picks one in a terminal that sends these keys. A button runs
+its command in the same way as the command line. So an answer, an idea or a task asks for Touch ID
+or the Mac password first. After the command works, the view shows "Settled: …", and jazari marks
+the discussion as settled.
+
+Letters, digits and `?` always go into the input box, also when the box is empty. So a message can
+start with any character, and a digit alone never settles anything. A line in the box that starts
+with `/` runs as a command, in the same way as the command line.
+
+Keys of the chat view (the footer shows all of them):
+
+- `enter` send the message.
+- `alt+1`–`3` settle with a button.
+- `↑↓`, `pgup`/`pgdn` and the mouse wheel scroll the transcript.
+- `ctrl+g` jump to the top, and `ctrl+e` jump back to the newest turn.
+- `ctrl+t` or `/threads` show the list of discussions. `enter` opens one.
+- `ctrl+d` or `/done` close the discussion. `/done settled` marks it as settled.
+- `esc` go back to the Build view. The discussion stays open.
 
 ## jazari's teams in the session list
 
@@ -586,7 +782,7 @@ the details of the selected event.
 stays in the list with its counts. `↑↓` then moves only through your own sessions.
 
 A worker runs `claude -p` in the product's container, so its transcript stays in the container.
-For this reason, `jazari build run` saves the output of each run on your computer, in
+For this reason, `jazari build supervisor` saves the output of each run on your computer, in
 `~/.jazari/build/sessions/<product>/task-<id>-<session>.jsonl`. The dashboard reads this file
 as the run's transcript. So the team's details show the history and the tokens of its run, and
 `o` shows the run's last reply. When a new run of the product starts, jazari removes the files

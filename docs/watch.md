@@ -11,12 +11,13 @@ jazari             # open the dashboard
 jazari claude      # start Claude Code here with the project's prompts and skills (see "Prompts and skills per project")
 jazari uninstall   # removes only jazari's hooks, skill and generated prompt files (your own prompts stay)
 jazari update      # install the latest version (shows current → latest and what's new) and add the hooks it brings
-jazari watch status      # live sessions: status, activity, context left and usage limits
+jazari watch status      # live sessions: status, activity, context left and usage limits ("No live Claude Code sessions." when none)
 jazari watch report      # token usage by day, session, skill, project, model and agent
 jazari watch clean       # find caches and build output that can be rebuilt, and remove them safely
 jazari watch disk        # free disk space and the levels where sessions are warned and stopped
 jazari watch system      # disk, memory, swap and CPU in one reading
-jazari watch answer --on # answer permission prompts from the dashboard (see "Talking to sessions")
+jazari watch usage-guard # the 5-hour and 7-day usage, and when sessions are warned and refused work
+jazari watch answering on   # answer permission prompts from the dashboard (see "Talking to sessions")
 jazari watch tell <id> "…"   # send a session a message, or stop or interrupt it
 jazari watch pause --for 2h   # hold what jazari does on its own; `jazari watch resume` turns it back on
 jazari watch actions     # what jazari did, refused or held, and who asked
@@ -25,21 +26,25 @@ jazari watch focus       # free memory: choose apps to close (macOS; see "Free m
 
 Restart running Claude Code sessions after `install` so they load the hooks.
 
+When no session runs yet, the session list shows a "Next" block. It names the Build view (`B`), and
+the commands that start a product (`jazari build new <name> "<idea>"`) and connect Telegram
+(`jazari build telegram pair`).
+
 Keys in the session list:
 
-- `↑↓`/`jk` select.
+- `↑↓`/`jk` select. `g`/`G` jump to the first or the last session.
 - `enter` opens session details, with its subagents.
 - `o` reads the session's last reply on the whole screen. `y` copies it, and `t` sends the session a message.
 - `y` copies the session name in quotes and its id, such as `"fix login" (1234…)`.
 - `t` sends the session a message. `ctrl+v` in the box pastes an image.
 - `x` stops it before its next tool call.
 - `X` interrupts it now.
-- `r` answers the session's permission prompt, question or plan, with an option or your own text (`e`). Turn this on first with `jazari watch answer --on`. A question opens full screen with its tabs, option descriptions and previews.
+- `r` answers the session's permission prompt, question or plan, with an option or your own text (`e`). Turn this on first with `jazari watch answering on`. A question opens full screen with its tabs, option descriptions and previews.
 - For a jazari team row (in the `jazari` group), `r` opens its oldest waiting question in the Build view. `x` stops the run that works now. See "jazari's teams in the session list".
 - `u` shows usage history.
 - `B` opens the Build view. It shows products, tasks and what jazari's workers ask you. It has a `/` command line for the build commands. See "Build view".
 - `,` opens settings, where you see every setting and change it. See "Settings view".
-- `D` opens disk cleanup. Inside it, `enter` removes. On a report-only item, `enter` shows how to free it yourself. `A` removes all tier A. `J` asks Claude. `o` turns auto-clean on or off. `r` rescans.
+- `D` opens disk cleanup. The top line says how much disk is used, how much jazari found, and how much is not explained. Inside it, `enter` removes. On a report-only item, `enter` shows how to free it yourself. `A` removes all tier A. `c` asks Claude. `o` turns auto-clean on or off. `R` rescans and maps the folders that no item explains.
 - `p` opens badges and share to LinkedIn.
 - `P` pins a status window on top of other apps (macOS).
 - `b` opens the agent board.
@@ -62,10 +67,12 @@ History lists the newest events first. By default, sessions that are working or 
 
 ## Window on top
 
-`P` opens a small window in the top-right corner. It stays on top of every other app. It shows the
-selected session's context and the 5-hour limit, colored as on the dashboard. Under them it lists
-each live session in the dashboard's order: name, project, then its status in the dashboard's
-color. So you can watch sessions while you read or browse, without switching back to the terminal.
+`P` opens a small window in the top-right corner. It stays on top of every other app. It lists
+each session that works or needs you (ACTIVE, QUESTION, APPROVE or ERROR) in the dashboard's order:
+name, project, then its status in the dashboard's color. Idle and ended sessions are left out; the
+title line still counts the idle ones. At the bottom, as in the dashboard, it shows two short
+lines: the machine (CPU, memory and disk, with what is free) and jazari's own CPU, memory and data.
+The last line is the selected session's context and the 5-hour limit, colored as on the dashboard. So you can watch sessions while you read or browse, without switching back to the terminal.
 The window doesn't take focus when clicked. Drag it anywhere. `P` again or its close button closes
 it, and it closes with the dashboard. It works on macOS only, because it runs through `osascript`.
 On other systems, use your terminal's own "always on top" setting.
@@ -86,12 +93,13 @@ A session can type keys into the dashboard, so the view sorts changes by how saf
   - Turn off the command check, OSV lookups, the disk guard or the memory and CPU guard.
   - Turn off the skill timing check (see "Skills").
   - Set a later handoff warning or context block, or turn one of them off.
+  - Set a later usage limit warning or block, or turn one of them off.
   - Pause jazari, or change whether a handoff ends the old session.
   - Turn auto-clean or auto-clean tier B on, because it then deletes files on its own.
 
   On a computer without Touch ID (Linux and Windows), the view shows the command to run in a
   terminal instead.
-- Some settings are only shown, with the command that changes them. `jazari watch answer` can be
+- Some settings are only shown, with the command that changes them. `jazari watch answering` can be
   changed only from a terminal outside Claude Code. A shorter history retention deletes history.
   Models, disk limits and Build settings are free text or belong to the Build view.
 
@@ -156,6 +164,11 @@ status line keeps rendering exactly as before, and `jazari uninstall` restores i
 status line, jazari infers the window size from the model id. It marks this with `≈`. Usage limits
 are not shown.
 
+Near the usage limit, jazari protects the work of every session. At 90% of the 5-hour or 7-day
+window, each session is told once to write a handoff. At 98%, only reading, searching and the
+handoff run until the window resets. `jazari watch usage-guard` shows the figures and sets both
+levels. The section "Usage limit guard" in [guards.md](guards.md) has the details.
+
 Auto-compact point: 967K on native 1M-context models, otherwise the full window, or your
 `autoCompactWindow` / `CLAUDE_CODE_AUTO_COMPACT_WINDOW` if set.
 
@@ -206,12 +219,12 @@ you through jazari.
 - **`X`** (`jazari watch tell <id> --interrupt`) interrupts it now, as Esc does, after checking the process is
   still that session's Claude Code. Both ask for `y` first.
 - **`r`** answers the selected session's permission prompt, question or plan from the dashboard. Turn it on
-  with `jazari watch answer --on`. The answer feature works on macOS and Linux. `--wait <secs>` sets how long a
-  prompt waits, 120 s by default. `--off` turns it off. `--on` also adds jazari's PermissionRequest hook back
+  with `jazari watch answering on`. The answer feature works on macOS and Linux. `--wait <secs>` sets how long a
+  prompt waits, 120 s by default. `jazari watch answering off` turns it off. `on` also adds jazari's PermissionRequest hook back
   to Claude Code's settings if it is missing. Without that hook, no prompt reaches the dashboard,
   and `r` says so. Only a prompt that opens after both are on can be answered from the dashboard.
   A prompt then waits for you in the dashboard. The footer shows how many wait. The terminal prompt
-  stays open too, and the first answer wins.
+  stays open too, and the first answer wins. The old form, `jazari watch answer --on` or `--off`, still works for this release.
   For a permission prompt, `y` allows. `A` allows and adds the rule that Claude Code suggests.
   `n` denies. A question (AskUserQuestion) opens a full-screen window that shows what the
   session's terminal shows. Each question has a tab with its header. Each option shows its
@@ -262,8 +275,9 @@ session works. Every session that jazari starts gets the **Working with jazari**
 covers the `c` launch command, an agent team's lead and teammates, and a session started from a
 handoff. The prompt tells Claude to read jazari's notes and post its progress with
 `jazari watch say`. It also tells Claude to wait for resources with `jazari watch system --wait`,
-and to stop when asked. It is always first in the launch file. So it is not a choice in the `c`
-list or in `jazari build rules`.
+and to stop when asked. It is always first in the launch file. So you cannot untick it. The `c`
+list and the `jazari claude --pick` list show it as a locked row,
+"Working with jazari · always on", above the prompts that you can tick.
 
 ## Session details
 

@@ -101,6 +101,8 @@ pub enum Kind {
     QuitApp,
     /// Opening an app again that jazari closed.
     OpenApp,
+    /// Answering a build task's question from the dashboard, without the presence check.
+    Answer,
 }
 
 impl Kind {
@@ -117,6 +119,7 @@ impl Kind {
             Kind::Launch => "launch",
             Kind::QuitApp => "quit-app",
             Kind::OpenApp => "open-app",
+            Kind::Answer => "answer",
         }
     }
 
@@ -134,6 +137,7 @@ impl Kind {
             Kind::Launch => "start",
             Kind::QuitApp => "quit",
             Kind::OpenApp => "open",
+            Kind::Answer => "answer",
         }
     }
 
@@ -918,6 +922,7 @@ fn acting(sub: &str, args: &[&str]) -> Option<&'static str> {
         "context" if has("--warn") => Some("changes the handoff warning"),
         "context" if has("--block") => Some("changes when a session must hand off"),
         "context" if has("--allow") => Some("lets a session keep working past the context block"),
+        "usage-guard" if has("--warn") || has("--block") => Some("changes the usage limit guard"),
         "retention" if args.iter().any(|a| !a.starts_with('-')) => Some("changes how long usage history is kept"),
         "handoff" if has("--close") || has("--auto-close") => Some("ends a session after the handoff"),
         "handoff" if has("--session") => Some("hands off a session other than this one"),
@@ -927,6 +932,8 @@ fn acting(sub: &str, args: &[&str]) -> Option<&'static str> {
         "pause" | "resume" => Some("pauses or resumes what jazari does on its own"),
         "ci" if args.iter().any(|a| !a.starts_with('-')) => Some("turns CI on GitHub on or off, which lets jazari push task branches to the product's GitHub repo"),
         "plan" if args.iter().any(|a| !a.starts_with('-')) => Some("sets the Claude plan, which decides how much usage jazari leaves free"),
+        "claude" if args.first().is_some_and(|a| !matches!(*a, "tokens" | "list" | "--help" | "-h")) => Some("changes the Claude tokens that jazari's work runs on"),
+        "telegram" if matches!(args.first(), Some(&("add" | "pair" | "use" | "remove" | "unpair"))) => Some("changes the Telegram bot that jazari talks through"),
         "install" | "uninstall" => Some("edits ~/.claude/settings.json"),
         "import" => Some("merges data into jazari's history"),
         _ => None,
@@ -1050,10 +1057,19 @@ mod tests {
             "jazari build handoff close --session 1",
             "jazari watch retention forever",
             "jazari watch context --warn off",
+            "jazari watch usage-guard --block off",
+            "jazari watch usage-guard --warn=95",
             "jazari watch pause --for 1d",
             "jazari build pause 1d",
             "jazari build plan max5",
             "jazari build ci shop on",
+            "jazari build claude use work",
+            "jazari build claude auto-switch on",
+            "jazari build claude add work --plan max20",
+            "jazari build claude order work default",
+            "jazari build telegram use alerts",
+            "jazari build telegram pair alerts",
+            "jazari build telegram remove old",
             "echo /pause 1d | jazari build",
             "printf '/resume\\n' | /usr/local/bin/jazari build",
             "jazari build < commands.txt",
@@ -1180,6 +1196,9 @@ jazari watch system --wait >/dev/null 2>&1; cargo test --locked probe_tmp -- --n
             "jazari build handoff < note.md",
             "jazari build status",
             "jazari build plan",
+            "jazari build claude tokens",
+            "jazari build telegram bots",
+            "jazari build telegram status",
             "jazari build --help",
             "jazari update --check",
             "jazari watch actions",

@@ -1,4 +1,4 @@
-//! The status line of `jazari build run` in a terminal: a spinner, what the supervisor is doing,
+//! The status line of `jazari build supervisor` in a terminal: a spinner, what the supervisor is doing,
 //! and for how long. The supervisor's messages go through [`line`] and [`eline`], which clear the
 //! status line first, so a message never lands on the same line. When the output is not a
 //! terminal (the background service writes to a log), nothing is drawn.

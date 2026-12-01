@@ -17,7 +17,7 @@ call except these:
 
 - Tools that read and search files (Read, Grep, Glob and similar tools).
 - `git status`, `git diff` and `git log`.
-- `jazari watch context`, `status`, `system` and `say`.
+- `jazari watch context`, `usage-guard`, `status`, `system` and `say`.
 - The handoff itself: `jazari build handoff <<'EOF'`, with the delimiter in quotes.
 
 The refusal tells Claude what to do next, with the exact commands. Subagents are not blocked,
@@ -37,6 +37,42 @@ jazari watch context --allow 1fe6 # let this session go past the block until its
 
 Inside Claude Code, `jazari watch context` finds its own session. That works in a Bash tool call or
 a hook. Elsewhere, pass `--session`.
+
+## Usage limit guard
+
+Claude's 5-hour and 7-day usage limits belong to the whole account, so all sessions use the same
+limits. The guard hook (`jazari guard --hook`) reads the newest usage figures that any session's
+status line reported. It trusts a reading only in these cases:
+
+- The reading is at most 15 minutes old. An older reading might come from before you switched to
+  another Claude account.
+- The reset time of the window has not passed. After the reset, the old figure no longer counts.
+
+With no trusted reading, the guard does nothing. The status line feed has no account name, so a
+reading is linked to an account only by its time and its reset time. After you switch accounts,
+the next status line report of any session replaces the old figures.
+
+At **90%** of either window, jazari tells each session once to finish the current step and write a
+handoff with `jazari build handoff --no-launch`. This command saves the handoff and prints the
+`jazari build handoff resume <id>` command, so the work can go on after the reset or on another
+account. A session is warned again only for a new window, or after the usage dropped below the level.
+
+At **98%**, jazari refuses every tool call except the ones that the context block allows. These are
+reading, searching, `git status|diff|log`, jazari's own read commands and the handoff. The refusal names the
+window and its reset time. It also says how to go on: wait for the reset, or switch to another account
+with `/login`. Subagents are refused too, because they use the same account. The block never applies
+after the window resets.
+
+```sh
+jazari watch usage-guard              # the usage, when each window resets, and the two levels
+jazari watch usage-guard --format json
+jazari watch usage-guard --warn 85    # warn at 85% instead of 90%
+jazari watch usage-guard --block 95   # refuse work at 95% instead of 98%
+jazari watch usage-guard --block off  # never refuse tool calls; only warn
+```
+
+A session that runs `--warn` or `--block` is asked for your yes first. In the Settings view, a
+later level or `off` asks for Touch ID or your password.
 
 `jazari build handoff` saves the prompt and opens a new terminal. The terminal starts `claude` with
 the prompt, in the session's folder. It tries these options in order:
@@ -221,14 +257,19 @@ tiers. jazari already knows which projects have live sessions and when each was 
 
 | Tier | What | How it is removed |
 |---|---|---|
-| **A** rebuilt automatically, no data | npm, npx, Yarn, pip, uv, Go, Gradle and Cargo caches, Homebrew downloads, Xcode DerivedData, Docker build cache. Also `.next`, `.turbo`, `.parcel-cache` and Cargo `target/` in projects with no session for a day | on its own once the disk reaches the warning level. At critical it runs even with auto-clean off. It runs at most every 30 minutes, then sends one notification saying what was freed |
-| **B** rebuilt, but slow to get back | `node_modules` in projects idle 14 days, Docker images no container uses, pnpm store and Maven repository. Also Claude Code worktrees whose branch is merged and clean, and old Claude Code versions | on its own after tier A, while the disk is still at the warning level. It removes the largest first, one at a time, until the disk is below the warning level. With auto-clean tier B off, after one confirmation |
-| **C** holds data | backup copies next to their original (`src.bak-1119`, `app-backup`, `site_old`) and Docker volumes no container uses. Also each container stopped over 7 days, because its own files can hold data. Worktrees with changes or unmerged commits are listed but never removed | one at a time from `D`, after a confirmation that says it can't be brought back |
+| **A** rebuilt automatically, no data | npm, npx, Yarn, pip, uv, Go, Gradle, Bun, Deno, CocoaPods, Swift, Composer, conda, pre-commit, node-gyp, TypeScript, Electron, sccache and act caches, Cargo crates and git checkouts, Homebrew downloads, Xcode DerivedData, simulator caches, Docker build cache. Also `.next`, `.turbo`, `.parcel-cache`, Cargo `target/` and any folder with a standard `CACHEDIR.TAG` file, such as a shared Cargo target folder, in projects and in their worktrees with no session for a day | on its own once the disk reaches the warning level. At critical it runs even with auto-clean off. It runs at most every 30 minutes, then sends one notification saying what was freed |
+| **B** rebuilt, but slow to get back | `node_modules` in projects idle 14 days, or 7 days when a lockfile is next to it, Docker images no container uses, pnpm store, Maven repository, Puppeteer browsers, Gradle wrapper versions and NuGet packages. Also Xcode device symbols for older OS versions (the newest stays), Hugging Face models that nothing changed for 30 days, Claude Code worktrees whose branch is merged and clean, and old Claude Code versions | on its own after tier A, while the disk is still at the warning level. It removes the largest first, one at a time, until the disk is below the warning level. With auto-clean tier B off, after one confirmation |
+| **C** holds data | backup copies next to their original (`src.bak-1119`, `app-backup`, `site_old`) and Docker volumes no container uses. Also each container stopped over 7 days, because its own files can hold data. Also simulators whose iOS version is no longer installed (`xcrun simctl delete unavailable`) and Ollama models, because a model made with `ollama create` can't be downloaded again. Worktrees with changes or unmerged commits are listed but never removed. Their build output is listed apart, in tier A or B | one at a time from `D`, after a confirmation that says it can't be brought back |
 
-A fourth group, **Report only**, lists space that belongs to an app or tool: Claude desktop's VM
-image, Claude Code transcripts, iOS simulators, the Trash, Node versions from nvm, Rust
-toolchains, Time Machine local snapshots and the largest app caches (for example Google,
-ms-playwright or an app's `ShipIt` update cache). jazari never deletes these items. Select one
+A fourth group, **Report only**, lists two kinds of space:
+
+- Space that belongs to an app or tool: Claude desktop's VM image, Claude Code transcripts, iOS
+  simulators, Xcode archives, Docker Desktop's disk image, the Trash, Node versions from nvm,
+  Rust toolchains, LM Studio models and Time Machine local snapshots. Also Hugging Face downloads
+  that several models share, and the largest app caches. Examples of these caches are Google,
+  ms-playwright and an app's `ShipIt` update cache.
+- What jazari keeps for now: build output and worktrees of a project where a session runs or ran
+  recently, and models that were used in the last 30 days. jazari never deletes these items. Select one
 and press `enter` to see a short guide in a box under the list:
 
 - **safe?** yes, yes with a condition (for example "with the app quit"), or no.
@@ -240,6 +281,35 @@ and press `enter` to see a short guide in a box under the list:
 `jazari watch clean` prints the same three lines under each report-only item, and
 `--format json` gives them as `safe`, `effect` and `how`.
 
+### Where the space is
+
+`jazari watch clean` and the dashboard's cleanup view (`D`) start with one line about the whole
+disk:
+
+```text
+Used 225.5 GB · found by jazari 136.4 GB · not explained 89.1 GB (18.7 GB in the home folder, 70.4 GB outside it)
+```
+
+"Found by jazari" is the total of all items in the plan. The last group, **Not explained**, is
+the space map. It lists the largest folders in the home folder that no item covers, from 1 GB.
+Each byte is counted once: a folder that is listed inside another folder is taken out of the
+outer one. The rest of the home folder is one line, "smaller folders and files". The space
+outside the home folder belongs to macOS, apps and local snapshots.
+
+To make the space map, jazari measures the whole home folder. This takes up to 2 minutes, so
+jazari keeps the result for 6 hours and measures again after a cleanup. If the time runs out,
+the map says that part of the home folder is missing. Only `jazari watch clean`, its
+`--format json` and the cleanup view make the space map. The daily scan and the automatic
+cleanup never make it.
+
+In the cleanup view, the space map is a section under the list, largest folder first. Its rows
+are report only, so you can't select or remove them. If a result from the last 6 hours is kept,
+the map shows at once. If not, the rest of the plan shows at once. Then the map section says
+"Mapping the disk… 12s" until jazari has measured the home folder. `R` scans again and also measures
+the home folder again. While the home folder is being measured, `R` waits.
+`--format json` gives the line as `summary`, the numbers as `used_bytes`, `found_bytes` and
+`not_explained_bytes`, and the map as items with tier `unknown`.
+
 `J` in the view (`jazari watch clean --judge`) asks Claude whether each tier C item can go. Claude
 gets names, sizes, ages and top-level entry names. The home folder is written as `~`. Claude never
 gets file contents. It answers keep, suggest or safe with a reason. The reason shows on the item
@@ -250,15 +320,17 @@ default model. `models.clean_judge` in the settings changes the first.
 What keeps it safe:
 
 - Every removal is one of a fixed set of actions. These are: delete one of a fixed list of folder
-  names, `docker builder|image prune`, `docker volume rm <name>`, `docker rm <id>`, and
-  `git worktree remove` without `--force`. No model writes a command that runs.
+  names, `docker builder|image prune`, `docker volume rm <name>`, `docker rm <id>`,
+  `ollama rm <name>`, `xcrun simctl delete unavailable`, and `git worktree remove` without
+  `--force`. A cache is deleted only at its own place in the home folder. No model writes a command that runs.
 - Right before deleting, jazari checks each folder again:
   - It still exists.
   - It is a plain folder, not a link, and no link is in its path.
   - It is inside the home or temp folder and at least two levels down.
   - It isn't in `.git`, `.ssh` or `.env*`.
   - No session runs in its project.
-  - The tool that uses a cache isn't running.
+  - The tool that uses a cache isn't running (Xcode for device symbols, Python for models).
+  - No process works in a worktree whose build output is deleted.
 
   Build output removed on its own must be ignored by git or marked by Cargo. A backup is removed
   only while the folder it copies still exists.

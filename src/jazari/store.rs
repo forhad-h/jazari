@@ -151,10 +151,78 @@ CREATE TABLE IF NOT EXISTS message_events (
     detail TEXT NOT NULL,
     audited INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS discussions (
+    id INTEGER PRIMARY KEY,
+    product TEXT NOT NULL,
+    task INTEGER,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open',
+    created REAL NOT NULL,
+    updated REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS discussions_open ON discussions(status, updated);
+CREATE TABLE IF NOT EXISTS discussion_turns (
+    id INTEGER PRIMARY KEY,
+    discussion INTEGER NOT NULL REFERENCES discussions(id),
+    who TEXT NOT NULL,
+    text TEXT NOT NULL,
+    settle TEXT NOT NULL DEFAULT '[]',
+    at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS discussion_turns_of ON discussion_turns(discussion, id);
+CREATE TABLE IF NOT EXISTS answers (
+    id INTEGER PRIMARY KEY,
+    task INTEGER NOT NULL,
+    what TEXT NOT NULL,
+    asked TEXT,
+    text TEXT NOT NULL,
+    source TEXT NOT NULL,
+    at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS answers_of ON answers(task, id);
+CREATE TABLE IF NOT EXISTS chat_links (
+    bot TEXT NOT NULL DEFAULT 'default',
+    chat_message_id INTEGER NOT NULL,
+    message INTEGER,
+    task INTEGER,
+    discussion INTEGER,
+    body TEXT NOT NULL DEFAULT '',
+    buttons TEXT NOT NULL DEFAULT '[]',
+    at REAL NOT NULL,
+    PRIMARY KEY (bot, chat_message_id)
+);
 ";
 
+/// Telegram counts message ids per bot, so a new bot's low ids can equal an old bot's. Cards,
+/// messages and chat links keep the saved bot (`accounts.rs`) beside each message id, and every
+/// lookup by message id filters by it. NULL, in rows from before this column, means `default`.
+/// An older `chat_links`, keyed by the message id alone, is rebuilt with the key (bot, message
+/// id); this runs once, in one transaction.
+fn add_bot_columns(conn: &Connection) -> anyhow::Result<()> {
+    for table in ["cards", "messages"] {
+        let have: Vec<String> = conn.prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        if !have.iter().any(|h| h == "bot") {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN bot TEXT"))?;
+        }
+    }
+    let links: Vec<String> = conn.prepare("SELECT name FROM pragma_table_info('chat_links')")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    if !links.iter().any(|h| h == "bot") {
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE chat_links_new (bot TEXT NOT NULL DEFAULT 'default', chat_message_id INTEGER NOT NULL, message INTEGER, task INTEGER,
+                 discussion INTEGER, body TEXT NOT NULL DEFAULT '', buttons TEXT NOT NULL DEFAULT '[]', at REAL NOT NULL, PRIMARY KEY (bot, chat_message_id));
+             INSERT INTO chat_links_new (bot, chat_message_id, message, task, discussion, body, buttons, at)
+                 SELECT 'default', chat_message_id, message, task, discussion, body, buttons, at FROM chat_links;
+             DROP TABLE chat_links;
+             ALTER TABLE chat_links_new RENAME TO chat_links;
+             COMMIT;",
+        )?;
+    }
+    Ok(())
+}
+
 /// Columns added to other tables after their first schema: (table, column, definition).
-const LATER_COLUMNS: [(&str, &str, &str); 12] = [
+const LATER_COLUMNS: [(&str, &str, &str); 14] = [
     // The run that used a founder's reply, and what came of it: `changed` or `no_effect`.
     ("replies", "run", "INTEGER"),
     ("replies", "effect", "TEXT"),
@@ -170,6 +238,10 @@ const LATER_COLUMNS: [(&str, &str, &str); 12] = [
     ("messages", "ack_buttons", "TEXT NOT NULL DEFAULT '[]'"),
     ("messages", "version", "INTEGER NOT NULL DEFAULT 0"),
     ("messages", "synced", "INTEGER NOT NULL DEFAULT 0"),
+    // The tokens the scheduler expected a run to use, to compare with what it used.
+    ("runs", "estimate", "INTEGER"),
+    // The Claude token a run used; NULL is the default token.
+    ("runs", "token", "TEXT"),
 ];
 
 /// Columns added after the first schema, so older databases gain them.
@@ -191,7 +263,11 @@ const NEW_COLUMNS: [(&str, &str); 12] = [
 /// What a task is: `work` builds; `eval`, `review` and `security` judge a branch before it merges.
 pub const KINDS: [&str; 4] = ["work", "eval", "review", "security"];
 
-pub const STATUSES: [&str; 5] = ["queued", "running", "done", "blocked", "failed"];
+pub const STATUSES: [&str; 6] = ["queued", "running", "done", "blocked", "failed", "cancelled"];
+
+/// A task the founder cancelled. It is final: the supervisor never starts it, and a run that was
+/// going on when it was cancelled is not merged.
+pub const CANCELLED: &str = "cancelled";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Product {
@@ -289,6 +365,128 @@ pub struct Pref {
     pub note: String,
 }
 
+/// A discussion with the founder about one task or a whole product (`discuss.rs`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Discussion {
+    pub id: i64,
+    pub product: String,
+    /// The task it is about; none for the whole product.
+    pub task: Option<i64>,
+    pub title: String,
+    /// `open`, `settled` or `closed`.
+    pub status: String,
+    pub updated: f64,
+}
+
+pub const DISCUSSION_STATUSES: [&str; 3] = ["open", "settled", "closed"];
+
+/// One turn of a discussion. `who` is `founder` or `jazari`, and `settle` is the JSON list of the
+/// ways to settle that jazari offered.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiscussionTurn {
+    pub who: String,
+    pub text: String,
+    pub settle: String,
+    pub at: f64,
+}
+
+/// An answer or a decision on a task, and where it came from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Answer {
+    pub task: i64,
+    /// `answer`, `approve` or `deny`.
+    pub what: String,
+    /// Redacted. For a decision, `Approved` or `Denied`.
+    pub text: String,
+    /// `telegram`, `dashboard`, `terminal`, `session` or `jazari`.
+    pub source: String,
+    pub at: f64,
+}
+
+impl Answer {
+    /// Where the answer came from, in words: "in Telegram", "by jazari".
+    pub fn place(&self) -> &'static str {
+        match self.source.as_str() {
+            "telegram" => "in Telegram",
+            "dashboard" => "in the dashboard",
+            "terminal" => "at the computer",
+            "session" => "from a Claude Code session",
+            "jazari" => "by jazari",
+            _ => "elsewhere",
+        }
+    }
+
+    /// The line on a card that this answer closed: `✅ Answered in the dashboard: Try again · 14:02`.
+    pub fn line(&self) -> String {
+        match self.what.as_str() {
+            "approve" => format!("✅ Approved {} · {}", self.place(), clock(self.at)),
+            "deny" => format!("❌ Denied {} · {}", self.place(), clock(self.at)),
+            _ => format!("✅ Answered {}: {} · {}", self.place(), crate::hook::truncate(&self.text, 60), clock(self.at)),
+        }
+    }
+
+    /// What the Build view shows about it: `Answered from Telegram: Try again · 14:02`.
+    pub fn origin_line(&self) -> String {
+        let from = match self.source.as_str() {
+            "telegram" => "from Telegram",
+            "dashboard" => "in the dashboard",
+            "terminal" => "at the computer",
+            "session" => "from a Claude Code session",
+            "jazari" => "by jazari",
+            _ => "elsewhere",
+        };
+        let verb = match self.what.as_str() {
+            "approve" => "Approved",
+            "deny" => "Denied",
+            _ => "Answered",
+        };
+        let text = if self.what == "answer" { format!(": {}", crate::hook::truncate(&self.text, 80)) } else { String::new() };
+        format!("{verb} {from}{text} · {}", clock(self.at))
+    }
+}
+
+/// Local time as `HH:MM`.
+pub fn clock(ts: f64) -> String {
+    chrono::DateTime::from_timestamp(ts as i64, 0).map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string()).unwrap_or_default()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The place that answers come from in tests, which have no real one.
+    pub static TEST_SOURCE: std::cell::RefCell<String> = std::cell::RefCell::new("terminal".into());
+}
+
+/// Where this process's answers come from: the place that `main` or the bridge set.
+fn answer_source() -> String {
+    #[cfg(test)]
+    return TEST_SOURCE.with(|s| s.borrow().clone());
+    #[cfg(not(test))]
+    crate::act::origin().key().to_string()
+}
+
+/// What one of jazari's chat replies belongs to, so a tap on it or a Telegram reply to it reaches
+/// the same item.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChatLink {
+    /// The saved Telegram bot that sent the reply; empty means `default`.
+    pub bot: String,
+    pub chat_message_id: i64,
+    /// The ledger message that this reply acknowledges.
+    pub message: Option<i64>,
+    pub task: Option<i64>,
+    pub discussion: Option<i64>,
+    /// What the reply shows under its status line.
+    pub body: String,
+    /// The reply's buttons: (label, command).
+    pub buttons: Vec<(String, String)>,
+}
+
+fn discussion_from(r: &rusqlite::Row) -> rusqlite::Result<Discussion> {
+    Ok(Discussion { id: r.get(0)?, product: r.get(1)?, task: r.get(2)?, title: r.get(3)?, status: r.get(4)?, updated: r.get(5)? })
+}
+
+const DISCUSSION_COLUMNS: &str = "id, product, task, title, status, updated";
+
 pub const PREF_STATUSES: [&str; 5] = ["candidate", "active", "suggested", "retired", "refused"];
 
 fn pref_from(r: &rusqlite::Row) -> rusqlite::Result<Pref> {
@@ -333,6 +531,21 @@ pub struct Run {
     pub cache_read: i64,
     pub used_5h: Option<f64>,
     pub used_7d: Option<f64>,
+    /// The tokens the scheduler expected the run to use, when it made an estimate.
+    pub estimate: Option<i64>,
+    /// The Claude token the run used; None is the default token.
+    pub token: Option<String>,
+}
+
+/// What one finished run of a task cost, for estimating the next ones: the task's kind and role,
+/// whether it was a fix, the input and output tokens it used, and the length of its brief.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CostSample {
+    pub kind: String,
+    pub role: String,
+    pub fix: bool,
+    pub tokens: u64,
+    pub brief_len: usize,
 }
 
 /// One gate judgment of a task, from the `evals` table.
@@ -489,6 +702,8 @@ impl Store {
             }
         }
         conn.execute_batch("CREATE INDEX IF NOT EXISTS messages_update ON messages(chat, update_id)")?;
+        // The saved Telegram bot beside each stored message id.
+        add_bot_columns(&conn)?;
         Ok(Store { conn })
     }
 
@@ -571,18 +786,14 @@ impl Store {
     /// queue with fresh attempts. A task that jazari answered by itself also takes a reply while
     /// it is still queued, so the founder can change jazari's answer before the work goes on.
     pub fn reply(&self, id: i64, reply: &str, now: f64) -> anyhow::Result<Task> {
+        self.ensure_waiting(id)?;
         let t = self.task(id)?.ok_or_else(|| anyhow::anyhow!("no task #{id}"))?;
         if t.answered_by.is_some() && t.status == "queued" {
             let brief = format!("{}\nThe founder changed that answer to: {}", t.brief, reply.trim());
             self.conn.execute("UPDATE tasks SET brief = ?2, answered_by = NULL, updated = ?3 WHERE id = ?1", params![id, brief.trim(), now])?;
+            self.add_answer(id, "answer", None, reply, &answer_source(), now)?;
             return Ok(t);
         }
-        anyhow::ensure!(
-            t.status == "blocked",
-            "task #{id} is {}, not waiting for you{}",
-            t.status,
-            if t.answered_by.is_some() { " (jazari answered it, and the work has gone on)" } else { "" }
-        );
         let hard: bool = self.conn.query_row("SELECT hard_line FROM tasks WHERE id = ?1", [id], |r| r.get(0))?;
         let question = t.question.as_deref().unwrap_or("");
         // A hard line needs a recommended option; without one it can't be followed, so it is ignored.
@@ -601,11 +812,60 @@ impl Store {
             None => format!("The founder replied: {}", reply.trim()),
         };
         let brief = format!("{}\n\n{asked}{said}", t.brief);
-        self.conn.execute(
-            "UPDATE tasks SET status = 'queued', brief = ?2, question = NULL, approval = NULL, attempts = 0, answered_by = NULL, updated = ?3 WHERE id = ?1",
-            params![id, brief.trim(), now],
-        )?;
+        self.atomically(|| {
+            // Only the question that waited when the answer was given takes it: a question asked
+            // meanwhile by another process keeps waiting.
+            let n = self.conn.execute(
+                "UPDATE tasks SET status = 'queued', brief = ?2, question = NULL, approval = NULL, attempts = 0, answered_by = NULL, updated = ?3
+                 WHERE id = ?1 AND status = 'blocked' AND question IS ?4 AND approval IS ?5",
+                params![id, brief.trim(), now, t.question, t.approval],
+            )?;
+            anyhow::ensure!(n == 1, "task #{id} asked something new meanwhile. Read its question again and answer that");
+            // An approval's reply is the decision's word: "Approved" or "Denied".
+            let (what, text) = match &t.approval {
+                Some(_) => {
+                    let word = reply.split('.').next().unwrap_or(reply).trim();
+                    (if word.eq_ignore_ascii_case("denied") { "deny" } else { "approve" }, word.to_string())
+                }
+                None => ("answer", reply.trim().to_string()),
+            };
+            self.add_answer(id, what, t.question.as_deref().or(t.approval.as_deref()), &text, &answer_source(), now)
+        })?;
         Ok(t)
+    }
+
+    /// Fails unless the task waits for the founder's answer or approval now. A task that was
+    /// answered already says where, when and how, so a second answer from another place changes
+    /// nothing. A task that jazari answered by itself still takes the founder's own answer.
+    pub fn ensure_waiting(&self, id: i64) -> anyhow::Result<()> {
+        let t = self.task(id)?.ok_or_else(|| anyhow::anyhow!("no task #{id}"))?;
+        if t.status == "blocked" || (t.answered_by.is_some() && t.status == "queued") {
+            return Ok(());
+        }
+        if let Some(a) = self.last_answer(id)? {
+            anyhow::bail!("Already answered {} at {}: {}. Nothing changed", a.place(), clock(a.at), a.text);
+        }
+        anyhow::bail!(
+            "task #{id} is {}, not waiting for you{}",
+            t.status,
+            if t.answered_by.is_some() { " (jazari answered it, and the work has gone on)" } else { "" }
+        )
+    }
+
+    fn add_answer(&self, task: i64, what: &str, asked: Option<&str>, text: &str, source: &str, now: f64) -> anyhow::Result<()> {
+        let text = super::telegram::redact(text.trim());
+        self.conn.execute("INSERT INTO answers (task, what, asked, text, source, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![task, what, asked, text, source, now])?;
+        Ok(())
+    }
+
+    /// The newest answer or decision on a task, from any place.
+    pub fn last_answer(&self, task: i64) -> anyhow::Result<Option<Answer>> {
+        Ok(self
+            .conn
+            .query_row("SELECT task, what, text, source, at FROM answers WHERE task = ?1 ORDER BY id DESC LIMIT 1", [task], |r| {
+                Ok(Answer { task: r.get(0)?, what: r.get(1)?, text: r.get(2)?, source: r.get(3)?, at: r.get(4)? })
+            })
+            .optional()?)
     }
 
     /// jazari's own answer to a blocked task's question: the worker's recommended option. The
@@ -618,7 +878,7 @@ impl Store {
             "UPDATE tasks SET status = 'queued', brief = ?2, question = NULL, approval = NULL, attempts = 0, answered_by = 'jazari', auto_answers = auto_answers + 1, updated = ?3 WHERE id = ?1",
             params![id, brief.trim(), now],
         )?;
-        Ok(())
+        self.add_answer(id, "answer", t.question.as_deref(), label, "jazari", now)
     }
 
     /// Whether jazari may answer routine worker questions for a product. On unless turned off.
@@ -659,19 +919,21 @@ impl Store {
     }
 
     /// The next task, skipping the products listed (held after a failure to set them up).
+    #[cfg(test)]
     pub fn next_task_except(&self, held: &[String]) -> anyhow::Result<Option<Task>> {
+        Ok(self.ready_tasks_except(held)?.into_iter().next())
+    }
+
+    /// Every task that may start now, in queue order: queued, its `after_task` landed, and its
+    /// product not in `held`. Blocked, cancelled and running tasks are never in it.
+    pub fn ready_tasks_except(&self, held: &[String]) -> anyhow::Result<Vec<Task>> {
         let mut st = self.conn.prepare(&format!(
             "SELECT {TASK_COLUMNS} FROM tasks WHERE status = 'queued'
              AND (after_task IS NULL OR after_task IN (SELECT id FROM tasks WHERE landed = 1))
              ORDER BY priority DESC, id"
         ))?;
-        let mut rows = st.query_map([], task_from)?;
-        while let Some(t) = rows.next().transpose()? {
-            if !held.contains(&t.product) {
-                return Ok(Some(t));
-            }
-        }
-        Ok(None)
+        let rows = st.query_map([], task_from)?.collect::<Result<Vec<Task>, _>>()?;
+        Ok(rows.into_iter().filter(|t| !held.contains(&t.product)).collect())
     }
 
     /// A task's work is on the default branch (or it had nothing to merge).
@@ -704,6 +966,48 @@ impl Store {
         Ok(())
     }
 
+    /// Cancels a task that is queued, blocked or running. Returns the task as it was, and the
+    /// queued tasks that wait for it to land, which can't start now.
+    pub fn cancel(&self, id: i64, now: f64) -> anyhow::Result<(Task, Vec<i64>)> {
+        let t = self.task(id)?.ok_or_else(|| anyhow::anyhow!("no task #{id}"))?;
+        anyhow::ensure!(matches!(t.status.as_str(), "queued" | "blocked" | "running"), "task #{id} is {} already, so there is nothing to cancel", t.status);
+        self.conn.execute(
+            "UPDATE tasks SET status = ?2, question = NULL, approval = NULL, summary = 'Cancelled by the founder.', updated = ?3 WHERE id = ?1",
+            params![id, CANCELLED, now],
+        )?;
+        let mut st = self.conn.prepare("SELECT id FROM tasks WHERE after_task = ?1 AND status = 'queued' ORDER BY id")?;
+        let waiting = st.query_map([id], |r| r.get(0))?.collect::<Result<Vec<i64>, _>>()?;
+        Ok((t, waiting))
+    }
+
+    /// Queues a failed or cancelled task again, with its attempts reset.
+    pub fn retry(&self, id: i64, now: f64) -> anyhow::Result<Task> {
+        let t = self.task(id)?.ok_or_else(|| anyhow::anyhow!("no task #{id}"))?;
+        anyhow::ensure!(
+            matches!(t.status.as_str(), "failed" | CANCELLED),
+            "task #{id} is {}. Only a failed or cancelled task can be tried again{}",
+            t.status,
+            if t.status == "blocked" { "; this one waits for your answer (/answer)" } else { "" }
+        );
+        self.conn.execute("UPDATE tasks SET status = 'queued', attempts = 0, updated = ?2 WHERE id = ?1", params![id, now])?;
+        Ok(t)
+    }
+
+    /// Moves a queued task to the top of its product's queue: one above the highest priority of
+    /// the product's other queued tasks. Returns the new priority.
+    pub fn top(&self, id: i64, now: f64) -> anyhow::Result<i64> {
+        let t = self.task(id)?.ok_or_else(|| anyhow::anyhow!("no task #{id}"))?;
+        anyhow::ensure!(t.status == "queued", "task #{id} is {}, not queued, so it has no place in the queue", t.status);
+        let highest: Option<i64> = self.conn.query_row(
+            "SELECT MAX(priority) FROM tasks WHERE product = ?1 AND status = 'queued' AND id != ?2",
+            params![t.product, id],
+            |r| r.get(0),
+        )?;
+        let priority = highest.map_or(t.priority, |h| (h + 1).max(t.priority));
+        self.conn.execute("UPDATE tasks SET priority = ?2, updated = ?3 WHERE id = ?1", params![id, priority, now])?;
+        Ok(priority)
+    }
+
     /// Counts one more failed attempt and returns the new count.
     pub fn bump_attempts(&self, id: i64) -> anyhow::Result<i64> {
         self.conn.execute("UPDATE tasks SET attempts = attempts + 1 WHERE id = ?1", [id])?;
@@ -718,9 +1022,9 @@ impl Store {
     /// Records a finished run and returns its id.
     pub fn add_run(&self, r: &Run) -> anyhow::Result<i64> {
         self.conn.execute(
-            "INSERT INTO runs (task, started, ended, outcome, session, input, output, cache_read, used_5h, used_7d)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![r.task, r.started, r.ended, r.outcome, r.session, r.input, r.output, r.cache_read, r.used_5h, r.used_7d],
+            "INSERT INTO runs (task, started, ended, outcome, session, input, output, cache_read, used_5h, used_7d, estimate, token)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![r.task, r.started, r.ended, r.outcome, r.session, r.input, r.output, r.cache_read, r.used_5h, r.used_7d, r.estimate, r.token],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -874,16 +1178,56 @@ impl Store {
 
     /// The input and output tokens of the worker runs that ended at `t` or later. Cached reads are
     /// not counted.
+    #[cfg(test)]
     pub fn tokens_since(&self, t: f64) -> anyhow::Result<u64> {
         let n: i64 = self.conn.query_row("SELECT COALESCE(SUM(MAX(input, 0) + MAX(output, 0)), 0) FROM runs WHERE ended >= ?1", [t], |r| r.get(0))?;
         Ok(n.max(0) as u64)
     }
 
+    /// [`Store::tokens_since`] for the runs on one Claude token. A run recorded without a token
+    /// ran on the default one.
+    pub fn tokens_since_on(&self, t: f64, token: &str) -> anyhow::Result<u64> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(MAX(input, 0) + MAX(output, 0)), 0) FROM runs WHERE ended >= ?1 AND COALESCE(token, ?3) = ?2",
+            params![t, token, super::limits::DEFAULT_TOKEN],
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as u64)
+    }
+
     /// A task's worker runs, oldest first.
     pub fn runs_for(&self, task: i64) -> anyhow::Result<Vec<Run>> {
-        let mut st = self.conn.prepare("SELECT task, started, ended, outcome, session, input, output, cache_read, used_5h, used_7d FROM runs WHERE task = ?1 ORDER BY id")?;
+        let mut st = self.conn.prepare("SELECT task, started, ended, outcome, session, input, output, cache_read, used_5h, used_7d, estimate, token FROM runs WHERE task = ?1 ORDER BY id")?;
         let rows = st.query_map([task], |r| {
-            Ok(Run { task: r.get(0)?, started: r.get(1)?, ended: r.get(2)?, outcome: r.get(3)?, session: r.get(4)?, input: r.get(5)?, output: r.get(6)?, cache_read: r.get(7)?, used_5h: r.get(8)?, used_7d: r.get(9)? })
+            Ok(Run {
+                task: r.get(0)?,
+                started: r.get(1)?,
+                ended: r.get(2)?,
+                outcome: r.get(3)?,
+                session: r.get(4)?,
+                input: r.get(5)?,
+                output: r.get(6)?,
+                cache_read: r.get(7)?,
+                used_5h: r.get(8)?,
+                used_7d: r.get(9)?,
+                estimate: r.get(10)?,
+                token: r.get(11)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// What the newest `limit` runs cost, newest first. A run that a usage limit refused, or that
+    /// reported no tokens, says nothing about cost, so it is left out.
+    pub fn cost_history(&self, limit: usize) -> anyhow::Result<Vec<CostSample>> {
+        let mut st = self.conn.prepare(
+            "SELECT t.kind, t.role, t.kind = 'work' AND t.round > 0, MAX(r.input, 0) + MAX(r.output, 0), LENGTH(t.brief)
+             FROM runs r JOIN tasks t ON t.id = r.task
+             WHERE r.outcome != 'limited' AND r.input + r.output > 0
+             ORDER BY r.id DESC LIMIT ?1",
+        )?;
+        let rows = st.query_map([limit as i64], |r| {
+            Ok(CostSample { kind: r.get(0)?, role: r.get(1)?, fix: r.get(2)?, tokens: r.get::<_, i64>(3)?.max(0) as u64, brief_len: r.get::<_, i64>(4)?.max(0) as usize })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -990,6 +1334,84 @@ impl Store {
         self.conn.execute("DELETE FROM kv WHERE key = ?1", [key])?;
         Ok(())
     }
+
+    pub fn add_discussion(&self, product: &str, task: Option<i64>, title: &str, now: f64) -> anyhow::Result<i64> {
+        self.conn.execute("INSERT INTO discussions (product, task, title, created, updated) VALUES (?1, ?2, ?3, ?4, ?4)", params![product, task, title, now])?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn discussion(&self, id: i64) -> anyhow::Result<Option<Discussion>> {
+        Ok(self.conn.query_row(&format!("SELECT {DISCUSSION_COLUMNS} FROM discussions WHERE id = ?1"), [id], discussion_from).optional()?)
+    }
+
+    /// The discussions, the most recently changed first. With `open`, only the open ones.
+    pub fn discussions(&self, open: bool, limit: usize) -> anyhow::Result<Vec<Discussion>> {
+        let mut st = self.conn.prepare(&format!("SELECT {DISCUSSION_COLUMNS} FROM discussions WHERE ?1 = 0 OR status = 'open' ORDER BY updated DESC, id DESC LIMIT ?2"))?;
+        let rows = st.query_map(params![open, limit as i64], discussion_from)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The open discussion about a task, or about the whole product when `task` is none.
+    pub fn open_discussion(&self, product: &str, task: Option<i64>) -> anyhow::Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id FROM discussions WHERE status = 'open' AND product = ?1 AND task IS ?2 ORDER BY updated DESC, id DESC LIMIT 1",
+                params![product, task],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Sets a discussion's status, or with none only marks it as changed now.
+    pub fn touch_discussion(&self, id: i64, status: Option<&str>, now: f64) -> anyhow::Result<()> {
+        if let Some(s) = status {
+            anyhow::ensure!(DISCUSSION_STATUSES.contains(&s), "not a discussion status: {s}");
+        }
+        let n = self.conn.execute("UPDATE discussions SET status = COALESCE(?2, status), updated = ?3 WHERE id = ?1", params![id, status, now])?;
+        anyhow::ensure!(n == 1, "no discussion {id}");
+        Ok(())
+    }
+
+    /// Adds a turn, and marks the discussion as changed now.
+    pub fn add_discussion_turn(&self, discussion: i64, who: &str, text: &str, settle: &str, now: f64) -> anyhow::Result<()> {
+        anyhow::ensure!(matches!(who, "founder" | "jazari"), "a turn is the founder's or jazari's, not {who:?}");
+        self.conn.execute("INSERT INTO discussion_turns (discussion, who, text, settle, at) VALUES (?1, ?2, ?3, ?4, ?5)", params![discussion, who, text, settle, now])?;
+        self.touch_discussion(discussion, None, now)
+    }
+
+    /// Records what a chat reply belongs to, in place of an earlier record for it.
+    pub fn link_chat_message(&self, l: &ChatLink, now: f64) -> anyhow::Result<()> {
+        let bot = if l.bot.is_empty() { super::accounts::DEFAULT } else { l.bot.as_str() };
+        self.conn.execute(
+            "INSERT OR REPLACE INTO chat_links (bot, chat_message_id, message, task, discussion, body, buttons, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![bot, l.chat_message_id, l.message, l.task, l.discussion, l.body, serde_json::to_string(&l.buttons)?, now],
+        )?;
+        Ok(())
+    }
+
+    /// What the chat reply `chat_message_id` of the saved bot `bot` belongs to, when jazari
+    /// recorded it. Another bot's reply with the same message id never matches.
+    pub fn chat_link(&self, bot: &str, chat_message_id: i64) -> anyhow::Result<Option<ChatLink>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT chat_message_id, message, task, discussion, body, buttons, bot FROM chat_links WHERE bot = ?1 AND chat_message_id = ?2",
+                params![bot, chat_message_id],
+                |r| {
+                    let buttons: String = r.get(5)?;
+                    Ok(ChatLink { chat_message_id: r.get(0)?, message: r.get(1)?, task: r.get(2)?, discussion: r.get(3)?, body: r.get(4)?, buttons: serde_json::from_str(&buttons).unwrap_or_default(), bot: r.get(6)? })
+                },
+            )
+            .optional()?)
+    }
+
+    /// A discussion's turns, oldest first.
+    pub fn discussion_turns(&self, discussion: i64) -> anyhow::Result<Vec<DiscussionTurn>> {
+        let mut st = self.conn.prepare("SELECT who, text, settle, at FROM discussion_turns WHERE discussion = ?1 ORDER BY id")?;
+        let rows = st.query_map([discussion], |r| Ok(DiscussionTurn { who: r.get(0)?, text: r.get(1)?, settle: r.get(2)?, at: r.get(3)? }))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
 }
 
 /// A task title without a step number in front. A plan often names its tasks `Day 1.2: do x`, and
@@ -1033,6 +1455,30 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_task_can_be_cancelled_tried_again_and_moved_to_the_top() {
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        let add = |title: &str, priority: i64, after: Option<i64>| s.add_task(&NewTask { product: "shop", role: "engineer", title, priority, after, ..Default::default() }, 0.0).unwrap();
+        let a = add("First", 5, None);
+        let b = add("Second", 0, Some(a));
+        let c = add("Third", 2, None);
+        let (_, waiting) = s.cancel(a, 1.0).unwrap();
+        assert_eq!(waiting, [b], "the task that waits for it is named");
+        assert_eq!(s.task(a).unwrap().unwrap().status, CANCELLED);
+        assert_eq!(s.next_task().unwrap().unwrap().id, c, "the supervisor skips a cancelled task");
+        assert!(s.cancel(a, 1.0).is_err(), "a cancelled task is final");
+        s.bump_attempts(a).unwrap();
+        s.retry(a, 2.0).unwrap();
+        let t = s.task(a).unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.attempts), ("queued", 0));
+        assert!(s.retry(c, 2.0).is_err(), "only a failed or cancelled task is tried again");
+        assert_eq!(s.top(c, 3.0).unwrap(), 6);
+        assert_eq!(s.next_task().unwrap().unwrap().id, c);
+        s.set_status(a, "done", None, None, 4.0).unwrap();
+        assert!(s.top(a, 4.0).is_err() && s.cancel(a, 4.0).is_err() && s.top(99, 4.0).is_err());
+    }
 
     #[test]
     fn the_queue_runs_highest_priority_then_oldest() {
@@ -1153,7 +1599,7 @@ mod tests {
         s.auto_answer(id, "utils", 7.0).unwrap();
         s.set_status(id, "running", None, None, 8.0).unwrap();
         let err = s.reply(id, "helpers", 9.0).unwrap_err().to_string();
-        assert!(err.contains("jazari answered it"), "{err}");
+        assert!(err.starts_with("Already answered by jazari at "), "{err}");
         assert_eq!(s.task(id).unwrap().unwrap().auto_answers, 2);
     }
 
@@ -1246,5 +1692,78 @@ mod tests {
         assert_eq!(s.tokens_since(0.0).unwrap(), 4655);
         assert_eq!(s.tokens_since(200.0).unwrap(), 3455, "a run that ended exactly at the start counts");
         assert_eq!(s.tokens_since(301.0).unwrap(), 0);
+        // Per Claude token: a run recorded without one counts as the default token's.
+        s.add_run(&Run { task: id, ended: 400.0, input: 7, token: Some("work".into()), ..Default::default() }).unwrap();
+        s.add_run(&Run { task: id, ended: 400.0, input: 3, token: Some("default".into()), ..Default::default() }).unwrap();
+        assert_eq!(s.tokens_since_on(300.0, "default").unwrap(), 3 + 55);
+        assert_eq!(s.tokens_since_on(300.0, "work").unwrap(), 7);
+        assert_eq!(s.runs_for(id).unwrap().last().unwrap().token.as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn cost_history_gives_each_run_s_tokens_with_its_task_and_keeps_the_estimate() {
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        let work = s.add_task(&NewTask { product: "shop", role: "engineer", title: "Build it", brief: "abcd", ..Default::default() }, 0.0).unwrap();
+        let fix = s.add_task(&NewTask { product: "shop", role: "engineer", title: "Fix: it", kind: "work", round: 1, ..Default::default() }, 0.0).unwrap();
+        let eval = s.add_task(&NewTask { product: "shop", role: "evaluator", title: "Evaluate: it", kind: "eval", round: 1, ..Default::default() }, 0.0).unwrap();
+        s.add_run(&Run { task: work, input: 1000, output: 200, estimate: Some(5000), ..Default::default() }).unwrap();
+        s.add_run(&Run { task: fix, input: 300, output: 30, outcome: "done".into(), ..Default::default() }).unwrap();
+        s.add_run(&Run { task: eval, input: 0, output: 0, outcome: "failed".into(), ..Default::default() }).unwrap();
+        s.add_run(&Run { task: eval, input: 900, output: 1, outcome: "limited".into(), ..Default::default() }).unwrap();
+        s.add_run(&Run { task: eval, input: 400, output: 50, outcome: "done".into(), ..Default::default() }).unwrap();
+        let h = s.cost_history(10).unwrap();
+        let row = |kind: &str, role: &str, fix: bool, tokens: u64, brief_len: usize| CostSample { kind: kind.into(), role: role.into(), fix, tokens, brief_len };
+        // Newest first; a refused run and a run with no tokens are left out; a judge of round 1 is not a fix.
+        assert_eq!(h, vec![row("eval", "evaluator", false, 450, 0), row("work", "engineer", true, 330, 0), row("work", "engineer", false, 1200, 4)]);
+        assert_eq!(s.cost_history(1).unwrap().len(), 1);
+        assert_eq!(s.runs_for(work).unwrap()[0].estimate, Some(5000));
+    }
+
+    #[test]
+    fn ready_tasks_are_in_queue_order_without_held_products_or_tasks_that_wait() {
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        s.add_product("blog", "/b", 0.0).unwrap();
+        let add = |product: &str, title: &str, priority: i64, after: Option<i64>| {
+            s.add_task(&NewTask { product, role: "engineer", title, priority, after, ..Default::default() }, 0.0).unwrap()
+        };
+        let low = add("shop", "low", 0, None);
+        let high = add("shop", "high", 5, None);
+        let blog = add("blog", "blog", 1, None);
+        let later = add("shop", "later", 9, Some(low));
+        let gone = add("shop", "gone", 9, None);
+        s.cancel(gone, 1.0).unwrap();
+        let ids = |held: &[String]| s.ready_tasks_except(held).unwrap().iter().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!(ids(&[]), vec![high, blog, low], "{later} waits for {low} to land");
+        assert_eq!(ids(&["blog".to_string()]), vec![high, low]);
+        assert_eq!(s.next_task_except(&[]).unwrap().map(|t| t.id), Some(high));
+    }
+}
+
+#[cfg(test)]
+mod bot_tests {
+    use super::*;
+
+    #[test]
+    fn an_old_chat_links_table_gets_the_bot_key_and_keeps_its_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE chat_links (chat_message_id INTEGER PRIMARY KEY, message INTEGER, task INTEGER, discussion INTEGER,
+                 body TEXT NOT NULL DEFAULT '', buttons TEXT NOT NULL DEFAULT '[]', at REAL NOT NULL);
+             INSERT INTO chat_links (chat_message_id, task, at) VALUES (57, 4, 1.0);",
+        )
+        .unwrap();
+        let s = Store::init(conn).unwrap();
+        assert_eq!(s.chat_link("default", 57).unwrap().unwrap().task, Some(4), "the old row belongs to the default bot");
+        assert!(s.chat_link("alerts", 57).unwrap().is_none(), "another bot's message 57 is another message");
+        s.link_chat_message(&ChatLink { bot: "alerts".into(), chat_message_id: 57, task: Some(9), ..Default::default() }, 2.0).unwrap();
+        assert_eq!(s.chat_link("alerts", 57).unwrap().unwrap().task, Some(9));
+        assert_eq!(s.chat_link("default", 57).unwrap().unwrap().task, Some(4), "the old bot's link stays");
+        // Running the migration again changes nothing.
+        add_bot_columns(s.conn()).unwrap();
+        assert_eq!(s.chat_link("default", 57).unwrap().unwrap().task, Some(4));
+        let cols: Vec<String> = s.conn().prepare("SELECT name FROM pragma_table_info('cards')").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+        assert!(cols.iter().any(|c| c == "bot"));
     }
 }

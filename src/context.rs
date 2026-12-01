@@ -271,6 +271,12 @@ fn allowed_past_block(raw: &Value, me: &Me) -> bool {
     is_handoff_as(cmd, me) || is_jazari_read(cmd, me) || is_read_only_git(cmd)
 }
 
+/// Whether a tool call may run while a guard refuses work until a handoff: the context block, or
+/// the usage limit block. `exe` is the jazari binary the handoff must run.
+pub(crate) fn allowed_while_blocked(raw: &Value, exe: &str) -> bool {
+    allowed_past_block(raw, &Me { exe: Path::new(exe), cwd: raw["cwd"].as_str().map(Path::new) })
+}
+
 /// The jazari binary that a command must run to count as jazari, and the folder the command runs
 /// in. A relative path in the command (`./target/debug/jazari`) is resolved against that folder,
 /// which can differ from the hook's own folder.
@@ -335,7 +341,7 @@ fn is_this_jazari(exe: &str, me: &Me) -> bool {
 }
 
 /// A jazari command that only reads, or `jazari watch context --allow` (which asks the user
-/// first): `jazari watch context|status|system|say`, with no other shell syntax.
+/// first): `jazari watch context|usage-guard|status|system|say`, with no other shell syntax.
 fn is_jazari_read(cmd: &str, me: &Me) -> bool {
     if cmd.contains([';', '&', '|', '`', '$', '<', '>', '(', ')', '\n']) {
         return false;
@@ -346,7 +352,7 @@ fn is_jazari_read(cmd: &str, me: &Me) -> bool {
         other => other,
     };
     match sub {
-        Some("context") => !cmd.contains("--warn") && !cmd.contains("--block"),
+        Some("context" | "usage-guard") => !cmd.contains("--warn") && !cmd.contains("--block"),
         Some("status" | "system" | "say") => true,
         _ => false,
     }
@@ -382,7 +388,7 @@ fn block_decision(raw: &Value, id: &str, pct: f64, block: u32, dir: &Path, exe: 
         let _ = std::fs::remove_file(&marker);
         return None;
     }
-    if marker.exists() || allowed_past_block(raw, &Me { exe: Path::new(exe), cwd: raw["cwd"].as_str().map(Path::new) }) {
+    if marker.exists() || allowed_while_blocked(raw, exe) {
         return None;
     }
     let jazari = crate::terminal::sh_quote(exe);
@@ -403,7 +409,7 @@ fn block_decision(raw: &Value, id: &str, pct: f64, block: u32, dir: &Path, exe: 
 /// A subagent's tool calls carry the parent's session id and their own `agent_id`. Only the main
 /// agent may take the once-per-crossing warning: a subagent would use it up, and the handoff it is
 /// told to run would end the main session.
-fn from_subagent(raw: &Value) -> bool {
+pub(crate) fn from_subagent(raw: &Value) -> bool {
     raw.get("agent_id").is_some_and(|a| !a.is_null())
 }
 

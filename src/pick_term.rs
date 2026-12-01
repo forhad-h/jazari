@@ -83,10 +83,9 @@ impl Picker {
 
     pub fn draw(&self, f: &mut Frame, area: Rect) {
         let dim = |s: String| Span::styled(s, Style::new().fg(Color::DarkGray));
-        let mut lines = vec![Line::from(dim(format!("Every session starts with \"Working with jazari\" ({ALWAYS}). Tick more:"))), Line::from("")];
+        let mut lines = vec![Line::from(Span::styled("Prompts", Style::new().bold())), crate::ui::locked_jazari_row()];
         let mut cursor_line = 0;
         let first_skill = self.library.iter().position(|r| r.kind == Kind::Skill);
-        lines.push(Line::from(Span::styled("Prompts", Style::new().bold())));
         for (i, rule) in self.library.iter().enumerate() {
             if Some(i) == first_skill {
                 lines.push(Line::from(""));
@@ -190,6 +189,7 @@ mod tests {
             t.draw(|f| p.draw(f, f.area())).unwrap();
             let text: String = t.backend().buffer().content().iter().map(|c| c.symbol()).collect();
             assert!(text.contains("[x] coordination title") && text.contains("Skills"), "{w}x{h}");
+            assert!(text.contains("[x] Working with jazari · always on"), "{w}x{h}");
             p.on_key(KeyCode::Enter);
             t.draw(|f| p.draw(f, f.area())).unwrap();
             let text: String = t.backend().buffer().content().iter().map(|c| c.symbol()).collect();

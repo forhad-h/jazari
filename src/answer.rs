@@ -573,11 +573,11 @@ pub fn run(a: AnswerArgs) -> anyhow::Result<()> {
     } else if enabled() {
         let how = if crate::presence::available() { "an allow or an answer asks for Touch ID or your password" } else { "only a deny can be sent from here" };
         if !crate::install::answer_hook_present() {
-            println!("jazari's answer hook is missing from Claude Code's settings, so no prompt reaches the dashboard. `jazari watch answer --on` adds it back.");
+            println!("jazari's answer hook is missing from Claude Code's settings, so no prompt reaches the dashboard. `jazari watch answering on` adds it back.");
         }
         println!("Answering from the dashboard is on: a prompt waits {} s for you in the dashboard (key r), {how}, and the terminal prompt stays open.", wait_secs());
     } else {
-        println!("Answering from the dashboard is off. Turn it on with `jazari watch answer --on`.");
+        println!("Answering from the dashboard is off. Turn it on with `jazari watch answering on`.");
     }
     Ok(())
 }

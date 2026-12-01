@@ -83,9 +83,9 @@ pub struct Manifest {
 /// The command line form of a build command, when it has one.
 fn cli(name: &str) -> Option<String> {
     match name {
-        "help" | "ask" | "team" | "quit" => None,
+        "help" | "team" | "quit" => None,
         "add" => Some("jazari build product add".into()),
-        "run" => Some("jazari build run-job".into()),
+        "run" => Some("jazari build job".into()),
         "autoanswer" => Some("jazari build auto-answer".into()),
         _ => Some(format!("jazari build {name}")),
     }
@@ -117,8 +117,8 @@ pub fn data() -> Manifest {
                 days_pro: j.days[0],
                 days_max5: j.days[1],
                 days_max20: j.days[2],
-                run_now: format!("/run {} [product]", j.key),
-                cli: format!("jazari build run-job {} [product]", j.key),
+                run_now: format!("/job {} [product]", j.key),
+                cli: format!("jazari build job {} [product]", j.key),
             })
             .collect(),
         team_files: TEAM_FILES.iter().map(|&(path, what)| TeamFile { path, what }).collect(),
@@ -152,7 +152,7 @@ fn commands_md(m: &Manifest) -> String {
 fn jobs_md(m: &Manifest) -> String {
     let mut out = vec![
         "## Scheduled jobs".to_string(),
-        "A product in autonomous mode (`/mode autonomous`) runs these on its own when its queue is empty. Days between runs are for Pro / Max 5x / Max 20x. To run one now as a normal task: `/run <job> [product]`, or `jazari build run-job <job> [product]`.".into(),
+        "A product in autonomous mode (`/mode autonomous`) runs these on its own when its queue is empty. Days between runs are for Pro / Max 5x / Max 20x. To run one now as a normal task: `/job <job> [product]`, or `jazari build job <job> [product]`.".into(),
     ];
     for j in &m.jobs {
         out.push(format!("- `{}`: {}. Role `{}`. Every {}/{}/{} days.", j.key, j.title, j.role, j.days_pro, j.days_max5, j.days_max20));
@@ -219,7 +219,7 @@ mod tests {
         for (path, _) in TEAM_FILES {
             assert!(text.contains(path), "{path} is missing");
         }
-        assert!(text.contains("`/run [job] [product]`") && text.contains("jazari build run-job"));
+        assert!(text.contains("`/job [job] [product]`") && text.contains("jazari build job"));
         assert!(text.len() < MAX_BYTES, "the manifest is {} bytes", text.len());
         let short = render_short();
         assert!(short.contains("`red-team`: Red-team the app") && short.len() < text.len() / 2 + 1024, "{} bytes", short.len());

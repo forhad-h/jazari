@@ -305,7 +305,10 @@ pub fn run(args: UpdateArgs) -> anyhow::Result<()> {
 
     if !is_newer(&latest, CURRENT) {
         println!("{green}✓ You're on the latest version.{reset}");
-        refresh_hooks_here();
+        // `--check` only shows the versions, so it changes no settings.
+        if !args.check {
+            refresh_hooks_here();
+        }
         println!("{}", auto_hint(state.auto));
         return Ok(());
     }

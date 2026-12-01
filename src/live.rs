@@ -102,7 +102,7 @@ pub fn status(a: StatusArgs) -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
         format => {
-            crate::report::print(&table, format);
+            crate::report::print_or(&table, format, "No live Claude Code sessions.");
             if let Some((five, seven)) = limits {
                 let fmt = |label: &str, w: Option<RateWindow>| {
                     w.map(|w| match w.resets_at {

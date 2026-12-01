@@ -180,9 +180,30 @@ pub fn parse_updates(result: &Value) -> (Vec<Update>, Option<i64>) {
 
 pub struct Bot<T: Transport> {
     pub transport: T,
+    /// The id of the saved bot this is (`jazari.telegram_bots`), such as `default`. Telegram
+    /// counts message ids per bot, so the ledger keeps this id beside each message id it stores.
+    pub account: String,
 }
 
 impl<T: Transport> Bot<T> {
+    /// The `default` bot over `transport`.
+    #[cfg(test)]
+    pub fn new(transport: T) -> Self {
+        Bot { transport, account: super::accounts::DEFAULT.into() }
+    }
+
+    /// The saved bot `account` over `transport`.
+    pub fn of(account: &str, transport: T) -> Self {
+        Bot { transport, account: account.into() }
+    }
+
+    /// The bot's numeric id and @username, from `getMe`. Neither is secret.
+    pub fn me(&self) -> anyhow::Result<(i64, String)> {
+        let me = self.transport.call("getMe", &[], 0)?;
+        let id = me["id"].as_i64().ok_or_else(|| anyhow::anyhow!("Telegram sent no bot id"))?;
+        Ok((id, me["username"].as_str().unwrap_or("your bot").to_string()))
+    }
+
     /// The bot's @username.
     pub fn username(&self) -> anyhow::Result<String> {
         let me = self.transport.call("getMe", &[], 0)?;
@@ -276,6 +297,13 @@ impl<T: Transport> Bot<T> {
     /// Stops the spinner on a pressed button.
     pub fn answer_button(&self, callback: &str) {
         let _ = self.transport.call("answerCallbackQuery", &[("callback_query_id", callback.to_string())], 0);
+    }
+
+    /// Stops the spinner on a pressed button and shows `text` over the chat for a moment, with no
+    /// new message. Telegram shows at most 200 characters.
+    pub fn answer_button_saying(&self, callback: &str, text: &str) {
+        let text = crate::hook::truncate(&redact(text), 200);
+        let _ = self.transport.call("answerCallbackQuery", &[("callback_query_id", callback.to_string()), ("text", text)], 0);
     }
 }
 
@@ -481,7 +509,7 @@ pub mod tests {
 
     #[test]
     fn send_redacts_and_names_the_chat() {
-        let bot = Bot { transport: Fake::default() };
+        let bot = Bot::new(Fake::default());
         bot.send(42, "key sk-ant-api03-abcdefghijklmnop").unwrap();
         let calls = bot.transport.calls.borrow();
         assert_eq!(calls[0].0, "sendMessage");
@@ -496,7 +524,7 @@ pub mod tests {
 
     #[test]
     fn sends_return_the_message_id_and_edits_and_reactions_name_it() {
-        let bot = Bot { transport: Fake::default() };
+        let bot = Bot::new(Fake::default());
         bot.transport.replies.borrow_mut().extend([json!({"message_id": 71}), json!({"message_id": 72}), json!(true)]);
         assert_eq!(bot.send_card(42, "hi", &[]).unwrap(), Some(71));
         assert_eq!(bot.reply(42, 9, "M3 · feedback · saved", &[]).unwrap(), Some(72));
@@ -520,8 +548,8 @@ pub mod tests {
 
     #[test]
     fn an_edit_that_changes_nothing_is_not_an_error() {
-        assert!(Bot { transport: Refuses("Telegram refused editMessageText: Bad Request: message is not modified") }.edit(1, 2, "x", &[]).is_ok());
-        assert!(Bot { transport: Refuses("Telegram couldn't be reached") }.edit(1, 2, "x", &[]).is_err());
+        assert!(Bot::new(Refuses("Telegram refused editMessageText: Bad Request: message is not modified")).edit(1, 2, "x", &[]).is_ok());
+        assert!(Bot::new(Refuses("Telegram couldn't be reached")).edit(1, 2, "x", &[]).is_err());
     }
 
     #[test]

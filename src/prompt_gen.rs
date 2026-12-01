@@ -918,7 +918,7 @@ mod tests {
         let first = stdin_text(&Request { idea: "  stop over-explaining in PRs \n".into(), ..Request::default() });
         assert_eq!(first, "<rough_idea>\nstop over-explaining in PRs\n</rough_idea>\n", "an idea not about jazari gets no manifest");
         let about = stdin_text(&Request { idea: "a prompt that starts Jazari's red-teaming".into(), ..Request::default() });
-        assert!(about.contains("<jazari_manifest>\n# jazari manifest") && about.contains("`/run [job] [product]`") && about.contains("`red-team`: Red-team the app"));
+        assert!(about.contains("<jazari_manifest>\n# jazari manifest") && about.contains("`/job [job] [product]`") && about.contains("`red-team`: Red-team the app"));
         let again = stdin_text(&Request {
             idea: "idea".into(),
             name: "Short PRs".into(),

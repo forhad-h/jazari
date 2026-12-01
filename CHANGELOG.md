@@ -5,9 +5,81 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- The pinned window lists only sessions that work or need you; idle and ended sessions are left out
+- The pinned window shows the machine and jazari's own use in two short lines, with context and the 5-hour limit at the bottom
+- `jazari build claude`: save several Claude tokens, set their order, mark one "don't use", or remove one
+- Automatic token switching (off by default): when the first token is full, the next task runs on the next one
+- jazari's own model calls (sorting, discussions, judges, retro) run on its Claude token in use
+- The scheduler picks the token for each task: each token has its own usage, refusals, plan, caps and budget
+- A refused run stops only its own token; the work goes back to the first token after its window resets
+- The plan's reserve for your own sessions is kept only on a token marked `--mine`
+- `/limits`, `/status` and the Build view name the Claude token in use and show one line per token
+- `jazari build telegram bots|add|pair|use|remove`: save several Telegram bots and choose the one in use
+- A bot switch moves the open cards to the new bot; a running bridge follows at its next round
+- Settings view: rows for the Claude tokens, automatic switching and the Telegram bot
+- Usage limit guard: at 90% of the 5-hour or 7-day window, each session is told once to write a handoff
+- Usage limit guard: at 98%, only reading, searching and the handoff run until the window resets
+- `jazari watch usage-guard` shows the usage and sets the levels (`--warn`, `--block`); Settings view has both rows
+- jazari estimates each task's tokens from earlier runs and starts only work that fits in its token caps
+- A task that doesn't fit waits for the reset with a reason; smaller tasks and urgent fixes can go first
+- `/limits`, `/status` and the Build view show the token budget left, the next reset and why a task waits
+- Build view: a "Now" line says what the supervisor does, and each task shows its step or why it is blocked or failed
+- Build view: `esc` and `B` leave the view while a `/` command runs; its reply shows when you open the view again
+- An empty session list shows a "Next" block: the Build view, `jazari build new` and `jazari build telegram pair`
+- The `c` launch list shows "Working with jazari · always on" as a locked row
+- Disk cleanup: one line says how much disk is used, how much jazari found, and how much is not explained
+- Disk cleanup: a space map lists the largest folders that no item explains
+- Disk cleanup view (`D`): the summary line and the space map show too; `R` also measures the home folder again
+- Disk cleanup: build output in old worktrees can go, even when the worktree itself is kept
+- Disk cleanup: more caches, old Xcode device symbols, unused Hugging Face models, Ollama models and unavailable simulators
+- Disk cleanup: Docker Desktop's disk image, and build output kept for a busy project, are reported with their size
 - `jazari --help`, `jazari watch --help` and `jazari build --help` list the most used commands first, with a "Start here" line
 - The README is now a short front door, and the full guide moved to the `docs/` folder
 - A command piped into `head` no longer prints a panic when the pipe closes, and exits with code 141
+- `/discuss #24` or `/discuss <text>`: talk a task or a product through with follow-up questions
+- A discussion offers up to 3 ways to settle as buttons: answer the task, add an idea or a task, or save feedback or a preference
+- `/threads` lists the discussions, and `/done [settled]` closes the current one; they also work in Telegram
+- The footer shows at most 8 keys, the most useful for the selected row first; `?` lists every key of the view
+- `q` and `esc` go back one level in every view and box; only `q` on the session list quits jazari
+- `esc` on the session list no longer quits jazari
+- `enter` no longer closes session details or Build task details; `esc` or `q` goes back
+- Every confirmation says what will happen: `y` confirms, and any other key cancels
+- Build view: `n` denies an approval (`d` still works for this release), and `y` then confirms it
+- Build view: one key picks an option, then Touch ID confirms it, with no second press
+- Build view: on a computer without Touch ID, answers and picked options are sent and recorded in the actions log
+- Disk cleanup: `c` asks Claude about the data-holding items after a `y`, because it uses Claude usage
+- Disk cleanup: `R` rescans (`r` still works for this release)
+- Prompt writer: `y` discards an unsaved draft, and any other key keeps it
+- Build view: `c` opens a chat about the selected task, and `C` a chat about the product
+- The chat view shows the discussion as a transcript, with an input box that is always ready
+- In the chat view, `alt+1`-`3` settles with a button, `ctrl+t` lists the discussions and `ctrl+d` closes one
+- Telegram: every card about a task has a 💬 Discuss button; a discussion never approves or answers by itself
+- Telegram: a normal message goes into the discussion that you used in the last 30 minutes, with a header and a Done button
+- Telegram: a reply to a discussion's reply or to an approval card goes into a discussion
+- Telegram: a card or reply that you decide with a button loses its buttons and says what you chose and when
+- Telegram: a second tap on an old button shows a short note and sends no new message
+- Telegram: a discussion shows 👀 on your message while it thinks, with no extra message
+- Telegram: question cards say "Or reply to this card with your answer"
+- An answer from the dashboard, the shell, the command line or jazari also updates the Telegram card and says where it came from
+- A task answers only once: a second answer from any place says "Already answered …" and changes nothing
+- An old card's button never answers a newer question of the same task
+- The Build view shows where a task's last answer came from, for example "Answered from Telegram"
+- New names: `jazari build supervisor`, `jazari build job` and `/job`, `jazari watch answering on|off`; the old names still work
+- `/cancel`, `/retry` and `/top` (and `jazari build cancel|retry|top`) cancel a task, queue it again, or move it to the top
+- `jazari build ask <question>` asks about the work from the command line, like `/ask`
+- `/status`, `/new`, `/idea`, `/task`, `/job` and `/retry` say when the supervisor is not running, and how to start it
+- Commands that start work name the next command, and the command line names command lines, not slash commands
+- `/idea shop …` asks "Is 'shop' the product?" when shop is not the current product
+- An unknown product name gets the list of products, for example "No product named 'webb'. Products: web, notes."
+- The product is optional in `jazari build idea|task|mode|feedback|auto-answer|ci`; `--product` names it
+- `jazari build pause --for 2h` works like `jazari watch pause`, and `/auto-answer` works like `/autoanswer`
+- `jazari build status`, `tasks` and `limits` take `--format json`, and every `jazari build` argument has help text
+- Without Touch ID, an answer typed in the build shell is sent and recorded in the actions log; approvals still need it
+- `jazari watch status` says "No live Claude Code sessions." when there are none
+- `jazari install` ends with the next commands to run
+- Fix: `jazari update --check` no longer changes Claude Code's settings
+- Build view: an answer typed in the `/` line also works on a computer without Touch ID, and the actions log records it
+- The background service and the build shell start the supervisor with `jazari build supervisor`, and the messages use `jazari watch answering on`
 
 ## 1.1.7 - 2026-12-01
 
