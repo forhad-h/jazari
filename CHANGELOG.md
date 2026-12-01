@@ -5,6 +5,7 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- An agent team's lead spawns a teammate for each task and only manages, so its own tokens go to planning and checking
 - At the disk warning level, jazari goes on to tier B (unused Docker images, idle node_modules) when tier A is not enough
 - With automatic cleanup on, the disk warning lets sessions go on with their work, without a handoff
 - `jazari watch clean --auto-clean-tier-b on|off` and a Settings row turn automatic tier B cleanup on or off
