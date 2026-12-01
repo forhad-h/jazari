@@ -229,7 +229,11 @@ const NEW_COLUMNS: [(&str, &str); 12] = [
 /// What a task is: `work` builds; `eval`, `review` and `security` judge a branch before it merges.
 pub const KINDS: [&str; 4] = ["work", "eval", "review", "security"];
 
-pub const STATUSES: [&str; 5] = ["queued", "running", "done", "blocked", "failed"];
+pub const STATUSES: [&str; 6] = ["queued", "running", "done", "blocked", "failed", "cancelled"];
+
+/// A task the founder cancelled. It is final: the supervisor never starts it, and a run that was
+/// going on when it was cancelled is not merged.
+pub const CANCELLED: &str = "cancelled";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Product {
@@ -907,6 +911,48 @@ impl Store {
         Ok(())
     }
 
+    /// Cancels a task that is queued, blocked or running. Returns the task as it was, and the
+    /// queued tasks that wait for it to land, which can't start now.
+    pub fn cancel(&self, id: i64, now: f64) -> anyhow::Result<(Task, Vec<i64>)> {
+        let t = self.task(id)?.ok_or_else(|| anyhow::anyhow!("no task #{id}"))?;
+        anyhow::ensure!(matches!(t.status.as_str(), "queued" | "blocked" | "running"), "task #{id} is {} already, so there is nothing to cancel", t.status);
+        self.conn.execute(
+            "UPDATE tasks SET status = ?2, question = NULL, approval = NULL, summary = 'Cancelled by the founder.', updated = ?3 WHERE id = ?1",
+            params![id, CANCELLED, now],
+        )?;
+        let mut st = self.conn.prepare("SELECT id FROM tasks WHERE after_task = ?1 AND status = 'queued' ORDER BY id")?;
+        let waiting = st.query_map([id], |r| r.get(0))?.collect::<Result<Vec<i64>, _>>()?;
+        Ok((t, waiting))
+    }
+
+    /// Queues a failed or cancelled task again, with its attempts reset.
+    pub fn retry(&self, id: i64, now: f64) -> anyhow::Result<Task> {
+        let t = self.task(id)?.ok_or_else(|| anyhow::anyhow!("no task #{id}"))?;
+        anyhow::ensure!(
+            matches!(t.status.as_str(), "failed" | CANCELLED),
+            "task #{id} is {}. Only a failed or cancelled task can be tried again{}",
+            t.status,
+            if t.status == "blocked" { "; this one waits for your answer (/answer)" } else { "" }
+        );
+        self.conn.execute("UPDATE tasks SET status = 'queued', attempts = 0, updated = ?2 WHERE id = ?1", params![id, now])?;
+        Ok(t)
+    }
+
+    /// Moves a queued task to the top of its product's queue: one above the highest priority of
+    /// the product's other queued tasks. Returns the new priority.
+    pub fn top(&self, id: i64, now: f64) -> anyhow::Result<i64> {
+        let t = self.task(id)?.ok_or_else(|| anyhow::anyhow!("no task #{id}"))?;
+        anyhow::ensure!(t.status == "queued", "task #{id} is {}, not queued, so it has no place in the queue", t.status);
+        let highest: Option<i64> = self.conn.query_row(
+            "SELECT MAX(priority) FROM tasks WHERE product = ?1 AND status = 'queued' AND id != ?2",
+            params![t.product, id],
+            |r| r.get(0),
+        )?;
+        let priority = highest.map_or(t.priority, |h| (h + 1).max(t.priority));
+        self.conn.execute("UPDATE tasks SET priority = ?2, updated = ?3 WHERE id = ?1", params![id, priority, now])?;
+        Ok(priority)
+    }
+
     /// Counts one more failed attempt and returns the new count.
     pub fn bump_attempts(&self, id: i64) -> anyhow::Result<i64> {
         self.conn.execute("UPDATE tasks SET attempts = attempts + 1 WHERE id = ?1", [id])?;
@@ -1308,6 +1354,30 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_task_can_be_cancelled_tried_again_and_moved_to_the_top() {
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        let add = |title: &str, priority: i64, after: Option<i64>| s.add_task(&NewTask { product: "shop", role: "engineer", title, priority, after, ..Default::default() }, 0.0).unwrap();
+        let a = add("First", 5, None);
+        let b = add("Second", 0, Some(a));
+        let c = add("Third", 2, None);
+        let (_, waiting) = s.cancel(a, 1.0).unwrap();
+        assert_eq!(waiting, [b], "the task that waits for it is named");
+        assert_eq!(s.task(a).unwrap().unwrap().status, CANCELLED);
+        assert_eq!(s.next_task().unwrap().unwrap().id, c, "the supervisor skips a cancelled task");
+        assert!(s.cancel(a, 1.0).is_err(), "a cancelled task is final");
+        s.bump_attempts(a).unwrap();
+        s.retry(a, 2.0).unwrap();
+        let t = s.task(a).unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.attempts), ("queued", 0));
+        assert!(s.retry(c, 2.0).is_err(), "only a failed or cancelled task is tried again");
+        assert_eq!(s.top(c, 3.0).unwrap(), 6);
+        assert_eq!(s.next_task().unwrap().unwrap().id, c);
+        s.set_status(a, "done", None, None, 4.0).unwrap();
+        assert!(s.top(a, 4.0).is_err() && s.cancel(a, 4.0).is_err() && s.top(99, 4.0).is_err());
+    }
 
     #[test]
     fn the_queue_runs_highest_priority_then_oldest() {

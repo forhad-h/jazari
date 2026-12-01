@@ -46,7 +46,7 @@ jazari build service uninstall             # stop and remove both; the logs stay
 - Stop any bridge you started by hand first. Only one bridge can run at a time. If another copy
   is still running, the service keeps stopping and starting again every minute, and
   `service status` tells you.
-- Other systems are not supported yet. There, run `jazari build bridge` and `jazari build run` in
+- Other systems are not supported yet. There, run `jazari build bridge` and `jazari build supervisor` in
   tmux or a terminal that stays open.
 
 Telegram controls only jazari's own work: products, tasks, the workers' questions and approvals,
@@ -58,14 +58,15 @@ jazari dashboard. In the paired chat:
 | `/help`, `/help all` | The main commands and the guides, or every command |
 | `/status` | Products, tasks, the usage at the last run, and the machine's disk and memory |
 | `/products`, `/use <product>` | List the products, and choose the current product |
-| `/new <name> <idea>`, `/idea [product] <idea>`, `/task [product] <title>` | Start a product, give one a new idea, or queue one task (see Building products) |
-| `/run [job] [product]` | Run a scheduled job now as a normal task, for example `/run red-team`. `/run` alone lists the jobs |
+| `/new <name> <idea>`, `/idea [product] <idea>`, `/task [product] <title>` | Start a product, give one a new idea, or queue one task (see Building products). If the first word names a product other than the current one, jazari asks "Is 'shop' the product?" with two buttons |
+| `/job [job] [product]` | Run a scheduled job now as a normal task, for example `/job red-team`. `/job` alone lists the jobs. The old name `/run` still works |
 | `/tasks [product]` | What the team is doing, and what waits for you |
+| `/cancel <task>`, `/retry <task>`, `/top <task>` | Cancel a task (a running worker stops), queue a failed or cancelled task again, or move a queued task to the top of its product's queue |
 | `/answer <task> <answer>` | Answer a task's question |
 | `/approve <task>`, `/deny <task>` | Decide on a deploy, spend or contact. The buttons do the same |
 | `/accept <id>`, `/ignore <id>` | Decide on a proposal: a new check, or a change from the team retro |
 | `/feedback`, `/prefer`, `/prefs`, `/forget` | Your preferences. See "It learns how you like the work" in Building products |
-| `/mode [product] normal\|autonomous`, `/autoanswer [product] on\|off` | How a product works, and who answers routine questions |
+| `/mode [product] normal\|autonomous`, `/autoanswer [product] on\|off` (or `/auto-answer`) | How a product works, and who answers routine questions |
 | `/ci [product] on\|off` | Run the product's GitHub CI on each task branch before it merges. See "CI on GitHub" in [build.md](build.md). You turn it on only at your computer |
 | `/pause [30m\|2h\|1d]` and `/resume` | Pause product work: the supervisor starts no new task. Your own sessions are not affected |
 | `/limits`, `/plan` | The usage and your caps, and your Claude plan |
@@ -94,7 +95,12 @@ model call. The build shell sorts a normal message in the same way. You type the
 choice instead of a tap.
 
 A command that takes a product reads its first word. When that word is the exact name of a product,
-it is the product. Otherwise jazari uses the current product, which `/use` sets. A new product
+it is the product. Otherwise jazari uses the current product, which `/use` sets. For `/idea` and
+`/task`, a first word that names a product other than the current one is not taken at once. jazari
+asks "Is 'shop' the product?" with two buttons: one queues the rest of the text for shop, and the
+other queues the whole text for the current product. A product name that does not exist gets the
+list of products. When the supervisor is not running, `/status`, `/new`, `/idea`, `/task`, `/job`
+and `/retry` say so, because nothing starts until it runs. A new product
 becomes the current product, and so does the only product. Each reply starts with the product's
 name in brackets, for example `[shop] Idea queued as task #43`. So you can see at once which product
 a command went to.

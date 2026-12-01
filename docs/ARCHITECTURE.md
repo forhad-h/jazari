@@ -140,7 +140,7 @@ Every file in `src/` is named once in these tables.
 | Files | What they do |
 |---|---|
 | `app.rs` | Dashboard state and the `tick()` loop |
-| `app/workers.rs` | The workers of `jazari build run` as dashboard rows |
+| `app/workers.rs` | The workers of `jazari build supervisor` as dashboard rows |
 | `ui.rs` | Draws the screens, and holds the footer key hints |
 | `term.rs`, `terminal.rs` | Keeps complex text aligned, and opens a new terminal |
 | `watch.rs` | `jazari guard`: the background disk watcher |

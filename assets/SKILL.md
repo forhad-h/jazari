@@ -34,22 +34,23 @@ skills). Use the lines below as written.
 jazari watch say "what this session is doing"            # shown on this session in jazari's dashboard
 jazari watch say --attention "what you need from the user" # also notifies the user
 jazari build notify "short note for the user"      # send it to the user's paired Telegram chat (if set up)
-jazari build status | tasks | products | prefs | quality | retro | limits # jazari: its state, the queue, the products, the founder's preferences, gate pass rates, the team retro, usage
+jazari build status | tasks | products | prefs | quality | retro | limits # jazari: its state, the queue, the products, the founder's preferences, gate pass rates, the team retro, usage (status, tasks and limits: --format json)
 jazari build limits --max-5h 40 --max-7d 30         # the founder's caps on jazari's usage (--max-tokens-5h 2M, "off", --clear); only when the user asks
 jazari build new|idea|feedback|prefer|forget|mode   # jazari: start or steer products (see `jazari build --help`)
-jazari build pause 2h | resume | plan max5         # change what jazari does on its own; jazari asks the user first, so only when the user asks
-jazari build ci <product> on|off                    # run the product's GitHub CI on each task branch; jazari asks the user first, so only when the user asks
+jazari build pause --for 2h | resume | plan max5   # change what jazari does on its own; jazari asks the user first, so only when the user asks
+jazari build ci [<product>] on|off                  # run the product's GitHub CI on each task branch; jazari asks the user first, so only when the user asks
                                                     # never run `jazari build` with no command or pipe into it: it is the user's build shell, and jazari asks the user first
 jazari build report <task> --ai                     # what jazari did for a build task and why: the full report
 jazari build reports                                # every task report, newest first
 jazari build messages [<id>] --format json          # the user's Telegram messages to jazari: status and effect of each, or one message's trail
 jazari build discuss [#<task>|<product>] <question> # ask about a task or a product in the user's discussion; prints the answer and the ways to settle; only when the user asks
 jazari build threads                                # the user's discussions, newest first
-jazari build run-job [<job>] [<product>]            # queue a scheduled job (bugs, red-team, ux, …) now as a task; no job: list them; only when the user asks
+jazari build job [<job>] [<product>]                # queue a scheduled job (bugs, red-team, ux, …) now as a task; no job: list them; only when the user asks
+jazari build cancel|retry|top <task>                # cancel a task, queue a failed or cancelled one again, or move a queued one to the top; only when the user asks
 jazari manifest [--format json]                     # jazari's build commands, roles, scheduled jobs and team/ files, with exact names
 jazari watch tell <session-id> "message"                  # queue a message; an idle session also gets a wake-up
 jazari watch tell <session-id> --stop                     # stop that session before its next tool call
-jazari watch answer                                       # whether the user answers prompts from the dashboard (--on, --off, --wait <secs>); --on also adds a missing answer hook
+jazari watch answering [on|off]                           # whether the user answers prompts from the dashboard (--wait <secs>); on also adds a missing answer hook
 ```
 
 Notes from jazari reach a session as context starting with `[jazari]`: a message from the user,

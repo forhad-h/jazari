@@ -1095,6 +1095,24 @@ fn run_task(d: &Deps, task: &Task, now: f64) -> anyhow::Result<Tick> {
     let started = (d.now)();
     let outcome = worker::run(d.runner, task, &setup);
     refused_hosts(d, task, started);
+    // Cancelled while it ran: the run counts toward the usage, and nothing of it is merged.
+    if d.store.task(task.id)?.is_some_and(|t| t.status == super::store::CANCELLED) {
+        let _ = std::fs::remove_dir_all(&clone);
+        d.store.add_run(&Run {
+            task: task.id,
+            started,
+            ended: (d.now)(),
+            outcome: outcome.kind.key().into(),
+            session: outcome.session.clone(),
+            input: outcome.input,
+            output: outcome.output,
+            cache_read: outcome.cache_read,
+            used_5h: outcome.limits.and_then(|l| l.five_hour).map(|w| w.used_pct),
+            used_7d: outcome.limits.and_then(|l| l.seven_day).map(|w| w.used_pct),
+        })?;
+        (d.audit)("task.cancelled", json!({ "task": task.id, "branch": branch }));
+        return Ok(Tick::Ran { task: task.id, kind: Kind::Failed });
+    }
     // The worker's commits come back as a bundle the container writes; judges change nothing.
     let mut built = false;
     if !judge && outcome.kind == Kind::Done && !since.is_empty() {
@@ -1889,6 +1907,11 @@ mod tests {
         }
 
         fn tick(&self) -> Tick {
+            self.tick_with(&self.runner)
+        }
+
+        /// One tick with another runner, for a run that changes the store while it goes on.
+        fn tick_with(&self, runner: &dyn Runner) -> Tick {
             let now = || self.now.get();
             let paused = || self.paused.get();
             let work = |p: &str| PathBuf::from(format!("/data/jazari/work/{p}"));
@@ -1916,7 +1939,7 @@ mod tests {
             let caps = || self.caps.get();
             let d = Deps {
                 store: &self.store,
-                runner: &self.runner,
+                runner,
                 repo: &self.repo,
                 github: &self.github,
                 profile: Plan::Max5.profile(),
@@ -1978,6 +2001,36 @@ mod tests {
         let title: &'static str = Box::leak(title.to_string().into_boxed_str());
         let head: &'static str = Box::leak(head.to_string().into_boxed_str());
         NewTask { product: "shop", role, title, kind, branch: Some("jazari/task-1"), owner_role: Some("frontend-engineer"), spec: "S", head: Some(head), priority: 50, ..Default::default() }
+    }
+
+    /// A runner that cancels a task in the store while its worker runs.
+    struct CancelDuringRun<'a> {
+        inner: &'a Script,
+        store: &'a Store,
+        task: i64,
+    }
+
+    impl Runner for CancelDuringRun<'_> {
+        fn run(&self, c: &str, dir: &str, command: &[String], with_token: bool, line: &mut dyn FnMut(&str)) -> anyhow::Result<i32> {
+            if kind(command) == "claude" {
+                self.store.cancel(self.task, 1.0).unwrap();
+            }
+            self.inner.run(c, dir, command, with_token, line)
+        }
+    }
+
+    #[test]
+    fn a_task_cancelled_while_it_runs_stays_cancelled_and_nothing_of_it_merges() {
+        let w = World::new(vec![done(json!({"follow_ups": [{"role": "qa-engineer", "title": "Test it"}]}))]);
+        let id = w.add("Build login");
+        let runner = CancelDuringRun { inner: &w.runner, store: &w.store, task: id };
+        assert_eq!(w.tick_with(&runner), Tick::Ran { task: id, kind: Kind::Failed });
+        let t = w.store.task(id).unwrap().unwrap();
+        assert_eq!(t.status, crate::jazari::store::CANCELLED);
+        assert!(w.runner.of("bundle").is_empty() && w.runner.of("checks").is_empty(), "no bundle and no gates");
+        assert_eq!(w.store.runs_for(id).unwrap().len(), 1, "the run still counts toward the usage");
+        assert!(w.store.next_task().unwrap().is_none(), "no follow-up and no retry");
+        assert!(w.audit.borrow().iter().any(|k| k == "task.cancelled"));
     }
 
     #[test]
