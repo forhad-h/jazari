@@ -347,6 +347,9 @@ pub struct Request {
     /// The Telegram message that shows the request, after the bridge sent it.
     #[serde(default)]
     pub message: Option<i64>,
+    /// The saved Telegram bot that sent that message; None for `default`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot: Option<String>,
     #[serde(default)]
     pub end: Option<End>,
 }
@@ -382,7 +385,7 @@ pub fn parse_tap(data: &str) -> Option<(&str, Tap)> {
 
 impl Request {
     pub fn new(code: String, now: f64, load: String, apps: Vec<Item>) -> Self {
-        Request { code, created: now, expires: now + ANSWER_SECS, load, apps, message: None, end: None }
+        Request { code, created: now, expires: now + ANSWER_SECS, load, apps, message: None, bot: None, end: None }
     }
 
     /// Still waiting for the founder.

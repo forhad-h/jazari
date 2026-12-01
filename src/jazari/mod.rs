@@ -5,6 +5,7 @@
 //!   Claude worker in the product's container. It sleeps whenever the subscription's usage windows
 //!   call for it.
 
+pub(crate) mod accounts;
 mod audit;
 mod bridge;
 mod cadence;
@@ -337,9 +338,14 @@ pub enum JazariCmd {
     },
     /// Check that the audit record is whole.
     Audit,
-    /// Connect your Telegram bot: pair a chat, send a test message, check or remove the pairing.
+    /// Connect your Telegram bot: pair a chat, send a test message, check or remove the pairing,
+    /// and save, choose or remove bots.
     #[command(subcommand)]
     Telegram(TelegramCmd),
+    /// The Claude login tokens jazari's work runs on: save, order, choose, skip or remove them,
+    /// and turn automatic switching on or off.
+    #[command(subcommand)]
+    Claude(ClaudeCmd),
     /// Take commands about jazari's own work from the paired Telegram chat (runs until stopped).
     Bridge,
     /// Run the bridge or the supervisor in the background on macOS: it starts at login and again
@@ -399,13 +405,79 @@ pub enum ProductCmd {
 #[derive(Subcommand)]
 pub enum TelegramCmd {
     /// Show a one-time code and wait for it in a private chat with the bot; that chat becomes the only one obeyed.
-    Pair,
+    Pair {
+        /// A saved bot (default: the bot in use).
+        name: Option<String>,
+    },
     /// Send a test message to the paired chat.
     Test,
     /// Whether the bot token and a paired chat are set.
     Status,
-    /// Forget the paired chat.
+    /// Forget the paired chat of the bot in use.
     Unpair,
+    /// The saved bots, the one in use, and whether each is paired.
+    Bots,
+    /// Save another bot: its token is read with hidden input and stored in the Keychain.
+    Add {
+        /// A name for the bot, such as `alerts`.
+        name: String,
+    },
+    /// Talk through another saved, paired bot. Open cards move to it.
+    Use {
+        /// The bot's name.
+        name: String,
+    },
+    /// Remove a saved bot that is not in use, and its token and pairing.
+    Remove {
+        /// The bot's name.
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ClaudeCmd {
+    /// The saved Claude tokens, in the order jazari uses them.
+    Tokens,
+    /// Save a Claude token (from `claude setup-token`): it is read with hidden input and stored in the Keychain.
+    Add {
+        /// A name for the token, such as `work`.
+        name: String,
+        /// The account's plan: pro, max5 or max20.
+        #[arg(long)]
+        plan: Option<String>,
+        /// Your own Claude Code sessions use this account too.
+        #[arg(long)]
+        mine: bool,
+    },
+    /// Run the next tasks on this token: it moves to the top of the order.
+    Use {
+        /// The token's name.
+        name: String,
+    },
+    /// Set the order of use: the named tokens first.
+    Order {
+        /// The tokens' names, first one first.
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
+    /// Mark a token "don't use" (on), or use it again (off).
+    Skip {
+        /// The token's name.
+        name: String,
+        /// on or off.
+        state: String,
+    },
+    /// Remove a saved token and its secret.
+    Remove {
+        /// The token's name.
+        name: String,
+    },
+    /// When the first token is full, run the next task on the next token (on), or wait (off, the default).
+    #[command(name = "auto-switch")]
+    AutoSwitch {
+        /// on or off.
+        state: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -434,16 +506,26 @@ pub fn dir() -> PathBuf {
     crate::data_dir().join("build")
 }
 
+/// The saved Telegram bot `id`, from its token in the Keychain.
+fn bot_of(id: &str) -> anyhow::Result<Bot<Curl>> {
+    let service = secrets::telegram_token_service(id);
+    let token = secrets::get(&service).ok_or_else(|| anyhow::anyhow!("no Telegram bot token: {}", secrets::how_to_add(&service)))?;
+    Ok(Bot::of(id, Curl::new(token)))
+}
+
+/// The chat that the saved Telegram bot `id` is paired with.
+fn chat_of(id: &str) -> anyhow::Result<i64> {
+    let pair = if id == accounts::DEFAULT { "jazari build telegram pair".to_string() } else { format!("jazari build telegram pair {id}") };
+    secrets::get(&secrets::telegram_chat_service(id)).and_then(|c| c.parse().ok()).ok_or_else(|| anyhow::anyhow!("no Telegram chat is paired; run `{pair}`"))
+}
+
+/// The bot in use (`jazari build telegram use`).
 fn bot() -> anyhow::Result<Bot<Curl>> {
-    let token = secrets::get(secrets::TELEGRAM_TOKEN)
-        .ok_or_else(|| anyhow::anyhow!("no Telegram bot token: {}", secrets::how_to_add(secrets::TELEGRAM_TOKEN)))?;
-    Ok(Bot { transport: Curl::new(token) })
+    bot_of(&accounts::active_bot_id())
 }
 
 fn chat() -> anyhow::Result<i64> {
-    secrets::get(secrets::TELEGRAM_CHAT)
-        .and_then(|c| c.parse().ok())
-        .ok_or_else(|| anyhow::anyhow!("no Telegram chat is paired; run `jazari build telegram pair`"))
+    chat_of(&accounts::active_bot_id())
 }
 
 /// `jazari build` alone opens the build shell.
@@ -456,24 +538,47 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
         JazariCmd::Skill(c) => crate::prompt_gen::run_skill(c),
         JazariCmd::Project(a) => crate::project::run(a),
         JazariCmd::Coordination(a) => crate::rules::run_coordination(a),
-        JazariCmd::Telegram(TelegramCmd::Pair) => bridge::pair(&bot()?, &dir()),
+        JazariCmd::Telegram(TelegramCmd::Pair { name }) => run_account_cli(accounts::AccountCmd::PairBot(name)),
+        JazariCmd::Telegram(TelegramCmd::Bots) => run_account_cli(accounts::AccountCmd::Bots),
+        JazariCmd::Telegram(TelegramCmd::Add { name }) => run_account_cli(accounts::AccountCmd::AddBot(name)),
+        JazariCmd::Telegram(TelegramCmd::Use { name }) => run_account_cli(accounts::AccountCmd::UseBot(name)),
+        JazariCmd::Telegram(TelegramCmd::Remove { name }) => run_account_cli(accounts::AccountCmd::RemoveBot(name)),
+        JazariCmd::Claude(c) => {
+            let state = |s: &str| match s.to_ascii_lowercase().as_str() {
+                "on" => Ok(true),
+                "off" => Ok(false),
+                _ => Err(anyhow::anyhow!("expected on or off, got {s}")),
+            };
+            run_account_cli(match c {
+                ClaudeCmd::Tokens => accounts::AccountCmd::Tokens,
+                ClaudeCmd::Add { name, plan, mine } => accounts::AccountCmd::AddToken { name, plan, mine },
+                ClaudeCmd::Use { name } => accounts::AccountCmd::UseToken(name),
+                ClaudeCmd::Order { names } => accounts::AccountCmd::Order(names),
+                ClaudeCmd::Skip { name, state: s } => accounts::AccountCmd::Skip { name, on: state(&s)? },
+                ClaudeCmd::Remove { name } => accounts::AccountCmd::RemoveToken(name),
+                ClaudeCmd::AutoSwitch { state: s } => accounts::AccountCmd::AutoSwitch(state(&s)?),
+            })
+        }
         JazariCmd::Telegram(TelegramCmd::Test) => {
             bot()?.send(chat()?, "Test message from jazari: the bridge can reach you.")?;
             println!("Sent.");
             Ok(())
         }
         JazariCmd::Telegram(TelegramCmd::Status) => {
-            let token = secrets::get(secrets::TELEGRAM_TOKEN).is_some();
+            let active = accounts::active_bot_id();
+            println!("Saved bot in use: {active}");
+            let token = secrets::get(&secrets::telegram_token_service(&active)).is_some();
             println!("Bot token: {}", if token { "set" } else { "missing" });
             if token {
                 println!("Bot: @{}", bot()?.username()?);
             }
-            println!("Paired chat: {}", if chat().is_ok() { "yes" } else { "no (`jazari build telegram pair`)" });
+            println!("Paired chat: {}", if chat().is_ok() { "yes".to_string() } else { format!("no (`{}`)", accounts::AccountCmd::PairBot(Some(active)).cli()) });
             Ok(())
         }
         JazariCmd::Telegram(TelegramCmd::Unpair) => {
-            let removed = secrets::delete(secrets::TELEGRAM_CHAT)?;
-            let env = secrets::env_name(secrets::TELEGRAM_CHAT);
+            let service = secrets::telegram_chat_service(&accounts::active_bot_id());
+            let removed = secrets::delete(&service)?;
+            let env = secrets::env_name(&service);
             if std::env::var(&env).is_ok_and(|v| !v.trim().is_empty()) {
                 println!("{env} is set, so that chat is still paired: unset it in the environment that runs jazari.");
             } else if removed {
@@ -483,7 +588,7 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        JazariCmd::Bridge => bridge::run(&bot()?, chat()?, &dir()),
+        JazariCmd::Bridge => bridge::run(&|id: &str| Ok((bot_of(id)?, chat_of(id)?)), &accounts::active_bot_id, &dir()),
         JazariCmd::Service(cmd) => {
             let e = service::Env::real()?;
             let print = &mut |line: String| println!("{line}");
@@ -791,6 +896,233 @@ fn run_named(cmd: commands::Command, named: bool) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Runs `jazari build claude ...` or `jazari build telegram bots|add|pair|use|remove` at the
+/// terminal. A change that can move jazari's work to another account or bot asks for Touch ID or
+/// the Mac password first where this computer can ask. Where it can't, the command runs as typed,
+/// and the command check asks the founder before a Claude Code session runs it.
+fn run_account_cli(cmd: accounts::AccountCmd) -> anyhow::Result<()> {
+    if cmd.needs_presence() && crate::presence::available() {
+        anyhow::ensure!(crate::presence::confirm(&cmd.reason()), "not changed: Touch ID or the password was not confirmed");
+    }
+    let text = run_account(&cmd)?;
+    if !text.is_empty() {
+        println!("{text}");
+    }
+    Ok(())
+}
+
+/// Reads a secret that the founder pastes: with the typing hidden at a terminal, or as one line
+/// from a pipe. It is never printed.
+fn read_secret(prompt: &str) -> anyhow::Result<String> {
+    use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+    use std::io::{IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        return Ok(line.trim().to_string());
+    }
+    eprint!("{prompt}");
+    std::io::stderr().flush()?;
+    ratatui::crossterm::terminal::enable_raw_mode()?;
+    let mut typed = String::new();
+    let result = loop {
+        match event::read() {
+            Ok(Event::Key(k)) if k.kind != KeyEventKind::Release => match k.code {
+                KeyCode::Enter => break Ok(()),
+                KeyCode::Esc => break Err(anyhow::anyhow!("cancelled")),
+                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => break Err(anyhow::anyhow!("cancelled")),
+                KeyCode::Backspace => {
+                    typed.pop();
+                }
+                KeyCode::Char(c) => typed.push(c),
+                _ => {}
+            },
+            Ok(_) => {}
+            Err(e) => break Err(e.into()),
+        }
+    };
+    let _ = ratatui::crossterm::terminal::disable_raw_mode();
+    eprintln!();
+    result?;
+    let typed = typed.trim().to_string();
+    anyhow::ensure!(!typed.is_empty(), "no token was pasted");
+    Ok(typed)
+}
+
+/// The secret a Claude run uses when the supervisor passes none: the first usable token in the
+/// order, read again for each run.
+fn worker_token() -> anyhow::Result<String> {
+    match accounts::active_token_for_run(&Default::default(), crate::now())? {
+        accounts::ForRun::Run(t) => Ok(t.secret),
+        accounts::ForRun::Wait { why, .. } => anyhow::bail!("{why}"),
+    }
+}
+
+/// Runs one change to the saved Claude tokens or Telegram bots, and returns what to print.
+/// Settings keep only names and choices; each secret goes to the Keychain.
+pub(crate) fn run_account(cmd: &accounts::AccountCmd) -> anyhow::Result<String> {
+    use accounts::AccountCmd as A;
+    let mut j = accounts::settings();
+    let token_stored = |id: &str| secrets::get(&secrets::claude_token_service(id)).is_some();
+    let bot_stored = |id: &str| secrets::get(&secrets::telegram_token_service(id)).is_some();
+    let paired = |id: &str| chat_of(id).is_ok();
+    match cmd {
+        A::Tokens => Ok(accounts::tokens_text(&accounts::claude_tokens(&j), accounts::auto_switch(&j), &token_stored)),
+        A::AddToken { name, plan, mine } => {
+            if let Some(p) = plan {
+                anyhow::ensure!(limits::Plan::parse(p).is_some(), "the plan is pro, max5 or max20");
+            }
+            let mut tokens = accounts::claude_tokens(&j);
+            // A saved entry with no token stored, such as `default` on a new setup, takes it.
+            let existing = tokens.iter().position(|t| t.name.eq_ignore_ascii_case(name) || t.id == *name);
+            let id = match existing {
+                Some(i) => {
+                    anyhow::ensure!(!token_stored(&tokens[i].id), "{name} is saved already; `jazari build claude remove {name}` first to replace its token");
+                    tokens[i].id.clone()
+                }
+                None => accounts::new_id(name, &tokens.iter().map(|t| t.id.as_str()).collect::<Vec<_>>()),
+            };
+            let secret = read_secret(&format!("Paste the token from `claude setup-token` for {name} (it is not shown), then press Enter: "))?;
+            anyhow::ensure!(!secret.chars().any(char::is_whitespace), "a Claude token is one word with no spaces");
+            secrets::set(&secrets::claude_token_service(&id), &secret)?;
+            match existing {
+                Some(i) => {
+                    tokens[i].plan = plan.clone().or(tokens[i].plan.take());
+                    tokens[i].mine |= *mine;
+                }
+                None => tokens.push(accounts::ClaudeToken { id, name: name.clone(), added: crate::now(), use_it: true, plan: plan.clone(), mine: *mine, extra: Default::default() }),
+            }
+            let place = tokens.iter().position(|t| t.name == *name).map_or(tokens.len(), |i| i + 1);
+            accounts::set_claude_tokens(&mut j, &tokens);
+            accounts::save(j)?;
+            Ok(format!("Saved the Claude token {name}. It is number {place} in the order; `jazari build claude use {name}` makes it first."))
+        }
+        A::UseToken(name) => {
+            let mut tokens = accounts::claude_tokens(&j);
+            let t = accounts::find_token(&tokens, name)?.clone();
+            anyhow::ensure!(token_stored(&t.id), "no token is stored for {}; run `jazari build claude add {}` first", t.name, t.name);
+            accounts::use_token(&mut tokens, name)?;
+            accounts::set_claude_tokens(&mut j, &tokens);
+            accounts::save(j)?;
+            Ok(format!("The next task runs on the Claude token {}. A running task finishes on its own token.", t.name))
+        }
+        A::Order(names) => {
+            let mut tokens = accounts::claude_tokens(&j);
+            accounts::reorder(&mut tokens, names)?;
+            accounts::set_claude_tokens(&mut j, &tokens);
+            let auto = accounts::auto_switch(&j);
+            accounts::save(j)?;
+            Ok(accounts::tokens_text(&tokens, auto, &token_stored))
+        }
+        A::Skip { name, on } => {
+            let mut tokens = accounts::claude_tokens(&j);
+            accounts::skip(&mut tokens, name, *on)?;
+            accounts::set_claude_tokens(&mut j, &tokens);
+            accounts::save(j)?;
+            Ok(if *on { format!("jazari doesn't use the Claude token {name} now; it stays saved.") } else { format!("jazari uses the Claude token {name} again, in its place in the order.") })
+        }
+        A::RemoveToken(name) => {
+            let mut tokens = accounts::claude_tokens(&j);
+            let t = accounts::remove_token(&mut tokens, name)?;
+            secrets::delete(&secrets::claude_token_service(&t.id))?;
+            accounts::set_claude_tokens(&mut j, &tokens);
+            accounts::save(j)?;
+            let left = if tokens.iter().any(|t| t.use_it && token_stored(&t.id)) { "" } else { " No saved token can run work now: `jazari build claude add <name>` saves one." };
+            Ok(format!("Removed the Claude token {} and its secret.{left}", t.name))
+        }
+        A::AutoSwitch(on) => {
+            j["claude_auto_switch"] = serde_json::Value::Bool(*on);
+            accounts::save(j)?;
+            Ok(if *on {
+                "Automatic switching is on: when the first token is full, the next task runs on the next token in the order, and the work goes back once the first token's window resets.".into()
+            } else {
+                "Automatic switching is off: when the first token is full, jazari waits for it.".into()
+            })
+        }
+        A::Bots => Ok(accounts::bots_text(&accounts::telegram_bots(&j), &accounts::active_bot(&j), &bot_stored, &paired)),
+        A::AddBot(name) => {
+            let mut bots = accounts::telegram_bots(&j);
+            let existing = bots.iter().position(|b| b.name.eq_ignore_ascii_case(name) || b.id == *name);
+            let id = match existing {
+                Some(i) => {
+                    anyhow::ensure!(!bot_stored(&bots[i].id), "{name} is saved already; `jazari build telegram remove {name}` first to replace it");
+                    bots[i].id.clone()
+                }
+                None => accounts::new_id(name, &bots.iter().map(|b| b.id.as_str()).collect::<Vec<_>>()),
+            };
+            let secret = read_secret(&format!("Paste the token that @BotFather gave for {name} (it is not shown), then press Enter: "))?;
+            let (bot_id, username) = Bot::of(&id, Curl::new(secret.clone())).me()?;
+            if let Some(other) = bots.iter().find(|b| b.bot_id == Some(bot_id) && b.id != id) {
+                anyhow::bail!("@{username} is saved already, as {}", other.name);
+            }
+            secrets::set(&secrets::telegram_token_service(&id), &secret)?;
+            let entry = accounts::TelegramBot { id: id.clone(), name: name.clone(), bot_id: Some(bot_id), username: Some(username.clone()), added: crate::now(), extra: Default::default() };
+            match existing {
+                Some(i) => bots[i] = accounts::TelegramBot { name: bots[i].name.clone(), ..entry },
+                None => bots.push(entry),
+            }
+            accounts::set_telegram_bots(&mut j, &bots);
+            accounts::save(j)?;
+            Ok(format!("Saved @{username} as {name}. Next: `jazari build telegram pair {name}`, then `jazari build telegram use {name}`."))
+        }
+        A::PairBot(name) => {
+            let bots = accounts::telegram_bots(&j);
+            let id = match name {
+                Some(n) => accounts::find_bot(&bots, n)?.id.clone(),
+                None => accounts::active_bot(&j),
+            };
+            let bot = bot_of(&id)?;
+            bridge::pair(&bot, &dir())?;
+            // The bot's id and name, for `telegram bots` and to find a bot saved twice.
+            if let (Ok((bot_id, username)), Some(i)) = (bot.me(), bots.iter().position(|b| b.id == id))
+                && bots[i].bot_id != Some(bot_id)
+            {
+                let mut bots = bots;
+                (bots[i].bot_id, bots[i].username) = (Some(bot_id), Some(username));
+                accounts::set_telegram_bots(&mut j, &bots);
+                accounts::save(j)?;
+            }
+            Ok(String::new())
+        }
+        A::UseBot(name) => {
+            let bots = accounts::telegram_bots(&j);
+            let new = accounts::find_bot(&bots, name)?.clone();
+            let from = accounts::active_bot(&j);
+            if new.id == from {
+                return Ok(format!("jazari already talks through {}.", new.name));
+            }
+            let new_bot = bot_of(&new.id)?;
+            chat_of(&new.id).map_err(|_| anyhow::anyhow!("{} is not paired; run `jazari build telegram pair {}` first", new.name, new.name))?;
+            let username = match &new.username {
+                Some(u) => u.clone(),
+                None => new_bot.username()?,
+            };
+            j["telegram_bot"] = serde_json::Value::from(new.id.clone());
+            accounts::save(j)?;
+            let old = match (bot_of(&from), chat_of(&from)) {
+                (Ok(b), Ok(c)) => Some((b, c)),
+                _ => None,
+            };
+            let moved = bridge::move_cards(old.as_ref().map(|(b, c)| (b, *c)), &from, &open()?, &username, crate::now())?;
+            let cards = match moved {
+                0 => String::new(),
+                1 => " One open card moves there; the supervisor sends it.".into(),
+                n => format!(" {n} open cards move there; the supervisor sends them."),
+            };
+            Ok(format!("jazari now talks through @{username}.{cards} A running bridge switches at its next round."))
+        }
+        A::RemoveBot(name) => {
+            let mut bots = accounts::telegram_bots(&j);
+            let b = accounts::remove_bot(&mut bots, &accounts::active_bot(&j), name)?;
+            secrets::delete(&secrets::telegram_token_service(&b.id))?;
+            secrets::delete(&secrets::telegram_chat_service(&b.id))?;
+            accounts::set_telegram_bots(&mut j, &bots);
+            accounts::save(j)?;
+            Ok(format!("Removed the Telegram bot {}, its token and its pairing.", b.name))
+        }
+    }
 }
 
 /// The roles workers can take, one per line.
@@ -1288,6 +1620,8 @@ pub(crate) fn supervisor_running(store: &store::Store, now: f64) -> bool {
 fn send_to_founder(text: &str, buttons: &[supervisor::Button]) -> anyhow::Result<Option<i64>> {
     spinner::line(text);
     let (Ok(bot), Ok(chat)) = (bot(), chat()) else { return Ok(None) };
+    // The ledger stores the card's message id with this bot.
+    accounts::note_sending_bot(&bot.account);
     bot.send_card(chat, text, buttons) // push: helper; each caller gives its reason
 }
 
@@ -1304,8 +1638,9 @@ fn run_supervisor(once: bool, skip_evals: bool) -> anyhow::Result<()> {
     std::fs::create_dir_all(&dir)?;
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("supervisor.lock"))?;
     lock.try_lock().map_err(|_| anyhow::anyhow!("a jazari supervisor is already running"))?;
-    let token = secrets::get(secrets::CLAUDE_TOKEN)
-        .ok_or_else(|| anyhow::anyhow!("no Claude login token for the workers: run `claude setup-token`, then {}", secrets::how_to_add(secrets::CLAUDE_TOKEN)))?;
+    // The start check: some saved token can run work. Each run reads the token again, so a
+    // `jazari build claude use` takes effect at the next task, with no restart.
+    accounts::active_token_for_run(&Default::default(), crate::now())?;
     let store = open()?;
     // The free lint always gates the start; --skip-evals skips only the paid calibration.
     let roster = personas::all();
@@ -1333,7 +1668,7 @@ fn run_supervisor(once: bool, skip_evals: bool) -> anyhow::Result<()> {
     if requeued > 0 {
         println!("{requeued} task(s) left running by an earlier supervisor went back in the queue.");
     }
-    let runner = worker::Docker { token };
+    let runner = worker::Docker { token: Box::new(worker_token) };
     let audit_path = dir.join("audit.jsonl");
     let now = crate::now;
     let paused = || crate::act::paused() || supervisor_paused();

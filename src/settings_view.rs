@@ -45,6 +45,11 @@ pub struct Snapshot {
     pub generator_model: String,
     pub judge_model: Option<String>,
     pub plan: String,
+    /// The saved Claude tokens, the one in use first.
+    pub claude_tokens: String,
+    pub auto_switch: bool,
+    /// The Telegram bot in use.
+    pub telegram_bot: String,
 }
 
 impl Snapshot {
@@ -75,6 +80,9 @@ impl Snapshot {
             generator_model: crate::settings::generator_model(),
             judge_model: crate::settings::get("models").and_then(|m| m["clean_judge"].as_str().map(str::to_string)).filter(|m| !m.trim().is_empty()),
             plan: crate::jazari::plan_label().to_string(),
+            claude_tokens: crate::jazari::accounts::tokens_line(&crate::jazari::accounts::settings()),
+            auto_switch: crate::jazari::accounts::auto_switch(&crate::jazari::accounts::settings()),
+            telegram_bot: crate::jazari::accounts::bot_line(&crate::jazari::accounts::settings()),
         }
     }
 }
@@ -107,8 +115,11 @@ pub enum Id {
     GeneratorModel,
     JudgeModel,
     Plan,
+    ClaudeTokens,
+    AutoSwitch,
     AutoAnswer,
     Telegram,
+    TelegramBot,
 }
 
 pub struct Row {
@@ -145,8 +156,11 @@ pub const ROWS: &[Row] = &[
     Row { id: Id::GeneratorModel, area: "Models", name: "Prompt writer", help: "The model that writes a prompt from a rough idea (`n`). Edit `generator_model` in settings.json." },
     Row { id: Id::JudgeModel, area: "Models", name: "Cleanup advice", help: "The model that `J` asks about data in the disk view. Edit `models.clean_judge` in settings.json." },
     Row { id: Id::Plan, area: "Build", name: "Claude plan", help: "Your Claude plan. jazari's workers keep part of the usage window free for you, based on it." },
+    Row { id: Id::ClaudeTokens, area: "Build", name: "Claude tokens", help: "The Claude login tokens that jazari's work runs on, in the order of use. The first one runs the next task. A running task keeps its token." },
+    Row { id: Id::AutoSwitch, area: "Build", name: "Auto-switch tokens", help: "When the first token's usage window is full, the next task runs on the next token, and the work goes back once the window resets. Turning it on asks for Touch ID or your password." },
     Row { id: Id::AutoAnswer, area: "Build", name: "Auto-answer", help: "Per product: jazari answers a worker's routine question with the worker's recommended option." },
     Row { id: Id::Telegram, area: "Build", name: "Telegram bridge", help: "Lets you give commands from your paired Telegram chat. Pair a chat first, then run the bridge." },
+    Row { id: Id::TelegramBot, area: "Build", name: "Telegram bot", help: "The saved bot that jazari talks through. A switch moves the open cards to the new bot." },
 ];
 
 /// A change the view saves.
@@ -170,6 +184,7 @@ pub enum Write {
     AutoClean(bool),
     AutoCleanB(bool),
     FocusAuto(bool),
+    AutoSwitch(bool),
 }
 
 /// The handoff warning's steps, each one earlier than the one before it.
@@ -230,6 +245,9 @@ pub fn value(id: Id, s: &Snapshot) -> String {
         Id::GeneratorModel => s.generator_model.clone(),
         Id::JudgeModel => s.judge_model.clone().unwrap_or_else(|| "default".into()),
         Id::Plan => s.plan.clone(),
+        Id::ClaudeTokens => s.claude_tokens.clone(),
+        Id::AutoSwitch => on_off(s.auto_switch).into(),
+        Id::TelegramBot => s.telegram_bot.clone(),
         Id::AutoAnswer => "per product".into(),
         Id::Telegram => String::new(),
     }
@@ -255,6 +273,7 @@ pub fn next(id: Id, s: &Snapshot) -> Option<Write> {
         Id::AutoClean => Write::AutoClean(!s.auto_clean),
         Id::AutoCleanB => Write::AutoCleanB(!s.auto_clean_b),
         Id::FocusAuto => Write::FocusAuto(!s.focus_auto),
+        Id::AutoSwitch => Write::AutoSwitch(!s.auto_switch),
         _ => return None,
     })
 }
@@ -277,6 +296,8 @@ pub fn needs_presence(w: Write, s: &Snapshot) -> bool {
         Write::Pause | Write::HandoffClose(_) => true,
         // Auto-clean deletes files on its own, so turning it on is the change that needs the check.
         Write::AutoClean(on) | Write::AutoCleanB(on) => on,
+        // It can move jazari's work to another account, so turning it on needs the check.
+        Write::AutoSwitch(on) => on,
         Write::Warn(p) => later(s.warn, p),
         Write::Block(p) => later(s.block, p),
         Write::UsageWarn(p) => later(s.usage_warn, p),
@@ -304,6 +325,7 @@ pub fn write_command(w: Write) -> String {
         Write::AutoClean(on) => format!("press o in the disk view to turn auto-clean {}", on_off(on)),
         Write::AutoCleanB(on) => format!("jazari watch clean --auto-clean-tier-b {}", on_off(on)),
         Write::FocusAuto(on) => format!("jazari watch focus --auto {}", on_off(on)),
+        Write::AutoSwitch(on) => format!("jazari build claude auto-switch {}", on_off(on)),
         Write::Alerts(_) => "press m in the list".into(),
         Write::LaunchMode(_) => "choose it in the c picker".into(),
     }
@@ -320,6 +342,8 @@ pub fn command(id: Id) -> Option<&'static str> {
         Id::GeneratorModel => "\"generator_model\" in settings.json",
         Id::JudgeModel => "\"models\": { \"clean_judge\": ... } in settings.json",
         Id::Plan => "jazari build plan pro|max5|max20",
+        Id::ClaudeTokens => "jazari build claude tokens|use|order",
+        Id::TelegramBot => "jazari build telegram bots|use",
         Id::AutoAnswer => "jazari build auto-answer <product> on|off",
         Id::Telegram => "jazari build telegram pair, then jazari build bridge",
         _ => return None,
@@ -369,6 +393,11 @@ fn apply(w: Write) -> anyhow::Result<()> {
             let mut s = crate::focus::Settings::load();
             s.auto = on;
             s.save()
+        }
+        Write::AutoSwitch(on) => {
+            let mut j = crate::jazari::accounts::settings();
+            j["claude_auto_switch"] = json!(on);
+            crate::jazari::accounts::save(j)
         }
     }
 }
@@ -483,6 +512,7 @@ fn after(id: Id, w: Write, s: &Snapshot) -> String {
         Write::AutoClean(v) => s.auto_clean = v,
         Write::AutoCleanB(v) => s.auto_clean_b = v,
         Write::FocusAuto(v) => s.focus_auto = v,
+        Write::AutoSwitch(v) => s.auto_switch = v,
     }
     value(id, &s)
 }
@@ -545,7 +575,7 @@ pub fn draw(f: &mut Frame, area: Rect, v: &SettingsView) {
         };
         lines.push(Line::from(vec![
             Span::styled(format!("   {:<name_w$}", row.name), style),
-            Span::styled(format!("{val:<value_w$}"), Style::new().fg(color)),
+            Span::styled(format!("{:<value_w$}", crate::hook::truncate(val, value_w - 2)), Style::new().fg(color)),
             dim(hint(row.id, &v.snap, v.env.presence)),
         ]));
     }
@@ -718,6 +748,11 @@ mod tests {
         assert!(!needs_presence(Write::Osv(true), &safe()));
         assert!(needs_presence(Write::SkillCheck(false), &safe()) && !needs_presence(Write::SkillCheck(true), &safe()));
         assert!(needs_presence(Write::AutoClean(true), &safe()), "auto-clean deletes files on its own");
+        assert!(needs_presence(Write::AutoSwitch(true), &safe()), "automatic switching moves work to another account");
+        assert!(!needs_presence(Write::AutoSwitch(false), &safe()));
+        assert_eq!(write_command(Write::AutoSwitch(true)), "jazari build claude auto-switch on");
+        assert_eq!(next(Id::AutoSwitch, &safe()), Some(Write::AutoSwitch(true)));
+        assert_eq!(next(Id::ClaudeTokens, &safe()), None, "tokens are chosen from a terminal");
         assert!(!needs_presence(Write::AutoClean(false), &safe()));
         assert!(needs_presence(Write::AutoCleanB(true), &safe()) && !needs_presence(Write::AutoCleanB(false), &safe()));
     }

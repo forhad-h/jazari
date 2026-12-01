@@ -1,7 +1,7 @@
 //! Small one-shot Claude calls on the host for jazari's own bookkeeping: calibrating the judges,
 //! learning the founder's preferences, and drawing lessons from rework. Each call has no tools,
 //! saves no session, is hidden from the dashboard, returns structured output and is stopped after
-//! a timeout.
+//! a timeout. It runs on jazari's Claude token in use (`accounts.rs`), when one is stored.
 
 use serde_json::Value;
 use std::io::{Read, Write};
@@ -28,7 +28,13 @@ pub fn claude(a: &Ask) -> anyhow::Result<Value> {
         "-p", "--no-session-persistence", "--tools", "", "--max-turns", "3", "--model", a.model, "--effort", a.effort, "--output-format", "json",
         "--json-schema", a.schema, "--append-system-prompt", a.system,
     ];
-    let mut child = std::process::Command::new(program)
+    let mut cmd = std::process::Command::new(program);
+    // jazari's own calls run on its Claude token in use, so all of jazari's usage is on its own
+    // tokens. With no token stored they use the founder's own Claude Code login.
+    if let Some(token) = super::accounts::host_token() {
+        cmd.env("CLAUDE_CODE_OAUTH_TOKEN", token);
+    }
+    let mut child = cmd
         .args(args)
         .env(crate::prompt_gen::MARKER_ENV, "1")
         .stdin(std::process::Stdio::piped())
