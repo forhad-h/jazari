@@ -3,7 +3,7 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## Unreleased
+## 1.1.6 - 2026-12-01
 
 - In the Build view's task details, `J`/`K` scroll and `g`/`G` jump, as in session details, and the details stay on their task when the lists reload
 - Task details no longer show the summary a second time when it is also the question
