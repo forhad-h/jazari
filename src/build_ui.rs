@@ -38,6 +38,11 @@ fn window(len: usize, selected: usize, height: usize) -> std::ops::Range<usize> 
 }
 
 pub fn draw(f: &mut Frame, area: Rect, v: &BuildView) {
+    // chat view: it covers the whole view while it is open.
+    if let Some(chat) = &v.chat {
+        crate::chat_ui::draw(f, area, chat);
+        return;
+    }
     let state = if v.snap.supervisor { Span::styled(" supervisor running ", Style::new().fg(Color::Green)) } else { dim(" supervisor stopped ") };
     let outer = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -187,11 +192,14 @@ fn draw_details(f: &mut Frame, area: Rect, t: &TaskRow, v: &BuildView) {
     }
     if let Some(who) = &t.answered_by {
         lines.push(Line::from(vec![label("answered"), Span::raw(format!("by {who}. It picked the worker's recommended option, shown in the brief."))]));
+    } else if let (Some(a), false) = (&t.answered, t.waits()) {
+        // The last answer from any place, such as Telegram.
+        lines.push(Line::from(vec![label("answered"), Span::raw(a.clone())]));
     }
     if let Some(a) = &t.approval {
         lines.push(Line::default());
         lines.push(Line::from(vec![Span::styled("Waits for your approval: ", Style::new().fg(Color::Yellow).bold()), Span::raw(a.clone())]));
-        lines.push(Line::from(dim("y approves, d denies. Each needs a second press.")));
+        lines.push(Line::from(dim("y approves, n denies. Then y confirms it, and any other key cancels.")));
     }
     if let Some(q) = &t.question {
         lines.push(Line::default());
@@ -277,7 +285,7 @@ fn draw_status(f: &mut Frame, area: Rect, v: &BuildView) {
     lines.push(match v.status() {
         Some((t, true)) => Line::from(Span::styled(format!(" {t}"), Style::new().fg(Color::Red))),
         Some((t, false)) => Line::from(Span::styled(format!(" {t}"), Style::new().fg(ACCENT))),
-        None if !v.checks => Line::from(dim(" Read-only here: approvals, answers and new work need Touch ID or the Mac password. d denies, and / runs the commands that read.")),
+        None if !v.checks => Line::from(dim(" This computer can't ask for Touch ID, so approvals are refused here. Answers are sent and recorded in the actions log.")),
         None => Line::default(),
     });
     if !v.snap.limits.is_empty() {

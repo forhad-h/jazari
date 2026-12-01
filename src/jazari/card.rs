@@ -108,11 +108,31 @@ impl Card {
         if let Some(r) = &self.reply {
             out += &format!("\n\nReply: {}", r.trim());
         }
+        if self.asks() {
+            out += if self.reply.is_some() { "\n" } else { "\n\n" };
+            out += "Or reply to this card with your answer.";
+        }
         out
     }
 
-    /// One button per option, each answering the card's task with that option.
+    /// Whether the card asks a task's question, which a typed reply to the card answers. An
+    /// approval card has its own buttons and is decided only with them.
+    fn asks(&self) -> bool {
+        self.task.is_some() && self.actions.is_empty()
+    }
+
+    /// One button per option, each answering the card's task with that option. A card about a
+    /// task also gets a button that opens a discussion about it; a discussion never answers or
+    /// decides by itself.
     pub fn buttons(&self) -> Vec<(String, String)> {
+        let mut out = self.answer_buttons();
+        if let Some(task) = self.task {
+            out.push(("💬 Discuss".into(), format!("/discuss #{task}")));
+        }
+        out
+    }
+
+    fn answer_buttons(&self) -> Vec<(String, String)> {
         if !self.actions.is_empty() {
             return self.actions.clone();
         }
@@ -151,9 +171,23 @@ mod tests {
             .task(12);
         assert_eq!(
             card.text(),
-            "❓ Login: which SMS provider?\nThe login task needs your choice.\n\nWhy: Users get a one-time code by SMS.\n\nOptions:\n  1. Twilio: costs more, and is reliable worldwide\n  2. MessageBird: costs less, and is good in Europe\nRecommended: 1. Twilio (most users are in Asia)\n\nReply: tap a button, or /answer 12 <text>"
+            "❓ Login: which SMS provider?\nThe login task needs your choice.\n\nWhy: Users get a one-time code by SMS.\n\nOptions:\n  1. Twilio: costs more, and is reliable worldwide\n  2. MessageBird: costs less, and is good in Europe\nRecommended: 1. Twilio (most users are in Asia)\n\nReply: tap a button, or /answer 12 <text>\nOr reply to this card with your answer."
         );
-        assert_eq!(card.buttons(), vec![("1. Twilio".into(), "/answer 12 Twilio".into()), ("2. MessageBird".into(), "/answer 12 MessageBird".into())]);
+        assert_eq!(
+            card.buttons(),
+            vec![("1. Twilio".into(), "/answer 12 Twilio".into()), ("2. MessageBird".into(), "/answer 12 MessageBird".into()), ("💬 Discuss".into(), "/discuss #12".into())]
+        );
+    }
+
+    #[test]
+    fn an_approval_card_can_be_discussed_but_only_its_own_buttons_decide() {
+        let card = Card::new("🔐", "#7 needs your approval", "It wants to deploy.").task(7).actions(vec![("✅ Approve".into(), "/approve 7".into()), ("❌ Deny".into(), "/deny 7".into())]);
+        assert_eq!(card.buttons().iter().map(|b| b.1.as_str()).collect::<Vec<_>>(), ["/approve 7", "/deny 7", "/discuss #7"]);
+        assert!(!card.text().contains("reply to this card"), "a typed reply never approves");
+        // A question with no options still gets the Discuss button and the reply hint.
+        let open = Card::new("⚠️", "#7 is still blocked", "It asks again.").task(7);
+        assert_eq!(open.buttons(), vec![("💬 Discuss".to_string(), "/discuss #7".to_string())]);
+        assert!(open.text().ends_with("\n\nOr reply to this card with your answer."), "{}", open.text());
     }
 
     #[test]
@@ -161,6 +195,7 @@ mod tests {
         let long = "Use the managed Postgres service from the cloud provider with automatic backups";
         let card = Card::new("❓", "Database", "Pick one.").choices(vec![Choice { label: long.into(), effect: String::new() }], None).task(7);
         assert_eq!(card.buttons()[0].1, "/answer 7 option 1");
+        assert_eq!(card.buttons()[1].1, "/discuss #7");
         assert!(card.buttons()[0].1.len() <= MAX_BUTTON_DATA);
         assert!(Card::new("🚀", "Merged", "Login is on main.").buttons().is_empty());
         assert_eq!(Card::new("🚀", "Merged", "Login is on main.").detail(" ").text(), "🚀 Merged\nLogin is on main.");

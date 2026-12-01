@@ -41,13 +41,22 @@ pub struct TaskRow {
     pub approval: Option<String>,
     /// `jazari` when jazari answered the question by itself.
     pub answered_by: Option<String>,
+    /// The last answer or decision on the task, and where it came from:
+    /// `Answered from Telegram: Try again · 14:02`.
+    pub answered: Option<String>,
     /// Unix time the task last changed, for example when a run of it started.
     pub updated: f64,
 }
 
 impl TaskRow {
     fn of(t: store::Task) -> Self {
-        TaskRow { id: t.id, product: t.product, role: t.role, title: t.title, status: t.status, summary: t.summary, brief: t.brief, branch: t.branch, question: t.question, approval: t.approval, answered_by: t.answered_by, updated: t.updated }
+        TaskRow { id: t.id, product: t.product, role: t.role, title: t.title, status: t.status, summary: t.summary, brief: t.brief, branch: t.branch, question: t.question, approval: t.approval, answered_by: t.answered_by, answered: None, updated: t.updated }
+    }
+
+    /// The row with its last answer, read from the store.
+    fn read(s: &store::Store, t: store::Task) -> anyhow::Result<Self> {
+        let answered = s.last_answer(t.id)?.map(|a| a.origin_line());
+        Ok(TaskRow { answered, ..TaskRow::of(t) })
     }
 
     /// Whether the task waits for the founder: a question or an approval.
@@ -111,10 +120,27 @@ pub enum Action {
 }
 
 impl Action {
-    /// Every write that approves or speaks for the founder needs the presence check. Deny is safe
-    /// without it: it only stops something.
+    /// Every write that approves or speaks for the founder asks for the presence check where this
+    /// computer can ask. Deny is safe without it: it only stops something.
     pub fn needs_presence(&self) -> bool {
         !matches!(self, Action::Deny { .. })
+    }
+
+    /// Only an approval (deploy, spend, contact) is refused on a computer that can't ask for the
+    /// presence check. An answer or a picked option is sent there without the check, and the
+    /// actions log records it.
+    pub fn requires_presence(&self) -> bool {
+        matches!(self, Action::Approve { .. })
+    }
+
+    /// The entry for jazari's actions log.
+    fn act(&self) -> crate::act::Action {
+        let (task, said) = match self {
+            Action::Answer { task, text } => (task, text.as_str()),
+            Action::Pick { task, label } => (task, label.as_str()),
+            Action::Approve { task } | Action::Deny { task } => (task, ""),
+        };
+        crate::act::Action::new(crate::act::Kind::Answer, format!("build task #{task}")).detail(said)
     }
 
     /// The reason in the system's Touch ID or password dialog, which reads "jazari is trying to
@@ -184,7 +210,7 @@ impl Db {
     /// The products' names and every task, without the usage reading that [`Db::snapshot`] adds.
     pub fn work(&self) -> anyhow::Result<(Vec<String>, Vec<TaskRow>)> {
         let products = self.store.products()?.into_iter().map(|p| p.name).collect();
-        Ok((products, self.store.tasks(None, 1000)?.into_iter().map(TaskRow::of).collect()))
+        Ok((products, self.store.tasks(None, 1000)?.into_iter().map(|t| TaskRow::read(&self.store, t)).collect::<anyhow::Result<_>>()?))
     }
 
     pub fn snapshot(&self, now: f64) -> anyhow::Result<Snapshot> {
@@ -193,11 +219,32 @@ impl Db {
 
     /// Runs a write after the presence check it needs. The error text is shown word for word.
     pub fn run(&self, a: &Action, presence: &dyn Fn(&str) -> Presence) -> Result<String, String> {
+        self.run_logged(a, presence, &crate::act::check, &crate::act::record)
+    }
+
+    /// [`Db::run`] with the actions log's check and record passed in, so tests write no log.
+    fn run_logged(
+        &self,
+        a: &Action,
+        presence: &dyn Fn(&str) -> Presence,
+        check: &dyn Fn(&crate::act::Action) -> Result<(), String>,
+        record: &dyn Fn(&crate::act::Action, &str, &str),
+    ) -> Result<String, String> {
         if a.needs_presence() {
             match presence(&a.reason()) {
                 Presence::Confirmed => {}
                 Presence::Failed => return Err(NOT_CONFIRMED.into()),
-                Presence::Unavailable => return Err(NO_CHECK.into()),
+                Presence::Unavailable if a.requires_presence() => return Err(NO_CHECK.into()),
+                Presence::Unavailable => {
+                    let act = a.act();
+                    check(&act)?;
+                    let result = self.apply(a).map_err(|e| e.to_string());
+                    match &result {
+                        Ok(_) => record(&act, "done", "this computer can't ask for Touch ID"),
+                        Err(e) => record(&act, "failed", e),
+                    }
+                    return result;
+                }
             }
         }
         self.apply(a).map_err(|e| e.to_string())
@@ -205,6 +252,10 @@ impl Db {
 
     fn apply(&self, a: &Action) -> anyhow::Result<String> {
         let s = &self.store;
+        // A task answered meanwhile in another place (Telegram, the shell) says so and changes
+        // nothing.
+        let (Action::Answer { task, .. } | Action::Pick { task, .. } | Action::Approve { task } | Action::Deny { task }) = a;
+        s.ensure_waiting(*task)?;
         match a {
             Action::Answer { task, text } => {
                 anyhow::ensure!(!text.trim().is_empty(), "type an answer");
@@ -222,7 +273,7 @@ impl Db {
 }
 
 fn snapshot_with(s: &store::Store, profile: &limits::Profile, caps: &limits::Caps, now: f64) -> anyhow::Result<Snapshot> {
-    let tasks: Vec<TaskRow> = s.tasks(None, 1000)?.into_iter().map(TaskRow::of).collect();
+    let tasks: Vec<TaskRow> = s.tasks(None, 1000)?.into_iter().map(|t| TaskRow::read(s, t)).collect::<anyhow::Result<_>>()?;
     let count = |p: &str, status: &str| tasks.iter().filter(|t| t.product == p && t.status == status).count();
     let products = s
         .products()?
@@ -398,8 +449,40 @@ mod tests {
         assert_eq!(status(&d, id), "blocked");
     }
 
+    /// Runs `a` with a presence check that gives `check`, and returns the result and the actions
+    /// log's entries as `action target outcome`.
+    fn run_logged(d: &Db, a: &Action, check: Presence) -> (Result<String, String>, Vec<String>) {
+        let log = std::cell::RefCell::new(Vec::new());
+        let record = |act: &crate::act::Action, outcome: &str, _: &str| log.borrow_mut().push(format!("{} {} {outcome}", act.kind.key(), act.target));
+        let result = d.run_logged(a, &|_| check, &|_| Ok(()), &record);
+        (result, log.into_inner())
+    }
+
     #[test]
-    fn a_failed_or_missing_presence_check_writes_nothing() {
+    fn an_answer_from_telegram_shows_in_the_row_and_a_second_answer_here_is_refused() {
+        let d = db();
+        let id = task(&d, "t");
+        d.store.wait_for_founder(id, Some(QUESTION), None, 0.0).unwrap();
+        store::TEST_SOURCE.with(|s| *s.borrow_mut() = "telegram".into());
+        d.store.reply(id, "Raise the limit to 10", 1000.0).unwrap();
+        store::TEST_SOURCE.with(|s| *s.borrow_mut() = "terminal".into());
+        let at = store::clock(1000.0);
+        let row = d.work().unwrap().1.into_iter().find(|t| t.id == id).unwrap();
+        assert_eq!(row.answered.as_deref(), Some(format!("Answered from Telegram: Raise the limit to 10 · {at}").as_str()));
+        let e = d.run(&Action::Pick { task: id, label: "Remove it".into() }, &yes).unwrap_err();
+        assert_eq!(e, format!("Already answered in Telegram at {at}: Raise the limit to 10. Nothing changed"));
+        // An approval decided in Telegram is not decided again here.
+        let a = task(&d, "deploy");
+        d.store.wait_for_founder(a, None, Some("deploy: to production"), 0.0).unwrap();
+        store::TEST_SOURCE.with(|s| *s.borrow_mut() = "telegram".into());
+        super::super::decide(&d.store, a, true).unwrap();
+        store::TEST_SOURCE.with(|s| *s.borrow_mut() = "terminal".into());
+        let e = d.run(&Action::Deny { task: a }, &yes).unwrap_err();
+        assert!(e.starts_with("Already answered in Telegram at ") && e.contains(": Approved."), "{e}");
+    }
+
+    #[test]
+    fn a_failed_presence_check_writes_nothing() {
         let d = db();
         let id = task(&d, "t");
         d.store.wait_for_founder(id, None, Some("deploy: to production"), 0.0).unwrap();
@@ -408,13 +491,26 @@ mod tests {
             Action::Answer { task: id, text: "go".into() },
             Action::Pick { task: id, label: "x".into() },
         ];
-        for (check, said) in [(Presence::Failed, NOT_CONFIRMED), (Presence::Unavailable, NO_CHECK)] {
-            for a in &writes {
-                assert_eq!(d.run(a, &|_| check), Err(said.to_string()), "{a:?}");
-            }
+        for a in &writes {
+            assert_eq!(run_logged(&d, a, Presence::Failed), (Err(NOT_CONFIRMED.to_string()), Vec::new()), "{a:?}");
         }
+        assert_eq!(run_logged(&d, &writes[0], Presence::Unavailable), (Err(NO_CHECK.to_string()), Vec::new()), "an approval needs the check");
         assert_eq!(status(&d, id), "blocked");
         assert_eq!(signals(&d), 0);
+    }
+
+    #[test]
+    fn without_a_presence_check_an_answer_is_sent_and_logged() {
+        let d = db();
+        let id = task(&d, "t");
+        d.store.wait_for_founder(id, Some(QUESTION), None, 0.0).unwrap();
+        let (result, log) = run_logged(&d, &Action::Pick { task: id, label: "Remove it".into() }, Presence::Unavailable);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(log, [format!("answer build task #{id} done")]);
+        assert_eq!(status(&d, id), "queued");
+        let (result, log) = run_logged(&d, &Action::Answer { task: id, text: "go".into() }, Presence::Unavailable);
+        assert!(result.is_err(), "the task no longer waits");
+        assert_eq!(log, [format!("answer build task #{id} failed")]);
     }
 
     #[test]

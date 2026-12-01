@@ -29,7 +29,7 @@ impl Part {
     fn args(self) -> [&'static str; 2] {
         match self {
             Part::Bridge => ["build", "bridge"],
-            Part::Supervisor => ["build", "run"],
+            Part::Supervisor => ["build", "supervisor"],
         }
     }
 }
@@ -206,7 +206,7 @@ impl Env<'_> {
 }
 
 fn unsupported() -> anyhow::Result<()> {
-    anyhow::ensure!(cfg!(target_os = "macos"), "background services work only on macOS so far. Elsewhere, run `jazari build bridge` and `jazari build run` in tmux, screen or a terminal that stays open.");
+    anyhow::ensure!(cfg!(target_os = "macos"), "background services work only on macOS so far. Elsewhere, run `jazari build bridge` and `jazari build supervisor` in tmux, screen or a terminal that stays open.");
     Ok(())
 }
 
@@ -327,7 +327,7 @@ mod tests {
         let env = vec![("PATH".to_string(), "/opt/homebrew/bin:/usr/bin".to_string()), ("JAZARI_HOME".to_string(), "/x/a&b".to_string())];
         let p = plist(Part::Supervisor, Path::new("/u/bin/jazari"), Path::new("/x/logs/supervisor.log"), &env);
         assert!(p.contains("<string>jazari.supervisor</string>"));
-        assert!(p.contains("<string>/u/bin/jazari</string>\n        <string>build</string>\n        <string>run</string>"), "{p}");
+        assert!(p.contains("<string>/u/bin/jazari</string>\n        <string>build</string>\n        <string>supervisor</string>"), "{p}");
         assert!(p.contains("<key>PATH</key>\n        <string>/opt/homebrew/bin:/usr/bin</string>"));
         assert!(p.contains("<string>/x/a&amp;b</string>"), "values are escaped");
         assert!(p.contains("<key>SuccessfulExit</key>\n        <false/>"), "restarted only after an error");

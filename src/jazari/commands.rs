@@ -52,12 +52,15 @@ pub const SPECS: &[Spec] = &[
     spec("add", "<name> <repo folder>", "add a git repo that you already have as a product", "/add shop ~/code/shop", Scope::Terminal, "Start"),
     spec("idea", "[product] <idea>", "give a product a new idea to plan", "/idea Add gift cards", Scope::Both, "Start"),
     spec("task", "[product] <title>", "queue one task for a product", "/task Add rate limiting to login", Scope::Both, "Start"),
-    spec("run", "[job] [product]", "run a scheduled job now, such as red-team; alone, list the jobs", "/run red-team", Scope::Both, "Start"),
+    spec("job", "[job] [product]", "queue a scheduled job now, such as red-team; alone, list the jobs", "/job red-team", Scope::Both, "Start"),
     spec("answer", "<task> <answer>", "answer a question from the team", "/answer 39 Stripe", Scope::Both, "Decide"),
     spec("approve", "<task>", "approve a deploy, a spend or a contact", "/approve 14", Scope::Both, "Decide"),
     spec("deny", "<task>", "deny a deploy, a spend or a contact", "/deny 14", Scope::Both, "Decide"),
     spec("accept", "<proposal>", "accept a proposal: a new check, or a change from the team retro", "/accept 3", Scope::Both, "Decide"),
     spec("ignore", "<proposal>", "ignore a proposal", "/ignore 3", Scope::Both, "Decide"),
+    spec("cancel", "<task>", "cancel a task: it never starts, and a running one stops", "/cancel 12", Scope::Both, "Queue"),
+    spec("retry", "<task>", "queue a failed or cancelled task again", "/retry 12", Scope::Both, "Queue"),
+    spec("top", "<task>", "move a queued task to the top of its product's queue", "/top 12", Scope::Both, "Queue"),
     spec("tasks", "[product]", "what runs, what waits for you, and what comes next", "/tasks", Scope::Both, "Follow"),
     spec("ask", "<question>", "ask about the work; the answer uses what /status and /tasks show", "/ask why did #40 fail?", Scope::Both, "Follow"),
     spec("discuss", "[product|#task] [text]", "talk a task or a product through, then settle it with a tap", "/discuss #24 why did it fail?", Scope::Both, "Follow"),
@@ -111,6 +114,19 @@ impl Ctx {
     }
 }
 
+/// The reply for a product name that names no product, with the names that exist.
+pub fn no_product(name: &str, products: &[String]) -> String {
+    if products.is_empty() {
+        format!("No product named '{name}'. There are no products yet: /new <name> <idea> starts one.")
+    } else {
+        format!("No product named '{name}'. Products: {}.", products.join(", "))
+    }
+}
+
+/// The line that commands which start work add when the supervisor's heartbeat is old.
+pub const SUPERVISOR_STOPPED: &str =
+    "The supervisor is not running, so nothing starts. Start it with `jazari build supervisor`, or at login with `jazari build service install supervisor`.";
+
 /// What `/discuss` is about.
 #[derive(Clone, Debug, PartialEq)]
 pub enum About {
@@ -119,6 +135,27 @@ pub enum About {
     /// The whole product.
     Product(String),
     Task(i64),
+}
+
+/// What `/cancel`, `/retry` and `/top` do to a task.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TaskOp {
+    /// A final status: the supervisor never starts the task, and a running worker is stopped.
+    Cancel,
+    /// A failed or cancelled task goes back in the queue, with its attempts reset.
+    Retry,
+    /// A queued task gets the highest priority of its product.
+    Top,
+}
+
+impl TaskOp {
+    pub fn name(self) -> &'static str {
+        match self {
+            TaskOp::Cancel => "cancel",
+            TaskOp::Retry => "retry",
+            TaskOp::Top => "top",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -131,10 +168,12 @@ pub enum Command {
     Add { name: String, repo: String },
     Idea { product: String, text: String },
     Task { product: String, title: String },
-    /// `/run` alone: the scheduled jobs.
+    /// `/job` alone: the scheduled jobs.
     Jobs,
-    /// `/run <job> [product]`: queue a scheduled job now. `job` is a key of [`cadence::JOBS`].
+    /// `/job <job> [product]`: queue a scheduled job now. `job` is a key of [`cadence::JOBS`].
     RunJob { product: String, job: String },
+    /// `/cancel`, `/retry` or `/top` with a task.
+    Manage { task: i64, op: TaskOp },
     Tasks(Option<String>),
     Answer { task: i64, text: String },
     Decide { task: i64, approve: bool },
@@ -188,7 +227,8 @@ impl Command {
             Command::Add { .. } => "add",
             Command::Idea { .. } => "idea",
             Command::Task { .. } => "task",
-            Command::Jobs | Command::RunJob { .. } => "run",
+            Command::Jobs | Command::RunJob { .. } => "job",
+            Command::Manage { op, .. } => op.name(),
             Command::Tasks(_) => "tasks",
             Command::Answer { .. } => "answer",
             Command::Decide { approve: true, .. } => "approve",
@@ -247,7 +287,26 @@ impl Command {
                 | Command::Mode { .. }
                 | Command::AutoAnswer { .. }
                 | Command::Ci { .. }
-        ) || matches!(self, Command::Confirm { choice, .. } if choice == "answer" || choice == "idea")
+                | Command::Manage { op: TaskOp::Retry, .. }
+        ) || matches!(self, Command::Confirm { choice, .. } if matches!(choice.as_str(), "answer" | "idea" | "task"))
+    }
+
+    /// Whether the command is refused on a computer that can't ask for Touch ID or the Mac
+    /// password. An answer to a task's question, typed or confirmed with a tap, is sent there
+    /// without the check, and the actions log records it. Everything else that
+    /// [`Command::needs_presence`] names, such as an approval, keeps the full check.
+    pub fn requires_presence(&self) -> bool {
+        self.needs_presence() && self.unchecked_answer().is_none()
+    }
+
+    /// The actions log's entry for an answer that is sent without the presence check.
+    fn unchecked_answer(&self) -> Option<crate::act::Action> {
+        let entry = |target: String, said: &str| crate::act::Action::new(crate::act::Kind::Answer, target).detail(said);
+        match self {
+            Command::Answer { task, text } => Some(entry(format!("build task #{task}"), text)),
+            Command::Confirm { key, choice } if choice == "answer" => Some(entry("build task".into(), &format!("confirmed message {key}"))),
+            _ => None,
+        }
     }
 
     /// The command line for a command that changes what jazari does on its own. A Claude Code
@@ -277,7 +336,9 @@ impl Command {
             Command::Mode { product, mode } => format!("set {product} to {mode} mode"),
             Command::AutoAnswer { product, .. } => format!("change who answers the questions for {product}"),
             Command::Ci { product, on } => format!("turn CI on GitHub {} for {product}", if *on { "on" } else { "off" }),
+            Command::Manage { task, op: TaskOp::Retry } => format!("queue build task #{task} again"),
             Command::Confirm { choice, .. } if choice == "answer" => "send your answer to a build task".into(),
+            Command::Confirm { choice, .. } if choice == "task" => "queue your task".into(),
             Command::Confirm { .. } => "queue your idea".into(),
             _ => "run a build command".into(),
         }
@@ -341,7 +402,16 @@ pub fn parse(text: &str, ctx: &Ctx) -> Command {
         },
         "idea" => needs_product("idea", &|product, t| (!t.is_empty()).then(|| Command::Idea { product, text: t.into() })),
         "task" => needs_product("task", &|product, t| (!t.is_empty()).then(|| Command::Task { product, title: t.into() })),
-        "run" => run_job(rest, ctx),
+        // `/run` is the old name of `/job`.
+        "job" | "run" => run_job(rest, ctx),
+        "cancel" | "retry" | "top" => {
+            let op = match name.as_str() {
+                "cancel" => TaskOp::Cancel,
+                "retry" => TaskOp::Retry,
+                _ => TaskOp::Top,
+            };
+            number(rest).map_or_else(|| usage(&name), |task| Command::Manage { task, op })
+        }
         "tasks" => Command::Tasks(arg(rest)),
         "answer" => match first_word(rest) {
             (id, t) if number(id).is_some() && !t.is_empty() => Command::Answer { task: number(id).unwrap_or_default(), text: t.into() },
@@ -426,28 +496,28 @@ fn discuss_args(rest: &str, ctx: &Ctx) -> Command {
     }
 }
 
-/// `/run [job] [product]`. The product may also come first, as in the other commands.
+/// `/job [job] [product]`. The product may also come first, as in the other commands.
 fn run_job(rest: &str, ctx: &Ctx) -> Command {
     let words: Vec<&str> = rest.split_whitespace().collect();
     let (job, product) = match words.as_slice() {
         [] => return Command::Jobs,
-        // The documented order first: `/run next docs` is the `next` job on product `docs`.
+        // The documented order first: `/job next docs` is the `next` job on product `docs`.
         [j, p] if cadence::find(j).is_some() && ctx.is_product(p) => (*j, Some(*p)),
         [p, j] if ctx.is_product(p) && cadence::find(j).is_some() => (*j, Some(*p)),
         [j] => (*j, None),
         [j, p] => (*j, Some(*p)),
-        _ => return usage("run"),
+        _ => return usage("job"),
     };
     let Some(job) = cadence::find(job) else {
         return Command::Unknown(format!("There is no job called {job:?}.\n\n{}", cadence::list()));
     };
     match product {
         Some(p) if ctx.is_product(p) => Command::RunJob { product: p.into(), job: job.key.into() },
-        Some(p) => Command::Unknown(format!("There is no product called {p:?}. /products lists them.")),
+        Some(p) => Command::Unknown(no_product(p, &ctx.products)),
         None => match &ctx.current {
             Some(p) => Command::RunJob { product: p.clone(), job: job.key.into() },
             None if ctx.products.is_empty() => Command::Unknown(ctx.which_product()),
-            None => Command::Unknown(format!("Which product? You have: {}. Send /run {} {}, or /use <product> first.", ctx.products.join(", "), job.key, ctx.products[0])),
+            None => Command::Unknown(format!("Which product? You have: {}. Send /job {} {}, or /use <product> first.", ctx.products.join(", "), job.key, ctx.products[0])),
         },
     }
 }
@@ -475,6 +545,10 @@ pub trait Ops {
     /// Queues the scheduled job `job` (a key of [`cadence::JOBS`]) now.
     fn run_job(&self, product: &str, job: &str) -> anyhow::Result<String>;
     fn tasks(&self, product: Option<&str>) -> anyhow::Result<String>;
+    /// Cancels a task, queues it again, or moves it to the top of the queue.
+    fn manage(&self, task: i64, op: TaskOp) -> anyhow::Result<String>;
+    /// Whether the supervisor's heartbeat is recent, so queued tasks start.
+    fn supervisor_running(&self) -> bool;
     /// `tapped`: the answer came from a button, so its words are an option that a worker wrote.
     fn answer(&self, task: i64, text: &str, tapped: bool) -> anyhow::Result<String>;
     fn decide(&self, task: i64, approve: bool) -> anyhow::Result<String>;
@@ -538,18 +612,109 @@ impl From<Result<String, String>> for Reply {
 }
 
 /// Runs one command from the command line. `Err` holds the reply when the command was refused or
-/// failed, so the caller can exit with an error.
-pub fn execute_checked(cmd: Command, ops: &dyn Ops) -> Result<String, String> {
-    match cmd {
+/// failed, so the caller can exit with an error. `named` says that the product came from
+/// `--product`, so it is not taken from the first word. The reply names command lines, such as
+/// `jazari build tasks`, in place of the slash commands.
+pub fn execute_cli(cmd: Command, ops: &dyn Ops, named: bool) -> Result<String, String> {
+    if !named && let Some(g) = guessed_product(&cmd, &ops.context()) {
+        return Err(format!(
+            "Is '{0}' the product? The current product is {1}. Name the product with --product:\n  jazari build {2} --product {0} {3}\n  jazari build {2} --product {1} {4}",
+            g.guess, g.current, g.name, g.rest, g.text
+        ));
+    }
+    let out = match cmd {
         Command::Plain(_) | Command::Confirm { .. } => Ok(reply(cmd, Surface::Terminal, ops, false).text),
         cmd => run(cmd, Surface::Terminal, ops, false),
+    };
+    out.map(|t| cli_text(&t)).map_err(|t| cli_text(&t))
+}
+
+/// An `/idea` or a `/task` whose first word names a product other than the current one.
+#[derive(Debug, PartialEq)]
+pub struct Guess {
+    /// `idea` or `task`.
+    pub name: &'static str,
+    /// The product that the first word names.
+    pub guess: String,
+    pub current: String,
+    /// The text after the first word.
+    pub rest: String,
+    /// The whole text, with the first word.
+    pub text: String,
+}
+
+/// The rule for the product of `/idea` and `/task`: a first word that names the current product,
+/// or any product when none is current, is the product. A first word that names another product
+/// is a guess, and jazari asks before it queues anything. The guess is found here.
+pub fn guessed_product(cmd: &Command, ctx: &Ctx) -> Option<Guess> {
+    let (name, product, rest) = match cmd {
+        Command::Idea { product, text } => ("idea", product, text),
+        Command::Task { product, title } => ("task", product, title),
+        _ => return None,
+    };
+    let current = ctx.current.clone().filter(|c| c != product)?;
+    Some(Guess { name, guess: product.clone(), current, rest: rest.clone(), text: format!("{product} {rest}") })
+}
+
+/// Asks which product a typed `/idea` or `/task` is for, with a button for each reading.
+fn ask_product(g: Guess, ops: &dyn Ops) -> Reply {
+    let hold = |text: &str, product: &str| ops.hold(&Held { text: text.into(), product: Some(product.into()), task: None, at: crate::now() });
+    match (hold(&g.rest, &g.guess), hold(&g.text, &g.current)) {
+        (Ok(yes), Ok(no)) => Reply {
+            text: format!("Is '{}' the product? The current product is {}.", g.guess, g.current),
+            buttons: vec![(format!("Yes, {}", g.guess), format!("/confirm {yes} {}", g.name)), (format!("No, {}", g.current), format!("/confirm {no} {}", g.name))],
+            failed: false,
+        },
+        (Err(e), _) | (_, Err(e)) => Err::<String, String>(format!("Couldn't: {e}")).into(),
     }
+}
+
+/// The command line form of a table command, for replies printed in a terminal.
+fn cli_name(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "add" => "product add",
+        "autoanswer" => "auto-answer",
+        "help" => "--help",
+        "quit" | "team" => return None,
+        _ => find(name)?.name,
+    })
+}
+
+/// Text for the command line: each `/command` of the table becomes `jazari build <command>`.
+/// A slash inside a word, as in a path or a link, is left alone.
+pub fn cli_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find('/') {
+        let (before, after) = rest.split_at(i);
+        out.push_str(before);
+        let starts_word = out.chars().last().is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '`' | '"' | '\''));
+        let word: String = after[1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+        let ends_word = after[1 + word.len()..].chars().next().is_none_or(|c| !c.is_alphanumeric() && c != '/');
+        match cli_name(&word).filter(|_| starts_word && ends_word) {
+            Some(cli) => {
+                out.push_str("jazari build ");
+                out.push_str(cli);
+                rest = &after[1 + word.len()..];
+            }
+            None => {
+                out.push('/');
+                rest = &after[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Runs one command and returns the reply with its buttons. `tapped` says that it came from a
 /// button, not from the founder's typing. A command that only the terminal may run is refused in
 /// Telegram.
 pub fn reply(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> Reply {
+    // A typed product name that is not the current product may be the first word of the idea.
+    if !tapped && let Some(g) = guessed_product(&cmd, &ops.context()) {
+        return ask_product(g, ops);
+    }
     match cmd {
         Command::Plain(text) => plain(&text, ops),
         Command::Confirm { key, choice } => confirm(&key, &choice, ops),
@@ -557,6 +722,29 @@ pub fn reply(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> Rep
         Command::Discuss { about, text } => discussion(&about, text.as_deref(), ops),
         cmd => run(cmd, surface, ops, tapped).into(),
     }
+}
+
+/// Runs an answer on a computer that can't ask for Touch ID or the Mac password. The actions log
+/// records it, with `check` and `record` (in tests, fakes that write no log). Any other command
+/// that needs the check is refused with `no_check`.
+pub fn reply_without_check(
+    cmd: Command,
+    ops: &dyn Ops,
+    no_check: &str,
+    check: &dyn Fn(&crate::act::Action) -> Result<(), String>,
+    record: &dyn Fn(&crate::act::Action, &str, &str),
+) -> Reply {
+    let Some(act) = cmd.unchecked_answer() else { return Err::<String, String>(no_check.into()).into() };
+    if let Err(why) = check(&act) {
+        return Err::<String, String>(why).into();
+    }
+    let r = reply(cmd, Surface::Terminal, ops, false);
+    if r.failed {
+        record(&act, "failed", &r.text);
+    } else {
+        record(&act, "done", "this computer can't ask for Touch ID");
+    }
+    r
 }
 
 /// The reply to `/discuss`, with the ways to settle as buttons.
@@ -584,6 +772,16 @@ fn run(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> Result<St
     }
     // A settle command that a discussion offered settles that discussion once it ran.
     let settling = discuss::settles(&cmd).then(|| cmd.clone());
+    // Commands that start work say when nothing starts them, and what to run next.
+    let starts = matches!(
+        cmd,
+        Command::Status | Command::New { .. } | Command::Idea { .. } | Command::Task { .. } | Command::RunJob { .. } | Command::Manage { op: TaskOp::Retry, .. }
+    );
+    let next = match &cmd {
+        Command::New { .. } => Some("Next: `/status` shows the progress."),
+        Command::Idea { .. } | Command::Task { .. } | Command::RunJob { .. } | Command::Manage { op: TaskOp::Retry | TaskOp::Top, .. } => Some("Next: `/tasks` shows the queue."),
+        _ => None,
+    };
     // Replies about one product name it first, so a wrong guess of the product is easy to see.
     let out = match cmd {
         Command::Help(topic) => Ok(help(topic.as_deref(), surface)),
@@ -596,6 +794,7 @@ fn run(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> Result<St
         Command::Task { product, title } => about(&product, ops.task(&product, &title)),
         Command::Jobs => Ok(cadence::list()),
         Command::RunJob { product, job } => about(&product, ops.run_job(&product, &job)),
+        Command::Manage { task, op } => done(ops.manage(task, op)),
         Command::Tasks(p) => done(ops.tasks(p.as_deref())),
         Command::Answer { task, text } => done(ops.answer(task, &text, tapped)),
         Command::Decide { task, approve } => done(ops.decide(task, approve)),
@@ -633,6 +832,15 @@ fn run(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> Result<St
         Command::Plain(_) | Command::Confirm { .. } => Ok(reply(cmd, surface, ops, tapped).text),
         Command::Unknown(why) => Err(why),
     };
+    let out = out.map(|mut text| {
+        if let Some(next) = next {
+            text = format!("{text}\n{next}");
+        }
+        if starts && !ops.supervisor_running() {
+            text = format!("{text}\n{SUPERVISOR_STOPPED}");
+        }
+        text
+    });
     // Only a command that worked settles anything.
     out.map(|text| match settling.and_then(|c| ops.settled_by(&c)) {
         Some(id) => format!("{text}\nThis settles discussion {id}."),
@@ -692,6 +900,7 @@ fn confirm(key: &str, choice: &str, ops: &dyn Ops) -> Reply {
         // The founder's own words, confirmed with a tap: a typed answer, so it can teach a preference.
         ("answer", Some(task), _) => done(ops.answer(task, &held.text, false)).into(),
         ("idea", _, Some(p)) => about(p, ops.idea(p, &held.text)).into(),
+        ("task", _, Some(p)) => about(p, ops.task(p, &held.text)).into(),
         ("feedback", _, p) => {
             let p = p.unwrap_or("all");
             about(p, ops.feedback(p, &held.text)).into()
@@ -820,6 +1029,20 @@ pub(crate) fn current_product(store: &store::Store) -> Option<String> {
     chosen.filter(|c| products.iter().any(|p| &p.name == c)).or_else(|| (products.len() == 1).then(|| products[0].name.clone()))
 }
 
+/// Stops the worker that runs a task, the same way as the dashboard's stop: the newest run log
+/// of the task names its session, and the product's container restarts.
+fn stop_worker(t: &store::Task) -> anyhow::Result<()> {
+    use crate::app::workers;
+    let logs = workers::logs_dir();
+    let run = workers::scan(&logs, crate::now() - 86_400.0)
+        .into_iter()
+        .filter(|r| r.product == t.product && r.task == t.id)
+        .max_by(|a, b| a.modified.total_cmp(&b.modified))
+        .ok_or_else(|| anyhow::anyhow!("no log of its run was found"))?;
+    let w = crate::model::Worker { product: t.product.clone(), task: t.id, role: t.role.clone(), title: t.title.clone() };
+    workers::stop(&logs, &w, &run.session, &run.path, &workers::docker_restart, workers::STOP_WAIT)
+}
+
 /// The store key of the current product.
 pub(crate) const CURRENT: &str = "current_product";
 
@@ -867,7 +1090,7 @@ impl Ops for Machine {
 
     fn use_product(&self, product: &str) -> anyhow::Result<String> {
         let store = super::open()?;
-        anyhow::ensure!(store.product(product)?.is_some(), "no product called {product}. /products lists them");
+        super::ensure_product(&store, product)?;
         store.put(CURRENT, product)?;
         Ok(format!("{product} is the current product. Commands use it when you don't name a product."))
     }
@@ -902,8 +1125,9 @@ impl Ops for Machine {
 
     fn run_job(&self, product: &str, job: &str) -> anyhow::Result<String> {
         let store = super::open()?;
-        let job = cadence::find(job).ok_or_else(|| anyhow::anyhow!("no job called {job}. /run lists them"))?;
-        let p = store.product(product)?.ok_or_else(|| anyhow::anyhow!("no product called {product}. /products lists them"))?;
+        let job = cadence::find(job).ok_or_else(|| anyhow::anyhow!("no job called {job}. /job lists them"))?;
+        super::ensure_product(&store, product)?;
+        let p = store.product(product)?.ok_or_else(|| anyhow::anyhow!("no product called {product}"))?;
         let repo = std::path::Path::new(&p.repo);
         let head = super::git::default_branch(repo).ok().and_then(|b| super::git::head(repo, &b)).unwrap_or_default();
         Ok(match cadence::queue_now(&store, product, job, &head, crate::now())? {
@@ -914,6 +1138,40 @@ impl Ops for Machine {
 
     fn tasks(&self, product: Option<&str>) -> anyhow::Result<String> {
         super::task_summary(&super::open()?, product)
+    }
+
+    fn manage(&self, task: i64, op: TaskOp) -> anyhow::Result<String> {
+        let store = super::open()?;
+        let now = crate::now();
+        match op {
+            TaskOp::Cancel => {
+                let (t, waiting) = store.cancel(task, now)?;
+                let mut out = format!("Cancelled task #{task}: {}. The supervisor never starts it again.", t.title);
+                if t.status == "running" {
+                    out.push_str(&match stop_worker(&t) {
+                        Ok(()) => " Its worker was stopped, and nothing of its work is merged.".to_string(),
+                        Err(e) => format!(" Its worker couldn't be stopped now ({e}). When the run ends, nothing of it is merged."),
+                    });
+                }
+                if !waiting.is_empty() {
+                    let ids: Vec<String> = waiting.iter().map(|id| format!("#{id}")).collect();
+                    out.push_str(&format!("\n{} wait(s) for it, so they can't start. /cancel them too, or /retry #{task}.", ids.join(", ")));
+                }
+                Ok(out)
+            }
+            TaskOp::Retry => {
+                let t = store.retry(task, now)?;
+                Ok(format!("Task #{task} ({}) is back in the queue. It was {}.", t.title, t.status))
+            }
+            TaskOp::Top => {
+                store.top(task, now)?;
+                Ok(format!("Task #{task} is first in its product's queue now. A running task finishes first."))
+            }
+        }
+    }
+
+    fn supervisor_running(&self) -> bool {
+        super::open().is_ok_and(|s| super::supervisor_running(&s, crate::now()))
     }
 
     fn answer(&self, task: i64, text: &str, tapped: bool) -> anyhow::Result<String> {
@@ -1151,6 +1409,8 @@ pub(crate) mod tests {
         pub held: RefCell<std::collections::HashMap<String, Held>>,
         /// The discussion that the next settle command settles.
         pub settled: RefCell<Option<i64>>,
+        /// The supervisor's heartbeat is old.
+        pub stopped: std::cell::Cell<bool>,
     }
 
     impl FakeOps {
@@ -1196,6 +1456,12 @@ pub(crate) mod tests {
         }
         fn tasks(&self, p: Option<&str>) -> anyhow::Result<String> {
             self.note(format!("tasks {p:?}"))
+        }
+        fn manage(&self, t: i64, op: TaskOp) -> anyhow::Result<String> {
+            self.note(format!("{} {t}", op.name()))
+        }
+        fn supervisor_running(&self) -> bool {
+            !self.stopped.get()
         }
         fn answer(&self, t: i64, a: &str, tapped: bool) -> anyhow::Result<String> {
             self.note(format!("answer {t} {a} tapped={tapped}"))
@@ -1287,7 +1553,7 @@ pub(crate) mod tests {
         run("/report 3", Surface::Terminal);
         assert_eq!(*ops.log.borrow(), ["plan None", "report 3"]);
 
-        assert_eq!(run("/idea Add search", Surface::Telegram), "[shop] ok");
+        assert_eq!(run("/idea Add search", Surface::Telegram), "[shop] ok\nNext: `/tasks` shows the queue.");
         *ops.verdict.borrow_mut() = Some(Verdict { kind: Kind::Feedback, answer: String::new(), task: None, product: None });
         assert_eq!(run("make the buttons green", Surface::Telegram), "[shop] ok");
         assert_eq!(ops.log.borrow()[4], "feedback shop make the buttons green");
@@ -1300,10 +1566,10 @@ pub(crate) mod tests {
     #[test]
     fn approvals_answers_and_new_work_need_presence_in_the_shell() {
         let c = ctx(&["shop"], Some("shop"));
-        for t in ["/answer 3 yes", "/approve 3", "/idea x", "/task x", "/run red-team", "/new a b", "/add a b", "/mode normal", "/autoanswer on", "/ci on", "/ci off", "/accept 1"] {
+        for t in ["/answer 3 yes", "/approve 3", "/idea x", "/task x", "/job red-team", "/retry 4", "/new a b", "/add a b", "/mode normal", "/autoanswer on", "/ci on", "/ci off", "/accept 1"] {
             assert!(parse(t, &c).needs_presence(), "{t}");
         }
-        for t in ["/deny 3", "/ignore 1", "/run", "/status", "/feedback x", "/pause", "/use shop"] {
+        for t in ["/deny 3", "/ignore 1", "/job", "/cancel 4", "/top 4", "/status", "/feedback x", "/pause", "/use shop"] {
             assert!(!parse(t, &c).needs_presence(), "{t}");
         }
     }
@@ -1330,7 +1596,7 @@ pub(crate) mod tests {
     #[test]
     fn a_command_line_command_fails_when_it_is_refused_or_fails() {
         let ops = FakeOps { ctx: ctx(&["shop"], Some("shop")), ..Default::default() };
-        let run = |t: &str| execute_checked(parse(t, &ops.ctx), &ops);
+        let run = |t: &str| execute_cli(parse(t, &ops.ctx), &ops, false);
         assert_eq!(run("/status"), Ok("status".into()));
         assert_eq!(run("/products"), Ok("shop".into()));
         assert_eq!(run("/pause 2h"), Ok("ok".into()));
@@ -1401,22 +1667,22 @@ pub(crate) mod tests {
         let ops = FakeOps { ctx: ctx(&["shop", "notes"], Some("shop")), ..Default::default() };
         let p = |t: &str| parse(t, &ops.ctx);
         assert_eq!(p("/run red-team"), Command::RunJob { product: "shop".into(), job: "red-team".into() });
-        assert_eq!(p("/run RED-TEAM notes"), Command::RunJob { product: "notes".into(), job: "red-team".into() });
-        assert_eq!(p("/run notes bugs"), Command::RunJob { product: "notes".into(), job: "bugs".into() }, "the product may come first");
-        assert_eq!(p("/run"), Command::Jobs);
+        assert_eq!(p("/job RED-TEAM notes"), Command::RunJob { product: "notes".into(), job: "red-team".into() });
+        assert_eq!(p("/job notes bugs"), Command::RunJob { product: "notes".into(), job: "bugs".into() }, "the product may come first");
+        assert_eq!(p("/job"), Command::Jobs);
         let clash = ctx(&["next", "docs"], None);
-        assert_eq!(parse("/run next docs", &clash), Command::RunJob { product: "docs".into(), job: "next".into() }, "job then product wins when both readings fit");
+        assert_eq!(parse("/job next docs", &clash), Command::RunJob { product: "docs".into(), job: "next".into() }, "job then product wins when both readings fit");
         let send = |t: &str| reply(p(t), Surface::Telegram, &ops, false);
-        assert_eq!(send("/run red-team").text, "[shop] ok");
+        assert_eq!(send("/job red-team").text, "[shop] ok\nNext: `/tasks` shows the queue.");
         assert_eq!(*ops.log.borrow(), ["run_job shop red-team"]);
-        let jobs = send("/run");
+        let jobs = send("/job");
         assert!(!jobs.failed && cadence::JOBS.iter().all(|j| jobs.text.contains(j.key)), "{}", jobs.text);
-        let unknown = send("/run pentest");
+        let unknown = send("/job pentest");
         assert!(unknown.failed && unknown.text.contains("no job called \"pentest\"") && unknown.text.contains("red-team – Red-team the app"), "{}", unknown.text);
-        assert!(send("/run red-team nope").text.contains("no product called \"nope\""));
-        let Command::Unknown(why) = parse("/run ux", &ctx(&["shop", "notes"], None)) else { panic!() };
-        assert!(why.contains("/run ux shop"), "{why}");
-        assert_eq!(ops.log.borrow().len(), 1, "only the first /run queued anything");
+        assert!(send("/job red-team nope").text.contains("No product named 'nope'. Products: shop, notes."));
+        let Command::Unknown(why) = parse("/job ux", &ctx(&["shop", "notes"], None)) else { panic!() };
+        assert!(why.contains("/job ux shop"), "{why}");
+        assert_eq!(ops.log.borrow().len(), 1, "only the first /job queued anything");
     }
 
     #[test]
@@ -1457,7 +1723,7 @@ pub(crate) mod tests {
         }
         assert_eq!(ops.log.borrow()[..3], ["discuss Task(39) Some(\"which is cheaper?\")", "threads", "done true"]);
         assert!(telegram_menu().iter().any(|(n, _)| *n == "discuss") && help(Some("all"), Surface::Telegram).contains("/done"));
-        assert_eq!(execute_checked(parse("/discuss hi", &ops.ctx), &ops), Ok("[shop] Stripe is cheaper.\nWays to settle:\n  /answer 39 Stripe – Use Stripe".into()));
+        assert_eq!(execute_cli(parse("/discuss hi", &ops.ctx), &ops, false), Ok("[shop] Stripe is cheaper.\nWays to settle:\n  jazari build answer 39 Stripe – Use Stripe".into()));
 
         // A settle button runs its command, and the reply says which discussion it settled.
         let tap = |line: &str| reply(parse(line, &ops.ctx), Surface::Telegram, &ops, true);
@@ -1469,5 +1735,100 @@ pub(crate) mod tests {
         *ops.settled.borrow_mut() = Some(7);
         assert_eq!(tap("/status").text, "status", "only a settle command settles");
         assert!(!tap("/approve 39").text.contains("settles"), "an approval never settles a discussion");
+    }
+
+    #[test]
+    fn cancel_retry_and_top_work_everywhere_and_only_retry_needs_presence() {
+        let ops = FakeOps { ctx: ctx(&["shop"], Some("shop")), ..Default::default() };
+        let p = |t: &str| parse(t, &ops.ctx);
+        assert_eq!(p("/cancel #12"), Command::Manage { task: 12, op: TaskOp::Cancel });
+        assert_eq!(p("/retry 12"), Command::Manage { task: 12, op: TaskOp::Retry });
+        assert_eq!(p("/top 12"), Command::Manage { task: 12, op: TaskOp::Top });
+        for bad in ["/cancel", "/retry x", "/top"] {
+            assert!(matches!(p(bad), Command::Unknown(_)), "{bad}");
+        }
+        assert!(p("/retry 12").needs_presence() && !p("/cancel 12").needs_presence() && !p("/top 12").needs_presence());
+        let send = |t: &str| reply(p(t), Surface::Telegram, &ops, false);
+        assert_eq!(send("/cancel 12").text, "ok");
+        assert_eq!(send("/retry 12").text, "ok\nNext: `/tasks` shows the queue.");
+        assert_eq!(send("/top 12").text, "ok\nNext: `/tasks` shows the queue.");
+        assert_eq!(*ops.log.borrow(), ["cancel 12", "retry 12", "top 12"]);
+        assert!(telegram_menu().iter().any(|(n, _)| *n == "cancel"));
+    }
+
+    #[test]
+    fn commands_that_start_work_say_when_the_supervisor_is_not_running() {
+        let ops = FakeOps { ctx: ctx(&["shop"], Some("shop")), ..Default::default() };
+        let send = |t: &str| reply(parse(t, &ops.ctx), Surface::Telegram, &ops, false).text;
+        assert!(!send("/status").contains(SUPERVISOR_STOPPED));
+        ops.stopped.set(true);
+        for t in ["/status", "/task Fix login", "/idea Add search", "/new notes A notes app", "/job red-team", "/retry 3"] {
+            assert!(send(t).ends_with(SUPERVISOR_STOPPED), "{t}");
+        }
+        for t in ["/products", "/tasks", "/cancel 3", "/resume"] {
+            assert!(!send(t).contains(SUPERVISOR_STOPPED), "{t}");
+        }
+        assert!(send("/new notes A notes app").contains("Next: `/status` shows the progress."));
+    }
+
+    #[test]
+    fn a_typed_product_name_that_is_not_current_is_asked_about() {
+        let ops = FakeOps { ctx: ctx(&["web", "shop"], Some("web")), ..Default::default() };
+        let send = |t: &str, tapped: bool| reply(parse(t, &ops.ctx), Surface::Telegram, &ops, tapped);
+        let log = || std::mem::take(&mut *ops.log.borrow_mut());
+
+        let r = send("/idea shop page needs filters", false);
+        assert_eq!(r.text, "Is 'shop' the product? The current product is web.");
+        assert_eq!(r.buttons, [("Yes, shop".to_string(), "/confirm k1 idea".to_string()), ("No, web".to_string(), "/confirm k2 idea".to_string())]);
+        assert!(log().is_empty(), "nothing queued before the tap");
+        assert!(parse(&r.buttons[1].1, &ops.ctx).needs_presence());
+        assert_eq!(send(&r.buttons[1].1, true).text, "[web] ok");
+        assert_eq!(log(), ["idea web shop page needs filters"]);
+
+        let r = send("/task shop Fix the cart", false);
+        assert_eq!(send(&r.buttons[0].1, true).text, "[shop] ok");
+        assert_eq!(log(), ["task shop Fix the cart"]);
+
+        // The current product's name, a tapped button and a store with no current product don't ask.
+        assert_eq!(send("/idea web Add search", false).text, "[web] ok\nNext: `/tasks` shows the queue.");
+        assert_eq!(send("/idea shop Add search", true).text, "[shop] ok\nNext: `/tasks` shows the queue.");
+        let none = FakeOps { ctx: ctx(&["web", "shop"], None), ..Default::default() };
+        assert!(reply(parse("/idea shop Add search", &none.ctx), Surface::Telegram, &none, false).buttons.is_empty());
+
+        // The command line can't tap, so it names `--product`.
+        let why = execute_cli(parse("/idea shop page needs filters", &ops.ctx), &ops, false).unwrap_err();
+        assert!(why.contains("jazari build idea --product shop page needs filters") && why.contains("jazari build idea --product web shop page needs filters"), "{why}");
+        assert!(execute_cli(parse("/idea shop page needs filters", &ops.ctx), &ops, true).is_ok());
+    }
+
+    #[test]
+    fn terminal_replies_name_command_lines() {
+        assert_eq!(cli_text("Send /new <name> <idea> to start one."), "Send jazari build new <name> <idea> to start one.");
+        assert_eq!(cli_text("Next: `/tasks` shows the queue."), "Next: `jazari build tasks` shows the queue.");
+        assert_eq!(cli_text("(/resume turns it back on)"), "(jazari build resume turns it back on)");
+        assert_eq!(cli_text("/add shop ~/code/shop and /autoanswer off"), "jazari build product add shop ~/code/shop and jazari build auto-answer off");
+        for kept in ["~/code/shop", "https://x.example/new", "jazari/task-1", "/hooks reload", "/quit", "a/b /status/x"] {
+            assert_eq!(cli_text(kept), kept);
+        }
+        assert_eq!(no_product("webb", &["web".into(), "notes".into()]), "No product named 'webb'. Products: web, notes.");
+    }
+
+    #[test]
+    fn without_a_presence_check_an_answer_is_sent_and_logged_but_an_approval_is_refused() {
+        let ops = FakeOps { ctx: ctx(&["shop"], Some("shop")), ..Default::default() };
+        let log = RefCell::new(Vec::new());
+        let record = |a: &crate::act::Action, outcome: &str, _: &str| log.borrow_mut().push(format!("{} {} {outcome}", a.kind.key(), a.target));
+        let run = |t: &str| reply_without_check(parse(t, &ops.ctx), &ops, "no check", &|_| Ok(()), &record);
+        assert!(!parse("/answer 3 Stripe", &ops.ctx).requires_presence() && !parse("/confirm k1 answer", &ops.ctx).requires_presence());
+        for t in ["/approve 3", "/idea x", "/retry 3", "/confirm k1 idea"] {
+            assert!(parse(t, &ops.ctx).requires_presence(), "{t}");
+        }
+        assert_eq!(run("/answer 3 Stripe").text, "ok");
+        assert_eq!(*log.borrow(), ["answer build task #3 done"]);
+        let refused = run("/approve 3");
+        assert!(refused.failed && refused.text == "no check");
+        assert_eq!(*ops.log.borrow(), ["answer 3 Stripe tapped=false"], "the approval did not run");
+        let blocked = reply_without_check(parse("/answer 3 x", &ops.ctx), &ops, "no check", &|_| Err("jazari is paused".into()), &record);
+        assert!(blocked.failed && blocked.text == "jazari is paused");
     }
 }

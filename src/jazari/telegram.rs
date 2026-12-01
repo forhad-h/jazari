@@ -277,6 +277,13 @@ impl<T: Transport> Bot<T> {
     pub fn answer_button(&self, callback: &str) {
         let _ = self.transport.call("answerCallbackQuery", &[("callback_query_id", callback.to_string())], 0);
     }
+
+    /// Stops the spinner on a pressed button and shows `text` over the chat for a moment, with no
+    /// new message. Telegram shows at most 200 characters.
+    pub fn answer_button_saying(&self, callback: &str, text: &str) {
+        let text = crate::hook::truncate(&redact(text), 200);
+        let _ = self.transport.call("answerCallbackQuery", &[("callback_query_id", callback.to_string()), ("text", text)], 0);
+    }
 }
 
 /// One row of buttons as Telegram's `reply_markup`. No buttons gives an empty keyboard, which

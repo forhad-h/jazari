@@ -44,8 +44,10 @@ use telegram::{Bot, Curl};
 pub enum JazariCmd {
     /// Start a product from an idea: a new git repo, and a task for the Chief of Staff to plan it.
     New {
+        /// The product's name: lowercase letters, digits and dashes.
         name: String,
         /// The idea, in your own words.
+        #[arg(required = true)]
         idea: Vec<String>,
         /// Keep improving it after your tasks are done (see `mode`).
         #[arg(long)]
@@ -54,17 +56,30 @@ pub enum JazariCmd {
     /// List the products, and show which one is current.
     Products,
     /// Choose the current product: the shell and Telegram use it when a command names no product.
-    Use { product: String },
+    Use {
+        /// The product's name.
+        product: String,
+    },
     /// Add or list the products jazari works on (each gets its own container).
     #[command(subcommand)]
     Product(ProductCmd),
-    /// Give an existing product a new idea for the Chief of Staff to plan.
-    Idea { product: String, idea: Vec<String> },
-    /// Queue a task for a product's workers.
+    /// Give a product a new idea for the Chief of Staff to plan (default: the current product).
+    Idea {
+        /// The idea, in your own words. A first word that names the current product is the product.
+        #[arg(required = true, value_name = "IDEA")]
+        words: Vec<String>,
+        /// The product (default: the current product).
+        #[arg(long)]
+        product: Option<String>,
+    },
+    /// Queue a task for a product's workers (default: the current product).
     Task {
-        product: String,
-        /// What to do, in one line.
-        title: Vec<String>,
+        /// What to do, in one line. A first word that names the current product is the product.
+        #[arg(required = true, value_name = "TITLE")]
+        words: Vec<String>,
+        /// The product (default: the current product).
+        #[arg(long)]
+        product: Option<String>,
         /// The persona that does it.
         #[arg(long, default_value = "engineer")]
         role: String,
@@ -77,35 +92,92 @@ pub enum JazariCmd {
     },
     /// Queue a scheduled job now (bugs, red-team, ux, …) as a normal task for a product (default:
     /// the current product). With no job, list the jobs.
-    RunJob {
+    #[command(alias = "run-job")]
+    Job {
+        /// The job, such as red-team (alone: list the jobs).
         job: Option<String>,
+        /// The product (default: the current product).
         product: Option<String>,
     },
+    /// Cancel a task: the supervisor never starts it, and a running task's worker is stopped.
+    Cancel {
+        /// The task's number, such as 12.
+        task: i64,
+    },
+    /// Queue a failed or cancelled task again, with its attempts reset.
+    Retry {
+        /// The task's number, such as 12.
+        task: i64,
+    },
+    /// Move a queued task to the top of its product's queue.
+    Top {
+        /// The task's number, such as 12.
+        task: i64,
+    },
     /// Answer a blocked task's question; it goes back in the queue with your answer.
-    Answer { task: i64, answer: Vec<String> },
+    Answer {
+        /// The task's number, such as 39.
+        task: i64,
+        /// Your answer: an option's label, its number, or your own words.
+        #[arg(required = true)]
+        answer: Vec<String>,
+    },
     /// Approve a task's deploy, spend or contact request.
-    Approve { task: i64 },
+    Approve {
+        /// The task's number, such as 14.
+        task: i64,
+    },
     /// Deny a task's deploy, spend or contact request.
-    Deny { task: i64 },
+    Deny {
+        /// The task's number, such as 14.
+        task: i64,
+    },
     /// Accept a proposal from jazari (an automatic check for a recurring problem).
-    Accept { id: i64 },
+    Accept {
+        /// The proposal's number, such as 3.
+        id: i64,
+    },
     /// Ignore a proposal from jazari.
-    Ignore { id: i64 },
+    Ignore {
+        /// The proposal's number, such as 3.
+        id: i64,
+    },
+    /// Ask about the work; the answer uses what `status` and `tasks` show (one Claude call).
+    Ask {
+        /// Your question, such as "why did #40 fail?".
+        #[arg(required = true)]
+        question: Vec<String>,
+    },
     /// Start or go on with a discussion: `#24` or a product name first picks the topic, and the
     /// rest is your question. Prints jazari's answer and the ways to settle it.
-    Discuss { words: Vec<String> },
+    Discuss {
+        /// `#24` or a product name first, then your question.
+        words: Vec<String>,
+    },
     /// List the discussions, newest first.
     Threads,
     /// Close the current discussion; `settled` marks it as decided.
-    Done { settled: Option<String> },
+    Done {
+        /// `settled` marks the discussion as decided.
+        settled: Option<String>,
+    },
     /// Products, tasks, the usage at the last run, and the machine's disk and memory.
-    Status,
+    Status {
+        /// table, or json for tools.
+        #[arg(long, value_enum, default_value = "table")]
+        format: crate::act::Format,
+    },
     /// List tasks: running and blocked first, then queued, then finished.
     Tasks {
+        /// Only this product's tasks.
         #[arg(long)]
         product: Option<String>,
+        /// How many tasks to list.
         #[arg(short = 'n', long, default_value_t = 30)]
         limit: usize,
+        /// table, or json for tools.
+        #[arg(long, value_enum, default_value = "table")]
+        format: crate::act::Format,
     },
     /// The last usage reading, your caps, and whether jazari would start a task now. With options,
     /// sets the caps; "off" removes one cap.
@@ -125,9 +197,13 @@ pub enum JazariCmd {
         /// Remove all caps; the plan's reserve applies again.
         #[arg(long, conflicts_with_all = ["max_5h", "max_7d", "max_tokens_5h", "max_tokens_7d"])]
         clear: bool,
+        /// table, or json for tools.
+        #[arg(long, value_enum, default_value = "table")]
+        format: crate::act::Format,
     },
     /// Print a task's report: what jazari did and why, for a person (default) or an AI session (--ai).
     Report {
+        /// The task's number, such as 12.
         task: i64,
         /// The full version for AI sessions, with ids, paths and audit record lines.
         #[arg(long)]
@@ -141,8 +217,10 @@ pub enum JazariCmd {
     },
     /// List the task reports, newest task first.
     Reports {
+        /// Only this product's reports.
         #[arg(long)]
         product: Option<String>,
+        /// How many reports to list.
         #[arg(short = 'n', long, default_value_t = 30)]
         limit: usize,
     },
@@ -151,49 +229,83 @@ pub enum JazariCmd {
     Messages {
         /// A message id, such as 41 or M41.
         id: Option<String>,
+        /// Only the messages about this product.
         #[arg(long)]
         product: Option<String>,
         /// Every message, not only the newest 20.
         #[arg(long)]
         all: bool,
+        /// table, or json for tools.
         #[arg(long, value_enum, default_value = "table")]
         format: crate::act::Format,
     },
     /// Tell the team something about how you like the work done; jazari learns it after a few times.
-    Feedback { product: String, text: Vec<String> },
+    Feedback {
+        /// What you like or don't like. A first word that names a product, or `all`, is the product.
+        #[arg(required = true, value_name = "TEXT")]
+        words: Vec<String>,
+        /// The product, or `all` (default: the current product, or all products).
+        #[arg(long)]
+        product: Option<String>,
+    },
     /// Set a preference now: a product (or `all`), an area (design, copy, code, product, process,
     /// communication) and the rule.
-    Prefer { product: String, area: String, rule: Vec<String> },
+    Prefer {
+        /// A product's name, or `all`.
+        product: String,
+        /// design, copy, code, product, process or communication.
+        area: String,
+        /// The rule, in your own words.
+        #[arg(required = true)]
+        rule: Vec<String>,
+    },
     /// List what jazari has learned about how you like the work done.
     Prefs {
+        /// Only this product's preferences.
         #[arg(long)]
         product: Option<String>,
     },
     /// Drop a preference (it stays in the history).
-    Forget { id: i64 },
+    Forget {
+        /// The preference's number, from `prefs`.
+        id: i64,
+    },
     /// Set how a product works: `normal` stops when your tasks are done; `autonomous` keeps
     /// improving it (bugs, security, UX, performance, docs, next improvements).
-    Mode { product: String, mode: String },
+    Mode {
+        /// [PRODUCT] normal|autonomous. Without a product, the current product.
+        #[arg(required = true, num_args = 1..=2, value_name = "[PRODUCT] MODE")]
+        args: Vec<String>,
+    },
     /// Let jazari answer a worker's routine question with the worker's recommended option (`on`,
     /// the default), or send every question to you (`off`).
     #[command(alias = "autoanswer")]
     AutoAnswer {
-        product: String,
-        #[arg(value_parser = ["on", "off"])]
-        state: String,
+        /// [PRODUCT] on|off. Without a product, the current product.
+        #[arg(required = true, num_args = 1..=2, value_name = "[PRODUCT] STATE")]
+        args: Vec<String>,
     },
     /// Run the product's own GitHub CI on each task branch before it merges (`on`), or not (`off`,
     /// the default). jazari pushes only the task branch, from your computer, and deletes it again
     /// after the merge.
     Ci {
-        product: String,
-        #[arg(value_parser = ["on", "off"])]
-        state: String,
+        /// [PRODUCT] on|off. Without a product, the current product.
+        #[arg(required = true, num_args = 1..=2, value_name = "[PRODUCT] STATE")]
+        args: Vec<String>,
     },
     /// Show or set your Claude plan (pro, max5, max20); it sets how hard jazari works and what it keeps for you.
-    Plan { plan: Option<String> },
+    Plan {
+        /// pro, max5 or max20 (alone: show the plan).
+        plan: Option<String>,
+    },
     /// Start no new task for a while (30m, 2h, 1d) or until `resume`; a running task finishes.
-    Pause { duration: Option<String> },
+    Pause {
+        /// How long: 30m, 2h or 1d (default: until `resume`).
+        duration: Option<String>,
+        /// The same as DURATION, as `jazari watch pause` takes it.
+        #[arg(long = "for", value_name = "DURATION", conflicts_with = "duration")]
+        for_: Option<String>,
+    },
     /// Start tasks again after `pause`.
     Resume,
     /// List the roles workers can take, with their model tier and rubric.
@@ -219,6 +331,7 @@ pub enum JazariCmd {
         /// Show what changed and what would run, without running it.
         #[arg(long)]
         dry_run: bool,
+        /// Print the result as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -239,7 +352,9 @@ pub enum JazariCmd {
         message: Vec<String>,
     },
     /// Run the supervisor: take queued tasks one at a time until stopped (--once: at most one task).
-    Run {
+    #[command(alias = "run")]
+    Supervisor {
+        /// Run at most one task, then stop.
         #[arg(long)]
         once: bool,
         /// Start even if the persona checks (`jazari build evals`) block.
@@ -271,7 +386,12 @@ pub enum JazariCmd {
 #[derive(Subcommand)]
 pub enum ProductCmd {
     /// Add a product: a name (lowercase, digits, dashes) and its git repo folder.
-    Add { name: String, repo: std::path::PathBuf },
+    Add {
+        /// The product's name: lowercase letters, digits and dashes.
+        name: String,
+        /// The folder of the product's git repo.
+        repo: std::path::PathBuf,
+    },
     /// List the products.
     List,
 }
@@ -292,11 +412,13 @@ pub enum TelegramCmd {
 pub enum ServiceCmd {
     /// Install and start services (default: the bridge only; the supervisor spends usage, so name it).
     Install {
+        /// bridge, supervisor, or both.
         #[arg(value_enum)]
         parts: Vec<service::Part>,
     },
     /// Stop and remove services (default: both). The logs are kept.
     Uninstall {
+        /// bridge, supervisor, or both.
         #[arg(value_enum)]
         parts: Vec<service::Part>,
     },
@@ -386,8 +508,21 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
         }
         JazariCmd::Products => run_command(commands::Command::Products),
         JazariCmd::Use { product } => run_command(commands::Command::Use(product)),
-        JazariCmd::Status => run_command(commands::Command::Status),
-        JazariCmd::Pause { duration } => run_command(commands::Command::Pause(duration)),
+        JazariCmd::Status { format: crate::act::Format::Table } => run_command(commands::Command::Status),
+        JazariCmd::Status { format: crate::act::Format::Json } => {
+            println!("{}", serde_json::to_string_pretty(&status_json(&open()?, crate::now())?)?);
+            Ok(())
+        }
+        JazariCmd::Pause { duration, for_ } => run_command(commands::Command::Pause(duration.or(for_))),
+        JazariCmd::Cancel { task } => run_command(commands::Command::Manage { task, op: commands::TaskOp::Cancel }),
+        JazariCmd::Retry { task } => run_command(commands::Command::Manage { task, op: commands::TaskOp::Retry }),
+        JazariCmd::Top { task } => run_command(commands::Command::Manage { task, op: commands::TaskOp::Top }),
+        JazariCmd::Ask { question } => run_command(commands::Command::Ask(question.join(" "))),
+        JazariCmd::Idea { words, product } => run_words("idea", product, &words),
+        JazariCmd::Feedback { words, product } => run_words("feedback", product, &words),
+        JazariCmd::Mode { args } => run_words("mode", None, &args),
+        JazariCmd::AutoAnswer { args } => run_words("autoanswer", None, &args),
+        JazariCmd::Ci { args } => run_words("ci", None, &args),
         JazariCmd::Resume => run_command(commands::Command::Resume),
         JazariCmd::Discuss { words } => {
             use commands::Ops;
@@ -401,18 +536,43 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        JazariCmd::Task { product, title, role, priority, brief } => {
-            let id = queue_task(&open()?, &product, &title.join(" "), &role, priority, &brief)?;
-            println!("Queued task #{id} for {product}.");
+        JazariCmd::Task { words, product, role, priority, brief } => {
+            if role == "engineer" && priority == 0 && brief.is_empty() {
+                return run_words("task", product, &words);
+            }
+            // With a role, a priority or a brief, the task is queued here; the rule for the product is the same.
+            let (cmd, named) = cli_command("task", product, &words)?;
+            let commands::Command::Task { product, title } = cmd else { return run_command(cmd) };
+            use commands::Ops;
+            if !named && let Some(g) = commands::guessed_product(&commands::Command::Task { product: product.clone(), title: title.clone() }, &commands::Machine::default().context()) {
+                anyhow::bail!("is '{}' the product? The current product is {}. Name it with --product {} or --product {}", g.guess, g.current, g.guess, g.current);
+            }
+            let id = queue_task(&open()?, &product, &title, &role, priority, &brief)?;
+            println!("Queued task #{id} for {product}.\nNext: `jazari build tasks` shows the queue.");
+            if !commands::Machine::default().supervisor_running() {
+                println!("{}", commands::SUPERVISOR_STOPPED);
+            }
             Ok(())
         }
-        JazariCmd::RunJob { job, product } => {
+        JazariCmd::Job { job, product } => {
             use commands::Ops;
-            let line = format!("/run {} {}", job.unwrap_or_default(), product.unwrap_or_default());
+            let line = format!("/job {} {}", job.unwrap_or_default(), product.unwrap_or_default());
             run_command(commands::parse(&line, &commands::Machine::default().context()))
         }
-        JazariCmd::Tasks { product, limit } => {
+        JazariCmd::Tasks { product, limit, format: crate::act::Format::Json } => {
             let store = open()?;
+            if let Some(p) = &product {
+                ensure_product(&store, p)?;
+            }
+            let tasks: Vec<serde_json::Value> = store.tasks(product.as_deref(), limit)?.iter().map(task_json).collect();
+            println!("{}", serde_json::to_string_pretty(&tasks)?);
+            Ok(())
+        }
+        JazariCmd::Tasks { product, limit, format: crate::act::Format::Table } => {
+            let store = open()?;
+            if let Some(p) = &product {
+                ensure_product(&store, p)?;
+            }
             for t in store.tasks(product.as_deref(), limit)? {
                 let waiting = t.question.as_deref().or(t.approval.as_deref()).map(|q| format!(" — waits for you: {}", crate::hook::truncate(q, 70)));
                 let note = waiting.unwrap_or_else(|| if t.summary.is_empty() { String::new() } else { format!(" — {}", crate::hook::truncate(&t.summary, 70)) });
@@ -432,9 +592,12 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
             println!("Caps removed. jazari keeps the {} plan's reserve for you.", limits::plan().label());
             Ok(())
         }
-        JazariCmd::Limits { max_5h: None, max_7d: None, max_tokens_5h: None, max_tokens_7d: None, .. } => {
+        JazariCmd::Limits { max_5h: None, max_7d: None, max_tokens_5h: None, max_tokens_7d: None, format, .. } => {
             let store = open()?;
-            print!("{}", limits_report(&store, &limits::plan().profile(), &limits::caps(), crate::now())?);
+            match format {
+                crate::act::Format::Table => print!("{}", limits_report(&store, &limits::plan().profile(), &limits::caps(), crate::now())?),
+                crate::act::Format::Json => println!("{}", serde_json::to_string_pretty(&limits_json(&store, &limits::plan().profile(), &limits::caps(), crate::now())?)?),
+            }
             Ok(())
         }
         JazariCmd::Limits { max_5h, max_7d, max_tokens_5h, max_tokens_7d, .. } => {
@@ -447,7 +610,7 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
             println!("Caps: {}.", caps.describe());
             Ok(())
         }
-        JazariCmd::Run { once, skip_evals } => run_supervisor(once, skip_evals),
+        JazariCmd::Supervisor { once, skip_evals } => run_supervisor(once, skip_evals),
         JazariCmd::Evals { all, dry_run, json } => {
             let store = open()?;
             let roster = personas::all();
@@ -505,28 +668,10 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
             Ok(())
         }
         JazariCmd::New { name, idea, autonomous } => {
-            let store = open()?;
-            let (repo, id) = create_product(&store, &name, &idea.join(" "))?;
+            run_command(commands::Command::New { name: name.clone(), idea: idea.join(" ") })?;
             if autonomous {
-                store.set_mode(&name, "autonomous")?;
+                println!("{}", set_mode(&open()?, &name, "autonomous")?);
             }
-            println!("Created {name} in {}. Task #{id}: the Chief of Staff turns the idea into a plan.", repo.display());
-            Ok(())
-        }
-        JazariCmd::Mode { product, mode } => {
-            println!("{}", set_mode(&open()?, &product, &mode)?);
-            Ok(())
-        }
-        JazariCmd::AutoAnswer { product, state } => {
-            println!("{}", set_auto_answers(&open()?, &product, state == "on")?);
-            Ok(())
-        }
-        JazariCmd::Ci { product, state } => {
-            println!("{}", set_ci(&open()?, &product, state == "on")?);
-            Ok(())
-        }
-        JazariCmd::Feedback { product, text } => {
-            println!("{}", feedback(&open()?, &product, &text.join(" "))?);
             Ok(())
         }
         JazariCmd::Prefer { product, area, rule } => {
@@ -549,14 +694,9 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
             println!("{}", proposal(&open()?, id, false)?);
             Ok(())
         }
-        JazariCmd::Idea { product, idea } => {
-            let id = queue_idea(&open()?, &product, &idea.join(" "))?;
-            println!("Queued task #{id}: the Chief of Staff turns the idea into a plan and the first tasks.");
-            Ok(())
-        }
         JazariCmd::Answer { task, answer } => {
             answer_task(&open()?, task, &answer.join(" "), true)?;
-            println!("Task #{task} is back in the queue with your answer.");
+            println!("Task #{task} is back in the queue with your answer.\nNext: `jazari build tasks` shows the queue.");
             Ok(())
         }
         JazariCmd::Approve { task } => {
@@ -617,7 +757,33 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
 /// Runs a shared command as `jazari build <command>` and prints its reply. A refused or failed
 /// command prints its reply on stderr and exits with status 1.
 fn run_command(cmd: commands::Command) -> anyhow::Result<()> {
-    match commands::execute_checked(cmd, &commands::Machine::default()) {
+    run_named(cmd, false)
+}
+
+/// A command line's words as the shared command `name` reads them: `--product` first when it is
+/// given, else the words alone, so a first word that names a product is the product. Returns
+/// the command and whether `--product` named the product.
+fn cli_command(name: &str, product: Option<String>, words: &[String]) -> anyhow::Result<(commands::Command, bool)> {
+    use commands::Ops;
+    let ctx = commands::Machine::default().context();
+    let words = words.join(" ");
+    match product {
+        Some(p) if p == "all" && name == "feedback" => Ok((commands::parse(&format!("/{name} all {words}"), &ctx), true)),
+        Some(p) if ctx.products.contains(&p) => Ok((commands::parse(&format!("/{name} {p} {words}"), &ctx), true)),
+        Some(p) => anyhow::bail!("{}", commands::no_product(&p, &ctx.products)),
+        None => Ok((commands::parse(&format!("/{name} {words}"), &ctx), false)),
+    }
+}
+
+/// Runs `jazari build <name> [--product <p>] <words>` as the shared command.
+fn run_words(name: &str, product: Option<String>, words: &[String]) -> anyhow::Result<()> {
+    let (cmd, named) = cli_command(name, product, words)?;
+    run_named(cmd, named)
+}
+
+/// [`run_command`]; `named` says that `--product` named the product.
+fn run_named(cmd: commands::Command, named: bool) -> anyhow::Result<()> {
+    match commands::execute_cli(cmd, &commands::Machine::default(), named) {
         Ok(text) => println!("{text}"),
         Err(text) => {
             eprintln!("{text}");
@@ -667,11 +833,13 @@ fn plan(set: Option<&str>) -> anyhow::Result<String> {
 }
 
 fn set_auto_answers(store: &store::Store, product: &str, on: bool) -> anyhow::Result<String> {
+    ensure_product(store, product)?;
     store.set_auto_answers(product, on)?;
     Ok(if on { format!("jazari answers routine questions for {product} with the worker's recommended option.") } else { format!("Every question for {product} now comes to you.") })
 }
 
 fn set_ci(store: &store::Store, product: &str, on: bool) -> anyhow::Result<String> {
+    ensure_product(store, product)?;
     store.set_ci(product, on)?;
     Ok(if on {
         format!(
@@ -685,7 +853,7 @@ fn set_ci(store: &store::Store, product: &str, on: bool) -> anyhow::Result<Strin
 /// Queues one task for a role.
 fn queue_task(store: &store::Store, product: &str, title: &str, role: &str, priority: i64, brief: &str) -> anyhow::Result<i64> {
     anyhow::ensure!(!title.trim().is_empty(), "say what the task is");
-    anyhow::ensure!(store.product(product)?.is_some(), "no product called {product}");
+    ensure_product(store, product)?;
     let role = personas::resolve(role);
     store.add_task(&store::NewTask { product, role: &role, title: title.trim(), brief, priority, ..Default::default() }, crate::now())
 }
@@ -726,7 +894,7 @@ The founder's idea:
 
 pub(crate) fn queue_idea(store: &store::Store, product: &str, idea: &str) -> anyhow::Result<i64> {
     anyhow::ensure!(!idea.trim().is_empty(), "describe the idea");
-    anyhow::ensure!(store.product(product)?.is_some(), "no product called {product}");
+    ensure_product(store, product)?;
     store.add_signal(product, "idea", idea, crate::now())?;
     let brief = format!("{INTAKE}{}", idea.trim());
     let title = format!("Plan: {}", crate::hook::truncate(idea.lines().next().unwrap_or(idea), 80));
@@ -761,14 +929,18 @@ fn picks_an_offered_option(question: &str, answer: &str) -> bool {
 
 pub(crate) fn feedback(store: &store::Store, product: &str, text: &str) -> anyhow::Result<String> {
     anyhow::ensure!(!text.trim().is_empty(), "say what you'd like");
-    anyhow::ensure!(product == "all" || store.product(product)?.is_some(), "no product called {product}");
+    if product != "all" {
+        ensure_product(store, product)?;
+    }
     store.add_signal(if product == "all" { "*" } else { product }, "feedback", text, crate::now())?;
     Ok("Noted. jazari learns it as a preference once you have said it a few times. To make it a rule now, use /prefer.".into())
 }
 
 pub(crate) fn prefer(store: &store::Store, product: &str, area: &str, rule: &str) -> anyhow::Result<String> {
     let scope = if product == "all" { "*" } else { product };
-    anyhow::ensure!(scope == "*" || store.product(scope)?.is_some(), "no product called {product}");
+    if scope != "*" {
+        ensure_product(store, scope)?;
+    }
     let id = profile::prefer(store, scope, area, rule, crate::now())?;
     write_profile(store);
     Ok(format!("📌 Preference #{id} set: {}. The team follows it, and the evaluator checks it.", rule.trim()))
@@ -781,6 +953,7 @@ pub(crate) fn forget(store: &store::Store, id: i64) -> anyhow::Result<String> {
 }
 
 pub(crate) fn set_mode(store: &store::Store, product: &str, mode: &str) -> anyhow::Result<String> {
+    ensure_product(store, product)?;
     store.set_mode(product, mode)?;
     Ok(if mode == "autonomous" {
         format!("{product} is now autonomous: after your tasks, jazari keeps improving it (bugs, security, UX, performance, docs, next improvements).")
@@ -931,7 +1104,7 @@ pub(crate) fn decide(store: &store::Store, task: i64, approve: bool) -> anyhow::
 /// The tasks running, waiting for the founder, and queued next, for Telegram.
 pub(crate) fn task_summary(store: &store::Store, product: Option<&str>) -> anyhow::Result<String> {
     if let Some(p) = product {
-        anyhow::ensure!(store.product(p)?.is_some(), "no product called {p}. /products lists them");
+        ensure_product(store, p)?;
     }
     let tasks = store.tasks(product, 200)?;
     let mut out = Vec::new();
@@ -1035,8 +1208,78 @@ fn limits_report(store: &store::Store, profile: &limits::Profile, caps: &limits:
     Ok(out)
 }
 
+/// `jazari build limits --format json`: the same reading as [`limits_report`].
+fn limits_json(store: &store::Store, profile: &limits::Profile, caps: &limits::Caps, now: f64) -> anyhow::Result<serde_json::Value> {
+    let l = limits::reading(store);
+    let spent = limits::spent(store, &l, now)?;
+    let window = |w: Option<limits::Window>, cap: Option<u32>, reserve: f64, used: u64, max: Option<u64>| {
+        serde_json::json!({
+            "used_pct": w.filter(|w| w.resets_at > now).map(|w| w.used_pct),
+            "resets_at": w.map(|w| w.resets_at),
+            "stop_at_pct": cap.map_or(100.0 - reserve, f64::from),
+            "cap_pct": cap,
+            "jazari_tokens": used,
+            "max_tokens": max,
+        })
+    };
+    let (go, reason) = match limits::check(store, profile, caps, now) {
+        limits::Decision::Go => (true, None),
+        limits::Decision::Sleep { reason, .. } => (false, Some(reason)),
+    };
+    Ok(serde_json::json!({
+        "five_hour": window(l.five_hour, caps.max_5h_pct, profile.reserve_5h, spent.tokens_5h, caps.max_tokens_5h),
+        "seven_day": window(l.seven_day, caps.max_7d_pct, profile.reserve_7d, spent.tokens_7d, caps.max_tokens_7d),
+        "would_start": go,
+        "wait_reason": reason,
+    }))
+}
+
+/// One task for `jazari build tasks --format json`.
+fn task_json(t: &store::Task) -> serde_json::Value {
+    serde_json::json!({
+        "id": t.id, "product": t.product, "status": t.status, "role": t.role, "title": t.title, "priority": t.priority,
+        "attempts": t.attempts, "summary": t.summary, "question": t.question, "approval": t.approval,
+        "after_task": t.after_task, "answered_by": t.answered_by, "updated": t.updated,
+    })
+}
+
+/// `jazari build status --format json`: the products, the task counts, the usage at the last run,
+/// the pause and whether the supervisor runs.
+fn status_json(store: &store::Store, now: f64) -> anyhow::Result<serde_json::Value> {
+    let products: Vec<serde_json::Value> = store
+        .products()?
+        .into_iter()
+        .map(|p| serde_json::json!({ "name": p.name, "mode": p.mode, "ci": store.ci_on(&p.name).unwrap_or(false) }))
+        .collect();
+    let counts: serde_json::Map<String, serde_json::Value> = store.counts()?.into_iter().map(|(s, n)| (s, n.into())).collect();
+    let l: limits::Limits = store.get("limits")?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    Ok(serde_json::json!({
+        "products": products,
+        "current": commands::current_product(store),
+        "tasks": counts,
+        "usage_at_last_run": { "five_hour_pct": l.five_hour.map(|w| w.used_pct), "seven_day_pct": l.seven_day.map(|w| w.used_pct) },
+        "paused": supervisor_paused(),
+        "supervisor_running": supervisor_running(store, now),
+    }))
+}
+
 fn open() -> anyhow::Result<store::Store> {
     store::Store::open(&dir().join("jazari.db"))
+}
+
+/// An error that names the products when `name` is not one of them.
+pub(crate) fn ensure_product(store: &store::Store, name: &str) -> anyhow::Result<()> {
+    if store.product(name)?.is_some() {
+        return Ok(());
+    }
+    let names: Vec<String> = store.products()?.into_iter().map(|p| p.name).collect();
+    anyhow::bail!("{}", commands::no_product(name, &names))
+}
+
+/// Whether the supervisor's heartbeat is recent. The same store key and age as the dashboard's
+/// Build view, which shows "stopped" after 2 minutes without a beat.
+pub(crate) fn supervisor_running(store: &store::Store, now: f64) -> bool {
+    store.get("supervisor:alive").ok().flatten().and_then(|t| t.parse::<f64>().ok()).is_some_and(|t| t > 0.0 && now - t < 120.0)
 }
 
 /// Prints a card, and sends it to the founder on Telegram when Telegram is set up. Returns the

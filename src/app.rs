@@ -1009,8 +1009,8 @@ impl App {
         let Some(picker) = self.rules_picker.as_mut() else { return };
         if let Some(mode) = picker.mode {
             match code {
-                KeyCode::Esc => picker.mode = None,
-                KeyCode::Char('q' | 'c') => self.rules_picker = None,
+                KeyCode::Esc | KeyCode::Char('q') => picker.mode = None,
+                KeyCode::Char('c') => self.rules_picker = None,
                 KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => picker.mode = Some(mode.step(1)),
                 KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => picker.mode = Some(mode.step(-1)),
                 KeyCode::Char(d) if Choice::numbered(d).is_some() => picker.mode = Choice::numbered(d),
@@ -1482,9 +1482,9 @@ impl App {
                 let view = crate::answer_view::AnswerView::open(&s.id, s.project(), (*req).clone(), waiting.len(), crate::presence::available());
                 self.answer_view = Some(view);
             }
-            None if !crate::answer::enabled() => self.info = Some("answering from the dashboard is off: turn it on with `jazari watch answer --on` ".into()),
+            None if !crate::answer::enabled() => self.info = Some("answering from the dashboard is off: turn it on with `jazari watch answering on` ".into()),
             None if !crate::install::answer_hook_present() => {
-                self.error = Some("answering needs jazari's PermissionRequest hook: run `jazari watch answer --on` in a terminal ".into());
+                self.error = Some("answering needs jazari's PermissionRequest hook: run `jazari watch answering on` in a terminal ".into());
             }
             None => {
                 self.info = Some(format!("{} has no prompt waiting for jazari. A prompt that opened before answering was on can't be answered here ", s.project()));
@@ -1628,6 +1628,10 @@ impl App {
     /// Scrolls the wheel as ↓/↑ would, except over a text box or a waiting y/n question, which a
     /// stray scroll shouldn't type into or answer.
     fn on_wheel(&mut self, down: bool) {
+        // chat view: the wheel scrolls its transcript, although its input box has the keys.
+        if self.view == View::Build && self.build.as_mut().is_some_and(|b| b.on_wheel(down)) {
+            return;
+        }
         let asking = self.compose.is_some()
             || self.control.is_some()
             || self.answer_view.is_some()
@@ -1694,9 +1698,6 @@ impl App {
             return Action::None;
         }
         if self.reply.is_some() {
-            if key.code == KeyCode::Char('q') {
-                return Action::Quit;
-            }
             (self.error, self.info, self.note_shown) = (None, None, None);
             self.on_reply_key(key.code);
             return Action::None;
@@ -1705,9 +1706,6 @@ impl App {
         if self.view == View::Build
             && let Some(build) = self.build.as_mut()
         {
-            if key.code == KeyCode::Char('q') && !build.asking() {
-                return Action::Quit;
-            }
             if !build.on_key(key) {
                 self.build = None;
                 self.view = View::List;
@@ -1721,8 +1719,11 @@ impl App {
         }
         (self.error, self.info, self.note_shown, self.copy_note) = (None, None, None, None);
         match (self.view, key.code) {
-            (_, KeyCode::Char('q')) => return Action::Quit,
+            (View::List, KeyCode::Char('q')) => return Action::Quit,
+            // Enter opens; it never goes back from a session's runs.
+            (View::Usage, KeyCode::Enter) if self.usage.drill.is_some() => {}
             (View::Usage, code) => {
+                let code = if code == KeyCode::Char('q') { KeyCode::Esc } else { code };
                 if !self.usage.on_key(code) {
                     self.view = View::List;
                 }
@@ -1783,7 +1784,6 @@ impl App {
                     self.view = View::List;
                 }
             }
-            (View::List, KeyCode::Esc) => return Action::Quit,
             (View::List, KeyCode::Down | KeyCode::Char('j')) => self.move_selection(1),
             (View::List, KeyCode::Up | KeyCode::Char('k')) => self.move_selection(-1),
             (View::List, KeyCode::Home | KeyCode::Char('g')) => self.move_selection(isize::MIN / 2),
@@ -1807,7 +1807,7 @@ impl App {
             (View::List | View::History, KeyCode::Char('b')) => self.open_board(),
             (View::List | View::Board, KeyCode::Char('c')) => self.open_rules_picker(),
             (View::List, KeyCode::Char('n')) => self.prompt_view = Some(crate::prompt_view::PromptView::new(crate::prompt_view::Env::real(crate::rules::Kind::Prompt))),
-            (View::Board, KeyCode::Esc | KeyCode::Char('b') | KeyCode::Left | KeyCode::Char('h')) => self.view = View::List,
+            (View::Board, KeyCode::Esc | KeyCode::Char('q' | 'b') | KeyCode::Left | KeyCode::Char('h')) => self.view = View::List,
             (View::Board, KeyCode::Down | KeyCode::Char('j')) => self.board.scroll(1),
             (View::Board, KeyCode::Up | KeyCode::Char('k')) => self.board.scroll(-1),
             (View::Board, KeyCode::PageDown | KeyCode::Char(' ')) => self.board.scroll(10),
@@ -1829,7 +1829,7 @@ impl App {
             (View::History, KeyCode::Tab) if self.selected_session().and_then(|s| s.team()).is_some_and(|t| t.lead.is_some()) => {
                 self.roles_focus = !self.roles_focus;
             }
-            (View::History, KeyCode::Esc | KeyCode::Enter | KeyCode::Left | KeyCode::Char('h')) => self.view = View::List,
+            (View::History, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Left | KeyCode::Char('h')) => self.view = View::List,
             (View::History, KeyCode::Down | KeyCode::Char('j')) => self.scroll(1),
             (View::History, KeyCode::Up | KeyCode::Char('k')) => self.scroll(-1),
             (View::History, KeyCode::PageDown | KeyCode::Char(' ')) => self.scroll(10),

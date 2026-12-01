@@ -195,110 +195,49 @@ pub fn draw(f: &mut Frame, app: &App) {
         f.render_widget(Paragraph::new(line), status_area);
     }
 
-    let keys: Vec<(&str, String)> = match (app.view, app.selected_session()) {
+    use crate::keys::{Key, ranked};
+    let keys: Vec<Key> = match (app.view, app.selected_session()) {
         (View::Usage, _) if app.usage.drill.is_some() => {
             draw_drill(f, body, &app.usage);
-            vec![("↑↓", "scroll".into()), ("esc", "back".into()), ("q", "quit".into())]
+            crate::keys::usage(true, "")
         }
         (View::Usage, _) => {
             draw_usage(f, body, &app.usage);
-            vec![
-                ("tab", "pane".into()),
-                ("↑↓", "move".into()),
-                ("enter", "open session".into()),
-                ("p/P", format!("period: {}", app.usage.period_label())),
-                ("r", "resync".into()),
-                ("esc", "back".into()),
-                ("q", "quit".into()),
-            ]
+            crate::keys::usage(false, &app.usage.period_label())
         }
         (View::Build, _) if app.build.is_some() => {
             let build = app.build.as_ref().unwrap();
             crate::build_ui::draw(f, body, build);
-            // `q` goes into the command line or a box, so it quits only when none is open.
-            let quit = (!build.asking()).then(|| ("q", "quit".to_string()));
-            build.keys().into_iter().map(|(k, label)| (k, label.to_string())).chain(quit).collect()
+            ranked(build.keys())
         }
         (View::Settings, _) if app.settings.is_some() => {
             let settings = app.settings.as_ref().unwrap();
             crate::settings_view::draw(f, body, settings);
-            settings.keys().into_iter().map(|(k, label)| (k, label.to_string())).chain([("q", "quit".to_string())]).collect()
+            ranked(settings.keys())
         }
         (View::Clean, _) if app.clean.is_some() => {
             let clean = app.clean.as_ref().unwrap();
             draw_clean(f, body, clean, app.system.as_ref(), app.tick);
-            clean.keys().into_iter().map(|(k, label)| (k, label.to_string())).chain([("q", "quit".to_string())]).collect()
+            ranked(clean.keys())
         }
         (View::History, Some(s)) => {
             draw_history(f, body, app, s);
             let team_run = s.team().is_some_and(|t| t.lead.is_some());
-            let jk = if app.scrolls_roles() { "scroll roles" } else { "scroll details" };
-            let mut keys = vec![("↑↓", "scroll".into()), ("J/K", jk.into())];
-            if team_run {
-                keys.push(("tab", if app.roles_focus { "J/K to details" } else { "J/K to roles" }.into()));
-            }
-            keys.extend([
-                ("f", format!("filter: {}", app.history_filter.label())),
-                ("o", "last reply".into()),
-                ("g/G", "top/bottom".into()),
-                ("y", "copy name+id".into()),
-                ("b", "board".into()),
-                ("esc", "back".into()),
-                ("q", "quit".into()),
-            ]);
-            keys
+            crate::keys::history(app.scrolls_roles(), team_run, app.roles_focus, app.history_filter.label())
         }
         (View::Board, _) => {
             draw_board(f, body, app);
-            vec![
-                ("↑↓", "scroll".into()),
-                ("g/G", "top/bottom".into()),
-                ("c", "launch command".into()),
-                ("esc", "back".into()),
-                ("q", "quit".into()),
-            ]
+            crate::keys::board()
         }
         _ => {
             draw_list(f, body, app, &listed);
-            let ended = if app.show_ended { "hide ended" } else { "show ended" };
-            // A prompt waiting for an answer comes first, so a narrow footer still shows it.
-            let waiting = app.answers.as_ref().map_or(0, |a| a.count());
-            let mut first = if waiting > 0 { vec![("r", format!("answer ({waiting} waiting)"))] } else { Vec::new() };
-            // Build questions come next, for the same reason.
-            let build = app.build_watch.as_ref().map_or(0, |w| w.waiting);
-            if build > 0 {
-                first.push(("B", format!("build ({build} question{})", if build == 1 { "" } else { "s" })));
-            }
-            first.into_iter().chain([
-                ("↑↓", "select".into()),
-                ("enter", "details".into()),
-                ("o", "last reply".into()),
-                ("y", "copy name+id".into()),
-                ("u", "usage".into()),
-                ("t/x", "message/stop".into()),
-                ("D", "disk cleanup".into()),
-                ("B", "build".into()),
-                (",", "settings".into()),
-                ("p", "share".into()),
-                ("P", if app.pin.is_some() { "unpin" } else { "pin on top" }.into()),
-                ("b", "board".into()),
-                ("c", "launch cmd".into()),
-                ("n", "new prompt".into()),
-                ("a", ended.into()),
-                ("w", if app.workers_folded { "show jazari" } else { "hide jazari" }.into()),
-                ("m", format!("alerts: {}", if app.alerts_on { "on" } else { "off" })),
-                ("s/S", format!("sort: {}", app.sort.label())),
-                ("q", "quit".into()),
-            ])
-            // With questions waiting, the first hints already name `B`.
-            .filter(|(k, label)| !(build > 0 && *k == "B" && label == "build"))
-            .collect()
+            crate::keys::list(&crate::keys::ListState::of(app))
         }
     };
     let keys = match &app.reply {
         Some(reply) => {
             crate::reply_view::draw(f, body, reply);
-            reply.keys()
+            ranked(reply.keys())
         }
         None => keys,
     };
@@ -306,52 +245,52 @@ pub fn draw(f: &mut Frame, app: &App) {
     let keys = match (&app.share, &app.prompt_view, &app.rules_picker) {
         (Some(share), ..) => {
             draw_share(f, body, share, app.badges.as_ref(), app.cell_aspect, app.tick);
-            share.keys().into_iter().map(|(k, label)| (k, label.to_string())).collect()
+            ranked(share.keys())
         }
         (None, Some(view), _) => {
             draw_prompt_view(f, body, view, app.tick);
-            view.keys().into_iter().map(|(k, label)| (k, label.to_string())).collect()
+            ranked(view.keys())
         }
         (None, None, Some(picker)) => {
             draw_rules_picker(f, body, picker);
             if picker.deleting.is_some() {
-                vec![("y", "delete".into()), ("any key", "keep".into())]
+                ranked([("y", "delete"), ("any key", "keep")])
             } else if picker.versions.is_some() && picker.mode.is_none() {
-                vec![("↑↓", "move".into()), ("enter", "restore".into()), ("esc", "back".into())]
+                ranked([("↑↓", "move"), ("enter", "restore"), ("q/esc", "back")])
             } else if picker.mode.is_some() {
-                let mut keys = vec![("↑↓", "move".into()), ("1-3", "pick".into()), ("enter", "copy".into()), ("esc", "back".into())];
+                let mut keys = vec![("↑↓", "move"), ("1-3", "pick"), ("enter", "copy"), ("c", "close"), ("q/esc", "back")];
                 if picker.project.is_some() {
-                    keys.insert(3, ("s", "save for project".into()));
+                    keys.insert(3, ("s", "save for project"));
                 }
-                keys
+                ranked(keys)
             } else {
                 let mut keys = vec![
-                    ("↑↓", "move".into()),
-                    (picker_digits.as_str(), "tick".into()),
-                    ("enter", "next".into()),
-                    ("n", if picker.library.get(picker.cursor).is_some_and(|r| r.kind == crate::rules::Kind::Skill) { "new skill" } else { "new prompt" }.into()),
-                    ("e", "edit".into()),
-                    ("d", "delete".into()),
-                    ("v", "versions".into()),
-                    ("esc", "cancel".into()),
+                    ("↑↓", "move"),
+                    (picker_digits.as_str(), "tick"),
+                    ("enter", "next"),
+                    ("n", if picker.library.get(picker.cursor).is_some_and(|r| r.kind == crate::rules::Kind::Skill) { "new skill" } else { "new prompt" }),
+                    ("e", "edit"),
+                    ("d", "delete"),
+                    ("v", "versions"),
+                    ("q/esc", "close"),
                 ];
                 if picker.restorable.is_some() {
-                    keys.insert(7, ("u", "undo delete".into()));
+                    keys.insert(7, ("u", "undo delete"));
                 }
                 if picker.project.is_some() {
-                    keys.insert(3, ("s", "save for project".into()));
+                    keys.insert(3, ("s", "save for project"));
                 }
-                keys
+                ranked(keys)
             }
         }
         (None, None, None) => keys,
     };
     let keys = if let Some(v) = &app.answer_view {
-        v.keys()
+        ranked(v.keys())
     } else if app.compose.is_some() {
-        vec![("enter", "send".into()), ("ctrl+v", "paste image".into()), ("esc", "cancel".into())]
+        ranked([("enter", "send"), ("ctrl+v", "paste image"), ("esc", "cancel")])
     } else if let Some(c) = &app.control {
-        vec![("y", if c.interrupt { "interrupt now" } else { "stop" }.into()), ("any key", "keep it running".into())]
+        ranked([("y", if c.interrupt { "interrupt now" } else { "stop" }), ("any key", "keep it running")])
     } else {
         keys
     };
@@ -362,10 +301,10 @@ pub fn draw(f: &mut Frame, app: &App) {
     } else if let Some(c) = &app.control {
         draw_control(f, body, c);
     }
-    // The box lists the very pairs the footer would show, so the two never disagree.
+    // The box lists the whole table that the footer shows the best of, so the two never disagree.
     let keys = if app.keys_open {
         draw_keys(f, body, &keys);
-        vec![("esc", "close".to_string())]
+        ranked([("esc", "close")])
     } else {
         keys
     };
@@ -391,19 +330,22 @@ pub fn draw(f: &mut Frame, app: &App) {
     f.render_widget(Paragraph::new(key_hints(&keys, footer.width as usize)), footer);
 }
 
-/// The footer's `key label` pairs, in order of importance, cut to `width`. When they don't all
-/// fit, the last pair (quit or back) still shows, followed by `? more`, which opens the full list.
-fn key_hints(keys: &[(&str, String)], width: usize) -> Line<'static> {
-    let pair = |(k, label): &(&str, String)| [k.to_string().bold(), format!(" {label}  ").fg(MUTED)];
-    let pair_width = |p: &(&str, String)| p.0.chars().count() + p.1.chars().count() + 3;
+/// The footer: the best keys of the view's table by rank (see [`crate::keys::footer`]), cut to
+/// `width`. When some are left out, the last pair (quit or back) still shows, followed by
+/// `? more`, which opens the whole table.
+fn key_hints(table: &[crate::keys::Key], width: usize) -> Line<'static> {
+    let (shown, hidden) = crate::keys::footer(table);
+    let keys: Vec<(&str, &str)> = shown.iter().map(|k| (k.keys.as_str(), k.label.as_str())).collect();
+    let pair = |(k, label): &(&str, &str)| [k.to_string().bold(), format!(" {label}  ").fg(MUTED)];
+    let pair_width = |p: &(&str, &str)| p.0.chars().count() + p.1.chars().count() + 3;
+    let more = ("?", "more");
     let total = 1 + keys.iter().map(pair_width).sum::<usize>();
     let mut spans = vec![Span::raw(" ")];
-    if total <= width {
+    if !hidden && total <= width {
         spans.extend(keys.iter().flat_map(pair));
         return Line::from(spans);
     }
     let Some((last, rest)) = keys.split_last() else { return Line::default() };
-    let more = ("?", "more".to_string());
     let mut room = width.saturating_sub(1 + pair_width(last) + pair_width(&more));
     for p in rest {
         let w = pair_width(p);
@@ -420,10 +362,11 @@ fn key_hints(keys: &[(&str, String)], width: usize) -> Line<'static> {
 
 /// The `?` box: every key of the current view with what it does, in as many columns as the
 /// height needs.
-fn draw_keys(f: &mut Frame, area: Rect, keys: &[(&str, String)]) {
-    if keys.is_empty() || area.height < 3 {
+fn draw_keys(f: &mut Frame, area: Rect, table: &[crate::keys::Key]) {
+    if table.is_empty() || area.height < 3 {
         return;
     }
+    let keys: Vec<(&str, &str)> = table.iter().map(|k| (k.keys.as_str(), k.label.as_str())).collect();
     let key_w = keys.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(0);
     let label_w = keys.iter().map(|(_, l)| l.chars().count()).max().unwrap_or(0);
     let rows = keys.len().min(area.height as usize - 2);
@@ -735,7 +678,8 @@ fn draw_clean(f: &mut Frame, area: Rect, v: &crate::clean_view::CleanView, sys: 
     let mut out = Vec::new();
     let spin = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][(tick as usize) % 10];
     if let Some(q) = v.question() {
-        out.push(Line::from(Span::styled(format!(" {q}  y to remove, any other key keeps it"), Style::new().fg(Color::Yellow).bold())));
+        let yes = if v.confirm == Some(crate::clean_view::Confirm::AskClaude) { "y asks, any other key cancels" } else { "y removes, any other key keeps it" };
+        out.push(Line::from(Span::styled(format!(" {q}  {yes}"), Style::new().fg(Color::Yellow).bold())));
     } else if v.running {
         out.push(Line::from(dim(format!(" {spin} removing…"))));
     } else if v.judging {
@@ -3024,11 +2968,8 @@ mod tests {
         assert!(rows[row("Plan")].contains("running") && rows[row("Explore")].contains("done"));
     }
 
-    fn list_keys() -> Vec<(&'static str, String)> {
-        [("r", "answer (2 waiting)"), ("↑↓", "select"), ("enter", "details"), ("y", "copy name+id"), ("u", "usage"), ("t/x", "message/stop"), ("D", "disk cleanup"), ("B", "build"), ("p", "share"), ("q", "quit")]
-            .into_iter()
-            .map(|(k, l)| (k, l.to_string()))
-            .collect()
+    fn list_keys() -> Vec<crate::keys::Key> {
+        crate::keys::ranked([("r", "answer (2 waiting)"), ("↑↓", "select"), ("enter", "details"), ("y", "copy name+id"), ("u", "usage"), ("t", "message"), ("D", "disk cleanup"), ("q", "quit")])
     }
 
     fn line_text(l: &Line) -> String {
@@ -3046,8 +2987,18 @@ mod tests {
             assert!(line.width() <= width, "{width}: {text:?}");
             assert!(text.starts_with(" r answer (2 waiting)  "), "the most important key comes first: {text:?}");
             assert!(text.trim_end().ends_with("q quit  ? more"), "quit stays, then `? more`: {text:?}");
-            assert!(!text.contains("p share"), "{width}: the later keys are left out");
+            assert!(!text.contains("D disk"), "{width}: the later keys are left out");
         }
+    }
+
+    #[test]
+    fn the_footer_holds_at_most_eight_keys_and_the_rest_are_behind_more() {
+        let mut keys = list_keys();
+        keys.insert(7, crate::keys::Key::new("p", "share", 7));
+        keys.insert(8, crate::keys::Key::new("b", "board", 8));
+        let text = line_text(&key_hints(&keys, 500));
+        assert!(text.contains("D disk cleanup") && !text.contains("p share") && !text.contains("b board"), "{text:?}");
+        assert!(text.trim_end().ends_with("q quit  ? more"), "{text:?}");
     }
 
     #[test]
@@ -3057,7 +3008,7 @@ mod tests {
             let rows = screen(w, h, |f| draw_keys(f, f.area(), &keys));
             let all = rows.join("|");
             assert!(all.contains("Keys") && all.contains("esc close"), "{w}x{h}: {all}");
-            for (k, label) in &keys {
+            for crate::keys::Key { keys: k, label, .. } in &keys {
                 assert!(rows.iter().any(|r| r.contains(&format!("{k}  ")) && r.contains(label.as_str())), "{w}x{h}: {k} {label} missing");
             }
         }

@@ -1,4 +1,4 @@
-//! The workers of `jazari build run` as dashboard sessions.
+//! The workers of `jazari build supervisor` as dashboard sessions.
 //!
 //! A worker is headless `claude -p` in a product's container, so it sends no hooks and its
 //! transcript stays in the container. The supervisor saves each run's output on the host instead,
@@ -350,6 +350,7 @@ mod tests {
             question: None,
             approval: None,
             answered_by: None,
+            answered: None,
             updated: 0.0,
         }
     }

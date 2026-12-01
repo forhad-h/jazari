@@ -192,7 +192,7 @@ pub struct PromptView {
     editing: EditTarget,
     /// The draft has changes that aren't saved: a new or revised draft, an edit or a rename.
     dirty: bool,
-    /// `esc` was pressed once on an unsaved draft; a second one discards it.
+    /// `esc` or `q` was pressed on an unsaved draft; `y` then discards it, any other key keeps it.
     discarding: bool,
     pub warning: Option<String>,
     pub notice: Option<String>,
@@ -311,7 +311,7 @@ impl PromptView {
                 if self.draft.as_ref().is_some_and(|d| !d.questions.is_empty()) {
                     keys.insert(3, ("1-9", "answer"));
                 }
-                keys.push(("esc", if self.discarding { "discard now" } else { "discard" }));
+                keys.push(("q/esc", "discard"));
                 keys
             }
             Phase::Line(LineFor::Key, _) => vec![("enter", "rename"), ("esc", "back")],
@@ -485,7 +485,7 @@ impl PromptView {
                 }
             },
             Phase::Generating { cancel, .. } => {
-                if code == KeyCode::Esc {
+                if matches!(code, KeyCode::Esc | KeyCode::Char('q')) {
                     cancel.store(true, Ordering::SeqCst);
                     self.back();
                     self.notice = Some("Cancelled.".into());
@@ -494,12 +494,14 @@ impl PromptView {
             Phase::Review => {
                 let questions = self.draft.as_ref().map_or(0, |d| d.questions.len());
                 (self.warning, self.notice) = (None, None);
-                let confirmed = std::mem::take(&mut self.discarding);
+                if std::mem::take(&mut self.discarding) {
+                    return if code == KeyCode::Char('y') { Outcome::Close } else { Outcome::Stay };
+                }
                 match code {
-                    KeyCode::Esc if confirmed || !self.dirty => return Outcome::Close,
-                    KeyCode::Esc => {
+                    KeyCode::Esc | KeyCode::Char('q') if !self.dirty => return Outcome::Close,
+                    KeyCode::Esc | KeyCode::Char('q') => {
                         self.discarding = true;
-                        self.warning = Some("This draft isn't saved. Esc again discards it; enter saves it; any other key keeps it open.".into());
+                        self.warning = Some("This draft isn't saved. y discards it; any other key keeps it open.".into());
                     }
                     KeyCode::Enter => return self.save(),
                     KeyCode::Char('e') => {
@@ -685,9 +687,10 @@ mod tests {
         wait(&mut v);
         assert_eq!(v.on_key(key(KeyCode::Esc)), Outcome::Stay, "the first esc only warns");
         assert!(v.warning.as_deref().unwrap().contains("isn't saved"));
-        v.on_key(key(KeyCode::Down));
-        assert_eq!(v.on_key(key(KeyCode::Esc)), Outcome::Stay, "another key in between keeps it");
-        assert_eq!(v.on_key(key(KeyCode::Enter)), Outcome::Saved { key: "short-pull-requests".into(), replaced: None }, "enter still saves");
+        assert_eq!(v.on_key(key(KeyCode::Esc)), Outcome::Stay, "any key but y keeps it");
+        assert_eq!(v.on_key(key(KeyCode::Esc)), Outcome::Stay, "esc warns again");
+        assert_eq!(v.on_key(key(KeyCode::Enter)), Outcome::Stay, "enter only cancels the question");
+        assert_eq!(v.on_key(key(KeyCode::Enter)), Outcome::Saved { key: "short-pull-requests".into(), replaced: None }, "then enter saves");
         assert_eq!(saved.lock().unwrap().len(), 1);
 
         let (env, ..) = fake(vec![Ok(draft("Short pull requests", &[]))], Vec::new());
@@ -695,8 +698,8 @@ mod tests {
         typed(&mut v, "idea");
         v.on_key(key(KeyCode::Enter));
         wait(&mut v);
-        v.on_key(key(KeyCode::Esc));
-        assert_eq!(v.on_key(key(KeyCode::Esc)), Outcome::Close, "a second esc discards");
+        v.on_key(key(KeyCode::Char('q')));
+        assert_eq!(v.on_key(key(KeyCode::Char('y'))), Outcome::Close, "y discards");
 
         let mut v = PromptView::revise(env_with_lib(vec![own("tone")]), &own("tone"));
         assert_eq!(v.on_key(key(KeyCode::Esc)), Outcome::Stay, "esc leaves the request box for the draft");

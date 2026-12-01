@@ -11,12 +11,12 @@ jazari             # open the dashboard
 jazari claude      # start Claude Code here with the project's prompts and skills (see "Prompts and skills per project")
 jazari uninstall   # removes only jazari's hooks, skill and generated prompt files (your own prompts stay)
 jazari update      # install the latest version (shows current → latest and what's new) and add the hooks it brings
-jazari watch status      # live sessions: status, activity, context left and usage limits
+jazari watch status      # live sessions: status, activity, context left and usage limits ("No live Claude Code sessions." when none)
 jazari watch report      # token usage by day, session, skill, project, model and agent
 jazari watch clean       # find caches and build output that can be rebuilt, and remove them safely
 jazari watch disk        # free disk space and the levels where sessions are warned and stopped
 jazari watch system      # disk, memory, swap and CPU in one reading
-jazari watch answer --on # answer permission prompts from the dashboard (see "Talking to sessions")
+jazari watch answering on   # answer permission prompts from the dashboard (see "Talking to sessions")
 jazari watch tell <id> "…"   # send a session a message, or stop or interrupt it
 jazari watch pause --for 2h   # hold what jazari does on its own; `jazari watch resume` turns it back on
 jazari watch actions     # what jazari did, refused or held, and who asked
@@ -34,7 +34,7 @@ Keys in the session list:
 - `t` sends the session a message. `ctrl+v` in the box pastes an image.
 - `x` stops it before its next tool call.
 - `X` interrupts it now.
-- `r` answers the session's permission prompt, question or plan, with an option or your own text (`e`). Turn this on first with `jazari watch answer --on`. A question opens full screen with its tabs, option descriptions and previews.
+- `r` answers the session's permission prompt, question or plan, with an option or your own text (`e`). Turn this on first with `jazari watch answering on`. A question opens full screen with its tabs, option descriptions and previews.
 - For a jazari team row (in the `jazari` group), `r` opens its oldest waiting question in the Build view. `x` stops the run that works now. See "jazari's teams in the session list".
 - `u` shows usage history.
 - `B` opens the Build view. It shows products, tasks and what jazari's workers ask you. It has a `/` command line for the build commands. See "Build view".
@@ -91,7 +91,7 @@ A session can type keys into the dashboard, so the view sorts changes by how saf
 
   On a computer without Touch ID (Linux and Windows), the view shows the command to run in a
   terminal instead.
-- Some settings are only shown, with the command that changes them. `jazari watch answer` can be
+- Some settings are only shown, with the command that changes them. `jazari watch answering` can be
   changed only from a terminal outside Claude Code. A shorter history retention deletes history.
   Models, disk limits and Build settings are free text or belong to the Build view.
 
@@ -206,12 +206,12 @@ you through jazari.
 - **`X`** (`jazari watch tell <id> --interrupt`) interrupts it now, as Esc does, after checking the process is
   still that session's Claude Code. Both ask for `y` first.
 - **`r`** answers the selected session's permission prompt, question or plan from the dashboard. Turn it on
-  with `jazari watch answer --on`. The answer feature works on macOS and Linux. `--wait <secs>` sets how long a
-  prompt waits, 120 s by default. `--off` turns it off. `--on` also adds jazari's PermissionRequest hook back
+  with `jazari watch answering on`. The answer feature works on macOS and Linux. `--wait <secs>` sets how long a
+  prompt waits, 120 s by default. `jazari watch answering off` turns it off. `on` also adds jazari's PermissionRequest hook back
   to Claude Code's settings if it is missing. Without that hook, no prompt reaches the dashboard,
   and `r` says so. Only a prompt that opens after both are on can be answered from the dashboard.
   A prompt then waits for you in the dashboard. The footer shows how many wait. The terminal prompt
-  stays open too, and the first answer wins.
+  stays open too, and the first answer wins. The old form, `jazari watch answer --on` or `--off`, still works for this release.
   For a permission prompt, `y` allows. `A` allows and adds the rule that Claude Code suggests.
   `n` denies. A question (AskUserQuestion) opens a full-screen window that shows what the
   session's terminal shows. Each question has a tab with its header. Each option shows its

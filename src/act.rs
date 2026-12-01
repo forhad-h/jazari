@@ -101,6 +101,8 @@ pub enum Kind {
     QuitApp,
     /// Opening an app again that jazari closed.
     OpenApp,
+    /// Answering a build task's question from the dashboard, without the presence check.
+    Answer,
 }
 
 impl Kind {
@@ -117,6 +119,7 @@ impl Kind {
             Kind::Launch => "launch",
             Kind::QuitApp => "quit-app",
             Kind::OpenApp => "open-app",
+            Kind::Answer => "answer",
         }
     }
 
@@ -134,6 +137,7 @@ impl Kind {
             Kind::Launch => "start",
             Kind::QuitApp => "quit",
             Kind::OpenApp => "open",
+            Kind::Answer => "answer",
         }
     }
 
