@@ -6,6 +6,7 @@ GitHub release. Keep each bullet to one short line.
 ## Unreleased
 
 - The README is now a short front door, and the full guide moved to the `docs/` folder
+- Fixed: a command piped into `head` no longer prints a panic when the pipe closes, and exits with code 141.
 
 ## 1.1.7 - 2026-12-01
 
@@ -36,7 +37,6 @@ GitHub release. Keep each bullet to one short line.
 - A fix with no new commits still sends its branch through the checks and the merge, so the tasks that wait for it start
 - Autonomous mode also runs its jobs while your tasks wait for an answer or for another task to be merged
 - The session list shows one row for each of jazari's products, in place of one row for each worker run
-- Fixed: a command piped into `head` no longer prints a panic when the pipe closes.
 - A product's row stays in the list while the product exists, and shows ACTIVE, IDLE or that a task needs you
 - `enter` on a product's row lists its roles with their tasks, and its queued and blocked tasks
 - On a product's row, `x` stops the run that works now, and `r` opens the oldest waiting question

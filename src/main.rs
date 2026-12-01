@@ -289,13 +289,18 @@ fn is_closed_stdout(msg: &str) -> bool {
     msg.starts_with("failed printing to stdout") && msg.contains("Broken pipe")
 }
 
-/// `jazari ... | head` closes the pipe early: stop quietly, as other tools do, with no panic text.
+/// Exit code for a closed stdout: 128 + SIGPIPE, as a shell reports a process that SIGPIPE ended.
+const CLOSED_STDOUT_EXIT: i32 = 141;
+
+/// `jazari ... | head` closes the pipe early: stop with no panic text, and exit 141 so a script can
+/// still see that the output was cut short. The dashboard adds its own hook after this one, and
+/// that hook runs first and restores the terminal before this one exits.
 fn exit_quietly_on_closed_stdout() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let msg = info.payload().downcast_ref::<String>().map(String::as_str).or_else(|| info.payload().downcast_ref::<&str>().copied());
         if msg.is_some_and(is_closed_stdout) {
-            std::process::exit(0);
+            std::process::exit(CLOSED_STDOUT_EXIT);
         }
         previous(info)
     }));
@@ -391,6 +396,11 @@ mod cli_tests {
         assert!(is_closed_stdout("failed printing to stdout: Broken pipe (os error 32)"));
         assert!(!is_closed_stdout("failed printing to stdout: No space left on device (os error 28)"));
         assert!(!is_closed_stdout("index out of bounds"));
+    }
+
+    #[test]
+    fn a_closed_stdout_exits_with_the_sigpipe_code() {
+        assert_eq!(CLOSED_STDOUT_EXIT, 128 + 13);
     }
 
     /// The docs that sessions and people read, with every command line in them checked.
