@@ -54,7 +54,8 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/forhad-h/jazari/re
 Or download a binary from [Releases](https://github.com/forhad-h/jazari/releases), or build from
 source with `cargo install --git https://github.com/forhad-h/jazari`.
 
-`jazari --help` lists the two parts. `jazari watch --help` and `jazari build --help` list their commands.
+`jazari --help` lists install, claude, watch, build and update first, with a "Start here" line.
+`jazari watch --help` and `jazari build --help` list their commands, the most used first.
 
 ## Quick start: watch
 

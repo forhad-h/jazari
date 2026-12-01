@@ -66,14 +66,30 @@ use std::path::PathBuf;
 /// jazari runs an AI software team on your Claude subscription, and watches every Claude Code
 /// session on this machine. `jazari` alone opens the dashboard.
 #[derive(Parser)]
-#[command(version, about)]
+#[command(version, about, after_help = TOP_HELP)]
 struct Cli {
     #[command(subcommand)]
     top: Option<Top>,
 }
 
+/// The first steps after the list of `jazari --help`.
+const TOP_HELP: &str = "Start here:
+  jazari install   adds the hooks, then `jazari` opens the dashboard
+  jazari build     builds products with a team of AI roles (`jazari build --help`)
+
+More help: `jazari watch --help` for sessions, usage and disk, and `jazari <command> --help`.";
+
+/// The most used `jazari watch` commands, after its list.
+const WATCH_HELP: &str = "Start here: run `jazari` alone to open the dashboard, or `jazari watch status` for the same
+sessions as text.
+
+Most used: status, report, clean, disk, system, answer, tell.
+The other commands set limits, keep or move your data, and hold jazari's own actions.";
+
 /// The groups and the first steps after the list of `jazari build --help`.
-const BUILD_HELP: &str = "Commands by group:
+const BUILD_HELP: &str = "Start here: `jazari build new <name> \"<idea>\"`, then `jazari build` to open the shell.
+
+Commands by group:
   Start:        new, products, use, product add, idea, task, run-job
   Decide:       answer, approve, deny, accept, ignore
   Follow:       status, tasks, limits, report, reports
@@ -93,19 +109,6 @@ First time:
 
 #[derive(Subcommand)]
 enum Top {
-    /// Watch and protect: the dashboard (alone), sessions, usage, disk, memory and risky commands.
-    Watch {
-        #[command(subcommand)]
-        cmd: Option<Cmd>,
-    },
-    /// Build products with a team of AI roles on your Claude subscription.
-    #[command(after_help = BUILD_HELP)]
-    Build {
-        #[command(subcommand)]
-        cmd: Option<jazari::JazariCmd>,
-    },
-    /// Start Claude Code here with the project's prompts and skills, or your defaults.
-    Claude(launch::ClaudeArgs),
     /// Register jazari's hooks (and status line) in ~/.claude/settings.json.
     Install {
         /// Don't install the status line; context size is then estimated from transcripts.
@@ -118,12 +121,26 @@ enum Top {
         #[arg(long, hide = true, requires = "refresh")]
         exe: Option<PathBuf>,
     },
+    /// Start Claude Code here with the project's prompts and skills, or your defaults.
+    Claude(launch::ClaudeArgs),
+    /// Watch and protect: the dashboard (alone), sessions, usage, disk, memory and risky commands.
+    #[command(after_help = WATCH_HELP)]
+    Watch {
+        #[command(subcommand)]
+        cmd: Option<Cmd>,
+    },
+    /// Build products with a team of AI roles on your Claude subscription.
+    #[command(after_help = BUILD_HELP)]
+    Build {
+        #[command(subcommand)]
+        cmd: Option<jazari::JazariCmd>,
+    },
+    /// Update jazari to the latest release (or turn automatic updates on/off with --auto).
+    Update(update::UpdateArgs),
     /// Remove jazari's hooks from ~/.claude/settings.json.
     Uninstall,
     /// Print what jazari has: the build commands, roles, scheduled jobs and team/ files (--format json for tools).
     Manifest(jazari::manifest::ManifestArgs),
-    /// Update jazari to the latest release (or turn automatic updates on/off with --auto).
-    Update(update::UpdateArgs),
     /// Hook entrypoint called by Claude Code (reads hook JSON on stdin).
     #[command(hide = true)]
     Hook,
@@ -177,6 +194,20 @@ enum Cmd {
     Uninstall,
     #[command(hide = true)]
     Manifest(jazari::manifest::ManifestArgs),
+    /// Show live sessions: status, current activity, context left, and usage limits.
+    Status(live::StatusArgs),
+    /// Summarize token usage (by day, session, skill, project, model, agent).
+    Report(report::ReportArgs),
+    /// Find caches, build output and Docker data that can be rebuilt, and remove them safely.
+    Clean(clean::CleanArgs),
+    /// Free disk space and the levels at which sessions are warned and stopped (--guard on/off).
+    Disk(disk::DiskArgs),
+    /// Disk, memory, swap and CPU in one reading, with what to be careful about before heavy work.
+    System(system::SystemArgs),
+    /// Answer permission prompts and questions from the dashboard: turn it on or off, set the wait.
+    Answer(answer::AnswerArgs),
+    /// Send a running session a message, or stop (--stop) or interrupt (--interrupt) it.
+    Tell(channel::TellArgs),
     /// Index new transcript data into the usage history.
     Sync,
     /// Show or set how many days of usage history are kept (default 30).
@@ -187,14 +218,10 @@ enum Cmd {
     Badges(badges::BadgesArgs),
     /// Print a LinkedIn post of today's work and your rank (--print), and write its PNG card.
     Share(share::ShareArgs),
-    /// Summarize token usage (by day, session, skill, project, model, agent).
-    Report(report::ReportArgs),
     /// Run a read-only SQL query against the usage history.
     Sql(report::SqlArgs),
     /// Print the usage history database schema.
     Schema,
-    /// Show live sessions: status, current activity, context left, and usage limits.
-    Status(live::StatusArgs),
     /// Write all jazari data (day counter, history, settings) to one file, to back up or move it.
     Export {
         /// Output file (default: jazari-export-YYYY-MM-DD.json).
@@ -210,18 +237,8 @@ enum Cmd {
     },
     /// How full this session's context is, and the automatic handoff warning (--warn).
     Context(context::ContextArgs),
-    /// Free disk space and the levels at which sessions are warned and stopped (--guard on/off).
-    Disk(disk::DiskArgs),
-    /// Find caches, build output and Docker data that can be rebuilt, and remove them safely.
-    Clean(clean::CleanArgs),
-    /// Send a running session a message, or stop (--stop) or interrupt (--interrupt) it.
-    Tell(channel::TellArgs),
-    /// Answer permission prompts and questions from the dashboard: turn it on or off, set the wait.
-    Answer(answer::AnswerArgs),
     /// From inside a session: post what it is doing to jazari (--attention: it needs the user).
     Say(channel::SayArgs),
-    /// Disk, memory, swap and CPU in one reading, with what to be careful about before heavy work.
-    System(system::SystemArgs),
     /// Free memory by closing apps the work does not need, after you agree (on Telegram or here).
     Focus(focus::FocusArgs),
     /// Ask about or refuse risky tool calls: check a command (--check), turn it on/off, list findings.
@@ -390,6 +407,64 @@ fn dispatch(cmd: Option<Cmd>) -> anyhow::Result<()> {
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+    use clap::CommandFactory;
+
+    fn help_of(path: &[&str]) -> String {
+        let mut cmd = Cli::command();
+        let mut cur = &mut cmd;
+        for name in path {
+            cur = cur.find_subcommand_mut(name).unwrap_or_else(|| panic!("no command {name}"));
+        }
+        cur.render_help().to_string()
+    }
+
+    #[test]
+    fn the_top_level_help_lists_the_main_commands_first() {
+        let help = help_of(&[]);
+        let at = |name: &str| help.find(&format!("\n  {name} ")).unwrap_or_else(|| panic!("{name} missing:\n{help}"));
+        let order: Vec<usize> = ["install", "claude", "watch", "build", "update"].iter().map(|n| at(n)).collect();
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "main commands out of order:\n{help}");
+        assert!(help.contains("Start here:"));
+        for hidden in ["hook", "statusline", "guard"] {
+            assert!(!help.contains(&format!("\n  {hidden} ")), "{hidden} must stay hidden");
+        }
+    }
+
+    #[test]
+    fn watch_and_build_help_start_with_a_start_here_line() {
+        assert!(help_of(&["watch"]).contains("Start here:"));
+        assert!(help_of(&["build"]).contains("Start here:"));
+        let watch = help_of(&["watch"]);
+        assert!(watch.find("\n  status ").unwrap() < watch.find("\n  sync ").unwrap());
+    }
+
+    #[test]
+    fn every_command_of_1_0_15_still_parses() {
+        let top = ["watch", "build", "claude", "install", "uninstall", "update", "hook", "statusline", "guard"];
+        for name in top {
+            assert!(Cli::try_parse_from(["jazari", name, "--help"]).is_err_and(|e| e.kind() == clap::error::ErrorKind::DisplayHelp)
+                || Cli::try_parse_from(["jazari", name]).is_ok(), "jazari {name}");
+        }
+        let watch = [
+            "hook", "statusline", "install", "uninstall", "sync", "retention", "total", "badges", "share", "report", "sql",
+            "schema", "status", "export", "import", "context", "disk", "clean", "tell", "answer", "say", "system", "focus",
+            "risk", "guard", "update", "pause", "resume", "actions",
+        ];
+        let tree = Cli::command();
+        let w = tree.find_subcommand("watch").unwrap();
+        for name in watch {
+            assert!(w.find_subcommand(name).is_some(), "jazari watch {name}");
+        }
+        let b = tree.find_subcommand("build").unwrap();
+        for name in [
+            "new", "products", "use", "product", "idea", "task", "run-job", "answer", "approve", "deny", "accept", "ignore",
+            "status", "tasks", "limits", "report", "reports", "feedback", "prefer", "prefs", "forget", "mode", "auto-answer",
+            "plan", "pause", "resume", "personas", "quality", "retro", "evals", "audit", "telegram", "bridge", "service",
+            "notify", "run",
+        ] {
+            assert!(b.find_subcommand(name).is_some(), "jazari build {name}");
+        }
+    }
 
     #[test]
     fn a_closed_stdout_is_told_from_other_panics() {
