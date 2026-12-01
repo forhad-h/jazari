@@ -654,7 +654,7 @@ fn draw_clean(f: &mut Frame, area: Rect, v: &crate::clean_view::CleanView, sys: 
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(FRAME)
-            .title(Span::styled(format!(" Free {} yourself · jazari only reports it ", item.what), Style::new().fg(MUTED)));
+            .title(Span::styled(format!(" Free {} yourself · jazari only reports it · y copies ", item.what), Style::new().fg(MUTED)));
         f.render_widget(Paragraph::new(lines).block(block), guide_area);
     }
     let heads = [

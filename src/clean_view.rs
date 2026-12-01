@@ -46,6 +46,8 @@ pub enum Confirm {
 }
 
 pub struct CleanView {
+    /// Puts text on the clipboard; tests replace it so they never touch the real one.
+    pub copy: fn(&str) -> crate::clipboard::Copied,
     pub items: Vec<Item>,
     pub selected: usize,
     pub scanning: bool,
@@ -87,6 +89,7 @@ impl CleanView {
             verdicts: crate::clean_judge::load(),
             judging: false,
             guide_open: false,
+            copy: crate::clipboard::copy,
             used: None,
             map: Vec::new(),
             mapping_since: None,
@@ -246,6 +249,7 @@ impl CleanView {
             verdicts: Default::default(),
             judging: false,
             guide_open: false,
+            copy: crate::clipboard::copy,
             used: None,
             map: Vec::new(),
             mapping_since: None,
@@ -325,6 +329,7 @@ impl CleanView {
                 }
             }
             KeyCode::Enter | KeyCode::Char('x') if self.info_selected() => self.guide_open = !self.guide_open,
+            KeyCode::Char('y') if self.info_selected() => self.copy_how(),
             KeyCode::Enter | KeyCode::Char('x') if !self.busy() => match self.items.get(self.selected) {
                 Some(item) if item.action == crate::clean::Action::None => self.log = vec![format!("{}: jazari only reports this ({})", item.what, item.note)],
                 Some(_) => self.confirm = Some(Confirm::One(self.selected)),
@@ -334,6 +339,19 @@ impl CleanView {
             _ => {}
         }
         true
+    }
+
+    /// Copies the selected report-only item's way to free it: its command, else its path, else the
+    /// whole line. It runs on the main thread, because a terminal copy (OSC 52) writes to the terminal.
+    fn copy_how(&mut self) {
+        let Some(item) = self.items.get(self.selected) else { return };
+        let Some(g) = crate::clean::guide(&item.id) else { return };
+        let text = crate::clean::how_to_copy(&g.how);
+        self.log = vec![match (self.copy)(&text) {
+            crate::clipboard::Copied::Native(_) => format!("copied: {text}"),
+            crate::clipboard::Copied::Terminal => format!("sent to your terminal's clipboard: {text}"),
+            crate::clipboard::Copied::Failed => format!("couldn't reach a clipboard; copy it by hand: {text}"),
+        }];
     }
 
     pub fn keys(&self) -> Vec<(&'static str, &'static str)> {
@@ -347,15 +365,18 @@ impl CleanView {
             (true, true) => "hide how",
             _ => "remove",
         };
-        vec![
-            ("↑↓", "select"),
-            ("enter", enter),
+        let mut keys = vec![("↑↓", "select"), ("enter", enter)];
+        if self.info_selected() {
+            keys.push(("y", "copy how"));
+        }
+        keys.extend([
             ("A", "all tier A"),
             ("o", if self.auto { "auto-clean: on" } else { "auto-clean: off" }),
             ("c", "ask Claude (uses usage)"),
             ("R", "rescan and map"),
             ("q/esc", "back"),
-        ]
+        ]);
+        keys
     }
 }
 
@@ -377,6 +398,26 @@ mod tests {
 
     fn view(items: Vec<Item>) -> CleanView {
         CleanView::for_tests(items)
+    }
+
+    #[test]
+    fn y_copies_how_to_free_a_report_only_item() {
+        thread_local!(static COPIED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) });
+        let mut info = item("nvm:v18.0.0", Tier::Info);
+        info.action = Action::None;
+        let mut v = view(vec![item("a", Tier::A), info]);
+        v.copy = |t| {
+            COPIED.with(|c| *c.borrow_mut() = t.to_string());
+            crate::clipboard::Copied::Native("test")
+        };
+        assert!(!v.keys().contains(&("y", "copy how")), "only a report-only item has something to copy");
+        v.on_key(KeyCode::Char('y'));
+        assert_eq!(COPIED.with(|c| c.borrow().clone()), "", "y does nothing on other items");
+        v.on_key(KeyCode::Down);
+        assert!(v.keys().contains(&("y", "copy how")));
+        v.on_key(KeyCode::Char('y'));
+        assert_eq!(COPIED.with(|c| c.borrow().clone()), "nvm uninstall v18.0.0");
+        assert_eq!(v.log, vec!["copied: nvm uninstall v18.0.0".to_string()]);
     }
 
     #[test]

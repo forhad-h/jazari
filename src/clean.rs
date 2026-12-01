@@ -1769,6 +1769,22 @@ pub struct Guide {
     pub how: String,
 }
 
+/// What `y` copies from a guide's `how`: the commands in backticks (one per line), else the first
+/// `~/` path, else the whole line. A backticked part counts as a command when it has a space, so
+/// names to check, such as `.nvmrc`, are left out.
+pub fn how_to_copy(how: &str) -> String {
+    let cmds: Vec<&str> = how.split('`').skip(1).step_by(2).filter(|c| c.trim().contains(' ')).collect();
+    if !cmds.is_empty() {
+        return cmds.join("\n");
+    }
+    if let Some(at) = how.find("~/") {
+        let rest = &how[at..];
+        let end = rest.find([',', ';']).unwrap_or(rest.len());
+        return rest[..end].trim_end().to_string();
+    }
+    how.trim().to_string()
+}
+
 /// The guide for a report-only item, by its id.
 pub fn guide(id: &str) -> Option<Guide> {
     let g = |safe: &str, effect: &str, how: &str| Some(Guide { safe: safe.into(), effect: effect.into(), how: how.into() });
@@ -2084,6 +2100,14 @@ pub fn auto_label(on: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn y_copies_the_command_else_the_path_else_the_line() {
+        assert_eq!(how_to_copy("check `.nvmrc` and `engines`, then `nvm uninstall v18`"), "nvm uninstall v18");
+        assert_eq!(how_to_copy("`tmutil thinlocalsnapshots / 1 4`, or `tmutil deletelocalsnapshots <date>`"), "tmutil thinlocalsnapshots / 1 4\ntmutil deletelocalsnapshots <date>");
+        assert_eq!(how_to_copy("quit Claude desktop, then delete ~/Library/Application Support/Claude/vm_bundles"), "~/Library/Application Support/Claude/vm_bundles");
+        assert_eq!(how_to_copy("empty the Trash in Finder"), "empty the Trash in Finder");
+    }
 
     #[test]
     fn automatic_tier_b_goes_from_the_largest_and_stops_when_there_is_room() {
