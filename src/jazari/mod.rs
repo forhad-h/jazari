@@ -13,6 +13,7 @@ mod ci;
 mod classify;
 pub mod commands;
 pub mod dashboard;
+pub(crate) mod discuss;
 mod egress;
 mod evals;
 mod git;
@@ -90,6 +91,13 @@ pub enum JazariCmd {
     Accept { id: i64 },
     /// Ignore a proposal from jazari.
     Ignore { id: i64 },
+    /// Start or go on with a discussion: `#24` or a product name first picks the topic, and the
+    /// rest is your question. Prints jazari's answer and the ways to settle it.
+    Discuss { words: Vec<String> },
+    /// List the discussions, newest first.
+    Threads,
+    /// Close the current discussion; `settled` marks it as decided.
+    Done { settled: Option<String> },
     /// Products, tasks, the usage at the last run, and the machine's disk and memory.
     Status,
     /// List tasks: running and blocked first, then queued, then finished.
@@ -381,6 +389,12 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
         JazariCmd::Status => run_command(commands::Command::Status),
         JazariCmd::Pause { duration } => run_command(commands::Command::Pause(duration)),
         JazariCmd::Resume => run_command(commands::Command::Resume),
+        JazariCmd::Discuss { words } => {
+            use commands::Ops;
+            run_command(commands::parse(&format!("/discuss {}", words.join(" ")), &commands::Machine::default().context()))
+        }
+        JazariCmd::Threads => run_command(commands::Command::Threads),
+        JazariCmd::Done { settled } => run_command(commands::parse(&format!("/done {}", settled.unwrap_or_default()), &commands::Ctx::default())),
         JazariCmd::Product(ProductCmd::List) => {
             for p in open()?.products()? {
                 println!("{:<20} {}", p.name, p.repo);

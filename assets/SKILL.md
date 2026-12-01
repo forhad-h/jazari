@@ -43,6 +43,8 @@ jazari build ci <product> on|off                    # run the product's GitHub C
 jazari build report <task> --ai                     # what jazari did for a build task and why: the full report
 jazari build reports                                # every task report, newest first
 jazari build messages [<id>] --format json          # the user's Telegram messages to jazari: status and effect of each, or one message's trail
+jazari build discuss [#<task>|<product>] <question> # ask about a task or a product in the user's discussion; prints the answer and the ways to settle; only when the user asks
+jazari build threads                                # the user's discussions, newest first
 jazari build run-job [<job>] [<product>]            # queue a scheduled job (bugs, red-team, ux, …) now as a task; no job: list them; only when the user asks
 jazari manifest [--format json]                     # jazari's build commands, roles, scheduled jobs and team/ files, with exact names
 jazari watch tell <session-id> "message"                  # queue a message; an idle session also gets a wake-up

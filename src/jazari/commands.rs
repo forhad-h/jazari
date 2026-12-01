@@ -6,7 +6,7 @@
 //! such a command starts with the product's name in brackets, so a wrong guess is easy to see.
 
 use super::classify::{self, Held, Kind, Verdict};
-use super::{cadence, limits, store};
+use super::{cadence, discuss, limits, store};
 
 /// Where a command can run.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -60,6 +60,9 @@ pub const SPECS: &[Spec] = &[
     spec("ignore", "<proposal>", "ignore a proposal", "/ignore 3", Scope::Both, "Decide"),
     spec("tasks", "[product]", "what runs, what waits for you, and what comes next", "/tasks", Scope::Both, "Follow"),
     spec("ask", "<question>", "ask about the work; the answer uses what /status and /tasks show", "/ask why did #40 fail?", Scope::Both, "Follow"),
+    spec("discuss", "[product|#task] [text]", "talk a task or a product through, then settle it with a tap", "/discuss #24 why did it fail?", Scope::Both, "Follow"),
+    spec("threads", "", "your discussions, newest first; ▸ marks the current one", "/threads", Scope::Both, "Follow"),
+    spec("done", "[settled]", "close the current discussion", "/done", Scope::Both, "Follow"),
     spec("messages", "[id]", "your recent messages and what came of each; with an id, its full trail", "/messages 41", Scope::Both, "Follow"),
     spec("limits", "", "the usage, your caps, and whether jazari would start a task now", "/limits", Scope::Both, "Follow"),
     spec("report", "<task>", "what jazari did for a task, and why", "/report 12", Scope::Terminal, "Follow"),
@@ -108,6 +111,16 @@ impl Ctx {
     }
 }
 
+/// What `/discuss` is about.
+#[derive(Clone, Debug, PartialEq)]
+pub enum About {
+    /// The open discussion, or a new one about the current product.
+    Current,
+    /// The whole product.
+    Product(String),
+    Task(i64),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Help(Option<String>),
@@ -144,6 +157,12 @@ pub enum Command {
     Reports(Option<String>),
     Team,
     Ask(String),
+    /// `/discuss [product|#task] [text]`: start or go on with a discussion.
+    Discuss { about: About, text: Option<String> },
+    /// `/threads`: the discussions.
+    Threads,
+    /// `/done [settled]`: close the current discussion.
+    Done { settled: bool },
     /// A tap on a button under a plain message's reply: `key` names the held message, and
     /// `choice` is what to do with it (answer, idea, feedback, question or no).
     Confirm { key: String, choice: String },
@@ -192,6 +211,9 @@ impl Command {
             Command::Reports(_) => "reports",
             Command::Team => "team",
             Command::Ask(_) => "ask",
+            Command::Discuss { .. } => "discuss",
+            Command::Threads => "threads",
+            Command::Done { .. } => "done",
             Command::Quit => "quit",
             Command::HostOnly | Command::Confirm { .. } | Command::Plain(_) | Command::Unknown(_) => return None,
         };
@@ -368,6 +390,13 @@ pub fn parse(text: &str, ctx: &Ctx) -> Command {
         "team" => Command::Team,
         "ask" if !rest.is_empty() => Command::Ask(rest.into()),
         "ask" => usage("ask"),
+        "discuss" => discuss_args(rest, ctx),
+        "threads" | "discussions" => Command::Threads,
+        "done" => match rest.to_ascii_lowercase().as_str() {
+            "" => Command::Done { settled: false },
+            "settled" => Command::Done { settled: true },
+            _ => usage("done"),
+        },
         "confirm" => match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
             [key, choice] => Command::Confirm { key: key.to_string(), choice: choice.to_ascii_lowercase() },
             _ => Command::Unknown("That button is broken. Send the message again.".into()),
@@ -375,6 +404,25 @@ pub fn parse(text: &str, ctx: &Ctx) -> Command {
         "quit" | "exit" => Command::Quit,
         "tell" | "stop" => Command::HostOnly,
         _ => Command::Unknown(format!("I don't know {head:?}. Send /help for the commands.")),
+    }
+}
+
+/// `/discuss`: alone, the current product's discussion. A first word `#24` or `24` names a task,
+/// and a first word that is a product's exact name names that product. Any other text goes on in
+/// the current discussion.
+fn discuss_args(rest: &str, ctx: &Ctx) -> Command {
+    let (first, after) = first_word(rest);
+    let text = Some(after.to_string()).filter(|t| !t.is_empty());
+    if first.starts_with('#') || (!first.is_empty() && first.chars().all(|c| c.is_ascii_digit())) {
+        return number(first).map_or_else(|| usage("discuss"), |task| Command::Discuss { about: About::Task(task), text });
+    }
+    if ctx.is_product(first) {
+        return Command::Discuss { about: About::Product(first.into()), text };
+    }
+    match (rest, &ctx.current) {
+        ("", Some(p)) => Command::Discuss { about: About::Product(p.clone()), text: None },
+        ("", None) => Command::Unknown(format!("{}\n{}", ctx.which_product(), usage_text("discuss"))),
+        _ => Command::Discuss { about: About::Current, text: Some(rest.into()) },
     }
 }
 
@@ -451,6 +499,16 @@ pub trait Ops {
     fn hold(&self, held: &Held) -> anyhow::Result<String>;
     /// Takes a held message, once, while it is fresh.
     fn take(&self, key: &str) -> anyhow::Result<Option<Held>>;
+    /// Starts or goes on with a discussion. With `text`, one model call answers it. Returns the
+    /// reply and the ways to settle as buttons (label, command).
+    fn discuss(&self, about: &About, text: Option<&str>) -> anyhow::Result<(String, Vec<(String, String)>)>;
+    /// The discussions, newest first.
+    fn threads(&self) -> anyhow::Result<String>;
+    /// Closes the current discussion, as settled or only closed.
+    fn close_thread(&self, settled: bool) -> anyhow::Result<String>;
+    /// After a settle command ran: marks the open discussion that offered it as settled, and
+    /// returns its id.
+    fn settled_by(&self, cmd: &Command) -> Option<i64>;
 }
 
 /// A reply, with buttons that each send a command (label, command). The shell shows the buttons
@@ -495,7 +553,17 @@ pub fn reply(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> Rep
     match cmd {
         Command::Plain(text) => plain(&text, ops),
         Command::Confirm { key, choice } => confirm(&key, &choice, ops),
+        // It runs everywhere (Scope::Both), so it needs no Telegram check from `run`.
+        Command::Discuss { about, text } => discussion(&about, text.as_deref(), ops),
         cmd => run(cmd, surface, ops, tapped).into(),
+    }
+}
+
+/// The reply to `/discuss`, with the ways to settle as buttons.
+fn discussion(about: &About, text: Option<&str>, ops: &dyn Ops) -> Reply {
+    match ops.discuss(about, text) {
+        Ok((text, buttons)) => Reply { text, buttons, failed: false },
+        Err(e) => Err::<String, String>(format!("Couldn't: {e}")).into(),
     }
 }
 
@@ -514,8 +582,10 @@ fn run(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> Result<St
             _ => {}
         }
     }
+    // A settle command that a discussion offered settles that discussion once it ran.
+    let settling = discuss::settles(&cmd).then(|| cmd.clone());
     // Replies about one product name it first, so a wrong guess of the product is easy to see.
-    match cmd {
+    let out = match cmd {
         Command::Help(topic) => Ok(help(topic.as_deref(), surface)),
         Command::Status => done(ops.status()),
         Command::Products => done(ops.products()),
@@ -546,11 +616,28 @@ fn run(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> Result<St
         Command::Reports(p) => done(ops.reports(p.as_deref())),
         Command::Team => done(ops.team()),
         Command::Ask(q) => Ok(answer_of(ops.sort(&q, true))),
+        Command::Discuss { about, text } => {
+            // Without buttons, the ways to settle are listed as the commands that run them.
+            let r = discussion(&about, text.as_deref(), ops);
+            let ways: Vec<String> = r.buttons.iter().map(|(label, cmd)| format!("  {cmd} – {label}")).collect();
+            match (r.failed, ways.is_empty()) {
+                (true, _) => Err(r.text),
+                (false, true) => Ok(r.text),
+                (false, false) => Ok(format!("{}\nWays to settle:\n{}", r.text, ways.join("\n"))),
+            }
+        }
+        Command::Threads => done(ops.threads()),
+        Command::Done { settled } => done(ops.close_thread(settled)),
         Command::Quit => Ok("Type /quit in the build shell to leave it.".into()),
         Command::HostOnly => Err("To send a message to a session that you started, use `jazari watch tell`. To stop it, use the jazari dashboard.".into()),
         Command::Plain(_) | Command::Confirm { .. } => Ok(reply(cmd, surface, ops, tapped).text),
         Command::Unknown(why) => Err(why),
-    }
+    };
+    // Only a command that worked settles anything.
+    out.map(|text| match settling.and_then(|c| ops.settled_by(&c)) {
+        Some(id) => format!("{text}\nThis settles discussion {id}."),
+        None => text,
+    })
 }
 
 fn answer_of(v: Verdict) -> String {
@@ -625,7 +712,7 @@ Start here:
 /feedback <text> – tell the team how you like the work
 /products, /use <product> – list the products, and choose the one you work on
 
-Guides: /help new · /help existing · /help answer · /help feedback · /help status
+Guides: /help new · /help existing · /help answer · /help feedback · /help status · /help discuss
 All commands: /help all";
 
 const PLAIN: &str = "You can also write a normal message. jazari records feedback and answers questions. An idea or an answer waits for your tap.";
@@ -662,6 +749,13 @@ const GUIDE_STATUS: &str = "Check the work and the limits:
 4. /ask <question> answers from the same data, for example /ask why did #40 fail?
 5. /pause 2h starts no new task for 2 hours. /resume starts tasks again. A running task finishes.";
 
+const GUIDE_DISCUSS: &str = "Talk something through, then decide:
+1. /discuss #24 starts a discussion about task 24, for example about its question. /discuss alone starts one about the current product.
+2. /discuss <text> asks jazari in the current discussion. Ask again until it is clear.
+3. When you seem ready, jazari offers up to 3 ways to settle it as buttons: answer the task, add an idea or a task, or save feedback or a preference. A button runs like a typed command and settles the discussion.
+4. /threads lists the discussions. /done closes the current one, and /done settled marks it as decided.
+A discussion never approves a deploy, a spend or a contact. Use /approve for that.";
+
 /// The help: the overview, a guide, or every command (`all`).
 pub fn help(topic: Option<&str>, surface: Surface) -> String {
     let guide = match topic.map(|t| t.trim_start_matches('/')) {
@@ -671,6 +765,7 @@ pub fn help(topic: Option<&str>, surface: Surface) -> String {
         Some("answer") => Some(GUIDE_ANSWER),
         Some("feedback") => Some(GUIDE_FEEDBACK),
         Some("status") => Some(GUIDE_STATUS),
+        Some("discuss" | "discussions") => Some(GUIDE_DISCUSS),
         Some("all") => return all_commands(surface),
         Some(other) => return format!("There is no guide called {other:?}.\n\n{OVERVIEW}\n{PLAIN}"),
     };
@@ -902,6 +997,29 @@ impl Ops for Machine {
         classify::take(&super::open()?, key, crate::now())
     }
 
+    fn discuss(&self, about: &About, text: Option<&str>) -> anyhow::Result<(String, Vec<(String, String)>)> {
+        let store = super::open()?;
+        let llm = |system: &str, prompt: &str, schema: &str| {
+            super::llm::claude(&super::llm::Ask { system, prompt, schema, model: super::llm::MID, effort: "low", timeout: std::time::Duration::from_secs(discuss::TIMEOUT_SECS) })
+        };
+        let id = discuss::pick(&store, about, self.context().current.as_deref(), crate::now())?;
+        let turn = text.map(|t| discuss::say(&store, id, t, crate::now(), &llm)).transpose()?;
+        discuss::reply(&store, id, turn.as_ref())
+    }
+
+    fn threads(&self) -> anyhow::Result<String> {
+        discuss::list(&super::open()?, 15)
+    }
+
+    fn close_thread(&self, settled: bool) -> anyhow::Result<String> {
+        discuss::close_current(&super::open()?, settled, crate::now())
+    }
+
+    fn settled_by(&self, cmd: &Command) -> Option<i64> {
+        let store = super::open().ok()?;
+        discuss::settle_by(&store, cmd, &self.context(), crate::now()).ok().flatten()
+    }
+
     fn team(&self) -> anyhow::Result<String> {
         let store = super::open()?;
         Ok(format!("{}\n\n{}\n\n{}", super::personas_text(), super::quality_text(&store)?, super::retro::status(&store, limits::plan(), crate::now())?))
@@ -1031,6 +1149,8 @@ pub(crate) mod tests {
         /// What the model makes of a plain message; unclear when not set.
         pub verdict: RefCell<Option<Verdict>>,
         pub held: RefCell<std::collections::HashMap<String, Held>>,
+        /// The discussion that the next settle command settles.
+        pub settled: RefCell<Option<i64>>,
     }
 
     impl FakeOps {
@@ -1136,6 +1256,19 @@ pub(crate) mod tests {
         }
         fn take(&self, key: &str) -> anyhow::Result<Option<Held>> {
             Ok(self.held.borrow_mut().remove(key))
+        }
+        fn discuss(&self, about: &About, text: Option<&str>) -> anyhow::Result<(String, Vec<(String, String)>)> {
+            self.log.borrow_mut().push(format!("discuss {about:?} {text:?}"));
+            Ok(("[shop] Stripe is cheaper.".into(), vec![("Use Stripe".into(), "/answer 39 Stripe".into())]))
+        }
+        fn threads(&self) -> anyhow::Result<String> {
+            self.note("threads".into())
+        }
+        fn close_thread(&self, settled: bool) -> anyhow::Result<String> {
+            self.note(format!("done {settled}"))
+        }
+        fn settled_by(&self, _: &Command) -> Option<i64> {
+            self.settled.borrow_mut().take()
         }
     }
 
@@ -1284,5 +1417,57 @@ pub(crate) mod tests {
         let Command::Unknown(why) = parse("/run ux", &ctx(&["shop", "notes"], None)) else { panic!() };
         assert!(why.contains("/run ux shop"), "{why}");
         assert_eq!(ops.log.borrow().len(), 1, "only the first /run queued anything");
+    }
+
+    #[test]
+    fn discuss_names_a_task_a_product_or_goes_on_with_text() {
+        let c = ctx(&["shop", "notes"], Some("shop"));
+        let p = |t: &str| parse(t, &c);
+        let d = |about: About, text: Option<&str>| Command::Discuss { about, text: text.map(String::from) };
+        assert_eq!(p("/discuss"), d(About::Product("shop".into()), None), "alone: the current product");
+        assert_eq!(p("/discuss #24"), d(About::Task(24), None));
+        assert_eq!(p("/discuss 24"), d(About::Task(24), None));
+        assert_eq!(p("/discuss #24 why did it fail?"), d(About::Task(24), Some("why did it fail?")));
+        assert_eq!(p("/discuss notes"), d(About::Product("notes".into()), None));
+        assert_eq!(p("/discuss notes what is next?"), d(About::Product("notes".into()), Some("what is next?")));
+        assert_eq!(p("/discuss is Stripe cheaper?"), d(About::Current, Some("is Stripe cheaper?")));
+        assert_eq!(p("/discuss Notes are slow"), d(About::Current, Some("Notes are slow")), "the name must match exactly");
+        assert!(matches!(p("/discuss #x"), Command::Unknown(_)));
+        let Command::Unknown(why) = parse("/discuss", &ctx(&["shop", "notes"], None)) else { panic!() };
+        assert!(why.contains("Which product?") && why.contains("/discuss"), "{why}");
+        assert_eq!(p("/threads"), Command::Threads);
+        assert_eq!(p("/done"), Command::Done { settled: false });
+        assert_eq!(p("/done Settled"), Command::Done { settled: true });
+        assert!(matches!(p("/done later"), Command::Unknown(_)));
+        for t in ["/discuss", "/discuss #24 hi", "/threads", "/done", "/done settled"] {
+            assert!(!p(t).needs_presence() && p(t).acting_cli().is_none(), "{t}");
+        }
+    }
+
+    #[test]
+    fn discussions_work_from_telegram_and_their_settle_options_are_buttons() {
+        let ops = FakeOps { ctx: ctx(&["shop"], Some("shop")), ..Default::default() };
+        let send = |t: &str, s: Surface| reply(parse(t, &ops.ctx), s, &ops, false);
+        for s in [Surface::Telegram, Surface::Terminal] {
+            let r = send("/discuss #39 which is cheaper?", s);
+            assert!(!r.failed);
+            assert_eq!(r.text, "[shop] Stripe is cheaper.");
+            assert_eq!(r.buttons, [("Use Stripe".to_string(), "/answer 39 Stripe".to_string())]);
+            assert!(!send("/threads", s).failed && !send("/done settled", s).failed);
+        }
+        assert_eq!(ops.log.borrow()[..3], ["discuss Task(39) Some(\"which is cheaper?\")", "threads", "done true"]);
+        assert!(telegram_menu().iter().any(|(n, _)| *n == "discuss") && help(Some("all"), Surface::Telegram).contains("/done"));
+        assert_eq!(execute_checked(parse("/discuss hi", &ops.ctx), &ops), Ok("[shop] Stripe is cheaper.\nWays to settle:\n  /answer 39 Stripe – Use Stripe".into()));
+
+        // A settle button runs its command, and the reply says which discussion it settled.
+        let tap = |line: &str| reply(parse(line, &ops.ctx), Surface::Telegram, &ops, true);
+        *ops.settled.borrow_mut() = Some(7);
+        let r = tap("/answer 39 Stripe");
+        assert_eq!(r.text, "ok\nThis settles discussion 7.");
+        assert!(ops.log.borrow().iter().any(|l| l == "answer 39 Stripe tapped=true"));
+        assert_eq!(tap("/feedback all shorter").text, "[all] ok", "nothing left to settle");
+        *ops.settled.borrow_mut() = Some(7);
+        assert_eq!(tap("/status").text, "status", "only a settle command settles");
+        assert!(!tap("/approve 39").text.contains("settles"), "an approval never settles a discussion");
     }
 }

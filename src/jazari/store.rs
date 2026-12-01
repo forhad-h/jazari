@@ -151,6 +151,25 @@ CREATE TABLE IF NOT EXISTS message_events (
     detail TEXT NOT NULL,
     audited INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS discussions (
+    id INTEGER PRIMARY KEY,
+    product TEXT NOT NULL,
+    task INTEGER,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open',
+    created REAL NOT NULL,
+    updated REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS discussions_open ON discussions(status, updated);
+CREATE TABLE IF NOT EXISTS discussion_turns (
+    id INTEGER PRIMARY KEY,
+    discussion INTEGER NOT NULL REFERENCES discussions(id),
+    who TEXT NOT NULL,
+    text TEXT NOT NULL,
+    settle TEXT NOT NULL DEFAULT '[]',
+    at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS discussion_turns_of ON discussion_turns(discussion, id);
 ";
 
 /// Columns added to other tables after their first schema: (table, column, definition).
@@ -288,6 +307,37 @@ pub struct Pref {
     pub last_seen: f64,
     pub note: String,
 }
+
+/// A discussion with the founder about one task or a whole product (`discuss.rs`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Discussion {
+    pub id: i64,
+    pub product: String,
+    /// The task it is about; none for the whole product.
+    pub task: Option<i64>,
+    pub title: String,
+    /// `open`, `settled` or `closed`.
+    pub status: String,
+    pub updated: f64,
+}
+
+pub const DISCUSSION_STATUSES: [&str; 3] = ["open", "settled", "closed"];
+
+/// One turn of a discussion. `who` is `founder` or `jazari`, and `settle` is the JSON list of the
+/// ways to settle that jazari offered.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiscussionTurn {
+    pub who: String,
+    pub text: String,
+    pub settle: String,
+    pub at: f64,
+}
+
+fn discussion_from(r: &rusqlite::Row) -> rusqlite::Result<Discussion> {
+    Ok(Discussion { id: r.get(0)?, product: r.get(1)?, task: r.get(2)?, title: r.get(3)?, status: r.get(4)?, updated: r.get(5)? })
+}
+
+const DISCUSSION_COLUMNS: &str = "id, product, task, title, status, updated";
 
 pub const PREF_STATUSES: [&str; 5] = ["candidate", "active", "suggested", "retired", "refused"];
 
@@ -989,6 +1039,58 @@ impl Store {
     pub fn delete(&self, key: &str) -> anyhow::Result<()> {
         self.conn.execute("DELETE FROM kv WHERE key = ?1", [key])?;
         Ok(())
+    }
+
+    pub fn add_discussion(&self, product: &str, task: Option<i64>, title: &str, now: f64) -> anyhow::Result<i64> {
+        self.conn.execute("INSERT INTO discussions (product, task, title, created, updated) VALUES (?1, ?2, ?3, ?4, ?4)", params![product, task, title, now])?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn discussion(&self, id: i64) -> anyhow::Result<Option<Discussion>> {
+        Ok(self.conn.query_row(&format!("SELECT {DISCUSSION_COLUMNS} FROM discussions WHERE id = ?1"), [id], discussion_from).optional()?)
+    }
+
+    /// The discussions, the most recently changed first. With `open`, only the open ones.
+    pub fn discussions(&self, open: bool, limit: usize) -> anyhow::Result<Vec<Discussion>> {
+        let mut st = self.conn.prepare(&format!("SELECT {DISCUSSION_COLUMNS} FROM discussions WHERE ?1 = 0 OR status = 'open' ORDER BY updated DESC, id DESC LIMIT ?2"))?;
+        let rows = st.query_map(params![open, limit as i64], discussion_from)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The open discussion about a task, or about the whole product when `task` is none.
+    pub fn open_discussion(&self, product: &str, task: Option<i64>) -> anyhow::Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id FROM discussions WHERE status = 'open' AND product = ?1 AND task IS ?2 ORDER BY updated DESC, id DESC LIMIT 1",
+                params![product, task],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Sets a discussion's status, or with none only marks it as changed now.
+    pub fn touch_discussion(&self, id: i64, status: Option<&str>, now: f64) -> anyhow::Result<()> {
+        if let Some(s) = status {
+            anyhow::ensure!(DISCUSSION_STATUSES.contains(&s), "not a discussion status: {s}");
+        }
+        let n = self.conn.execute("UPDATE discussions SET status = COALESCE(?2, status), updated = ?3 WHERE id = ?1", params![id, status, now])?;
+        anyhow::ensure!(n == 1, "no discussion {id}");
+        Ok(())
+    }
+
+    /// Adds a turn, and marks the discussion as changed now.
+    pub fn add_discussion_turn(&self, discussion: i64, who: &str, text: &str, settle: &str, now: f64) -> anyhow::Result<()> {
+        anyhow::ensure!(matches!(who, "founder" | "jazari"), "a turn is the founder's or jazari's, not {who:?}");
+        self.conn.execute("INSERT INTO discussion_turns (discussion, who, text, settle, at) VALUES (?1, ?2, ?3, ?4, ?5)", params![discussion, who, text, settle, now])?;
+        self.touch_discussion(discussion, None, now)
+    }
+
+    /// A discussion's turns, oldest first.
+    pub fn discussion_turns(&self, discussion: i64) -> anyhow::Result<Vec<DiscussionTurn>> {
+        let mut st = self.conn.prepare("SELECT who, text, settle, at FROM discussion_turns WHERE discussion = ?1 ORDER BY id")?;
+        let rows = st.query_map([discussion], |r| Ok(DiscussionTurn { who: r.get(0)?, text: r.get(1)?, settle: r.get(2)?, at: r.get(3)? }))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 }
 

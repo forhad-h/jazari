@@ -19,6 +19,9 @@ pub struct Ask<'a> {
 /// The small model, for cheap bookkeeping.
 pub const SMALL: &str = "claude-haiku-5-5";
 
+/// The middle model, for talking with the founder.
+pub const MID: &str = "sonnet";
+
 pub fn claude(a: &Ask) -> anyhow::Result<Value> {
     let program = std::env::var_os("JAZARI_CLAUDE").filter(|p| !p.is_empty()).unwrap_or_else(|| "claude".into());
     let args = [

@@ -71,6 +71,8 @@ jazari dashboard. In the paired chat:
 | `/limits`, `/plan` | The usage and your caps, and your Claude plan |
 | `/messages`, `/messages <id>` | Your recent messages and what came of each, or the full trail of one message |
 | `/ask <question>` | An answer about the work, from the data that `/status`, `/tasks` and `/prefs` show |
+| `/discuss [product\|#task] [text]` | Talk a task or a product through, then settle it with a tap (see [Discussions](build.md#discussions)) |
+| `/threads`, `/done [settled]` | List your discussions, or close the current one |
 
 You can also write a normal message. One small model call sorts it into one of five kinds. The call
 uses Haiku at low effort, with no tools, and stops after 30 seconds.

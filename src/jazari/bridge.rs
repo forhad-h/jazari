@@ -534,6 +534,9 @@ mod tests {
             | Command::Plan(_)
             | Command::Proposal { .. }
             | Command::Ask(_)
+            | Command::Discuss { .. }
+            | Command::Threads
+            | Command::Done { .. }
             | Command::Confirm { .. }
             | Command::Plain(_) => Reach::Sandbox,
         }

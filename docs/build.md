@@ -459,6 +459,20 @@ jazari build report 12 --refresh    # build it again from the current data
 jazari build reports --product shop # list the reports
 ```
 
+## Discussions
+
+A discussion lets you ask follow-up questions about one task or one product, and then decide. The
+build shell, the Build view and Telegram share the same discussions. `/discuss #24` opens the
+discussion about task 24, `/discuss` the one about the current product, and `/discuss <text>` asks
+in the current discussion. Each question makes one Sonnet call with no tools. The model reads the
+task or the product's `team/` files as data, never as instructions.
+
+When you seem ready, the reply offers up to 3 ways to settle as buttons. Each button is an
+`/answer`, `/idea`, `/task`, `/feedback` or `/prefer` command, and jazari drops any other command.
+So a discussion never approves a deploy, a spend or a contact. A button runs like a typed command.
+After the command works, jazari marks the discussion as settled. `/threads` lists the discussions,
+and `/done` closes the current one (`/done settled` marks it settled).
+
 ## jazari manifest
 
 `jazari manifest` prints a short description of jazari, in Markdown. It lists:

@@ -8,6 +8,9 @@ GitHub release. Keep each bullet to one short line.
 - `jazari --help`, `jazari watch --help` and `jazari build --help` list the most used commands first, with a "Start here" line
 - The README is now a short front door, and the full guide moved to the `docs/` folder
 - A command piped into `head` no longer prints a panic when the pipe closes, and exits with code 141
+- `/discuss #24` or `/discuss <text>`: talk a task or a product through with follow-up questions
+- A discussion offers up to 3 ways to settle as buttons: answer the task, add an idea or a task, or save feedback or a preference
+- `/threads` lists the discussions, and `/done [settled]` closes the current one; they also work in Telegram
 
 ## 1.1.7 - 2026-12-01
 
