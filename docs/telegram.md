@@ -22,6 +22,37 @@ until you set it up, and nothing is sent anywhere before that.
    spare terminal. On macOS, `jazari build service install` runs it in the background instead (see
    Background services).
 
+### More than one bot
+
+jazari can keep several bots and talk through one of them. The first bot is saved as `default`. It
+uses the Keychain names `jazari-telegram-token` and `jazari-telegram-chat`, so a setup from an older
+version keeps working with no change.
+
+```sh
+jazari build telegram bots           # the saved bots, the one in use, and whether each is paired
+jazari build telegram add alerts     # save a bot: paste its token, which is not shown
+jazari build telegram pair alerts    # pair your chat with that bot
+jazari build telegram use alerts     # talk through that bot (asks for Touch ID or your password)
+jazari build telegram remove old     # remove a bot that is not in use, with its token and pairing
+```
+
+- `add` reads the token with hidden typing, or as one line from a pipe. It asks Telegram for the
+  bot's name and saves the token in the Keychain as `jazari-telegram-token.<id>`. On other systems,
+  set `JAZARI_TELEGRAM_TOKEN_<ID>` instead.
+- `use` works only for a bot that is paired. It runs these steps:
+  1. It saves the new bot as the bot in use.
+  2. Through the old bot, it edits each card that still waits for you. The buttons go, and a new
+     line says "Moved to @new_bot: answer there."
+  3. It closes those cards and puts a copy of each one in the outbox. The supervisor sends the
+     copies through the new bot.
+- A running bridge sees the change at its next round. Then it uses the new bot, with no restart.
+  It keeps a separate update offset for each bot (`build/telegram-offset.<id>`).
+- Each bot numbers its own messages. So the new bot's message 57 is a different message from the
+  old bot's message 57. jazari stores the bot beside each message id. So a reply in the new chat
+  never answers a card in the old chat.
+- Telegram can't list, add or switch bots. These commands work only at your computer. jazari asks
+  you before a Claude Code session runs `use`, `add`, `pair` or `remove`.
+
 ### Background services
 
 On macOS, jazari can run the bridge and the supervisor as background services. A service starts
