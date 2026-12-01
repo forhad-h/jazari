@@ -843,6 +843,7 @@ fn draw_rules_picker(f: &mut Frame, area: Rect, picker: &crate::app::RulesPicker
             lines.extend([
                 Line::from(""),
                 Line::from(vec![Span::styled("Prompts", Style::new().bold()), dim(" · rules added to the session's system prompt")]),
+                locked_jazari_row(),
             ]);
             // The skills follow the prompts under a heading of their own.
             let first_skill = picker.library.iter().position(|r| r.kind == crate::rules::Kind::Skill);
@@ -927,6 +928,17 @@ fn draw_rules_picker(f: &mut Frame, area: Rect, picker: &crate::app::RulesPicker
     let visible = inner.height as usize;
     let scroll = (cursor_line + 2).saturating_sub(visible).min(body_len.saturating_sub(1));
     f.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), inner);
+}
+
+/// The row for "Working with jazari" at the top of the prompts: every launch file starts with it,
+/// so it shows as ticked and the cursor never lands on it.
+pub(crate) fn locked_jazari_row() -> Line<'static> {
+    Line::from(vec![
+        Span::raw("    "),
+        Span::styled("[x] ", Style::new().fg(MUTED)),
+        Span::styled("Working with jazari", Style::new().fg(MUTED).bold()),
+        Span::styled(" · always on", Style::new().fg(MUTED)),
+    ])
 }
 
 /// Where the picker's ticks come from, and what `s` saves them for.
@@ -3011,6 +3023,18 @@ mod tests {
             for crate::keys::Key { keys: k, label, .. } in &keys {
                 assert!(rows.iter().any(|r| r.contains(&format!("{k}  ")) && r.contains(label.as_str())), "{w}x{h}: {k} {label} missing");
             }
+        }
+    }
+
+    #[test]
+    fn the_launch_picker_shows_working_with_jazari_as_always_on() {
+        let r = |k: &str, kind| crate::rules::Rule::new(k.into(), format!("{k} title"), format!("{k} summary"), "b".into(), false, kind);
+        let library = vec![r("coordination", crate::rules::Kind::Prompt), r("easy-english", crate::rules::Kind::Skill)];
+        let picker = crate::app::RulesPicker { library, ticked: vec![true, false], cursor: 0, mode: None, deleting: None, versions: None, restorable: None, project: None };
+        for (w, h) in [(182, 37), (110, 33)] {
+            let rows = screen(w, h, |f| draw_rules_picker(f, f.area(), &picker));
+            let row = |needle: &str| rows.iter().position(|r| r.contains(needle)).unwrap_or_else(|| panic!("{w}x{h}: {needle} missing"));
+            assert!(row("[x] Working with jazari · always on") < row("1 [x] coordination title"), "{w}x{h}: the locked row comes first and takes no digit");
         }
     }
 

@@ -262,8 +262,9 @@ session works. Every session that jazari starts gets the **Working with jazari**
 covers the `c` launch command, an agent team's lead and teammates, and a session started from a
 handoff. The prompt tells Claude to read jazari's notes and post its progress with
 `jazari watch say`. It also tells Claude to wait for resources with `jazari watch system --wait`,
-and to stop when asked. It is always first in the launch file. So it is not a choice in the `c`
-list or in `jazari build rules`.
+and to stop when asked. It is always first in the launch file. So you cannot untick it. The `c`
+list and the `jazari claude --pick` list show it as a locked row,
+"Working with jazari · always on", above the prompts that you can tick.
 
 ## Session details
 

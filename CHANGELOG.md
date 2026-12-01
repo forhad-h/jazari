@@ -5,6 +5,7 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- The `c` launch list shows "Working with jazari · always on" as a locked row
 - `jazari --help`, `jazari watch --help` and `jazari build --help` list the most used commands first, with a "Start here" line
 - The README is now a short front door, and the full guide moved to the `docs/` folder
 - A command piped into `head` no longer prints a panic when the pipe closes, and exits with code 141
