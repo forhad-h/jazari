@@ -1101,8 +1101,7 @@ fn map_from_walk(walk: SpaceWalk, home: &Path, covered: &[(PathBuf, u64)], limit
         let rest = total.saturating_sub(explained).saturating_sub(listed);
         let shown = path != home && rest >= min;
         if shown {
-            let rel = path.strip_prefix(home).map_or_else(|_| path.display().to_string(), |r| format!("~/{}", r.display()));
-            out.push(Item { id: format!("space:{}", path.display()), tier: Tier::Unknown, what: rel, bytes: rest, action: Action::None, note: String::new() });
+            out.push(Item { id: format!("space:{}", path.display()), tier: Tier::Unknown, what: home_label(path, home), bytes: rest, action: Action::None, note: String::new() });
         }
         if path == home && (rest >= min / 20 || !walk.complete) {
             let note = if walk.complete { String::new() } else { format!("the walk stopped after {} s, so part of the home folder is missing", limit.as_secs()) };
@@ -1113,6 +1112,17 @@ fn map_from_walk(walk: SpaceWalk, home: &Path, covered: &[(PathBuf, u64)], limit
         }
     }
     out
+}
+
+/// `path` as `~/a/b` when it is inside `home`, with `/` between the names on every platform.
+fn home_label(path: &Path, home: &Path) -> String {
+    match path.strip_prefix(home) {
+        Ok(rest) => {
+            let names: Vec<_> = rest.components().map(|c| c.as_os_str().to_string_lossy()).collect();
+            format!("~/{}", names.join("/"))
+        }
+        Err(_) => path.display().to_string(),
+    }
 }
 
 /// One line: the used disk, what the plan's items explain, and the rest. With a space map, the
@@ -2544,6 +2554,7 @@ mod tests {
         assert_eq!(guide("npm-cache"), None);
     }
 
+    #[cfg(unix)]
     fn set_age(path: &Path, days: u64) {
         let at = std::time::SystemTime::now() - Duration::from_secs(days * 86_400);
         std::fs::File::open(path).unwrap().set_modified(at).unwrap();
@@ -2597,9 +2608,9 @@ mod tests {
         file(&root.join("src.bak-1/package.json"), 2);
         file(&root.join("src.bak-1/node_modules/x"), 2);
         file(&root.join("src/package.json"), 2);
-        let mut found: Vec<String> = find_project_dirs(&root).iter().map(|p| p.strip_prefix(&root).unwrap().display().to_string()).collect();
+        let mut found: Vec<PathBuf> = find_project_dirs(&root).iter().map(|p| p.strip_prefix(&root).unwrap().to_path_buf()).collect();
         found.sort();
-        assert_eq!(found, [".claude/team-target", ".pytest_cache"]);
+        assert_eq!(found, [Path::new(".claude").join("team-target"), PathBuf::from(".pytest_cache")]);
         assert_eq!(project_dir_kind(&root.join(".claude/team-target")), Some(("Rust build output", Tier::A)));
         assert_eq!(project_dir_kind(&root.join(".pytest_cache")), Some(("build cache", Tier::A)));
         let e = env(&t.0, 0.0, &[]);
@@ -2739,6 +2750,27 @@ mod tests {
         // A walk that runs out of time says so.
         let items = space_map(&env(home, 0.0, &[]), &covered, Duration::ZERO, MB);
         assert!(items.iter().any(|i| i.id == "space:other" && i.note.contains("stopped")));
+    }
+
+    #[test]
+    fn the_space_map_matches_folders_by_name_not_by_text() {
+        const MB: u64 = 1_000_000;
+        let t = tree("space-names");
+        let home = &t.0;
+        file(&home.join("Known/x"), 1_500_000);
+        file(&home.join("Known2/x"), 1_200_000);
+        file(&home.join("Deep/inner/x"), 1_100_000);
+        let covered = vec![(home.join("Known"), 1_500_000)];
+        let items = space_map(&env(home, 0.0, &[]), &covered, Duration::from_secs(60), MB);
+        let got: Vec<(String, u64)> = items.iter().map(|i| (i.what.clone(), i.bytes / 100_000)).collect();
+        // Known2 only starts with the same letters as the covered Known, so it is listed.
+        assert!(got.contains(&("~/Known2".into(), 12)), "{got:?}");
+        assert!(!got.iter().any(|(w, _)| w == "~/Known"), "{got:?}");
+        // Deep/inner holds all of Deep, so Deep is not listed again.
+        assert!(got.contains(&("~/Deep/inner".into(), 11)), "{got:?}");
+        assert!(!got.iter().any(|(w, _)| w == "~/Deep"), "{got:?}");
+        assert_eq!(home_label(&home.join("Deep").join("inner"), home), "~/Deep/inner");
+        assert_eq!(home_label(Path::new("/elsewhere"), home), Path::new("/elsewhere").display().to_string());
     }
 
     #[test]
