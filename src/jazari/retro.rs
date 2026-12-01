@@ -95,8 +95,24 @@ pub fn due(store: &Store, plan: Plan, now: f64) -> anyhow::Result<bool> {
     Ok(now >= retry_at && now - last >= interval(plan) && store.evals_since(last)?.len() >= MIN_NEW)
 }
 
+/// The stages that run `team/checks.sh` in the worker image. Their results also depend on jazari:
+/// on how the harness runs the script and on the tools that the image has.
+const CHECKS_STAGES: [&str; 2] = ["checks", "merge"];
+
+/// Notes the jazari version that judges the work, and since when it does. A new version can fix
+/// the harness or the worker image, so the retro reads checks results only from that time on.
+pub fn note_version(store: &Store, version: &str, now: f64) -> anyhow::Result<()> {
+    if store.get("retro:jazari")?.as_deref() != Some(version) {
+        store.put("retro:jazari", version)?;
+        store.put("retro:jazari_since", &now.to_string())?;
+    }
+    Ok(())
+}
+
 /// What the retro call reads: how each role's work was judged, which criteria failed, and the
 /// latest lessons from rework. None when nothing failed, because then there is nothing to learn.
+/// Checks results from before the current jazari version are left out: a failure there can come
+/// from a harness bug or a missing tool that the update fixed, and the roles can't learn from it.
 pub fn evidence(store: &Store, now: f64) -> anyhow::Result<Option<(String, Vec<String>)>> {
     #[derive(Default)]
     struct Role {
@@ -106,7 +122,11 @@ pub fn evidence(store: &Store, now: f64) -> anyhow::Result<Option<(String, Vec<S
         failed: BTreeMap<String, usize>,
     }
     let mut roles: BTreeMap<String, Role> = BTreeMap::new();
+    let since = store.get("retro:jazari_since")?.and_then(|v| v.parse::<f64>().ok()).unwrap_or(f64::MAX);
     for j in store.evals_since(now - WINDOW_DAYS * 86_400.0)? {
+        if CHECKS_STAGES.contains(&j.stage.as_str()) && j.at < since {
+            continue;
+        }
         let r = roles.entry(j.role).or_default();
         r.runs += 1;
         r.passed += j.passed as usize;
@@ -495,6 +515,24 @@ mod tests {
             let err = apply(&ROSTER, &RUBRICS, std::slice::from_ref(&e)).unwrap_err();
             assert!(err.contains(want), "{want}: {err}");
         }
+    }
+
+    #[test]
+    fn checks_failures_from_an_older_jazari_version_are_left_out() {
+        let store = Store::memory();
+        let day = 86_400.0;
+        let now = 100.0 * day;
+        note_version(&store, "1.1.1", now - 5.0 * day).unwrap();
+        store.add_eval(1, "chief-of-staff", "checks", false, None, "cargo is missing", now - 4.0 * day, "v1").unwrap();
+        store.add_eval(2, "chief-of-staff", "merge", false, None, "checks fail on the merged result", now - 4.0 * day, "v1").unwrap();
+        fail(&store, 3, "chief-of-staff", "Tasks small", now - 4.0 * day);
+        note_version(&store, "1.1.2", now - 3.0 * day).unwrap();
+        note_version(&store, "1.1.2", now - day).unwrap();
+        let (text, _) = evidence(&store, now).unwrap().unwrap();
+        assert!(text.contains("0 of 1 judgments passed") && text.contains("Tasks small (eval)"), "{text}");
+        assert!(!text.contains("cargo is missing") && !text.contains("merged result"), "{text}");
+        store.add_eval(4, "chief-of-staff", "checks", false, None, "cargo is missing", now - 2.0 * day, "v1").unwrap();
+        assert!(evidence(&store, now).unwrap().unwrap().0.contains("1x cargo is missing (checks)"), "a failure on the current version still counts");
     }
 
     #[test]

@@ -231,8 +231,13 @@ pub fn draw(f: &mut Frame, app: &App) {
         }
         (View::History, Some(s)) => {
             draw_history(f, body, app, s);
-            vec![
-                ("↑↓", "scroll".into()),
+            let team_run = s.team().is_some_and(|t| t.lead.is_some());
+            let jk = if app.scrolls_roles() { "scroll roles" } else { "scroll details" };
+            let mut keys = vec![("↑↓", "scroll".into()), ("J/K", jk.into())];
+            if team_run {
+                keys.push(("tab", if app.roles_focus { "J/K to details" } else { "J/K to roles" }.into()));
+            }
+            keys.extend([
                 ("f", format!("filter: {}", app.history_filter.label())),
                 ("o", "last reply".into()),
                 ("g/G", "top/bottom".into()),
@@ -240,7 +245,8 @@ pub fn draw(f: &mut Frame, app: &App) {
                 ("b", "board".into()),
                 ("esc", "back".into()),
                 ("q", "quit".into()),
-            ]
+            ]);
+            keys
         }
         (View::Board, _) => {
             draw_board(f, body, app);
@@ -1981,14 +1987,11 @@ fn team_counts(t: &Team) -> String {
     format!("{active} of {} roles active · {} queued · {} blocked", t.roles.len(), t.queued.len(), t.blocked.len())
 }
 
-/// The most tasks of a kind that a team's details list; the Build view (`B`) lists every one.
-const TEAM_TASKS: usize = 3;
-
 /// A team's roles, each with its status and its current or last task, then its queued and blocked
-/// tasks.
+/// tasks: the lines of the Roles box in session details.
 fn team_lines(t: &Team) -> Vec<Line<'static>> {
     let indent = || Span::raw(" ".repeat(9));
-    let mut lines = vec![Line::from(vec![label("team"), Span::raw(format!("{}  ", team_counts(t))), "B".bold(), dim(" every task")])];
+    let mut lines = Vec::new();
     let width = t.roles.iter().map(|r| role_name(&r.name).chars().count()).max().unwrap_or(0);
     for (i, r) in t.roles.iter().enumerate() {
         let (style, state) = status_style(if r.active { Status::Active } else { Status::Idle });
@@ -2009,14 +2012,13 @@ fn team_lines(t: &Team) -> Vec<Line<'static>> {
     lines
 }
 
-/// A team's tasks of one kind, the first [`TEAM_TASKS`] of them.
+/// A team's tasks of one kind.
 fn task_lines(name: &'static str, tasks: &[TeamTask]) -> Vec<Line<'static>> {
     if tasks.is_empty() {
         return vec![Line::from(vec![label(name), dim("none")])];
     }
-    let mut lines: Vec<Line> = tasks
+    tasks
         .iter()
-        .take(TEAM_TASKS)
         .enumerate()
         .map(|(i, t)| {
             let mut spans = vec![if i == 0 { label(name) } else { Span::raw(" ".repeat(9)) }, Span::raw(format!("#{} {}", t.id, t.title))];
@@ -2029,22 +2031,42 @@ fn task_lines(name: &'static str, tasks: &[TeamTask]) -> Vec<Line<'static>> {
             }
             Line::from(spans)
         })
-        .collect();
-    if tasks.len() > TEAM_TASKS {
-        lines.push(Line::from(vec![Span::raw(" ".repeat(9)), dim(format!("+{} more", tasks.len() - TEAM_TASKS))]));
-    }
-    lines
+        .collect()
 }
 
 /// Model, permission mode and folder, then the agents by type and the skills the session ran. A
-/// team's roles and tasks come first; a team with no run now has only those.
+/// team with no run now has none of these; its roles and tasks are in their own box.
 fn session_lines(s: &Session, tick: u64, project: Option<&crate::app::ProjectSet>) -> Vec<Line<'static>> {
-    let mut lines = s.team().map(team_lines).unwrap_or_default();
     if s.team().is_some_and(|t| t.lead.is_none()) {
-        return lines;
+        return Vec::new();
     }
-    lines.extend(run_lines(s, tick, project));
-    lines
+    run_lines(s, tick, project)
+}
+
+/// A team's Roles box: its roles and tasks, scrolled with `J`/`K` while `focused`.
+fn draw_roles(f: &mut Frame, area: Rect, t: &Team, scroll: u16, focused: bool) {
+    let lines = team_lines(t);
+    let inner = area.height.saturating_sub(2);
+    let scroll = scroll.min((lines.len() as u16).saturating_sub(inner));
+    let hint = if focused { vec![dim(" J/K "), Span::raw("scroll ")] } else { vec![dim(" tab "), Span::raw("scroll here ")] };
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(if focused { Style::new().fg(ACCENT) } else { FRAME })
+        .title_style(TITLE)
+        .title(Line::from(" Roles ").fg(ACCENT))
+        .title(Line::from(dim(format!(" {} ", team_counts(t)))).alignment(Alignment::Right))
+        .title_bottom(Line::from(vec![dim(" B "), Span::raw("every task ")]))
+        .title_bottom(Line::from(hint).alignment(Alignment::Right));
+    let len = lines.len();
+    f.render_widget(Paragraph::new(lines).scroll((scroll, 0)).block(block), area);
+    if len > inner as usize {
+        let mut sb = ScrollbarState::new(len.saturating_sub(inner as usize) + 1).position(scroll as usize);
+        f.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight).style(Style::new().fg(MUTED)),
+            area.inner(Margin { vertical: 1, horizontal: 0 }),
+            &mut sb,
+        );
+    }
 }
 
 fn run_lines(s: &Session, tick: u64, project: Option<&crate::app::ProjectSet>) -> Vec<Line<'static>> {
@@ -2311,15 +2333,34 @@ fn draw_history(f: &mut Frame, area: Rect, app: &App, s: &Session) {
     let events = app.history(s);
     let total = s.total_tokens();
     let about = session_lines(s, app.tick, app.project_sets.get(&s.cwd));
-    // A team with no run now has no context, tokens or history to show.
+    // A team with no run now has no context, tokens or history to show, only its roles.
     let run = s.team().is_none_or(|t| t.lead.is_some());
-    let [summary, agents, list, detail] = Layout::vertical([
-        Constraint::Length(if run { 6 } else { 3 } + about.len() as u16),
-        Constraint::Length(subagents_height(s, area.height)),
-        Constraint::Min(6),
-        Constraint::Percentage(40),
+    let summary_height = if run { 6 } else { 3 } + about.len() as u16;
+    let roles_height = match s.team() {
+        None => 0,
+        Some(_) if !run => area.height.saturating_sub(summary_height),
+        Some(t) => (team_lines(t).len() as u16 + 2).min((area.height / 4).max(5)),
+    };
+    let [summary, roles, agents, list, detail] = Layout::vertical([
+        Constraint::Length(summary_height),
+        Constraint::Length(roles_height),
+        Constraint::Length(if run { subagents_height(s, area.height) } else { 0 }),
+        Constraint::Min(if run { 6 } else { 0 }),
+        Constraint::Percentage(if run { 40 } else { 0 }),
     ])
     .areas(area);
+    if let Some(t) = s.team() {
+        draw_roles(f, roles, t, app.roles_scroll, app.scrolls_roles());
+    }
+    if !run {
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(FRAME).title_style(TITLE)
+            .title(session_heading(s))
+            .title(Line::from(" Details ").fg(ACCENT).alignment(Alignment::Right));
+        f.render_widget(Paragraph::new(now_line(s, summary.width.saturating_sub(2) as usize)).block(block), summary);
+        return;
+    }
     let selected_agent = events.get(app.history_scroll.min(events.len().saturating_sub(1))).and_then(|e| match &e.event.kind {
         EventKind::Agent { tool_use_id, .. } => Some(tool_use_id.as_str()),
         _ => None,
@@ -2345,14 +2386,9 @@ fn draw_history(f: &mut Frame, area: Rect, app: &App, s: &Session) {
         .border_style(FRAME).title_style(TITLE)
         .title(session_heading(s))
         .title(Line::from(" Details ").fg(ACCENT).alignment(Alignment::Right));
-    let mut lines = vec![now_line(s, summary.width.saturating_sub(2) as usize)];
-    if run {
-        lines.extend([context_line(s, app), Line::from(tokens)]);
-    }
+    let mut lines = vec![now_line(s, summary.width.saturating_sub(2) as usize), context_line(s, app), Line::from(tokens)];
     lines.extend(about);
-    if run {
-        lines.push(Line::from(counts));
-    }
+    lines.push(Line::from(counts));
     f.render_widget(Paragraph::new(lines).block(block), summary);
 
     let block = Block::bordered()
@@ -2362,9 +2398,7 @@ fn draw_history(f: &mut Frame, area: Rect, app: &App, s: &Session) {
         .title(Line::from(dim(format!(" showing {} · {} events ", app.history_filter.label(), events.len()))).alignment(Alignment::Right));
     let detail_block = Block::bordered().border_type(BorderType::Rounded).border_style(FRAME).title_style(TITLE);
     if events.is_empty() {
-        let msg = if s.team().is_some_and(|t| t.lead.is_none()) {
-            "No worker of this team runs now. Press B to see every task."
-        } else if all.is_empty() {
+        let msg = if all.is_empty() {
             "Nothing in this session yet."
         } else { "No events of this kind. Press f to change the filter." };
         f.render_widget(Paragraph::new(dim(msg)).alignment(Alignment::Center).block(block), list);
@@ -2405,7 +2439,8 @@ fn draw_history(f: &mut Frame, area: Rect, app: &App, s: &Session) {
     let lines = event_detail(e, s, app);
     // Rough bound: wrapped lines can only add to this, so it never hides the end.
     let scroll = app.detail_scroll.min(lines.len().saturating_sub(1) as u16);
-    let detail_block = detail_block.title_bottom(Line::from(vec![dim(" J/K "), Span::raw("scroll ")]).alignment(Alignment::Right));
+    let hint = if app.scrolls_roles() { vec![dim(" tab "), Span::raw("scroll here ")] } else { vec![dim(" J/K "), Span::raw("scroll ")] };
+    let detail_block = detail_block.title_bottom(Line::from(hint).alignment(Alignment::Right));
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((scroll, 0)).block(detail_block), detail);
 }
 
@@ -2896,30 +2931,27 @@ mod tests {
             queued: (10..15).map(|id| task(id, "", "queued", "", false)).collect(),
             blocked: vec![task(8, "tester", "blocked", "asks: Which SMS provider?", true)],
         };
+        assert_eq!(team_counts(&team), "1 of 2 roles active · 5 queued · 1 blocked");
         assert_eq!(text(&team_lines(&team)), [
-            "team     1 of 2 roles active · 5 queued · 1 blocked  B every task",
             "roles    backend engineer  ACTIVE  #7 task 7",
             "         tester            IDLE    last #6 task 6 · done",
             "queued   #10 task 10",
             "         #11 task 11",
             "         #12 task 12",
-            "         +2 more",
+            "         #13 task 13",
+            "         #14 task 14",
             "blocked  #8 task 8 · tester · asks: Which SMS provider?",
         ]);
         let mut s = Session::new("team:shop", 0.0);
         s.origin = crate::model::Origin::Team(team);
         assert_eq!(text(&[type_line(&s)]), ["type     jazari team  r answer  x stop  enter roles · 1 of 2 roles active · 5 queued · 1 blocked"]);
 
-        // With no run now, the details have only the team; it has no role yet.
+        // With no run now, the details have only the Roles box; the team has no role yet.
         let idle = Team { product: "blog".into(), ..Default::default() };
+        assert_eq!(text(&team_lines(&idle)), ["roles    no worker has run yet", "queued   none", "blocked  none"]);
         let mut s = Session::new("team:blog", 0.0);
         s.origin = crate::model::Origin::Team(idle);
-        assert_eq!(text(&session_lines(&s, 0, None)), [
-            "team     0 of 0 roles active · 0 queued · 0 blocked  B every task",
-            "roles    no worker has run yet",
-            "queued   none",
-            "blocked  none",
-        ]);
+        assert!(session_lines(&s, 0, None).is_empty());
     }
 
     #[test]

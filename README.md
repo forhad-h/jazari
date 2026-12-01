@@ -77,7 +77,7 @@ When the window is too narrow for every key hint, the footer ends with `? more`.
 The mouse wheel works like `↑↓` in every list and pane; to select text with the mouse, hold `Shift` (`Option` in macOS Terminal and iTerm2) while you drag.
 After `kill -9`, the dashboard cannot restore the terminal. Then mouse moves appear in the shell as text such as `35;32;21M`. Run `reset` to fix the terminal.
 In session details: `↑↓` scroll · `g`/`G` top/bottom · `esc` back.
-In session details also: `f` filter by event kind · `J`/`K` scroll the selected event's details.
+In session details also: `f` filter by event kind · `J`/`K` scroll the selected event's details. For a jazari team, `J`/`K` scroll the Roles box when the team has no run. When it has a run, `tab` moves `J`/`K` between the Roles box and the event's details.
 History lists the newest events first. By default sessions that are working or waiting on you sit on top and the rest keep their place, so rows don't jump around as sessions run.
 
 ### Window on top
@@ -915,7 +915,8 @@ criteria failed, and it proposes changes to the roles and the rubrics:
    failed. When nothing failed, jazari makes no call.
 2. **What:** one call on the plan's lead model reads the failed criteria per role, the scores and the lessons
    from rework. It proposes at most 3 small edits. An example is a new line for the Backend Engineer: "quote
-   the checks' output in your summary".
+   the checks' output in your summary". It leaves out `team/checks.sh` failures from before the current
+   jazari version, because an update can fix the harness or the tools in the worker image.
 3. **Fixed checks:** jazari drops an edit that weakens the team or doesn't fit. That is an edit that:
    - removes a criterion or a `[critical]` mark;
    - changes a heading (a role's tier or rubric) or the scoring rules;
@@ -1032,6 +1033,12 @@ jazari build limits --clear                    # remove all caps
 - a product on hold, or a supervisor that won't start or keeps failing;
 - an audit record that was changed;
 
+When a task fails 3 times in a row, jazari stops it and asks you how to go on. The question has three
+buttons: **Try again**, **Smaller steps** and **Explain the blocker**. jazari marks one of them as
+recommended. If the last run ended without a clear error, it recommends trying again. Otherwise, it
+recommends smaller steps. A worker's own background agents can wake it after its report. jazari then keeps
+that report, so the run does not count as failed.
+
 News (built, merged, sleeping until a limit resets, preferences learned) is not sent. Ask with `/status`,
 `/tasks` or `/prefs`, and the supervisor's output has all of it.
 
@@ -1108,6 +1115,12 @@ Keys: `↑↓`/`jk` select · `tab` switch between Needs you, Products and Tasks
 `a` type an answer · `1`–`4` pick an offered option · `y` approve · `d` deny · `/` open the command
 line · `esc` close the box, the details or the view.
 
+The task details use the same keys as session details in the dashboard. `↑↓`/`jk` select the
+previous or next task, and the details follow it. `J`/`K` scroll the details, `g`/`G` jump to the top
+or the bottom, and `pgup`/`pgdn` scroll a page. The bottom border shows which lines you see. `esc` or
+`enter` goes back to the list. The details stay on their task when the lists reload, and so does the
+selection.
+
 `1`–`4`, `y` and `d` need a second press of the same key, so one wrong key sends nothing.
 Every write that approves or speaks for you asks for Touch ID or your Mac password first. A deny
 needs no check. On Linux and Windows there is no such check. There the Build view can deny, and its
@@ -1168,12 +1181,15 @@ After the name, the row shows in grey how many tasks are queued and blocked. CON
 and TOKENS come from the run that the row shows. This run is the newest run that works now. If no
 run works, it is the newest run that waits for you. When the team has no such run, these columns are empty.
 
-`enter` opens the team's details:
+`enter` opens the team's details. A separate Roles box shows:
 
 - each role that ran or runs now, with `ACTIVE` or `IDLE`, and its current task or its last task
   with that task's status
-- the queued tasks and the blocked tasks, the first 3 of each, with what a blocked task waits for
-- the context, tokens and history of the run that the row shows, if there is one
+- every queued task and every blocked task, with what a blocked task waits for
+
+`J`/`K` scroll the Roles box. The row can show a run. Then the details under the Roles box also
+show the context, tokens and history of that run, and `tab` moves `J`/`K` between the Roles box and
+the details of the selected event.
 
 `B` shows every task.
 
@@ -1453,6 +1469,14 @@ jazari's guard hook checks these steps in a session that was started with the sk
 - A long final reply blocks the end of the turn one time. The note tells Claude to load the skill and write the reply again. A message from jazari for the session comes first. The turn end is never blocked two times in a row.
 - At a prompt, Claude gets a note that names each `start` skill that is not loaded yet.
 
+A Skill tool call counts as a load at once. Claude Code writes the call to the transcript a few seconds
+later, so jazari does not wait for it. The check asks for a skill, but it never stops the work:
+
+- If Claude Code can't find the skill, jazari installs it from its library into `~/.claude/skills` first.
+- If jazari can't install it, the step continues, and Claude gets one warning that names the missing skill.
+- jazari refuses at most 2 steps for one skill in a session. If the skill is still not loaded after that,
+  the steps continue, with one warning.
+
 For a teammate of an agent team, jazari uses the teammate's own transcript. It uses the skills in the teammates' file that the spawn prompt names. Other subagents are not checked. When jazari can't read the launch set or the transcript, it checks nothing. A skill without `jazari-load-before` is never checked. Easy English lists `reply`, `commit`, `pr` and `markdown`. The **Skill timing check** row in the Settings view turns the check off.
 
 jazari ships one skill, **Easy English** (`easy-english`): Claude writes technical English that every reader understands on the first read, whatever their first language, in commit messages, pull requests, comments, docs, UI text and long replies. It comes with a checker (`scripts/check.py`, Python 3 with no packages) that finds long sentences, idioms, noun stacks and words outside a B2 word list. Without Python 3 the skill skips the checker and applies its rules by hand.
@@ -1731,7 +1755,17 @@ statements.
 ```sh
 cargo test
 JAZARI_HOME=/tmp/jazari-dev cargo run          # use a separate event log
+bash team/checks.sh                            # the full quality gate
 ```
+
+`team/checks.sh` is the single quality gate, and CI runs it on Linux, macOS and Windows. It
+needs `bash`, `cargo` and `python3`. It runs these steps and exits non-zero if one fails:
+
+1. `cargo build --locked`
+2. `cargo test --locked`
+3. `cargo clippy --locked --all-targets -- -D warnings`
+4. A check that every relative link in the Markdown files points to a file that exists
+   (`team/check_links.py`), and its test (`team/test_check_links.sh`).
 
 ## Releasing
 

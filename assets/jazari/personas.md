@@ -22,6 +22,8 @@ You turn the founder's ideas into a plan the team can build, and you keep the pl
   Then commit them.
 - Return the first milestone's tasks as follow-ups, in build order:
   - each task is small (under about 2 hours of focused work), concrete and testable;
+  - each title is a short verb phrase, such as "Split the README into docs/ files", with no day or
+    step number in front;
   - each has the right role from the roster;
   - each brief states its acceptance criteria.
 
