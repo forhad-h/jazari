@@ -58,10 +58,12 @@ impl Drop for Pin {
     }
 }
 
-/// The window's text: a title line, the dashboard's status row (the selected session's context and
-/// the 5-hour limit), then one line per session that works or needs the user. Idle and ended
-/// sessions are left out, because the window is for what needs attention now.
-pub fn text(sessions: &[&Session], ctx: Option<ContextInfo>, limits: Option<(Option<RateWindow>, Option<RateWindow>)>) -> String {
+/// The window's text: a title line, one line per session that works or needs the user, then at the
+/// bottom the machine, jazari's share and the dashboard's status row (the selected session's
+/// context and the 5-hour limit). Idle and ended
+/// sessions are left out, because the window is for what needs attention now. With a system
+/// reading, two short lines show the machine (CPU, memory, disk) and jazari's own share.
+pub fn text(sessions: &[&Session], ctx: Option<ContextInfo>, limits: Option<(Option<RateWindow>, Option<RateWindow>)>, sys: Option<&crate::system::Snapshot>) -> String {
     let idle = sessions.iter().filter(|s| matches!(s.status, Status::Idle)).count();
     let live: Vec<&&Session> = sessions.iter().filter(|s| s.status == Status::Active || s.status.needs_user() || s.status == Status::Error).collect();
     let waiting = live.iter().filter(|s| s.status.needs_user()).count();
@@ -72,19 +74,6 @@ pub fn text(sessions: &[&Session], ctx: Option<ContextInfo>, limits: Option<(Opt
         (n, _) => format!("jazari · {n} need{} you", if n == 1 { "s" } else { "" }),
     };
     out.push('\n');
-    let mut gauges = Vec::new();
-    if let Some(ctx) = ctx {
-        let approx = if ctx.estimated { "≈" } else { "" };
-        gauges.push(format!("{} · {} left", gauge(&format!("ctx {approx}{:.0}%", ctx.used_ratio() * 100.0), ctx.used_ratio()), crate::model::fmt_tokens(ctx.left())));
-    }
-    if let Some(w) = limits.and_then(|(five, _)| five) {
-        let reset = w.resets_at.map(|t| format!(" ↻{}", crate::model::fmt_reset(t))).unwrap_or_default();
-        gauges.push(format!("{}{reset}", gauge(&format!("5h {:.0}%", w.used_pct), w.used_pct / 100.0)));
-    }
-    if !gauges.is_empty() {
-        out.push_str(&gauges.join(" · "));
-        out.push('\n');
-    }
     // Same columns as the dashboard: session, project, then the status at the right edge, which
     // the window colors by its label.
     for s in live.iter().take(MAX_ROWS) {
@@ -103,6 +92,54 @@ pub fn text(sessions: &[&Session], ctx: Option<ContextInfo>, limits: Option<(Opt
     if live.is_empty() {
         out.push_str(if idle > 0 { "no session works now\n" } else { "no live sessions\n" });
     }
+    // At the bottom, as in the dashboard: the machine, jazari's share, then context and the limit.
+    if let Some(s) = sys {
+        out.push_str(&system_lines(s));
+    }
+    let mut gauges = Vec::new();
+    if let Some(ctx) = ctx {
+        let approx = if ctx.estimated { "≈" } else { "" };
+        gauges.push(format!("{} · {} left", gauge(&format!("ctx {approx}{:.0}%", ctx.used_ratio() * 100.0), ctx.used_ratio()), crate::model::fmt_tokens(ctx.left())));
+    }
+    if let Some(w) = limits.and_then(|(five, _)| five) {
+        let reset = w.resets_at.map(|t| format!(" ↻{}", crate::model::fmt_reset(t))).unwrap_or_default();
+        gauges.push(format!("{}{reset}", gauge(&format!("5h {:.0}%", w.used_pct), w.used_pct / 100.0)));
+    }
+    if !gauges.is_empty() {
+        out.push_str(&gauges.join(" · "));
+        out.push('\n');
+    }
+    out
+}
+
+/// The machine on one line and jazari's own share on the next, as in the dashboard's System panel:
+/// `cpu 42% · mem 78% 3.6G free · disk 91% 23G free`, then `jazari cpu 1.2% · mem 85 MB · data 1.3 GB`.
+fn system_lines(s: &crate::system::Snapshot) -> String {
+    let mut parts = Vec::new();
+    if let Some(cpu) = s.cpu_pct {
+        parts.push(gauge(&format!("cpu {cpu:.0}%"), f64::from(cpu) / 100.0));
+    }
+    if s.mem_total > 0 {
+        let used = s.mem_used_ratio();
+        parts.push(format!("{} {:.1}G free", gauge(&format!("mem {:.0}%", used * 100.0), used), s.mem_available as f64 / (1u64 << 30) as f64));
+    }
+    if let Some((_, r)) = &s.disk {
+        parts.push(format!("{} {:.0}G free", gauge(&format!("disk {:.0}%", r.used_pct()), r.used_pct() / 100.0), r.free_gb()));
+    }
+    let mut out = String::new();
+    if !parts.is_empty() {
+        out.push_str(&parts.join(" · "));
+        out.push('\n');
+    }
+    let mut own = vec![];
+    if let Some(cpu) = s.own_cpu {
+        own.push(format!("cpu {cpu:.1}%"));
+    }
+    own.push(format!("mem {:.0} MB", s.own_mem as f64 / 1e6));
+    if let Some(n) = s.own_data {
+        own.push(format!("data {}", crate::clean::fmt_bytes(n)));
+    }
+    out.push_str(&format!("jazari {}\n", own.join(" · ")));
     out
 }
 
@@ -143,14 +180,32 @@ mod tests {
         let d = session("d", "Waiting", Status::Idle);
         let limits = Some((Some(RateWindow { used_pct: 64.2, resets_at: None }), Some(RateWindow { used_pct: 38.0, resets_at: None })));
         let ctx = ContextInfo { used: 18_000, window: 200_000, limit: 100_000, estimated: false };
-        let text = text(&[&a, &b, &c, &d], Some(ctx), limits);
+        let text = text(&[&a, &b, &c, &d], Some(ctx), limits, None);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], "jazari · 1 needs you");
-        assert_eq!(lines[1], "[ok]ctx 18%[/] · 82.0k left · [warn]5h 64%[/]", "the 7-day limit is left out");
-        assert_eq!(lines[2], "Which database should we us…  web             QUESTION ?");
-        assert_eq!(lines[3], "Dark mode                     web               ACTIVE ◐");
+        assert_eq!(lines[1], "Which database should we us…  web             QUESTION ?");
+        assert_eq!(lines[2], "Dark mode                     web               ACTIVE ◐");
+        assert_eq!(lines[3], "[ok]ctx 18%[/] · 82.0k left · [warn]5h 64%[/]", "context and the limit at the bottom; the 7-day limit is left out");
         assert_eq!(lines.len(), 4, "idle and ended sessions are left out");
-        assert_eq!(super::text(&[&d], None, None), "jazari · 1 idle\nno session works now\n");
-        assert_eq!(super::text(&[], None, None), "jazari · 0 idle\nno live sessions\n");
+        assert_eq!(super::text(&[&d], None, None, None), "jazari · 1 idle\nno session works now\n");
+    }
+
+    #[test]
+    fn the_window_shows_the_machine_and_jazari_in_two_short_lines() {
+        let sys = crate::system::Snapshot {
+            cpu_pct: Some(42.0),
+            mem_total: 16 << 30,
+            mem_available: 4 << 30,
+            own_cpu: Some(1.25),
+            own_mem: 85_000_000,
+            own_data: Some(1_300_000_000),
+            ..Default::default()
+        };
+        let text = super::text(&[], None, None, Some(&sys));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[1], "no live sessions");
+        assert_eq!(lines[2], "[ok]cpu 42%[/] · [warn]mem 75%[/] 4.0G free");
+        assert!(lines[3].starts_with("jazari cpu 1.2% · mem 85 MB · data "), "{}", lines[3]);
+        assert_eq!(super::text(&[], None, None, None), "jazari · 0 idle\nno live sessions\n");
     }
 }

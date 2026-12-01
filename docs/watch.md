@@ -67,11 +67,12 @@ History lists the newest events first. By default, sessions that are working or 
 
 ## Window on top
 
-`P` opens a small window in the top-right corner. It stays on top of every other app. It shows the
-selected session's context and the 5-hour limit, colored as on the dashboard. Under them it lists
+`P` opens a small window in the top-right corner. It stays on top of every other app. It lists
 each session that works or needs you (ACTIVE, QUESTION, APPROVE or ERROR) in the dashboard's order:
 name, project, then its status in the dashboard's color. Idle and ended sessions are left out; the
-title line still counts the idle ones. So you can watch sessions while you read or browse, without switching back to the terminal.
+title line still counts the idle ones. At the bottom, as in the dashboard, it shows two short
+lines: the machine (CPU, memory and disk, with what is free) and jazari's own CPU, memory and data.
+The last line is the selected session's context and the 5-hour limit, colored as on the dashboard. So you can watch sessions while you read or browse, without switching back to the terminal.
 The window doesn't take focus when clicked. Drag it anywhere. `P` again or its close button closes
 it, and it closes with the dashboard. It works on macOS only, because it runs through `osascript`.
 On other systems, use your terminal's own "always on top" setting.

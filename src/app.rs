@@ -1150,7 +1150,7 @@ impl App {
 
     fn pin_text(&self) -> String {
         let ctx = self.selected_session().and_then(|s| s.context(self.compact_window));
-        crate::pin::text(&self.listed(), ctx, self.rate_limits())
+        crate::pin::text(&self.listed(), ctx, self.rate_limits(), self.system.as_ref())
     }
 
     /// Keeps the window on top current, and notices when the user closed it.

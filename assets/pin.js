@@ -32,27 +32,30 @@ function run(argv) {
   };
   const levels = { ok: $.NSColor.systemGreenColor, warn: $.NSColor.systemYellowColor, crit: $.NSColor.systemRedColor };
   const styled = (marked) => {
-    // The first line may be the gauge row: `[ok]ctx 18%[/] · 795.5k left · [warn]5h 64%[/] ↻2:10pm`.
-    // Its marked parts show bold in their level's color, the rest dimmed.
-    const gauges = [];
-    let body = marked, dimmed = 0;
-    if (/^\[(ok|warn|crit)\]/.test(marked)) {
-      const nl = marked.indexOf('\n');
-      const first = nl < 0 ? marked : marked.slice(0, nl);
+    // Gauge rows, such as `[ok]ctx 18%[/] · 795.5k left · [warn]5h 64%[/] ↻2:10pm`, can be on any
+    // line. Their marked parts show bold in their level's color, and the rest of those lines is dimmed.
+    const gauges = [], dims = [];
+    const plainLines = [];
+    let offset = 0;
+    for (const line of marked.split('\n')) {
       let plain = '';
-      for (const part of first.split(/(\[(?:ok|warn|crit)\].*?\[\/\])/)) {
-        const m = part.match(/^\[(ok|warn|crit)\](.*)\[\/\]$/);
-        if (m) { gauges.push([plain.length, m[2].length, levels[m[1]]]); plain += m[2]; } else plain += part;
-      }
-      body = plain + (nl < 0 ? '' : marked.slice(nl));
-      dimmed = plain.length;
+      if (/\[(ok|warn|crit)\]/.test(line)) {
+        for (const part of line.split(/(\[(?:ok|warn|crit)\].*?\[\/\])/)) {
+          const m = part.match(/^\[(ok|warn|crit)\](.*)\[\/\]$/);
+          if (m) { gauges.push([offset + plain.length, m[2].length, levels[m[1]]]); plain += m[2]; } else plain += part;
+        }
+        dims.push([offset, plain.length]);
+      } else plain = line;
+      plainLines.push(plain);
+      offset += plain.length + 1;
     }
+    const body = plainLines.join('\n');
     const out = $.NSMutableAttributedString.new;
     out.mutableString.setString(body);
     const all = $.NSMakeRange(0, body.length);
     out.addAttributeValueRange($.NSFontAttributeName, font, all);
     out.addAttributeValueRange($.NSForegroundColorAttributeName, $.NSColor.labelColor, all);
-    out.addAttributeValueRange($.NSForegroundColorAttributeName, $.NSColor.secondaryLabelColor, $.NSMakeRange(0, dimmed));
+    for (const [at, len] of dims) out.addAttributeValueRange($.NSForegroundColorAttributeName, $.NSColor.secondaryLabelColor, $.NSMakeRange(at, len));
     for (const [at, len, color] of gauges) {
       out.addAttributeValueRange($.NSForegroundColorAttributeName, color, $.NSMakeRange(at, len));
       out.addAttributeValueRange($.NSFontAttributeName, bold, $.NSMakeRange(at, len));

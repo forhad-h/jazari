@@ -6,6 +6,7 @@ GitHub release. Keep each bullet to one short line.
 ## Unreleased
 
 - The pinned window lists only sessions that work or need you; idle and ended sessions are left out
+- The pinned window shows the machine and jazari's own use in two short lines, with context and the 5-hour limit at the bottom
 - `jazari build claude`: save several Claude tokens, set their order, mark one "don't use", or remove one
 - Automatic token switching (off by default): when the first token is full, the next task runs on the next one
 - jazari's own model calls (sorting, discussions, judges, retro) run on its Claude token in use
