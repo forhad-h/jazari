@@ -504,6 +504,11 @@ questions that workers ask you. Each product's team also shows in the session li
 - **Products:** each product's mode, and how many tasks run, wait for you or wait in the queue.
 - **Tasks:** the selected product's tasks, in the same order as `jazari build tasks`. A task whose
   question jazari answered by itself shows "answered by jazari", so you can check the answer.
+  The details of an answered task show the last answer and where it came from, for example
+  `Answered from Telegram: Try again · 14:02`.
+- An answer applies only once. If you answer a task that was answered already in another place,
+  such as Telegram, the Build view says `Already answered in Telegram at 14:02: Try again` and
+  changes nothing.
 - **Status line:** whether the supervisor runs, and the 5-hour and 7-day usage.
 
 Keys:

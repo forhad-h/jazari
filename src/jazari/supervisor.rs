@@ -2499,7 +2499,7 @@ mod tests {
         w.tick();
         assert_eq!(w.store.task(a).unwrap().unwrap().approval.as_deref(), Some("deploy: Deploy v1 to fly.io"));
         let (text, buttons) = w.sent.borrow().last().unwrap().clone();
-        assert!(text.starts_with(&format!("🔐 #{a} needs your approval\nIt wants to deploy: Deploy v1 to fly.io")) && buttons == 2, "{text}");
+        assert!(text.starts_with(&format!("🔐 #{a} needs your approval\nIt wants to deploy: Deploy v1 to fly.io")) && buttons == 3, "{text}");
         assert_eq!(w.tick(), Tick::Idle);
     }
 
@@ -2693,7 +2693,7 @@ mod tests {
         w.tick();
         let (text, buttons) = w.sent.borrow().last().unwrap().clone();
         assert!(text.starts_with(&format!("⚠️ #{id} is still blocked after your 2 answers")), "{text}");
-        assert!(text.matches("You answered: utils").count() == 2 && buttons == 0, "{text}");
+        assert!(text.matches("You answered: utils").count() == 2 && buttons == 1, "{text}");
         assert_eq!(w.store.task(id).unwrap().unwrap().status, "blocked", "the founder can still answer it");
         assert!(w.audit.borrow().iter().any(|k| k == "task.stuck"));
     }
@@ -2859,7 +2859,7 @@ mod tests {
         let id = w.add("Helpers");
         w.tick();
         let card = ledger::last_question(&w.store, id).unwrap().unwrap().0;
-        assert_eq!(w.buttons.borrow()[0], [ledger::callback(card, 0), ledger::callback(card, 1)], "Telegram gets the card and the button's place, not the command");
+        assert_eq!(w.buttons.borrow()[0], [ledger::callback(card, 0), ledger::callback(card, 1), ledger::callback(card, 2)], "Telegram gets the card and the button's place, not the command");
         assert_eq!(ledger::tap(&w.store, &ledger::callback(card, 0)).unwrap().unwrap().command, format!("/answer {id} utils"));
         // A card that is still in the outbox when the founder answers in the terminal is dropped.
         let w = World::new(vec![vec![naming_question("a longer name")]]);

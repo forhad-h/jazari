@@ -71,10 +71,12 @@ jazari dashboard. In the paired chat:
 | `/limits`, `/plan` | The usage and your caps, and your Claude plan |
 | `/messages`, `/messages <id>` | Your recent messages and what came of each, or the full trail of one message |
 | `/ask <question>` | An answer about the work, from the data that `/status`, `/tasks` and `/prefs` show |
-| `/discuss [product\|#task] [text]` | Talk a task or a product through, then settle it with a tap (see [Discussions](build.md#discussions)) |
-| `/threads`, `/done [settled]` | List your discussions, or close the current one |
+| `/discuss [product\|#task] [text]` | Talk a task or a product through, then settle it with a tap (see [Discussions](build.md#discussions)). The 💬 Discuss button on a card does the same for its task |
+| `/threads`, `/done [settled]` | List your discussions, or close the current one. A discussion's reply has a ✅ Done button that closes that discussion |
 
-You can also write a normal message. One small model call sorts it into one of five kinds. The call
+You can also write a normal message. When a discussion is open and you used it in the last
+30 minutes, the message goes into that discussion (see "Discussions in Telegram"). Otherwise one
+small model call sorts it into one of five kinds. The call
 uses Haiku at low effort, with no tools, and stops after 30 seconds.
 
 | Kind | What jazari does |
@@ -116,6 +118,49 @@ Before anything is sent, credentials are replaced with `[redacted]`:
 `jazari build telegram status` checks the setup, `telegram test` sends a test message, and
 `telegram unpair` forgets the chat.
 
+### Discussions in Telegram
+
+A discussion lets you ask follow-up questions about a task or a product before you decide.
+
+- Every card about a task has a 💬 Discuss button: a worker's question, a "failed 3 times" card,
+  and an approval card. The button runs `/discuss #<task>`. The card stays open, so you can still
+  answer it after the discussion.
+- A discussion never approves or denies. Only `/approve`, `/deny` and the card's own buttons do.
+- While a discussion is open and you used it in the last 30 minutes, a normal message goes into
+  it. Each reply starts with a line that says which discussion it is, for example
+  `💬 #24 · Fix the login`.
+- Each reply has the ways to settle as buttons, and a ✅ Done button that closes the discussion.
+- Each reply takes up to 90 seconds. Meanwhile your message shows 👀 and Telegram shows "typing".
+  jazari sends no extra message.
+
+### Replies and edited cards
+
+Use Telegram's reply on a card or on a discussion's reply to send your message there:
+
+| You reply to | What happens |
+|---|---|
+| A question card that is still open | Your text answers that card's task, with no model call |
+| An approval card | Your text goes into a discussion about the task. It does not approve |
+| A discussion's reply | Your text goes into that discussion, even after 30 minutes |
+| An old or closed card | Nothing. The reply names the newer card |
+
+After you decide with a button, jazari edits that card or reply at once. The buttons go, and a
+line says what you chose and when, for example `✅ Answered: Try again · 14:02`, `✅ Approved · 14:02`
+or `✅ Settled: Use Stripe · 14:02`.
+
+When you answer a task in another place, the Telegram card changes too. The card changes after an answer from the
+dashboard, the build shell, the command line, and jazari's own answer to a routine question. The
+card loses its buttons and says where the answer came from, for example
+`✅ Answered in the dashboard: Try again · 14:02` or `✅ Answered by jazari: Image · 14:02`.
+
+An answer applies only once, and only to the question that its card showed:
+
+- A second answer to a task that was answered already changes nothing. The reply says where and
+  when the first answer came, for example `Already answered in the dashboard at 14:02: Try again`.
+- A second tap on a button of a decided card runs nothing. A short note over the chat says why,
+  and no new message comes.
+- When the task asks a new question, the buttons of the old card don't answer it.
+
 ### What happens to each message you send
 
 jazari stores each message from the paired chat before it acts on it. It gives the message an id
@@ -153,8 +198,9 @@ jazari stores and answers these messages, but it never runs them:
   newer card, and the reply names it.
 
 To answer a question card, tap a button, or use Telegram's reply on the card and type your answer.
-A reply to an open card answers that card's task. A command that you send as a reply still runs
-as a command.
+The card says "Or reply to this card with your answer". A reply to an open card answers that
+card's task. A command that you send as a reply still runs as a command. See "Replies and edited
+cards".
 
 After a restart, jazari runs only the typed messages and taps that it stored but did not handle.
 A stored message that had a secret in it does not run. jazari keeps that text without the secret,

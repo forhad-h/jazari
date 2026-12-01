@@ -350,6 +350,7 @@ mod tests {
             question: None,
             approval: None,
             answered_by: None,
+            answered: None,
             updated: 0.0,
         }
     }
