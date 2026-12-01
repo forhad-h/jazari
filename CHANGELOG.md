@@ -9,6 +9,10 @@ GitHub release. Keep each bullet to one short line.
 - `jazari build claude`: save several Claude tokens, set their order, mark one "don't use", or remove one
 - Automatic token switching (off by default): when the first token is full, the next task runs on the next one
 - jazari's own model calls (sorting, discussions, judges, retro) run on its Claude token in use
+- The scheduler picks the token for each task: each token has its own usage, refusals, plan, caps and budget
+- A refused run stops only its own token; the work goes back to the first token after its window resets
+- The plan's reserve for your own sessions is kept only on a token marked `--mine`
+- `/limits`, `/status` and the Build view name the Claude token in use and show one line per token
 - `jazari build telegram bots|add|pair|use|remove`: save several Telegram bots and choose the one in use
 - A bot switch moves the open cards to the new bot; a running bridge follows at its next round
 - Settings view: rows for the Claude tokens, automatic switching and the Telegram bot
