@@ -57,6 +57,7 @@ Goal: confirm the claims with real use, then ship.
 - A clean-machine script: install, `jazari doctor`, `jazari watch status`, with a scratch data folder,
   run in CI on three systems.
 - Three new developers try the README. Write down every stop, fix the top three.
+  The plan is in [the first-run test](../docs/plans/first-run-test.md). Results go in [team/RESEARCH.md](RESEARCH.md).
 - Release 1.1.0 with a short "what's new".
 
 Done when the success measures in `VISION.md` are met, or the gaps are written down. The release notes are in `CHANGELOG.md`.

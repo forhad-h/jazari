@@ -827,7 +827,7 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
             anyhow::ensure!(store.get("retro:open")?.is_none_or(|v| v.is_empty()), "{}", retro::status(&store, plan, crate::now())?);
             let dir = dir();
             let strong = |system: &str, prompt: &str, schema: &str| {
-                llm::claude(&llm::Ask { system, prompt, schema, model: plan.profile().lead_model, effort: "medium", timeout: std::time::Duration::from_secs(300) })
+                llm::claude(&llm::Ask { kind: "retro", system, prompt, schema, model: plan.profile().lead_model, effort: "medium", timeout: std::time::Duration::from_secs(300) })
             };
             let roster = retro::current(&dir, "personas.md", personas::ROSTER);
             let rubrics = retro::current(&dir, "rubrics.md", personas::RUBRICS);
@@ -1535,8 +1535,9 @@ fn limits_report(store: &store::Store, tokens: &schedule::Tokens, now: f64) -> a
             };
             let limit = cap.map_or(100.0 - reserve, f64::from);
             let mut stop = cap.map_or(format!("stops at {limit:.0}% ({kept})"), |c| format!("stops at {c}% (your cap)"));
-            // The weekly pace stops work earlier in the week.
-            if let Some(pace) = limits::pace(&l, profile, caps, now).filter(|pace| name.starts_with("7-day") && *pace < limit) {
+            // The weekly pace slows work earlier in the week, when the work can't move to another
+            // token. With switching on, a token keeps the work until a hard limit.
+            if let Some(pace) = limits::pace(&l, profile, caps, now).filter(|pace| tokens.pace() && name.starts_with("7-day") && *pace < limit) {
                 stop.push_str(&format!(", {pace:.0}% for now (weekly pace)"));
             }
             let own = max.map_or(format!("jazari {} tokens, no cap", crate::model::fmt_count(used)), |m| {
@@ -1546,7 +1547,7 @@ fn limits_report(store: &store::Store, tokens: &schedule::Tokens, now: f64) -> a
         }
     }
     if tokens.list.iter().any(|t| t.caps.max_tokens_5h.is_some() || t.caps.max_tokens_7d.is_some()) {
-        out.push_str("Token caps count only jazari's task runs. Before a task starts, jazari compares its estimated cost with the tokens left.\n");
+        out.push_str("Token caps count jazari's task runs and its own model calls. Before a task starts, jazari compares its estimated cost with the tokens left.\n");
     }
     // The tokens, the budget, its resets and why tasks wait: built by the scheduler.
     for line in schedule::report(store, tokens, now)? {
@@ -1728,11 +1729,11 @@ fn run_supervisor(once: bool, skip_evals: bool) -> anyhow::Result<()> {
     let reset = |name: &str| sandbox::reset(name);
     let skills = |work: &std::path::Path| write_skills(work);
     let small = |system: &str, prompt: &str, schema: &str| {
-        llm::claude(&llm::Ask { system, prompt, schema, model: llm::SMALL, effort: "low", timeout: std::time::Duration::from_secs(120) })
+        llm::claude(&llm::Ask { kind: "learn", system, prompt, schema, model: llm::SMALL, effort: "low", timeout: std::time::Duration::from_secs(120) })
     };
     // The team retro changes how every role works, so it uses the lead model.
     let strong = |system: &str, prompt: &str, schema: &str| {
-        llm::claude(&llm::Ask { system, prompt, schema, model: limits::plan().profile().lead_model, effort: "medium", timeout: std::time::Duration::from_secs(300) })
+        llm::claude(&llm::Ask { kind: "retro", system, prompt, schema, model: limits::plan().profile().lead_model, effort: "medium", timeout: std::time::Duration::from_secs(300) })
     };
     let calibrate = || -> anyhow::Result<Option<String>> {
         let report = evals::check(&store, &personas::all(), false, limits::plan().profile().build_model, &evals::claude_judge)?;
@@ -1964,7 +1965,7 @@ mod tests {
             [
                 "5-hour: reset since the last reading, stops at 40% (your cap) · jazari 0 tokens, no cap",
                 "7-day : 20% used, stops at 75% (plan reserve) · jazari 0 of 1M tokens",
-                "Token caps count only jazari's task runs. Before a task starts, jazari compares its estimated cost with the tokens left.",
+                "Token caps count jazari's task runs and its own model calls. Before a task starts, jazari compares its estimated cost with the tokens left.",
             ]
         );
         // The scheduler's budget: what is left and when the window resets.
@@ -1993,7 +1994,7 @@ mod tests {
         assert!(lines[1].starts_with("  5-hour: 100% used (refused), stops at 70% (plan reserve)"), "{text}");
         assert_eq!(lines[3], "Claude token work (Max 20x ($200)):");
         assert!(lines[4].starts_with("  5-hour: no reading yet, stops at 95% (only jazari uses it) · jazari 0 of 200k tokens"), "{text}");
-        assert!(text.contains("Claude token in use: work, because the tokens before it can't run the next task now (automatic switching on)"), "{text}");
+        assert!(text.contains("Claude token in use: work, because the tokens before it are at a limit (automatic switching on)"), "{text}");
         assert!(text.contains("  personal: 5h 100% (resets ") && text.contains("  ▸ work: 5h no reading · 7d no reading · budget 5-hour 200k of 200k left"), "{text}");
         assert!(text.ends_with("jazari would start a task now on work.\n"), "{text}");
         let json = super::limits_json(&store, &tokens, 1000.0).unwrap();

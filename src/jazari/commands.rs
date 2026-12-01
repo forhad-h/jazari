@@ -1267,7 +1267,7 @@ impl Ops for Machine {
         let Ok(snapshot) = classify::snapshot(&store, ctx.current.as_deref(), &self.status().unwrap_or_default()) else { return Verdict::unclear() };
         let waiting: Vec<i64> = store.tasks(None, 500).unwrap_or_default().into_iter().filter(|t| t.status == "blocked" && t.question.is_some()).map(|t| t.id).collect();
         let llm = |system: &str, prompt: &str, schema: &str| {
-            super::llm::claude(&super::llm::Ask { system, prompt, schema, model: super::llm::SMALL, effort: "low", timeout: std::time::Duration::from_secs(classify::TIMEOUT_SECS) })
+            super::llm::claude(&super::llm::Ask { kind: "classify", system, prompt, schema, model: super::llm::SMALL, effort: "low", timeout: std::time::Duration::from_secs(classify::TIMEOUT_SECS) })
         };
         classify::classify(text, &snapshot, &ctx.products, &waiting, question, &llm)
     }
@@ -1283,7 +1283,7 @@ impl Ops for Machine {
     fn discuss(&self, about: &About, text: Option<&str>) -> anyhow::Result<(String, Vec<(String, String)>)> {
         let store = super::open()?;
         let llm = |system: &str, prompt: &str, schema: &str| {
-            super::llm::claude(&super::llm::Ask { system, prompt, schema, model: super::llm::MID, effort: "low", timeout: std::time::Duration::from_secs(discuss::TIMEOUT_SECS) })
+            super::llm::claude(&super::llm::Ask { kind: "discuss", system, prompt, schema, model: super::llm::MID, effort: "low", timeout: std::time::Duration::from_secs(discuss::TIMEOUT_SECS) })
         };
         let id = discuss::pick(&store, about, self.context().current.as_deref(), crate::now())?;
         let turn = text.map(|t| discuss::say(&store, id, t, crate::now(), &llm)).transpose()?;

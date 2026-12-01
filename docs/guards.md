@@ -302,11 +302,11 @@ the map says that part of the home folder is missing. Only `jazari watch clean`,
 `--format json` and the cleanup view make the space map. The daily scan and the automatic
 cleanup never make it.
 
-In the cleanup view, the space map is a section under the list, largest folder first. Its rows
-are report only, so you can't select or remove them. If a result from the last 6 hours is kept,
-the map shows at once. If not, the rest of the plan shows at once. Then the map section says
-"Mapping the disk… 12s" until jazari has measured the home folder. `R` scans again and also measures
-the home folder again. While the home folder is being measured, `R` waits.
+The cleanup view lists only what can be freed, so it doesn't show the space map; `jazari watch
+clean` does. The view still measures the home folder for the top line. The plan shows at once, and
+the "not explained" split into the home folder and the rest follows when jazari has measured the
+home folder. `R` scans again and also measures the home folder again. While the home folder is
+being measured, `R` waits.
 `--format json` gives the line as `summary`, the numbers as `used_bytes`, `found_bytes` and
 `not_explained_bytes`, and the map as items with tier `unknown`.
 
