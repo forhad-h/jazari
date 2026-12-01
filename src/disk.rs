@@ -417,6 +417,11 @@ pub fn hook() -> Option<String> {
         if refuse.is_none() && event == "PreToolUse" {
             refuse = crate::context::block_check(&raw, id);
         }
+        // Near the account's usage limit: a note once per crossing, then only reading, searching
+        // and the handoff.
+        let (note, no) = crate::usage_guard::hook(&raw, event, id);
+        verdict = with_note(verdict, note);
+        refuse = refuse.or(no);
         // A browser tool while Chrome is closed because jazari closed it: Chrome starts, and this
         // one call is refused with a request to wait and try again.
         if refuse.is_none() && event == "PreToolUse" {

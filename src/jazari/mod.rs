@@ -5,6 +5,7 @@
 //!   Claude worker in the product's container. It sleeps whenever the subscription's usage windows
 //!   call for it.
 
+pub(crate) mod accounts;
 mod audit;
 mod bridge;
 mod cadence;
@@ -13,6 +14,7 @@ mod ci;
 mod classify;
 pub mod commands;
 pub mod dashboard;
+pub(crate) mod discuss;
 mod egress;
 mod evals;
 mod git;
@@ -26,6 +28,7 @@ mod report;
 mod retro;
 mod routine;
 mod sandbox;
+mod schedule;
 pub mod secrets;
 mod service;
 mod spinner;
@@ -43,8 +46,10 @@ use telegram::{Bot, Curl};
 pub enum JazariCmd {
     /// Start a product from an idea: a new git repo, and a task for the Chief of Staff to plan it.
     New {
+        /// The product's name: lowercase letters, digits and dashes.
         name: String,
         /// The idea, in your own words.
+        #[arg(required = true)]
         idea: Vec<String>,
         /// Keep improving it after your tasks are done (see `mode`).
         #[arg(long)]
@@ -53,17 +58,30 @@ pub enum JazariCmd {
     /// List the products, and show which one is current.
     Products,
     /// Choose the current product: the shell and Telegram use it when a command names no product.
-    Use { product: String },
+    Use {
+        /// The product's name.
+        product: String,
+    },
     /// Add or list the products jazari works on (each gets its own container).
     #[command(subcommand)]
     Product(ProductCmd),
-    /// Give an existing product a new idea for the Chief of Staff to plan.
-    Idea { product: String, idea: Vec<String> },
-    /// Queue a task for a product's workers.
+    /// Give a product a new idea for the Chief of Staff to plan (default: the current product).
+    Idea {
+        /// The idea, in your own words. A first word that names the current product is the product.
+        #[arg(required = true, value_name = "IDEA")]
+        words: Vec<String>,
+        /// The product (default: the current product).
+        #[arg(long)]
+        product: Option<String>,
+    },
+    /// Queue a task for a product's workers (default: the current product).
     Task {
-        product: String,
-        /// What to do, in one line.
-        title: Vec<String>,
+        /// What to do, in one line. A first word that names the current product is the product.
+        #[arg(required = true, value_name = "TITLE")]
+        words: Vec<String>,
+        /// The product (default: the current product).
+        #[arg(long)]
+        product: Option<String>,
         /// The persona that does it.
         #[arg(long, default_value = "engineer")]
         role: String,
@@ -76,28 +94,92 @@ pub enum JazariCmd {
     },
     /// Queue a scheduled job now (bugs, red-team, ux, …) as a normal task for a product (default:
     /// the current product). With no job, list the jobs.
-    RunJob {
+    #[command(alias = "run-job")]
+    Job {
+        /// The job, such as red-team (alone: list the jobs).
         job: Option<String>,
+        /// The product (default: the current product).
         product: Option<String>,
     },
+    /// Cancel a task: the supervisor never starts it, and a running task's worker is stopped.
+    Cancel {
+        /// The task's number, such as 12.
+        task: i64,
+    },
+    /// Queue a failed or cancelled task again, with its attempts reset.
+    Retry {
+        /// The task's number, such as 12.
+        task: i64,
+    },
+    /// Move a queued task to the top of its product's queue.
+    Top {
+        /// The task's number, such as 12.
+        task: i64,
+    },
     /// Answer a blocked task's question; it goes back in the queue with your answer.
-    Answer { task: i64, answer: Vec<String> },
+    Answer {
+        /// The task's number, such as 39.
+        task: i64,
+        /// Your answer: an option's label, its number, or your own words.
+        #[arg(required = true)]
+        answer: Vec<String>,
+    },
     /// Approve a task's deploy, spend or contact request.
-    Approve { task: i64 },
+    Approve {
+        /// The task's number, such as 14.
+        task: i64,
+    },
     /// Deny a task's deploy, spend or contact request.
-    Deny { task: i64 },
+    Deny {
+        /// The task's number, such as 14.
+        task: i64,
+    },
     /// Accept a proposal from jazari (an automatic check for a recurring problem).
-    Accept { id: i64 },
+    Accept {
+        /// The proposal's number, such as 3.
+        id: i64,
+    },
     /// Ignore a proposal from jazari.
-    Ignore { id: i64 },
+    Ignore {
+        /// The proposal's number, such as 3.
+        id: i64,
+    },
+    /// Ask about the work; the answer uses what `status` and `tasks` show (one Claude call).
+    Ask {
+        /// Your question, such as "why did #40 fail?".
+        #[arg(required = true)]
+        question: Vec<String>,
+    },
+    /// Start or go on with a discussion: `#24` or a product name first picks the topic, and the
+    /// rest is your question. Prints jazari's answer and the ways to settle it.
+    Discuss {
+        /// `#24` or a product name first, then your question.
+        words: Vec<String>,
+    },
+    /// List the discussions, newest first.
+    Threads,
+    /// Close the current discussion; `settled` marks it as decided.
+    Done {
+        /// `settled` marks the discussion as decided.
+        settled: Option<String>,
+    },
     /// Products, tasks, the usage at the last run, and the machine's disk and memory.
-    Status,
+    Status {
+        /// table, or json for tools.
+        #[arg(long, value_enum, default_value = "table")]
+        format: crate::act::Format,
+    },
     /// List tasks: running and blocked first, then queued, then finished.
     Tasks {
+        /// Only this product's tasks.
         #[arg(long)]
         product: Option<String>,
+        /// How many tasks to list.
         #[arg(short = 'n', long, default_value_t = 30)]
         limit: usize,
+        /// table, or json for tools.
+        #[arg(long, value_enum, default_value = "table")]
+        format: crate::act::Format,
     },
     /// The last usage reading, your caps, and whether jazari would start a task now. With options,
     /// sets the caps; "off" removes one cap.
@@ -117,9 +199,13 @@ pub enum JazariCmd {
         /// Remove all caps; the plan's reserve applies again.
         #[arg(long, conflicts_with_all = ["max_5h", "max_7d", "max_tokens_5h", "max_tokens_7d"])]
         clear: bool,
+        /// table, or json for tools.
+        #[arg(long, value_enum, default_value = "table")]
+        format: crate::act::Format,
     },
     /// Print a task's report: what jazari did and why, for a person (default) or an AI session (--ai).
     Report {
+        /// The task's number, such as 12.
         task: i64,
         /// The full version for AI sessions, with ids, paths and audit record lines.
         #[arg(long)]
@@ -133,8 +219,10 @@ pub enum JazariCmd {
     },
     /// List the task reports, newest task first.
     Reports {
+        /// Only this product's reports.
         #[arg(long)]
         product: Option<String>,
+        /// How many reports to list.
         #[arg(short = 'n', long, default_value_t = 30)]
         limit: usize,
     },
@@ -143,49 +231,83 @@ pub enum JazariCmd {
     Messages {
         /// A message id, such as 41 or M41.
         id: Option<String>,
+        /// Only the messages about this product.
         #[arg(long)]
         product: Option<String>,
         /// Every message, not only the newest 20.
         #[arg(long)]
         all: bool,
+        /// table, or json for tools.
         #[arg(long, value_enum, default_value = "table")]
         format: crate::act::Format,
     },
     /// Tell the team something about how you like the work done; jazari learns it after a few times.
-    Feedback { product: String, text: Vec<String> },
+    Feedback {
+        /// What you like or don't like. A first word that names a product, or `all`, is the product.
+        #[arg(required = true, value_name = "TEXT")]
+        words: Vec<String>,
+        /// The product, or `all` (default: the current product, or all products).
+        #[arg(long)]
+        product: Option<String>,
+    },
     /// Set a preference now: a product (or `all`), an area (design, copy, code, product, process,
     /// communication) and the rule.
-    Prefer { product: String, area: String, rule: Vec<String> },
+    Prefer {
+        /// A product's name, or `all`.
+        product: String,
+        /// design, copy, code, product, process or communication.
+        area: String,
+        /// The rule, in your own words.
+        #[arg(required = true)]
+        rule: Vec<String>,
+    },
     /// List what jazari has learned about how you like the work done.
     Prefs {
+        /// Only this product's preferences.
         #[arg(long)]
         product: Option<String>,
     },
     /// Drop a preference (it stays in the history).
-    Forget { id: i64 },
+    Forget {
+        /// The preference's number, from `prefs`.
+        id: i64,
+    },
     /// Set how a product works: `normal` stops when your tasks are done; `autonomous` keeps
     /// improving it (bugs, security, UX, performance, docs, next improvements).
-    Mode { product: String, mode: String },
+    Mode {
+        /// [PRODUCT] normal|autonomous. Without a product, the current product.
+        #[arg(required = true, num_args = 1..=2, value_name = "[PRODUCT] MODE")]
+        args: Vec<String>,
+    },
     /// Let jazari answer a worker's routine question with the worker's recommended option (`on`,
     /// the default), or send every question to you (`off`).
     #[command(alias = "autoanswer")]
     AutoAnswer {
-        product: String,
-        #[arg(value_parser = ["on", "off"])]
-        state: String,
+        /// [PRODUCT] on|off. Without a product, the current product.
+        #[arg(required = true, num_args = 1..=2, value_name = "[PRODUCT] STATE")]
+        args: Vec<String>,
     },
     /// Run the product's own GitHub CI on each task branch before it merges (`on`), or not (`off`,
     /// the default). jazari pushes only the task branch, from your computer, and deletes it again
     /// after the merge.
     Ci {
-        product: String,
-        #[arg(value_parser = ["on", "off"])]
-        state: String,
+        /// [PRODUCT] on|off. Without a product, the current product.
+        #[arg(required = true, num_args = 1..=2, value_name = "[PRODUCT] STATE")]
+        args: Vec<String>,
     },
     /// Show or set your Claude plan (pro, max5, max20); it sets how hard jazari works and what it keeps for you.
-    Plan { plan: Option<String> },
+    Plan {
+        /// pro, max5 or max20 (alone: show the plan).
+        plan: Option<String>,
+    },
     /// Start no new task for a while (30m, 2h, 1d) or until `resume`; a running task finishes.
-    Pause { duration: Option<String> },
+    Pause {
+        /// How long: 30m, 2h or 1d (default: until `resume`).
+        duration: Option<String>,
+        /// The same as DURATION, as `jazari watch pause` takes it.
+        #[arg(long = "for", value_name = "DURATION", conflicts_with = "duration")]
+        for_: Option<String>,
+    },
     /// Start tasks again after `pause`.
     Resume,
     /// List the roles workers can take, with their model tier and rubric.
@@ -211,14 +333,20 @@ pub enum JazariCmd {
         /// Show what changed and what would run, without running it.
         #[arg(long)]
         dry_run: bool,
+        /// Print the result as JSON.
         #[arg(long)]
         json: bool,
     },
     /// Check that the audit record is whole.
     Audit,
-    /// Connect your Telegram bot: pair a chat, send a test message, check or remove the pairing.
+    /// Connect your Telegram bot: pair a chat, send a test message, check or remove the pairing,
+    /// and save, choose or remove bots.
     #[command(subcommand)]
     Telegram(TelegramCmd),
+    /// The Claude login tokens jazari's work runs on: save, order, choose, skip or remove them,
+    /// and turn automatic switching on or off.
+    #[command(subcommand)]
+    Claude(ClaudeCmd),
     /// Take commands about jazari's own work from the paired Telegram chat (runs until stopped).
     Bridge,
     /// Run the bridge or the supervisor in the background on macOS: it starts at login and again
@@ -231,7 +359,9 @@ pub enum JazariCmd {
         message: Vec<String>,
     },
     /// Run the supervisor: take queued tasks one at a time until stopped (--once: at most one task).
-    Run {
+    #[command(alias = "run")]
+    Supervisor {
+        /// Run at most one task, then stop.
         #[arg(long)]
         once: bool,
         /// Start even if the persona checks (`jazari build evals`) block.
@@ -263,7 +393,12 @@ pub enum JazariCmd {
 #[derive(Subcommand)]
 pub enum ProductCmd {
     /// Add a product: a name (lowercase, digits, dashes) and its git repo folder.
-    Add { name: String, repo: std::path::PathBuf },
+    Add {
+        /// The product's name: lowercase letters, digits and dashes.
+        name: String,
+        /// The folder of the product's git repo.
+        repo: std::path::PathBuf,
+    },
     /// List the products.
     List,
 }
@@ -271,24 +406,92 @@ pub enum ProductCmd {
 #[derive(Subcommand)]
 pub enum TelegramCmd {
     /// Show a one-time code and wait for it in a private chat with the bot; that chat becomes the only one obeyed.
-    Pair,
+    Pair {
+        /// A saved bot (default: the bot in use).
+        name: Option<String>,
+    },
     /// Send a test message to the paired chat.
     Test,
     /// Whether the bot token and a paired chat are set.
     Status,
-    /// Forget the paired chat.
+    /// Forget the paired chat of the bot in use.
     Unpair,
+    /// The saved bots, the one in use, and whether each is paired.
+    Bots,
+    /// Save another bot: its token is read with hidden input and stored in the Keychain.
+    Add {
+        /// A name for the bot, such as `alerts`.
+        name: String,
+    },
+    /// Talk through another saved, paired bot. Open cards move to it.
+    Use {
+        /// The bot's name.
+        name: String,
+    },
+    /// Remove a saved bot that is not in use, and its token and pairing.
+    Remove {
+        /// The bot's name.
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ClaudeCmd {
+    /// The saved Claude tokens, in the order jazari uses them.
+    Tokens,
+    /// Save a Claude token (from `claude setup-token`): it is read with hidden input and stored in the Keychain.
+    Add {
+        /// A name for the token, such as `work`.
+        name: String,
+        /// The account's plan: pro, max5 or max20.
+        #[arg(long)]
+        plan: Option<String>,
+        /// Your own Claude Code sessions use this account too.
+        #[arg(long)]
+        mine: bool,
+    },
+    /// Run the next tasks on this token: it moves to the top of the order.
+    Use {
+        /// The token's name.
+        name: String,
+    },
+    /// Set the order of use: the named tokens first.
+    Order {
+        /// The tokens' names, first one first.
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
+    /// Mark a token "don't use" (on), or use it again (off).
+    Skip {
+        /// The token's name.
+        name: String,
+        /// on or off.
+        state: String,
+    },
+    /// Remove a saved token and its secret.
+    Remove {
+        /// The token's name.
+        name: String,
+    },
+    /// When the first token is full, run the next task on the next token (on), or wait (off, the default).
+    #[command(name = "auto-switch")]
+    AutoSwitch {
+        /// on or off.
+        state: String,
+    },
 }
 
 #[derive(Subcommand)]
 pub enum ServiceCmd {
     /// Install and start services (default: the bridge only; the supervisor spends usage, so name it).
     Install {
+        /// bridge, supervisor, or both.
         #[arg(value_enum)]
         parts: Vec<service::Part>,
     },
     /// Stop and remove services (default: both). The logs are kept.
     Uninstall {
+        /// bridge, supervisor, or both.
         #[arg(value_enum)]
         parts: Vec<service::Part>,
     },
@@ -304,16 +507,26 @@ pub fn dir() -> PathBuf {
     crate::data_dir().join("build")
 }
 
+/// The saved Telegram bot `id`, from its token in the Keychain.
+fn bot_of(id: &str) -> anyhow::Result<Bot<Curl>> {
+    let service = secrets::telegram_token_service(id);
+    let token = secrets::get(&service).ok_or_else(|| anyhow::anyhow!("no Telegram bot token: {}", secrets::how_to_add(&service)))?;
+    Ok(Bot::of(id, Curl::new(token)))
+}
+
+/// The chat that the saved Telegram bot `id` is paired with.
+fn chat_of(id: &str) -> anyhow::Result<i64> {
+    let pair = if id == accounts::DEFAULT { "jazari build telegram pair".to_string() } else { format!("jazari build telegram pair {id}") };
+    secrets::get(&secrets::telegram_chat_service(id)).and_then(|c| c.parse().ok()).ok_or_else(|| anyhow::anyhow!("no Telegram chat is paired; run `{pair}`"))
+}
+
+/// The bot in use (`jazari build telegram use`).
 fn bot() -> anyhow::Result<Bot<Curl>> {
-    let token = secrets::get(secrets::TELEGRAM_TOKEN)
-        .ok_or_else(|| anyhow::anyhow!("no Telegram bot token: {}", secrets::how_to_add(secrets::TELEGRAM_TOKEN)))?;
-    Ok(Bot { transport: Curl::new(token) })
+    bot_of(&accounts::active_bot_id())
 }
 
 fn chat() -> anyhow::Result<i64> {
-    secrets::get(secrets::TELEGRAM_CHAT)
-        .and_then(|c| c.parse().ok())
-        .ok_or_else(|| anyhow::anyhow!("no Telegram chat is paired; run `jazari build telegram pair`"))
+    chat_of(&accounts::active_bot_id())
 }
 
 /// `jazari build` alone opens the build shell.
@@ -326,24 +539,47 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
         JazariCmd::Skill(c) => crate::prompt_gen::run_skill(c),
         JazariCmd::Project(a) => crate::project::run(a),
         JazariCmd::Coordination(a) => crate::rules::run_coordination(a),
-        JazariCmd::Telegram(TelegramCmd::Pair) => bridge::pair(&bot()?, &dir()),
+        JazariCmd::Telegram(TelegramCmd::Pair { name }) => run_account_cli(accounts::AccountCmd::PairBot(name)),
+        JazariCmd::Telegram(TelegramCmd::Bots) => run_account_cli(accounts::AccountCmd::Bots),
+        JazariCmd::Telegram(TelegramCmd::Add { name }) => run_account_cli(accounts::AccountCmd::AddBot(name)),
+        JazariCmd::Telegram(TelegramCmd::Use { name }) => run_account_cli(accounts::AccountCmd::UseBot(name)),
+        JazariCmd::Telegram(TelegramCmd::Remove { name }) => run_account_cli(accounts::AccountCmd::RemoveBot(name)),
+        JazariCmd::Claude(c) => {
+            let state = |s: &str| match s.to_ascii_lowercase().as_str() {
+                "on" => Ok(true),
+                "off" => Ok(false),
+                _ => Err(anyhow::anyhow!("expected on or off, got {s}")),
+            };
+            run_account_cli(match c {
+                ClaudeCmd::Tokens => accounts::AccountCmd::Tokens,
+                ClaudeCmd::Add { name, plan, mine } => accounts::AccountCmd::AddToken { name, plan, mine },
+                ClaudeCmd::Use { name } => accounts::AccountCmd::UseToken(name),
+                ClaudeCmd::Order { names } => accounts::AccountCmd::Order(names),
+                ClaudeCmd::Skip { name, state: s } => accounts::AccountCmd::Skip { name, on: state(&s)? },
+                ClaudeCmd::Remove { name } => accounts::AccountCmd::RemoveToken(name),
+                ClaudeCmd::AutoSwitch { state: s } => accounts::AccountCmd::AutoSwitch(state(&s)?),
+            })
+        }
         JazariCmd::Telegram(TelegramCmd::Test) => {
             bot()?.send(chat()?, "Test message from jazari: the bridge can reach you.")?;
             println!("Sent.");
             Ok(())
         }
         JazariCmd::Telegram(TelegramCmd::Status) => {
-            let token = secrets::get(secrets::TELEGRAM_TOKEN).is_some();
+            let active = accounts::active_bot_id();
+            println!("Saved bot in use: {active}");
+            let token = secrets::get(&secrets::telegram_token_service(&active)).is_some();
             println!("Bot token: {}", if token { "set" } else { "missing" });
             if token {
                 println!("Bot: @{}", bot()?.username()?);
             }
-            println!("Paired chat: {}", if chat().is_ok() { "yes" } else { "no (`jazari build telegram pair`)" });
+            println!("Paired chat: {}", if chat().is_ok() { "yes".to_string() } else { format!("no (`{}`)", accounts::AccountCmd::PairBot(Some(active)).cli()) });
             Ok(())
         }
         JazariCmd::Telegram(TelegramCmd::Unpair) => {
-            let removed = secrets::delete(secrets::TELEGRAM_CHAT)?;
-            let env = secrets::env_name(secrets::TELEGRAM_CHAT);
+            let service = secrets::telegram_chat_service(&accounts::active_bot_id());
+            let removed = secrets::delete(&service)?;
+            let env = secrets::env_name(&service);
             if std::env::var(&env).is_ok_and(|v| !v.trim().is_empty()) {
                 println!("{env} is set, so that chat is still paired: unset it in the environment that runs jazari.");
             } else if removed {
@@ -353,7 +589,7 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        JazariCmd::Bridge => bridge::run(&bot()?, chat()?, &dir()),
+        JazariCmd::Bridge => bridge::run(&|id: &str| Ok((bot_of(id)?, chat_of(id)?)), &accounts::active_bot_id, &dir()),
         JazariCmd::Service(cmd) => {
             let e = service::Env::real()?;
             let print = &mut |line: String| println!("{line}");
@@ -378,27 +614,71 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
         }
         JazariCmd::Products => run_command(commands::Command::Products),
         JazariCmd::Use { product } => run_command(commands::Command::Use(product)),
-        JazariCmd::Status => run_command(commands::Command::Status),
-        JazariCmd::Pause { duration } => run_command(commands::Command::Pause(duration)),
+        JazariCmd::Status { format: crate::act::Format::Table } => run_command(commands::Command::Status),
+        JazariCmd::Status { format: crate::act::Format::Json } => {
+            println!("{}", serde_json::to_string_pretty(&status_json(&open()?, crate::now())?)?);
+            Ok(())
+        }
+        JazariCmd::Pause { duration, for_ } => run_command(commands::Command::Pause(duration.or(for_))),
+        JazariCmd::Cancel { task } => run_command(commands::Command::Manage { task, op: commands::TaskOp::Cancel }),
+        JazariCmd::Retry { task } => run_command(commands::Command::Manage { task, op: commands::TaskOp::Retry }),
+        JazariCmd::Top { task } => run_command(commands::Command::Manage { task, op: commands::TaskOp::Top }),
+        JazariCmd::Ask { question } => run_command(commands::Command::Ask(question.join(" "))),
+        JazariCmd::Idea { words, product } => run_words("idea", product, &words),
+        JazariCmd::Feedback { words, product } => run_words("feedback", product, &words),
+        JazariCmd::Mode { args } => run_words("mode", None, &args),
+        JazariCmd::AutoAnswer { args } => run_words("autoanswer", None, &args),
+        JazariCmd::Ci { args } => run_words("ci", None, &args),
         JazariCmd::Resume => run_command(commands::Command::Resume),
+        JazariCmd::Discuss { words } => {
+            use commands::Ops;
+            run_command(commands::parse(&format!("/discuss {}", words.join(" ")), &commands::Machine::default().context()))
+        }
+        JazariCmd::Threads => run_command(commands::Command::Threads),
+        JazariCmd::Done { settled } => run_command(commands::parse(&format!("/done {}", settled.unwrap_or_default()), &commands::Ctx::default())),
         JazariCmd::Product(ProductCmd::List) => {
             for p in open()?.products()? {
                 println!("{:<20} {}", p.name, p.repo);
             }
             Ok(())
         }
-        JazariCmd::Task { product, title, role, priority, brief } => {
-            let id = queue_task(&open()?, &product, &title.join(" "), &role, priority, &brief)?;
-            println!("Queued task #{id} for {product}.");
+        JazariCmd::Task { words, product, role, priority, brief } => {
+            if role == "engineer" && priority == 0 && brief.is_empty() {
+                return run_words("task", product, &words);
+            }
+            // With a role, a priority or a brief, the task is queued here; the rule for the product is the same.
+            let (cmd, named) = cli_command("task", product, &words)?;
+            let commands::Command::Task { product, title } = cmd else { return run_command(cmd) };
+            use commands::Ops;
+            if !named && let Some(g) = commands::guessed_product(&commands::Command::Task { product: product.clone(), title: title.clone() }, &commands::Machine::default().context()) {
+                anyhow::bail!("is '{}' the product? The current product is {}. Name it with --product {} or --product {}", g.guess, g.current, g.guess, g.current);
+            }
+            let id = queue_task(&open()?, &product, &title, &role, priority, &brief)?;
+            println!("Queued task #{id} for {product}.\nNext: `jazari build tasks` shows the queue.");
+            if !commands::Machine::default().supervisor_running() {
+                println!("{}", commands::SUPERVISOR_STOPPED);
+            }
             Ok(())
         }
-        JazariCmd::RunJob { job, product } => {
+        JazariCmd::Job { job, product } => {
             use commands::Ops;
-            let line = format!("/run {} {}", job.unwrap_or_default(), product.unwrap_or_default());
+            let line = format!("/job {} {}", job.unwrap_or_default(), product.unwrap_or_default());
             run_command(commands::parse(&line, &commands::Machine::default().context()))
         }
-        JazariCmd::Tasks { product, limit } => {
+        JazariCmd::Tasks { product, limit, format: crate::act::Format::Json } => {
             let store = open()?;
+            if let Some(p) = &product {
+                ensure_product(&store, p)?;
+            }
+            let tasks: Vec<serde_json::Value> = store.tasks(product.as_deref(), limit)?.iter().map(task_json).collect();
+            println!("{}", serde_json::to_string_pretty(&tasks)?);
+            Ok(())
+        }
+        JazariCmd::Tasks { product, limit, format: crate::act::Format::Table } => {
+            let store = open()?;
+            if let Some(p) = &product {
+                ensure_product(&store, p)?;
+            }
             for t in store.tasks(product.as_deref(), limit)? {
                 let waiting = t.question.as_deref().or(t.approval.as_deref()).map(|q| format!(" — waits for you: {}", crate::hook::truncate(q, 70)));
                 let note = waiting.unwrap_or_else(|| if t.summary.is_empty() { String::new() } else { format!(" — {}", crate::hook::truncate(&t.summary, 70)) });
@@ -418,9 +698,12 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
             println!("Caps removed. jazari keeps the {} plan's reserve for you.", limits::plan().label());
             Ok(())
         }
-        JazariCmd::Limits { max_5h: None, max_7d: None, max_tokens_5h: None, max_tokens_7d: None, .. } => {
+        JazariCmd::Limits { max_5h: None, max_7d: None, max_tokens_5h: None, max_tokens_7d: None, format, .. } => {
             let store = open()?;
-            print!("{}", limits_report(&store, &limits::plan().profile(), &limits::caps(), crate::now())?);
+            match format {
+                crate::act::Format::Table => print!("{}", limits_report(&store, &schedule::saved(), crate::now())?),
+                crate::act::Format::Json => println!("{}", serde_json::to_string_pretty(&limits_json(&store, &schedule::saved(), crate::now())?)?),
+            }
             Ok(())
         }
         JazariCmd::Limits { max_5h, max_7d, max_tokens_5h, max_tokens_7d, .. } => {
@@ -433,7 +716,7 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
             println!("Caps: {}.", caps.describe());
             Ok(())
         }
-        JazariCmd::Run { once, skip_evals } => run_supervisor(once, skip_evals),
+        JazariCmd::Supervisor { once, skip_evals } => run_supervisor(once, skip_evals),
         JazariCmd::Evals { all, dry_run, json } => {
             let store = open()?;
             let roster = personas::all();
@@ -491,28 +774,10 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
             Ok(())
         }
         JazariCmd::New { name, idea, autonomous } => {
-            let store = open()?;
-            let (repo, id) = create_product(&store, &name, &idea.join(" "))?;
+            run_command(commands::Command::New { name: name.clone(), idea: idea.join(" ") })?;
             if autonomous {
-                store.set_mode(&name, "autonomous")?;
+                println!("{}", set_mode(&open()?, &name, "autonomous")?);
             }
-            println!("Created {name} in {}. Task #{id}: the Chief of Staff turns the idea into a plan.", repo.display());
-            Ok(())
-        }
-        JazariCmd::Mode { product, mode } => {
-            println!("{}", set_mode(&open()?, &product, &mode)?);
-            Ok(())
-        }
-        JazariCmd::AutoAnswer { product, state } => {
-            println!("{}", set_auto_answers(&open()?, &product, state == "on")?);
-            Ok(())
-        }
-        JazariCmd::Ci { product, state } => {
-            println!("{}", set_ci(&open()?, &product, state == "on")?);
-            Ok(())
-        }
-        JazariCmd::Feedback { product, text } => {
-            println!("{}", feedback(&open()?, &product, &text.join(" "))?);
             Ok(())
         }
         JazariCmd::Prefer { product, area, rule } => {
@@ -535,14 +800,9 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
             println!("{}", proposal(&open()?, id, false)?);
             Ok(())
         }
-        JazariCmd::Idea { product, idea } => {
-            let id = queue_idea(&open()?, &product, &idea.join(" "))?;
-            println!("Queued task #{id}: the Chief of Staff turns the idea into a plan and the first tasks.");
-            Ok(())
-        }
         JazariCmd::Answer { task, answer } => {
             answer_task(&open()?, task, &answer.join(" "), true)?;
-            println!("Task #{task} is back in the queue with your answer.");
+            println!("Task #{task} is back in the queue with your answer.\nNext: `jazari build tasks` shows the queue.");
             Ok(())
         }
         JazariCmd::Approve { task } => {
@@ -603,7 +863,33 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
 /// Runs a shared command as `jazari build <command>` and prints its reply. A refused or failed
 /// command prints its reply on stderr and exits with status 1.
 fn run_command(cmd: commands::Command) -> anyhow::Result<()> {
-    match commands::execute_checked(cmd, &commands::Machine::default()) {
+    run_named(cmd, false)
+}
+
+/// A command line's words as the shared command `name` reads them: `--product` first when it is
+/// given, else the words alone, so a first word that names a product is the product. Returns
+/// the command and whether `--product` named the product.
+fn cli_command(name: &str, product: Option<String>, words: &[String]) -> anyhow::Result<(commands::Command, bool)> {
+    use commands::Ops;
+    let ctx = commands::Machine::default().context();
+    let words = words.join(" ");
+    match product {
+        Some(p) if p == "all" && name == "feedback" => Ok((commands::parse(&format!("/{name} all {words}"), &ctx), true)),
+        Some(p) if ctx.products.contains(&p) => Ok((commands::parse(&format!("/{name} {p} {words}"), &ctx), true)),
+        Some(p) => anyhow::bail!("{}", commands::no_product(&p, &ctx.products)),
+        None => Ok((commands::parse(&format!("/{name} {words}"), &ctx), false)),
+    }
+}
+
+/// Runs `jazari build <name> [--product <p>] <words>` as the shared command.
+fn run_words(name: &str, product: Option<String>, words: &[String]) -> anyhow::Result<()> {
+    let (cmd, named) = cli_command(name, product, words)?;
+    run_named(cmd, named)
+}
+
+/// [`run_command`]; `named` says that `--product` named the product.
+fn run_named(cmd: commands::Command, named: bool) -> anyhow::Result<()> {
+    match commands::execute_cli(cmd, &commands::Machine::default(), named) {
         Ok(text) => println!("{text}"),
         Err(text) => {
             eprintln!("{text}");
@@ -611,6 +897,229 @@ fn run_command(cmd: commands::Command) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Runs `jazari build claude ...` or `jazari build telegram bots|add|pair|use|remove` at the
+/// terminal. A change that can move jazari's work to another account or bot asks for Touch ID or
+/// the Mac password first where this computer can ask. Where it can't, the command runs as typed,
+/// and the command check asks the founder before a Claude Code session runs it.
+fn run_account_cli(cmd: accounts::AccountCmd) -> anyhow::Result<()> {
+    if cmd.needs_presence() && crate::presence::available() {
+        anyhow::ensure!(crate::presence::confirm(&cmd.reason()), "not changed: Touch ID or the password was not confirmed");
+    }
+    let text = run_account(&cmd)?;
+    if !text.is_empty() {
+        println!("{text}");
+    }
+    Ok(())
+}
+
+/// Reads a secret that the founder pastes: with the typing hidden at a terminal, or as one line
+/// from a pipe. It is never printed.
+fn read_secret(prompt: &str) -> anyhow::Result<String> {
+    use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+    use std::io::{IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        return Ok(line.trim().to_string());
+    }
+    eprint!("{prompt}");
+    std::io::stderr().flush()?;
+    ratatui::crossterm::terminal::enable_raw_mode()?;
+    let mut typed = String::new();
+    let result = loop {
+        match event::read() {
+            Ok(Event::Key(k)) if k.kind != KeyEventKind::Release => match k.code {
+                KeyCode::Enter => break Ok(()),
+                KeyCode::Esc => break Err(anyhow::anyhow!("cancelled")),
+                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => break Err(anyhow::anyhow!("cancelled")),
+                KeyCode::Backspace => {
+                    typed.pop();
+                }
+                KeyCode::Char(c) => typed.push(c),
+                _ => {}
+            },
+            Ok(_) => {}
+            Err(e) => break Err(e.into()),
+        }
+    };
+    let _ = ratatui::crossterm::terminal::disable_raw_mode();
+    eprintln!();
+    result?;
+    let typed = typed.trim().to_string();
+    anyhow::ensure!(!typed.is_empty(), "no token was pasted");
+    Ok(typed)
+}
+
+/// A saved Claude token's secret, by its id: the Keychain, or the environment.
+fn claude_secret(id: &str) -> Option<String> {
+    secrets::get(&secrets::claude_token_service(id))
+}
+
+/// Runs one change to the saved Claude tokens or Telegram bots, and returns what to print.
+/// Settings keep only names and choices; each secret goes to the Keychain.
+pub(crate) fn run_account(cmd: &accounts::AccountCmd) -> anyhow::Result<String> {
+    use accounts::AccountCmd as A;
+    let mut j = accounts::settings();
+    let token_stored = |id: &str| secrets::get(&secrets::claude_token_service(id)).is_some();
+    let bot_stored = |id: &str| secrets::get(&secrets::telegram_token_service(id)).is_some();
+    let paired = |id: &str| chat_of(id).is_ok();
+    match cmd {
+        A::Tokens => Ok(accounts::tokens_text(&accounts::claude_tokens(&j), accounts::auto_switch(&j), &token_stored)),
+        A::AddToken { name, plan, mine } => {
+            if let Some(p) = plan {
+                anyhow::ensure!(limits::Plan::parse(p).is_some(), "the plan is pro, max5 or max20");
+            }
+            let mut tokens = accounts::claude_tokens(&j);
+            // A saved entry with no token stored, such as `default` on a new setup, takes it.
+            let existing = tokens.iter().position(|t| t.name.eq_ignore_ascii_case(name) || t.id == *name);
+            let id = match existing {
+                Some(i) => {
+                    anyhow::ensure!(!token_stored(&tokens[i].id), "{name} is saved already; `jazari build claude remove {name}` first to replace its token");
+                    tokens[i].id.clone()
+                }
+                None => accounts::new_id(name, &tokens.iter().map(|t| t.id.as_str()).collect::<Vec<_>>()),
+            };
+            let secret = read_secret(&format!("Paste the token from `claude setup-token` for {name} (it is not shown), then press Enter: "))?;
+            anyhow::ensure!(!secret.chars().any(char::is_whitespace), "a Claude token is one word with no spaces");
+            secrets::set(&secrets::claude_token_service(&id), &secret)?;
+            match existing {
+                Some(i) => {
+                    tokens[i].plan = plan.clone().or(tokens[i].plan.take());
+                    tokens[i].mine |= *mine;
+                }
+                None => tokens.push(accounts::ClaudeToken { id, name: name.clone(), added: crate::now(), use_it: true, plan: plan.clone(), mine: *mine, extra: Default::default() }),
+            }
+            let place = tokens.iter().position(|t| t.name == *name).map_or(tokens.len(), |i| i + 1);
+            accounts::set_claude_tokens(&mut j, &tokens);
+            accounts::save(j)?;
+            Ok(format!("Saved the Claude token {name}. It is number {place} in the order; `jazari build claude use {name}` makes it first."))
+        }
+        A::UseToken(name) => {
+            let mut tokens = accounts::claude_tokens(&j);
+            let t = accounts::find_token(&tokens, name)?.clone();
+            anyhow::ensure!(token_stored(&t.id), "no token is stored for {}; run `jazari build claude add {}` first", t.name, t.name);
+            accounts::use_token(&mut tokens, name)?;
+            accounts::set_claude_tokens(&mut j, &tokens);
+            accounts::save(j)?;
+            Ok(format!("The next task runs on the Claude token {}. A running task finishes on its own token.", t.name))
+        }
+        A::Order(names) => {
+            let mut tokens = accounts::claude_tokens(&j);
+            accounts::reorder(&mut tokens, names)?;
+            accounts::set_claude_tokens(&mut j, &tokens);
+            let auto = accounts::auto_switch(&j);
+            accounts::save(j)?;
+            Ok(accounts::tokens_text(&tokens, auto, &token_stored))
+        }
+        A::Skip { name, on } => {
+            let mut tokens = accounts::claude_tokens(&j);
+            accounts::skip(&mut tokens, name, *on)?;
+            accounts::set_claude_tokens(&mut j, &tokens);
+            accounts::save(j)?;
+            Ok(if *on { format!("jazari doesn't use the Claude token {name} now; it stays saved.") } else { format!("jazari uses the Claude token {name} again, in its place in the order.") })
+        }
+        A::RemoveToken(name) => {
+            let mut tokens = accounts::claude_tokens(&j);
+            let t = accounts::remove_token(&mut tokens, name)?;
+            secrets::delete(&secrets::claude_token_service(&t.id))?;
+            accounts::set_claude_tokens(&mut j, &tokens);
+            accounts::save(j)?;
+            let left = if tokens.iter().any(|t| t.use_it && token_stored(&t.id)) { "" } else { " No saved token can run work now: `jazari build claude add <name>` saves one." };
+            Ok(format!("Removed the Claude token {} and its secret.{left}", t.name))
+        }
+        A::AutoSwitch(on) => {
+            j["claude_auto_switch"] = serde_json::Value::Bool(*on);
+            accounts::save(j)?;
+            Ok(if *on {
+                "Automatic switching is on: when the first token is full, the next task runs on the next token in the order, and the work goes back once the first token's window resets.".into()
+            } else {
+                "Automatic switching is off: when the first token is full, jazari waits for it.".into()
+            })
+        }
+        A::Bots => Ok(accounts::bots_text(&accounts::telegram_bots(&j), &accounts::active_bot(&j), &bot_stored, &paired)),
+        A::AddBot(name) => {
+            let mut bots = accounts::telegram_bots(&j);
+            let existing = bots.iter().position(|b| b.name.eq_ignore_ascii_case(name) || b.id == *name);
+            let id = match existing {
+                Some(i) => {
+                    anyhow::ensure!(!bot_stored(&bots[i].id), "{name} is saved already; `jazari build telegram remove {name}` first to replace it");
+                    bots[i].id.clone()
+                }
+                None => accounts::new_id(name, &bots.iter().map(|b| b.id.as_str()).collect::<Vec<_>>()),
+            };
+            let secret = read_secret(&format!("Paste the token that @BotFather gave for {name} (it is not shown), then press Enter: "))?;
+            let (bot_id, username) = Bot::of(&id, Curl::new(secret.clone())).me()?;
+            if let Some(other) = bots.iter().find(|b| b.bot_id == Some(bot_id) && b.id != id) {
+                anyhow::bail!("@{username} is saved already, as {}", other.name);
+            }
+            secrets::set(&secrets::telegram_token_service(&id), &secret)?;
+            let entry = accounts::TelegramBot { id: id.clone(), name: name.clone(), bot_id: Some(bot_id), username: Some(username.clone()), added: crate::now(), extra: Default::default() };
+            match existing {
+                Some(i) => bots[i] = accounts::TelegramBot { name: bots[i].name.clone(), ..entry },
+                None => bots.push(entry),
+            }
+            accounts::set_telegram_bots(&mut j, &bots);
+            accounts::save(j)?;
+            Ok(format!("Saved @{username} as {name}. Next: `jazari build telegram pair {name}`, then `jazari build telegram use {name}`."))
+        }
+        A::PairBot(name) => {
+            let bots = accounts::telegram_bots(&j);
+            let id = match name {
+                Some(n) => accounts::find_bot(&bots, n)?.id.clone(),
+                None => accounts::active_bot(&j),
+            };
+            let bot = bot_of(&id)?;
+            bridge::pair(&bot, &dir())?;
+            // The bot's id and name, for `telegram bots` and to find a bot saved twice.
+            if let (Ok((bot_id, username)), Some(i)) = (bot.me(), bots.iter().position(|b| b.id == id))
+                && bots[i].bot_id != Some(bot_id)
+            {
+                let mut bots = bots;
+                (bots[i].bot_id, bots[i].username) = (Some(bot_id), Some(username));
+                accounts::set_telegram_bots(&mut j, &bots);
+                accounts::save(j)?;
+            }
+            Ok(String::new())
+        }
+        A::UseBot(name) => {
+            let bots = accounts::telegram_bots(&j);
+            let new = accounts::find_bot(&bots, name)?.clone();
+            let from = accounts::active_bot(&j);
+            if new.id == from {
+                return Ok(format!("jazari already talks through {}.", new.name));
+            }
+            let new_bot = bot_of(&new.id)?;
+            chat_of(&new.id).map_err(|_| anyhow::anyhow!("{} is not paired; run `jazari build telegram pair {}` first", new.name, new.name))?;
+            let username = match &new.username {
+                Some(u) => u.clone(),
+                None => new_bot.username()?,
+            };
+            j["telegram_bot"] = serde_json::Value::from(new.id.clone());
+            accounts::save(j)?;
+            let old = match (bot_of(&from), chat_of(&from)) {
+                (Ok(b), Ok(c)) => Some((b, c)),
+                _ => None,
+            };
+            let moved = bridge::move_cards(old.as_ref().map(|(b, c)| (b, *c)), &from, &open()?, &username, crate::now())?;
+            let cards = match moved {
+                0 => String::new(),
+                1 => " One open card moves there; the supervisor sends it.".into(),
+                n => format!(" {n} open cards move there; the supervisor sends them."),
+            };
+            Ok(format!("jazari now talks through @{username}.{cards} A running bridge switches at its next round."))
+        }
+        A::RemoveBot(name) => {
+            let mut bots = accounts::telegram_bots(&j);
+            let b = accounts::remove_bot(&mut bots, &accounts::active_bot(&j), name)?;
+            secrets::delete(&secrets::telegram_token_service(&b.id))?;
+            secrets::delete(&secrets::telegram_chat_service(&b.id))?;
+            accounts::set_telegram_bots(&mut j, &bots);
+            accounts::save(j)?;
+            Ok(format!("Removed the Telegram bot {}, its token and its pairing.", b.name))
+        }
+    }
 }
 
 /// The roles workers can take, one per line.
@@ -653,11 +1162,13 @@ fn plan(set: Option<&str>) -> anyhow::Result<String> {
 }
 
 fn set_auto_answers(store: &store::Store, product: &str, on: bool) -> anyhow::Result<String> {
+    ensure_product(store, product)?;
     store.set_auto_answers(product, on)?;
     Ok(if on { format!("jazari answers routine questions for {product} with the worker's recommended option.") } else { format!("Every question for {product} now comes to you.") })
 }
 
 fn set_ci(store: &store::Store, product: &str, on: bool) -> anyhow::Result<String> {
+    ensure_product(store, product)?;
     store.set_ci(product, on)?;
     Ok(if on {
         format!(
@@ -671,7 +1182,7 @@ fn set_ci(store: &store::Store, product: &str, on: bool) -> anyhow::Result<Strin
 /// Queues one task for a role.
 fn queue_task(store: &store::Store, product: &str, title: &str, role: &str, priority: i64, brief: &str) -> anyhow::Result<i64> {
     anyhow::ensure!(!title.trim().is_empty(), "say what the task is");
-    anyhow::ensure!(store.product(product)?.is_some(), "no product called {product}");
+    ensure_product(store, product)?;
     let role = personas::resolve(role);
     store.add_task(&store::NewTask { product, role: &role, title: title.trim(), brief, priority, ..Default::default() }, crate::now())
 }
@@ -712,7 +1223,7 @@ The founder's idea:
 
 pub(crate) fn queue_idea(store: &store::Store, product: &str, idea: &str) -> anyhow::Result<i64> {
     anyhow::ensure!(!idea.trim().is_empty(), "describe the idea");
-    anyhow::ensure!(store.product(product)?.is_some(), "no product called {product}");
+    ensure_product(store, product)?;
     store.add_signal(product, "idea", idea, crate::now())?;
     let brief = format!("{INTAKE}{}", idea.trim());
     let title = format!("Plan: {}", crate::hook::truncate(idea.lines().next().unwrap_or(idea), 80));
@@ -747,14 +1258,18 @@ fn picks_an_offered_option(question: &str, answer: &str) -> bool {
 
 pub(crate) fn feedback(store: &store::Store, product: &str, text: &str) -> anyhow::Result<String> {
     anyhow::ensure!(!text.trim().is_empty(), "say what you'd like");
-    anyhow::ensure!(product == "all" || store.product(product)?.is_some(), "no product called {product}");
+    if product != "all" {
+        ensure_product(store, product)?;
+    }
     store.add_signal(if product == "all" { "*" } else { product }, "feedback", text, crate::now())?;
     Ok("Noted. jazari learns it as a preference once you have said it a few times. To make it a rule now, use /prefer.".into())
 }
 
 pub(crate) fn prefer(store: &store::Store, product: &str, area: &str, rule: &str) -> anyhow::Result<String> {
     let scope = if product == "all" { "*" } else { product };
-    anyhow::ensure!(scope == "*" || store.product(scope)?.is_some(), "no product called {product}");
+    if scope != "*" {
+        ensure_product(store, scope)?;
+    }
     let id = profile::prefer(store, scope, area, rule, crate::now())?;
     write_profile(store);
     Ok(format!("📌 Preference #{id} set: {}. The team follows it, and the evaluator checks it.", rule.trim()))
@@ -767,6 +1282,7 @@ pub(crate) fn forget(store: &store::Store, id: i64) -> anyhow::Result<String> {
 }
 
 pub(crate) fn set_mode(store: &store::Store, product: &str, mode: &str) -> anyhow::Result<String> {
+    ensure_product(store, product)?;
     store.set_mode(product, mode)?;
     Ok(if mode == "autonomous" {
         format!("{product} is now autonomous: after your tasks, jazari keeps improving it (bugs, security, UX, performance, docs, next improvements).")
@@ -917,7 +1433,7 @@ pub(crate) fn decide(store: &store::Store, task: i64, approve: bool) -> anyhow::
 /// The tasks running, waiting for the founder, and queued next, for Telegram.
 pub(crate) fn task_summary(store: &store::Store, product: Option<&str>) -> anyhow::Result<String> {
     if let Some(p) = product {
-        anyhow::ensure!(store.product(p)?.is_some(), "no product called {p}. /products lists them");
+        ensure_product(store, p)?;
     }
     let tasks = store.tasks(product, 200)?;
     let mut out = Vec::new();
@@ -958,9 +1474,15 @@ pub(crate) fn sandbox_status(store: &store::Store) -> anyhow::Result<String> {
     if !counts.is_empty() {
         out.push(format!("Tasks: {}", counts.join(" · ")));
     }
-    let l: limits::Limits = store.get("limits")?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    let pct = |w: Option<limits::Window>| w.map_or("no reading yet".into(), |w| format!("{:.0}%", w.used_pct));
-    out.push(format!("Usage at the last run: 5h {} · 7d {}", pct(l.five_hour), pct(l.seven_day)));
+    let tokens = schedule::saved();
+    // With several tokens, the scheduler's lines show each token's usage.
+    if !tokens.named() {
+        let l = limits::reading(store);
+        let pct = |w: Option<limits::Window>| w.map_or("no reading yet".into(), |w| format!("{:.0}%", w.used_pct));
+        out.push(format!("Usage at the last run: 5h {} · 7d {}", pct(l.five_hour), pct(l.seven_day)));
+    }
+    // The Claude tokens, jazari's own token budget, and why the next task waits.
+    out.extend(schedule::status_lines(store, &tokens, crate::now())?);
     if supervisor_paused() {
         out.push("Product work is paused (/resume turns it back on).".into());
     }
@@ -985,44 +1507,157 @@ fn set_cap<T>(cap: &mut Option<T>, value: Option<String>, parse: fn(&str) -> any
 }
 
 /// What `jazari build limits` prints: each window's use and its cap, jazari's own tokens, and
-/// whether jazari would start a task now.
-fn limits_report(store: &store::Store, profile: &limits::Profile, caps: &limits::Caps, now: f64) -> anyhow::Result<String> {
-    let l = limits::reading(store);
-    let spent = limits::spent(store, &l, now)?;
+/// whether jazari would start a task now. With several Claude tokens, each token has its own rows,
+/// and the scheduler's lines name the token in use.
+fn limits_report(store: &store::Store, tokens: &schedule::Tokens, now: f64) -> anyhow::Result<String> {
     let mut out = String::new();
-    let rows = [
-        ("5-hour", l.five_hour, caps.max_5h_pct, profile.reserve_5h, spent.tokens_5h, caps.max_tokens_5h),
-        ("7-day ", l.seven_day, caps.max_7d_pct, profile.reserve_7d, spent.tokens_7d, caps.max_tokens_7d),
-    ];
-    for (name, w, cap, reserve, used, max) in rows {
-        let usage = match w {
-            Some(w) if w.resets_at <= now => "reset since the last reading".into(),
-            Some(w) => format!("{:.0}% used{}", w.used_pct, if w.allowed { "" } else { " (refused)" }),
-            None => "no reading yet".into(),
-        };
-        let limit = cap.map_or(100.0 - reserve, f64::from);
-        let mut stop = cap.map_or(format!("stops at {limit:.0}% (plan reserve)"), |c| format!("stops at {c}% (your cap)"));
-        // The weekly pace stops work earlier in the week.
-        if let Some(pace) = limits::pace(&l, profile, caps, now).filter(|pace| name.starts_with("7-day") && *pace < limit) {
-            stop.push_str(&format!(", {pace:.0}% for now (weekly pace)"));
+    let named = tokens.named();
+    for t in &tokens.list {
+        let indent = if named { "  " } else { "" };
+        // On an account that the founder's own sessions don't use, no reserve is kept for them.
+        let mine = t.profile.reserve_5h >= t.profile.plan.profile().reserve_5h;
+        let kept = if mine { "plan reserve" } else { "only jazari uses it" };
+        if named {
+            out.push_str(&format!("Claude token {} ({}):\n", t.name, t.profile.plan.label()));
         }
-        let own = max.map_or(format!("jazari {} tokens, no cap", crate::model::fmt_count(used)), |m| {
-            format!("jazari {} of {} tokens", crate::model::fmt_count(used), crate::model::fmt_count(m))
-        });
-        out.push_str(&format!("{name}: {usage}, {stop} · {own}\n"));
+        let (profile, caps) = (&t.profile, &t.caps);
+        let l = limits::reading_on(store, &t.id);
+        let spent = limits::spent_on(store, &l, &t.id, now)?;
+        let rows = [
+            ("5-hour", l.five_hour, caps.max_5h_pct, profile.reserve_5h, spent.tokens_5h, caps.max_tokens_5h),
+            ("7-day ", l.seven_day, caps.max_7d_pct, profile.reserve_7d, spent.tokens_7d, caps.max_tokens_7d),
+        ];
+        for (name, w, cap, reserve, used, max) in rows {
+            let usage = match w {
+                Some(w) if w.resets_at <= now => "reset since the last reading".into(),
+                Some(w) => format!("{:.0}% used{}", w.used_pct, if w.allowed { "" } else { " (refused)" }),
+                None => "no reading yet".into(),
+            };
+            let limit = cap.map_or(100.0 - reserve, f64::from);
+            let mut stop = cap.map_or(format!("stops at {limit:.0}% ({kept})"), |c| format!("stops at {c}% (your cap)"));
+            // The weekly pace stops work earlier in the week.
+            if let Some(pace) = limits::pace(&l, profile, caps, now).filter(|pace| name.starts_with("7-day") && *pace < limit) {
+                stop.push_str(&format!(", {pace:.0}% for now (weekly pace)"));
+            }
+            let own = max.map_or(format!("jazari {} tokens, no cap", crate::model::fmt_count(used)), |m| {
+                format!("jazari {} of {} tokens", crate::model::fmt_count(used), crate::model::fmt_count(m))
+            });
+            out.push_str(&format!("{indent}{name}: {usage}, {stop} · {own}\n"));
+        }
     }
-    if caps.max_tokens_5h.is_some() || caps.max_tokens_7d.is_some() {
-        out.push_str("Token caps count only jazari's task runs. jazari checks them before each task starts.\n");
+    if tokens.list.iter().any(|t| t.caps.max_tokens_5h.is_some() || t.caps.max_tokens_7d.is_some()) {
+        out.push_str("Token caps count only jazari's task runs. Before a task starts, jazari compares its estimated cost with the tokens left.\n");
     }
-    match limits::check(store, profile, caps, now) {
-        limits::Decision::Go => out.push_str("jazari would start a task now.\n"),
+    // The tokens, the budget, its resets and why tasks wait: built by the scheduler.
+    for line in schedule::report(store, tokens, now)? {
+        out.push_str(&format!("{line}\n"));
+    }
+    let o = schedule::outlook(store, tokens, now)?;
+    let on = o.in_use().filter(|_| named).map_or(String::new(), |t| format!(" on {}", t.name));
+    match o.decision() {
+        limits::Decision::Go => out.push_str(&format!("jazari would start a task now{on}.\n")),
         limits::Decision::Sleep { reason, .. } => out.push_str(&format!("jazari would wait: {reason}.\n")),
     }
     Ok(out)
 }
 
+/// `jazari build limits --format json`: the same reading as [`limits_report`]. The top-level
+/// windows are the token in use; `tokens` has every token.
+fn limits_json(store: &store::Store, tokens: &schedule::Tokens, now: f64) -> anyhow::Result<serde_json::Value> {
+    let o = schedule::outlook(store, tokens, now)?;
+    let windows = |t: &schedule::Token| -> anyhow::Result<(serde_json::Value, serde_json::Value)> {
+        let (profile, caps) = (&t.profile, &t.caps);
+        let l = limits::reading_on(store, &t.id);
+        let spent = limits::spent_on(store, &l, &t.id, now)?;
+        let window = |w: Option<limits::Window>, cap: Option<u32>, reserve: f64, used: u64, max: Option<u64>| {
+            serde_json::json!({
+                "used_pct": w.filter(|w| w.resets_at > now).map(|w| w.used_pct),
+                "resets_at": w.map(|w| w.resets_at),
+                "stop_at_pct": cap.map_or(100.0 - reserve, f64::from),
+                "cap_pct": cap,
+                "jazari_tokens": used,
+                "max_tokens": max,
+            })
+        };
+        Ok((
+            window(l.five_hour, caps.max_5h_pct, profile.reserve_5h, spent.tokens_5h, caps.max_tokens_5h),
+            window(l.seven_day, caps.max_7d_pct, profile.reserve_7d, spent.tokens_7d, caps.max_tokens_7d),
+        ))
+    };
+    let mut list = Vec::new();
+    for (i, on) in o.on.iter().enumerate() {
+        let (five, seven) = windows(on.token)?;
+        let waits_until = on.gate.as_ref().map(|g| g.0);
+        list.push(serde_json::json!({
+            "id": on.token.id, "name": on.token.name, "plan": on.token.profile.plan.key(), "in_use": o.chosen.token == Some(i),
+            "five_hour": five, "seven_day": seven, "waits_until": waits_until,
+        }));
+    }
+    let (five, seven) = match o.in_use() {
+        Some(t) => windows(t)?,
+        None => (serde_json::Value::Null, serde_json::Value::Null),
+    };
+    let (go, reason) = match o.decision() {
+        limits::Decision::Go => (true, None),
+        limits::Decision::Sleep { reason, .. } => (false, Some(reason)),
+    };
+    Ok(serde_json::json!({
+        "five_hour": five,
+        "seven_day": seven,
+        "would_start": go,
+        "wait_reason": reason,
+        "token_in_use": o.in_use().map(|t| t.id.clone()),
+        "auto_switch": tokens.auto_switch,
+        "tokens": list,
+    }))
+}
+
+/// One task for `jazari build tasks --format json`.
+fn task_json(t: &store::Task) -> serde_json::Value {
+    serde_json::json!({
+        "id": t.id, "product": t.product, "status": t.status, "role": t.role, "title": t.title, "priority": t.priority,
+        "attempts": t.attempts, "summary": t.summary, "question": t.question, "approval": t.approval,
+        "after_task": t.after_task, "answered_by": t.answered_by, "updated": t.updated,
+    })
+}
+
+/// `jazari build status --format json`: the products, the task counts, the usage at the last run,
+/// the pause and whether the supervisor runs.
+fn status_json(store: &store::Store, now: f64) -> anyhow::Result<serde_json::Value> {
+    let products: Vec<serde_json::Value> = store
+        .products()?
+        .into_iter()
+        .map(|p| serde_json::json!({ "name": p.name, "mode": p.mode, "ci": store.ci_on(&p.name).unwrap_or(false) }))
+        .collect();
+    let counts: serde_json::Map<String, serde_json::Value> = store.counts()?.into_iter().map(|(s, n)| (s, n.into())).collect();
+    let l: limits::Limits = store.get("limits")?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    Ok(serde_json::json!({
+        "products": products,
+        "current": commands::current_product(store),
+        "tasks": counts,
+        "usage_at_last_run": { "five_hour_pct": l.five_hour.map(|w| w.used_pct), "seven_day_pct": l.seven_day.map(|w| w.used_pct) },
+        "paused": supervisor_paused(),
+        "supervisor_running": supervisor_running(store, now),
+    }))
+}
+
 fn open() -> anyhow::Result<store::Store> {
     store::Store::open(&dir().join("jazari.db"))
+}
+
+/// An error that names the products when `name` is not one of them.
+pub(crate) fn ensure_product(store: &store::Store, name: &str) -> anyhow::Result<()> {
+    if store.product(name)?.is_some() {
+        return Ok(());
+    }
+    let names: Vec<String> = store.products()?.into_iter().map(|p| p.name).collect();
+    anyhow::bail!("{}", commands::no_product(name, &names))
+}
+
+/// Whether the supervisor's heartbeat is recent. The same store key and age as the dashboard's
+/// Build view, which shows "stopped" after 2 minutes without a beat.
+pub(crate) fn supervisor_running(store: &store::Store, now: f64) -> bool {
+    store.get("supervisor:alive").ok().flatten().and_then(|t| t.parse::<f64>().ok()).is_some_and(|t| t > 0.0 && now - t < 120.0)
 }
 
 /// Prints a card, and sends it to the founder on Telegram when Telegram is set up. Returns the
@@ -1031,6 +1666,8 @@ fn open() -> anyhow::Result<store::Store> {
 fn send_to_founder(text: &str, buttons: &[supervisor::Button]) -> anyhow::Result<Option<i64>> {
     spinner::line(text);
     let (Ok(bot), Ok(chat)) = (bot(), chat()) else { return Ok(None) };
+    // The ledger stores the card's message id with this bot.
+    accounts::note_sending_bot(&bot.account);
     bot.send_card(chat, text, buttons) // push: helper; each caller gives its reason
 }
 
@@ -1047,8 +1684,14 @@ fn run_supervisor(once: bool, skip_evals: bool) -> anyhow::Result<()> {
     std::fs::create_dir_all(&dir)?;
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("supervisor.lock"))?;
     lock.try_lock().map_err(|_| anyhow::anyhow!("a jazari supervisor is already running"))?;
-    let token = secrets::get(secrets::CLAUDE_TOKEN)
-        .ok_or_else(|| anyhow::anyhow!("no Claude login token for the workers: run `claude setup-token`, then {}", secrets::how_to_add(secrets::CLAUDE_TOKEN)))?;
+    // The start check: some saved token can run work. The supervisor reads the saved tokens
+    // again before each task, so a `jazari build claude use` takes effect at the next task, with
+    // no restart.
+    anyhow::ensure!(
+        !schedule::saved().list.is_empty(),
+        "no Claude login token for the workers: run `claude setup-token`, then `jazari build claude add <name>` (or {})",
+        secrets::how_to_add(secrets::CLAUDE_TOKEN)
+    );
     let store = open()?;
     // The free lint always gates the start; --skip-evals skips only the paid calibration.
     let roster = personas::all();
@@ -1076,7 +1719,7 @@ fn run_supervisor(once: bool, skip_evals: bool) -> anyhow::Result<()> {
     if requeued > 0 {
         println!("{requeued} task(s) left running by an earlier supervisor went back in the queue.");
     }
-    let runner = worker::Docker { token };
+    let runner = worker::Docker;
     let audit_path = dir.join("audit.jsonl");
     let now = crate::now;
     let paused = || crate::act::paused() || supervisor_paused();
@@ -1125,7 +1768,8 @@ fn run_supervisor(once: bool, skip_evals: bool) -> anyhow::Result<()> {
         repo: &supervisor::Git,
         github: &ci::Gh,
         profile,
-        caps: &limits::caps,
+        tokens: &schedule::saved,
+        secret: &claude_secret,
         now: &now,
         paused: &paused,
         work: &work,
@@ -1312,19 +1956,50 @@ mod tests {
         };
         store.put("limits", &serde_json::to_string(&l).unwrap()).unwrap();
         let caps = Caps { max_5h_pct: Some(40), max_tokens_7d: Some(1_000_000), ..Default::default() };
-        let text = super::limits_report(&store, &Plan::Pro.profile(), &caps, 1000.0).unwrap();
+        let one = |caps: Caps| super::schedule::Tokens::single(caps, Plan::Pro.profile());
+        let text = super::limits_report(&store, &one(caps), 1000.0).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
-            text,
-            "5-hour: reset since the last reading, stops at 40% (your cap) · jazari 0 tokens, no cap\n\
-             7-day : 20% used, stops at 75% (plan reserve) · jazari 0 of 1M tokens\n\
-             Token caps count only jazari's task runs. jazari checks them before each task starts.\n\
-             jazari would start a task now.\n"
+            lines[..3],
+            [
+                "5-hour: reset since the last reading, stops at 40% (your cap) · jazari 0 tokens, no cap",
+                "7-day : 20% used, stops at 75% (plan reserve) · jazari 0 of 1M tokens",
+                "Token caps count only jazari's task runs. Before a task starts, jazari compares its estimated cost with the tokens left.",
+            ]
         );
+        // The scheduler's budget: what is left and when the window resets.
+        assert!(lines[3].starts_with("jazari's budget: 7-day 1M of 1M left (resets "), "{text}");
+        assert_eq!(lines[4], "10% of each token cap is kept for fixes that unblock a merge and for tasks you answered.");
+        assert_eq!(lines[5..], ["jazari would start a task now."]);
         // Early in the week the pace stops work before the cap.
         let early = Limits { seven_day: Some(Window { used_pct: 5.0, resets_at: 1000.0 + 6.0 * 86_400.0, allowed: true }), ..l };
         store.put("limits", &serde_json::to_string(&early).unwrap()).unwrap();
-        let text = super::limits_report(&store, &Plan::Pro.profile(), &Caps { max_7d_pct: Some(30), ..Default::default() }, 1000.0).unwrap();
+        let text = super::limits_report(&store, &one(Caps { max_7d_pct: Some(30), ..Default::default() }), 1000.0).unwrap();
         assert!(text.contains("7-day : 5% used, stops at 30% (your cap), 14% for now (weekly pace)"), "{text}");
+    }
+
+    #[test]
+    fn with_several_tokens_the_limits_report_shows_each_token_and_the_one_in_use() {
+        use super::limits::{self, Caps, Limits, Plan, Window};
+        use super::schedule::{token_profile, Token, Tokens};
+        let store = super::store::Store::memory();
+        let full = Limits { five_hour: Some(Window { used_pct: 100.0, resets_at: 5_000.0, allowed: false }), seven_day: None };
+        limits::save_reading(&store, "default", &full).unwrap();
+        let work = Token { id: "work".into(), name: "work".into(), caps: Caps { max_tokens_5h: Some(200_000), ..Default::default() }, profile: token_profile(Plan::Max20, false) };
+        let tokens = Tokens { list: vec![Token { name: "personal".into(), ..Tokens::single(Caps::default(), Plan::Pro.profile()).list.remove(0) }, work], auto_switch: true };
+        let text = super::limits_report(&store, &tokens, 1000.0).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "Claude token personal (Pro ($20)):");
+        assert!(lines[1].starts_with("  5-hour: 100% used (refused), stops at 70% (plan reserve)"), "{text}");
+        assert_eq!(lines[3], "Claude token work (Max 20x ($200)):");
+        assert!(lines[4].starts_with("  5-hour: no reading yet, stops at 95% (only jazari uses it) · jazari 0 of 200k tokens"), "{text}");
+        assert!(text.contains("Claude token in use: work, because the tokens before it can't run the next task now (automatic switching on)"), "{text}");
+        assert!(text.contains("  personal: 5h 100% (resets ") && text.contains("  ▸ work: 5h no reading · 7d no reading · budget 5-hour 200k of 200k left"), "{text}");
+        assert!(text.ends_with("jazari would start a task now on work.\n"), "{text}");
+        let json = super::limits_json(&store, &tokens, 1000.0).unwrap();
+        assert_eq!((json["token_in_use"].as_str(), json["tokens"][0]["in_use"].as_bool(), json["tokens"][1]["in_use"].as_bool()), (Some("work"), Some(false), Some(true)));
+        assert!(json["tokens"][0]["waits_until"].as_f64().is_some_and(|t| t > 5_000.0), "{json}");
+        assert_eq!(json["five_hour"]["max_tokens"], 200_000);
     }
 
     #[test]

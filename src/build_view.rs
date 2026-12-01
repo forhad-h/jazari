@@ -3,12 +3,12 @@
 //! commands. Reads and writes run on a worker thread, and each command line runs on its own
 //! thread. Both report through a channel read in `tick()`.
 
-use crate::jazari::commands::{self, Command, Ctx, Reply};
+use crate::jazari::commands::{self, About, Command, Ctx, Reply};
 use crate::jazari::dashboard::{Action, Db, NO_CHECK, Presence, Snapshot, TaskRow};
 use crate::jazari::shell::{self, Editor, Key, Outcome, Pick};
 use crate::prompt_view::TextBox;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
@@ -58,9 +58,8 @@ pub struct Input {
     pub text: TextBox,
 }
 
-/// A write that waits for a second press of the same key.
+/// A write that waits for `y`. The prompt says what `y` does; any other key cancels it.
 pub struct Pending {
-    pub key: char,
     pub action: Action,
     pub prompt: String,
 }
@@ -99,6 +98,18 @@ impl ReplyBox {
     }
 }
 
+/// A command line that still ran when the Build view closed. Its reply keeps arriving on `rx`, and
+/// the next Build view shows it.
+struct Parked {
+    rx: Receiver<Msg>,
+    sent: Option<Sent>,
+    running: String,
+}
+
+/// The command line that the closed Build view left running. The dashboard opens a new Build view
+/// each time, so the reply waits here until then.
+static PARKED: Mutex<Option<Parked>> = Mutex::new(None);
+
 /// The line that runs now, kept until its reply comes back.
 struct Sent {
     /// What the founder typed, or the digit pressed in the reply box.
@@ -129,8 +140,8 @@ pub struct BuildView {
     pub busy: Option<String>,
     /// The last write's result, for the status line.
     pub note: Option<Result<String, String>>,
-    /// Whether this computer can ask for Touch ID or the Mac password. Without it the view only
-    /// reads and denies.
+    /// Whether this computer can ask for Touch ID or the Mac password. Without it, approvals are
+    /// refused. Answers and picked options are sent without the check and recorded in the actions log.
     pub checks: bool,
     /// The command line's text and the lines run before. They stay in memory only.
     pub line: Editor,
@@ -142,11 +153,17 @@ pub struct BuildView {
     pub running: Option<String>,
     sent: Option<Sent>,
     pub reply: Option<ReplyBox>,
+    // chat view: the open discussion, over the whole view, and where it reads and writes.
+    pub chat: Option<crate::chat_view::ChatView>,
+    pub(crate) talk: Arc<dyn crate::chat_view::Talk>,
     run: Runner,
     tx: Sender<Action>,
     /// Where a command line's thread sends its reply.
     reply_tx: Sender<Msg>,
     rx: Receiver<Msg>,
+    /// Where the reply of a command line from an earlier Build view arrives.
+    late: Option<Receiver<Msg>>,
+    parked: &'static Mutex<Option<Parked>>,
 }
 
 impl BuildView {
@@ -158,7 +175,9 @@ impl BuildView {
         let run: Runner = Arc::new(|line: &str, current: Option<&str>| {
             shell::run_typed(line, &commands::Machine { current: current.map(String::from) }, &crate::jazari::dashboard::presence, NO_CHECK)
         });
-        Self::with(atx, mrx, reply_tx, run, crate::jazari::dashboard::presence_available())
+        let mut v = Self::with(atx, mrx, reply_tx, run, crate::jazari::dashboard::presence_available());
+        v.unpark();
+        v
     }
 
     fn with(tx: Sender<Action>, rx: Receiver<Msg>, reply_tx: Sender<Msg>, run: Runner, checks: bool) -> Self {
@@ -185,10 +204,39 @@ impl BuildView {
             running: None,
             sent: None,
             reply: None,
+            chat: None,
+            talk: Arc::new(crate::chat_view::Live),
             run,
             tx,
             reply_tx,
             rx,
+            late: None,
+            parked: &PARKED,
+        }
+    }
+
+    /// Leaves a running command line for the next Build view: its reply channel, what was typed,
+    /// and the status line.
+    fn park(&mut self) {
+        let Some(running) = self.running.take() else { return };
+        let rx = self.late.take().unwrap_or_else(|| std::mem::replace(&mut self.rx, channel().1));
+        let parked = Parked { rx, sent: self.sent.take(), running };
+        *self.parked.lock().unwrap_or_else(|e| e.into_inner()) = Some(parked);
+    }
+
+    /// Takes the command line that an earlier Build view left running. It runs on here, and its
+    /// reply shows when it arrives.
+    fn unpark(&mut self) {
+        let Some(p) = self.parked.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        (self.late, self.sent, self.running) = (Some(p.rx), p.sent, Some(p.running));
+    }
+
+    fn on_command_reply(&mut self, line: String, outcome: Outcome) {
+        self.running = None;
+        let sent = self.sent.take();
+        match outcome {
+            Outcome::Quit => self.note = Some(Ok(QUIT.into())),
+            Outcome::Reply(r) => self.show_reply(line, r, sent),
         }
     }
 
@@ -229,15 +277,51 @@ impl BuildView {
                     }
                     self.note = Some(result);
                 }
-                Msg::Reply(line, outcome) => {
-                    self.running = None;
-                    let sent = self.sent.take();
-                    match outcome {
-                        Outcome::Quit => self.note = Some(Ok(QUIT.into())),
-                        Outcome::Reply(r) => self.show_reply(line, r, sent),
-                    }
+                Msg::Reply(line, outcome) => self.on_command_reply(line, outcome),
+            }
+        }
+        // The earlier view's channel also carries its old store readings: only the reply counts.
+        while let Some(rx) = &self.late {
+            match rx.try_recv() {
+                Ok(Msg::Reply(line, outcome)) => {
+                    self.late = None;
+                    self.on_command_reply(line, outcome);
+                }
+                Ok(_) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    (self.late, self.running, self.sent) = (None, None, None);
                 }
             }
+        }
+        // chat view: its replies, and the task's state from the lists.
+        if let Some(chat) = self.chat.as_mut() {
+            chat.tick(&self.snap);
+        }
+        self.after_chat();
+    }
+
+    // chat view: opens the discussion that `about` names. `current` is the product that
+    // `About::Current` uses.
+    fn open_chat(&mut self, about: About, first: Option<String>, current: Option<String>) {
+        let ctx = Ctx { products: self.snap.products.iter().map(|p| p.name.clone()).collect(), current };
+        self.chat = Some(crate::chat_view::ChatView::open(about, first, ctx, self.checks, self.talk.clone(), self.run.clone()));
+        self.note = None;
+    }
+
+    // chat view: the mouse wheel scrolls its transcript. True when the chat took the wheel.
+    pub fn on_wheel(&mut self, down: bool) -> bool {
+        let Some(chat) = self.chat.as_mut() else { return false };
+        chat.on_wheel(down);
+        true
+    }
+
+    // chat view: closes it when it asked to, and shows its last note in the status line.
+    fn after_chat(&mut self) {
+        if let Some(chat) = self.chat.take_if(|c| c.leave)
+            && let Some(note) = chat.parting
+        {
+            self.note = Some(note);
         }
     }
 
@@ -272,31 +356,27 @@ impl BuildView {
     }
 
     fn send(&mut self, a: Action) {
-        if a.needs_presence() && !self.checks {
+        if a.requires_presence() && !self.checks {
             self.note = Some(Err(NO_CHECK.into()));
             return;
         }
-        self.busy = Some(if a.needs_presence() { PRESENCE.into() } else { "Sending…".into() });
+        self.busy = Some(if a.needs_presence() && self.checks { PRESENCE.into() } else { "Sending…".into() });
         self.note = None;
         let _ = self.tx.send(a);
     }
 
-    /// Opens an input box, unless this computer can't run the presence check that sending needs.
+    /// Opens an input box.
     fn ask(&mut self, kind: InputKind) {
-        if !self.checks {
-            self.note = Some(Err(NO_CHECK.into()));
-            return;
-        }
         self.input = Some(Input { kind, text: TextBox::default() });
         self.note = None;
     }
 
-    fn confirm(&mut self, key: char, action: Action, prompt: String) {
-        if action.needs_presence() && !self.checks {
+    fn confirm(&mut self, action: Action, prompt: String) {
+        if action.requires_presence() && !self.checks {
             self.note = Some(Err(NO_CHECK.into()));
             return;
         }
-        self.pending = Some(Pending { key, action, prompt });
+        self.pending = Some(Pending { action, prompt });
     }
 
     /// Opens the details of the selected task, at the top.
@@ -390,7 +470,10 @@ impl BuildView {
 
     /// Pasted text goes into the command line or the answer box, on one line.
     pub fn on_paste(&mut self, text: &str) {
-        if self.line_open {
+        if let Some(chat) = self.chat.as_mut() {
+            // chat view
+            chat.on_paste(text);
+        } else if self.line_open {
             self.line.paste(text);
         } else if let Some(input) = self.input.as_mut() {
             for c in text.chars() {
@@ -426,19 +509,26 @@ impl BuildView {
             return;
         }
         let cmd = commands::parse(&line, &self.ctx());
+        // chat view: /discuss opens it, and its text is the first message.
+        if let Command::Discuss { about, text } = &cmd {
+            self.line_open = false;
+            let current = self.line_current();
+            self.open_chat(about.clone(), text.clone(), current);
+            return;
+        }
         if cmd == Command::Quit {
             self.line_open = false;
             self.note = Some(Ok(QUIT.into()));
             return;
         }
-        if cmd.needs_presence() && !self.checks {
+        if cmd.requires_presence() && !self.checks {
             self.note = Some(Err(NO_CHECK.into()));
             self.line.reset(&sent.typed);
             self.line_open = true;
             return;
         }
         self.running = Some(match cmd {
-            _ if cmd.needs_presence() => PRESENCE.into(),
+            _ if cmd.needs_presence() && self.checks => PRESENCE.into(),
             Command::Plain(_) | Command::Ask(_) => "Reading your message. This can take up to 30 seconds…".into(),
             _ => format!("Running {}…", crate::hook::truncate(&line, 60)),
         });
@@ -479,7 +569,7 @@ impl BuildView {
     fn on_reply_key(&mut self, code: KeyCode) -> bool {
         let Some(r) = self.reply.as_mut() else { return false };
         match code {
-            KeyCode::Esc => self.reply = None,
+            KeyCode::Esc | KeyCode::Char('q') => self.reply = None,
             KeyCode::Down | KeyCode::Char('j') => r.scroll_by(1),
             KeyCode::Up | KeyCode::Char('k') => r.scroll_by(-1),
             KeyCode::PageDown | KeyCode::Char(' ') => r.scroll_by(PAGE.into()),
@@ -491,7 +581,7 @@ impl BuildView {
                     self.run_line(cmd, Sent { typed: c.to_string(), buttons });
                 }
             }
-            KeyCode::Char('0'..='9' | 'a' | 'y' | 'd') => {}
+            KeyCode::Char('0'..='9' | 'a' | 'y' | 'n' | 'd') => {}
             _ => return false,
         }
         true
@@ -499,6 +589,12 @@ impl BuildView {
 
     /// Handles a key; false means the view should close.
     pub fn on_key(&mut self, key: KeyEvent) -> bool {
+        // chat view: it takes every key while it is open.
+        if let Some(chat) = self.chat.as_mut() {
+            chat.on_key(key);
+            self.after_chat();
+            return true;
+        }
         if self.line_open {
             self.on_line_key(key);
             return true;
@@ -509,7 +605,7 @@ impl BuildView {
         }
         let KeyEvent { code, .. } = key;
         if let Some(p) = self.pending.take() {
-            if code == KeyCode::Char(p.key) && self.busy.is_none() && self.running.is_none() {
+            if code == KeyCode::Char('y') && self.busy.is_none() && self.running.is_none() {
                 self.send(p.action);
             }
             return true;
@@ -518,7 +614,9 @@ impl BuildView {
             return true;
         }
         match code {
-            KeyCode::Esc | KeyCode::Enter if self.details => self.close_details(),
+            // Only esc and q go back; enter does nothing in the details.
+            KeyCode::Esc | KeyCode::Char('q') if self.details => self.close_details(),
+            KeyCode::Enter if self.details => {}
             // The same keys as session details in the dashboard: the arrows select, and the
             // details follow the selected task; J/K scroll them and g/G jump to the top or bottom.
             KeyCode::Down | KeyCode::Char('j') if self.details => {
@@ -535,9 +633,11 @@ impl BuildView {
             KeyCode::PageUp if self.details => self.scroll_by(-i32::from(PAGE)),
             KeyCode::Char('g') if self.details => self.scroll = 0,
             KeyCode::Char('G') if self.details => self.scroll = self.scroll_max.get(),
-            // Closing the view would lose the reply, so it stays open until the reply is in.
-            KeyCode::Esc | KeyCode::Char('B') if self.running.is_some() => self.note = Some(Err(STILL_RUNNING.into())),
-            KeyCode::Esc | KeyCode::Char('B') => return false,
+            // A command line that still runs goes on, and the next Build view shows its reply.
+            KeyCode::Esc | KeyCode::Char('q' | 'B') => {
+                self.park();
+                return false;
+            }
             KeyCode::Down | KeyCode::Char('j') => self.move_by(1),
             KeyCode::Up | KeyCode::Char('k') => self.move_by(-1),
             KeyCode::Tab => {
@@ -550,6 +650,17 @@ impl BuildView {
             }
             KeyCode::Enter => self.open_details(),
             KeyCode::Char('/') => self.open_line(),
+            // chat view: c discusses the selected task, C the product.
+            KeyCode::Char('c') => {
+                if let Some(t) = self.task() {
+                    let (id, product) = (t.id, t.product.clone());
+                    self.open_chat(About::Task(id), None, Some(product));
+                }
+            }
+            KeyCode::Char('C') => match self.selected_product().or_else(|| self.snap.current.clone()) {
+                Some(p) => self.open_chat(About::Product(p.clone()), None, Some(p)),
+                None => self.note = Some(Err("Select a product first.".into())),
+            },
             _ if self.busy.is_some() || self.running.is_some() => {}
             KeyCode::Char('a') => {
                 if let Some(t) = self.task().filter(|t| t.waits() && t.question.is_some()) {
@@ -557,23 +668,24 @@ impl BuildView {
                     self.ask(InputKind::Answer { task });
                 }
             }
+            // One key picks an option; then Touch ID confirms it, where this computer can ask.
             KeyCode::Char(c @ '1'..='4') => {
                 if let Some(t) = self.task().filter(|t| t.waits()) {
                     let n = c as usize - '1' as usize;
                     if let Some(label) = t.options().get(n) {
-                        let prompt = format!("Press {c} again to answer #{} with \"{label}\"", t.id);
                         let action = Action::Pick { task: t.id, label: label.clone() };
-                        self.confirm(c, action, prompt);
+                        self.send(action);
                     }
                 }
             }
-            KeyCode::Char(c @ ('y' | 'd')) => {
+            // `d` is the old key for deny, kept for one release.
+            KeyCode::Char(c @ ('y' | 'n' | 'd')) => {
                 if let Some(t) = self.task().filter(|t| t.waits())
                     && let Some(what) = t.approval.clone()
                 {
-                    let (verb, action) = if c == 'y' { ("approve", Action::Approve { task: t.id }) } else { ("deny", Action::Deny { task: t.id }) };
-                    let prompt = format!("Press {c} again to {verb} #{}: {what}", t.id);
-                    self.confirm(c, action, prompt);
+                    let (verb, action) = if c == 'y' { ("Approve", Action::Approve { task: t.id }) } else { ("Deny", Action::Deny { task: t.id }) };
+                    let prompt = format!("{verb} #{}: {what}? y {}s", t.id, verb.to_lowercase());
+                    self.confirm(action, prompt);
                 }
             }
             _ => {}
@@ -606,7 +718,7 @@ impl BuildView {
     /// progress, or the last result. The bool is true for an error.
     pub fn status(&self) -> Option<(String, bool)> {
         if let Some(p) = &self.pending {
-            return Some((format!("{} · any other key cancels", p.prompt), false));
+            return Some((format!("{}, any other key cancels", p.prompt), false));
         }
         if let Some(Err(e)) = &self.note {
             return Some((e.clone(), true));
@@ -622,6 +734,10 @@ impl BuildView {
     }
 
     pub fn keys(&self) -> Vec<(&'static str, &'static str)> {
+        // chat view
+        if let Some(chat) = &self.chat {
+            return chat.keys();
+        }
         if self.line_open {
             return vec![("enter", "run"), ("↑↓", "earlier lines"), ("esc", "close")];
         }
@@ -629,38 +745,38 @@ impl BuildView {
             return vec![("enter", "send"), ("esc", "cancel")];
         }
         if self.pending.is_some() {
-            return vec![("same key", "confirm"), ("any key", "cancel")];
+            return vec![("y", "confirm"), ("any key", "cancel")];
         }
         if let Some(r) = &self.reply {
             let mut keys = vec![("↑↓ pgup pgdn", "scroll")];
             if !r.buttons.is_empty() {
                 keys.push(("1-9", "choose"));
             }
-            keys.extend([("/", "command"), ("esc", "close")]);
+            keys.extend([("/", "command"), ("q/esc", "close")]);
             return keys;
         }
-        let mut keys = if self.details {
-            vec![("↑↓", "select"), ("J/K", "scroll details"), ("g/G", "top/bottom"), ("esc", "back to the list")]
-        } else {
-            vec![("↑↓", "select"), ("tab", "pane")]
-        };
-        if let Some(t) = self.task() {
-            if !self.details {
-                keys.push(("enter", "details"));
+        // The keys that act on a waiting task come first, so a narrow footer still shows them.
+        let mut keys = Vec::new();
+        if let Some(t) = self.task().filter(|t| t.waits()) {
+            if t.question.is_some() {
+                keys.extend([("1-4", "pick"), ("a", "answer")]);
             }
-            if self.checks && t.waits() && t.question.is_some() {
-                keys.extend([("a", "answer"), ("1-4", "pick")]);
-            }
-            if t.waits() && t.approval.is_some() {
+            if t.approval.is_some() {
                 if self.checks {
                     keys.push(("y", "approve"));
                 }
-                keys.push(("d", "deny"));
+                keys.push(("n", "deny"));
             }
         }
-        keys.push(("/", "command"));
-        if !self.details {
-            keys.push(("esc", "back"));
+        keys.push(("c/C", "discuss")); // chat view
+        if self.details {
+            keys.extend([("↑↓", "select"), ("J/K", "scroll details"), ("g/G", "top/bottom"), ("/", "command"), ("q/esc", "back to the list")]);
+        } else {
+            keys.extend([("↑↓", "select"), ("tab", "pane")]);
+            if self.task().is_some() {
+                keys.push(("enter", "details"));
+            }
+            keys.extend([("/", "command"), ("q/esc", "back")]);
         }
         keys
     }
@@ -675,9 +791,73 @@ impl BuildView {
         let (atx, arx) = channel();
         let (mtx, mrx) = channel();
         let mut v = Self::with(atx, mrx, mtx.clone(), run, checks);
+        // Each test has its own place for a parked command line, apart from the dashboard's.
+        v.parked = Box::leak(Box::new(Mutex::new(None)));
         mtx.send(Msg::Snapshot(Ok(snap))).unwrap();
         v.tick();
         (v, arx, mtx)
+    }
+}
+
+/// What the supervisor does now, for the "Now" line at the top of the Build view.
+pub fn now_line(snap: &Snapshot, now: f64) -> String {
+    if !snap.supervisor {
+        return "The supervisor is stopped, so no task starts. Run `jazari build supervisor` to start it.".into();
+    }
+    let running: Vec<&TaskRow> = snap.tasks.iter().filter(|t| t.status == "running").collect();
+    match running.as_slice() {
+        [t] => return format!("Working on #{} {} · {}: {} · {}", t.id, t.product, t.role, t.title, task_step(t, now)),
+        [] => {}
+        many => {
+            let ids: Vec<String> = many.iter().map(|t| format!("#{} {}", t.id, t.product)).collect();
+            return format!("Working on {} tasks: {}", many.len(), ids.join(", "));
+        }
+    }
+    let queued = snap.tasks.iter().filter(|t| t.status == "queued").count();
+    let waiting = snap.needs_you().len();
+    // The limits line ends with what jazari would do now: "jazari would wait: <reason>".
+    let wait = snap.limits.rsplit(" · ").next().and_then(|l| l.strip_prefix("jazari would wait: "));
+    match (queued, wait) {
+        (0, _) if waiting > 0 => format!("Waiting for you: {waiting} {} your answer or approval. No other task is queued.", if waiting == 1 { "task needs" } else { "tasks need" }),
+        (0, _) => "Idle: no task is queued.".into(),
+        (_, Some(reason)) => format!("Waiting before the next of {queued} queued {}: {reason}", if queued == 1 { "task" } else { "tasks" }),
+        _ => format!("Starting the next of {queued} queued {}.", if queued == 1 { "task" } else { "tasks" }),
+    }
+}
+
+/// The current step of a running task, or why a blocked or failed task stopped. Empty for the
+/// other tasks.
+pub fn task_step(t: &TaskRow, now: f64) -> String {
+    let first = |s: &str| s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
+    match t.status.as_str() {
+        "running" => {
+            let mut parts: Vec<String> = Vec::new();
+            match t.kind.as_str() {
+                "work" => parts.push("building".into()),
+                "review" => parts.push("reviewing".into()),
+                "eval" => parts.push("evaluating".into()),
+                "" | "unknown" => {}
+                other => parts.push(other.into()),
+            }
+            if t.round > 0 {
+                parts.push(format!("round {}", t.round));
+            }
+            // A failed run counts one attempt, so this run is the next try.
+            if t.attempts > 0 {
+                parts.push(format!("try {}", t.attempts + 1));
+            }
+            parts.push(format!("running for {}", crate::ui::fmt_duration(now - t.updated)));
+            parts.join(", ")
+        }
+        "blocked" => match (&t.approval, &t.question) {
+            (Some(a), _) => format!("waits for your approval: {a}"),
+            (None, Some(q)) => format!("waits for your answer: {}", first(q)),
+            _ if !t.summary.trim().is_empty() => first(&t.summary),
+            _ => "blocked, with no reason given".into(),
+        },
+        "failed" if !t.summary.trim().is_empty() => first(&t.summary),
+        "failed" => "failed, with no reason given".into(),
+        _ => String::new(),
     }
 }
 
@@ -686,7 +866,7 @@ const STILL_RUNNING: &str = "A command is still running. Wait for its reply.";
 /// The status line while a write or a command waits for the presence check.
 const PRESENCE: &str = "Waiting for Touch ID or the Mac password…";
 /// The reply to `/quit` in the Build view.
-const QUIT: &str = "/quit leaves the build shell. Esc or B leaves the Build view.";
+const QUIT: &str = "/quit leaves the build shell. Esc, q or B leaves the Build view.";
 
 /// Counts the build questions and approvals that wait for the founder, for the List view. It
 /// reads the store every [`COUNT_EVERY`] on its own thread, and only when the store exists.
@@ -728,7 +908,7 @@ impl BuildView {
     /// Whether the view holds a box, the command line or a second press that a stray key or wheel
     /// scroll shouldn't type into or confirm.
     pub fn asking(&self) -> bool {
-        self.input.is_some() || self.pending.is_some() || self.line_open
+        self.input.is_some() || self.pending.is_some() || self.line_open || self.chat.is_some()
     }
 }
 
@@ -800,7 +980,11 @@ mod tests {
             question: question.map(str::to_string),
             approval: approval.map(str::to_string),
             answered_by: None,
+            answered: None,
             updated: 0.0,
+            kind: "work".into(),
+            round: 0,
+            attempts: 0,
         }
     }
 
@@ -816,6 +1000,55 @@ mod tests {
             supervisor: true,
             current: Some("shop".into()),
             exists: true,
+        }
+    }
+
+    #[test]
+    fn the_now_line_says_what_the_supervisor_does() {
+        let mut s = snap();
+        s.limits = "5-hour 10% used · jazari would wait: the 5-hour limit is used up".into();
+        assert_eq!(now_line(&s, 0.0), "Waiting before the next of 1 queued task: the 5-hour limit is used up");
+        s.limits = "5-hour 10% used · jazari would start a task now".into();
+        assert_eq!(now_line(&s, 0.0), "Starting the next of 1 queued task.");
+        s.tasks.retain(|t| t.status != "queued");
+        assert!(now_line(&s, 0.0).starts_with("Waiting for you: 2 tasks need"));
+        s.tasks.clear();
+        assert_eq!(now_line(&s, 0.0), "Idle: no task is queued.");
+        s.tasks.push(TaskRow { updated: 100.0, ..row(12, "running", None, None) });
+        assert_eq!(now_line(&s, 340.0), "Working on #12 shop · engineer: task 12 · building, running for 4m");
+        s.supervisor = false;
+        assert!(now_line(&s, 0.0).starts_with("The supervisor is stopped"));
+    }
+
+    #[test]
+    fn each_task_shows_its_step_or_why_it_stopped() {
+        assert_eq!(task_step(&TaskRow { updated: 0.0, ..row(1, "running", None, None) }, 7200.0), "building, running for 2h");
+        let review = TaskRow { kind: "review".into(), round: 2, attempts: 1, updated: 60.0, ..row(1, "running", None, None) };
+        assert_eq!(task_step(&review, 100.0), "reviewing, round 2, try 2, running for 40s");
+        assert_eq!(task_step(&row(2, "blocked", None, Some("deploy: to production")), 0.0), "waits for your approval: deploy: to production");
+        assert_eq!(task_step(&row(3, "blocked", Some("\nWhich provider?\n1. Twilio"), None), 0.0), "waits for your answer: Which provider?");
+        assert_eq!(task_step(&TaskRow { summary: "tests fail on CI\nlog: …".into(), ..row(4, "failed", None, None) }, 0.0), "tests fail on CI");
+        assert_eq!(task_step(&row(5, "failed", None, None), 0.0), "failed, with no reason given");
+        assert_eq!(task_step(&TaskRow { summary: "set aside until the founder says how to go on".into(), ..row(6, "blocked", None, None) }, 0.0), "set aside until the founder says how to go on");
+        assert_eq!(task_step(&row(7, "queued", None, None), 0.0), "");
+    }
+
+    #[test]
+    fn the_build_view_shows_the_now_line_and_the_reasons_at_both_sizes() {
+        let mut s = snap();
+        s.tasks.push(TaskRow { summary: "tests fail on CI".into(), ..row(11, "failed", None, None) });
+        let (mut v, _, _) = BuildView::for_tests(s, true);
+        v.focus = Pane::Tasks;
+        for (w, h) in [(182, 37), (110, 33)] {
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            term.draw(|f| crate::build_ui::draw(f, f.area(), &v)).unwrap();
+            let buf = term.backend().buffer();
+            let rows: Vec<String> = (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect()).collect();
+            let all = rows.join("\n");
+            assert!(rows[1].contains(" Now Starting the next of 1 queued task."), "{w}x{h}: {}", rows[1]);
+            for needle in ["· waits for your approval: deploy", "· waits for your answer: Which", "· tests fail on CI"] {
+                assert!(all.contains(needle), "{w}x{h}: {needle} missing\n{all}");
+            }
         }
     }
 
@@ -884,26 +1117,55 @@ mod tests {
     }
 
     #[test]
-    fn an_approval_needs_a_second_press_of_the_same_key() {
+    fn an_approval_or_a_deny_asks_and_only_y_confirms() {
         let (mut v, rx, _) = BuildView::for_tests(snap(), true);
         v.on_key(key('y'));
-        assert!(sent(&rx).is_empty());
-        v.on_key(key('d'));
-        assert!(sent(&rx).is_empty(), "y then d does neither");
+        assert_eq!(v.status().unwrap().0, "Approve #3: deploy: to production? y approves, any other key cancels");
+        assert_eq!(v.keys(), vec![("y", "confirm"), ("any key", "cancel")]);
+        v.on_key(key('n'));
+        assert!(sent(&rx).is_empty() && v.pending.is_none(), "any other key cancels");
+        v.on_key(key('n'));
+        assert!(v.status().unwrap().0.starts_with("Deny #3"));
+        v.on_key(key('n'));
+        assert!(sent(&rx).is_empty(), "the same key again does not confirm");
         v.on_key(key('y'));
         v.on_key(key('y'));
         assert_eq!(sent(&rx), vec![Action::Approve { task: 3 }]);
     }
 
     #[test]
-    fn a_digit_picks_an_offered_option_after_a_second_press() {
+    fn d_still_denies_for_one_release() {
+        let (mut v, rx, _) = BuildView::for_tests(snap(), true);
+        v.on_key(key('d'));
+        v.on_key(key('y'));
+        assert_eq!(sent(&rx), vec![Action::Deny { task: 3 }]);
+        assert!(!v.keys().iter().any(|(k, _)| *k == "d"), "the footer names only n");
+    }
+
+    #[test]
+    fn one_digit_picks_an_offered_option() {
         let (mut v, rx, _) = BuildView::for_tests(snap(), true);
         v.on_key(key('j'));
-        v.on_key(key('2'));
+        assert_eq!(v.keys()[..2], [("1-4", "pick"), ("a", "answer")]);
         v.on_key(key('2'));
         assert_eq!(sent(&rx), vec![Action::Pick { task: 7, label: "MessageBird".into() }]);
+        assert_eq!(v.status(), Some((PRESENCE.into(), false)), "then Touch ID confirms it");
+        let (mut v, rx, _) = BuildView::for_tests(snap(), true);
+        v.on_key(key('j'));
         v.on_key(key('4'));
-        assert!(v.pending.is_none(), "no fourth option");
+        assert!(sent(&rx).is_empty() && v.pending.is_none(), "no fourth option");
+    }
+
+    #[test]
+    fn enter_never_closes_the_details_and_q_goes_back_one_level() {
+        let (mut v, _, _) = BuildView::for_tests(snap(), true);
+        v.on_key(code(KeyCode::Enter));
+        assert!(v.details);
+        v.on_key(code(KeyCode::Enter));
+        assert!(v.details, "enter does nothing in the details");
+        assert!(v.on_key(key('q')));
+        assert!(!v.details, "q closes the details first");
+        assert!(!v.on_key(key('q')), "then q leaves the view");
     }
 
     #[test]
@@ -927,17 +1189,25 @@ mod tests {
     }
 
     #[test]
-    fn without_a_presence_check_only_deny_is_sent() {
-        let (mut v, rx, _) = BuildView::for_tests(snap(), false);
-        for k in ['y', 'y', 'a'] {
-            v.on_key(key(k));
-            assert!(v.input.is_none(), "{k}");
-        }
-        assert!(sent(&rx).is_empty());
+    fn without_a_presence_check_approvals_are_refused_and_answers_are_sent() {
+        let (mut v, rx, tx) = BuildView::for_tests(snap(), false);
+        v.on_key(key('y'));
+        assert!(v.pending.is_none() && sent(&rx).is_empty());
         assert_eq!(v.status(), Some((NO_CHECK.into(), true)));
-        v.on_key(key('d'));
-        v.on_key(key('d'));
+        assert!(!v.keys().contains(&("y", "approve")));
+        v.on_key(key('n'));
+        v.on_key(key('y'));
         assert_eq!(sent(&rx), vec![Action::Deny { task: 3 }]);
+        tx.send(Msg::Done(Ok("Denied.".into()))).unwrap();
+        v.tick();
+        v.on_key(key('j'));
+        v.on_key(key('1'));
+        assert_eq!(sent(&rx), vec![Action::Pick { task: 7, label: "Twilio".into() }]);
+        assert_eq!(v.status(), Some(("Sending…".into(), false)), "no Touch ID to wait for");
+        tx.send(Msg::Done(Ok("sent".into()))).unwrap();
+        v.tick();
+        v.on_key(key('a'));
+        assert!(v.input.is_some(), "a typed answer works too");
     }
 
     #[test]
@@ -1086,7 +1356,7 @@ mod tests {
         // This computer can't ask: refused at once with the view's message, and nothing runs.
         let (run, log) = fake_runner(Presence::Confirmed);
         let (mut v, _, _) = BuildView::for_tests_with(snap(), false, run);
-        for line in ["approve 3", "answer 7 Twilio", "idea gift cards", "task fix the cart", "new cafe a menu app", "mode autonomous", "autoanswer on", "accept 1"] {
+        for line in ["approve 3", "idea gift cards", "task fix the cart", "new cafe a menu app", "mode autonomous", "autoanswer on", "accept 1"] {
             v.on_key(key('/'));
             typed(&mut v, line);
             v.on_key(code(KeyCode::Enter));
@@ -1101,6 +1371,15 @@ mod tests {
         v.on_key(code(KeyCode::Enter));
         wait(&mut v);
         assert_eq!(*log.lock().unwrap(), ["decide 3 false"], "a deny needs no check");
+
+        // An answer goes on to the shell's runner, which sends it and records it in the actions log.
+        log.lock().unwrap().clear();
+        v.on_key(key('/'));
+        typed(&mut v, "answer 7 Twilio");
+        v.on_key(code(KeyCode::Enter));
+        assert_ne!(v.status(), Some((PRESENCE.into(), false)), "no Touch ID line without a check");
+        wait(&mut v);
+        assert_eq!(log.lock().unwrap().last().map(String::as_str), Some("answer 7 Twilio tapped=false"));
     }
 
     #[test]
@@ -1217,28 +1496,47 @@ mod tests {
     }
 
     #[test]
-    fn esc_keeps_the_view_open_while_a_command_runs() {
+    fn esc_and_b_leave_while_a_command_runs_and_the_next_view_shows_the_reply() {
         let (go, wait_go) = channel::<()>();
         let wait_go = std::sync::Mutex::new(wait_go);
         let run: Runner = Arc::new(move |line: &str, _: Option<&str>| {
             wait_go.lock().unwrap().recv().unwrap();
             Outcome::Reply(format!("ran {line}\nwith a second line").into())
         });
-        let (mut v, _, _) = BuildView::for_tests_with(snap(), true, run);
-        v.on_key(key('/'));
-        typed(&mut v, "status");
-        v.on_key(code(KeyCode::Enter));
-        assert!(v.running.is_some());
-        for k in [code(KeyCode::Esc), key('B')] {
-            assert!(v.on_key(k), "the view stays open");
-            assert_eq!(v.status(), Some((STILL_RUNNING.into(), true)));
+        for leave in [code(KeyCode::Esc), key('B')] {
+            let (mut v, _, _) = BuildView::for_tests_with(snap(), true, run.clone());
+            v.on_key(key('/'));
+            typed(&mut v, "status");
+            v.on_key(code(KeyCode::Enter));
+            assert!(v.running.is_some());
+            assert!(!v.on_key(leave), "the view closes while the command runs");
+            assert!(v.running.is_none());
+
+            // The dashboard opens a new view; the reply arrives after that.
+            let (mut next, _, _) = BuildView::for_tests_with(snap(), true, run.clone());
+            next.parked = v.parked;
+            drop(v);
+            next.unpark();
+            assert_eq!(next.status(), Some(("Running /status…".into(), false)), "the new view says that it still runs");
+            go.send(()).unwrap();
+            wait(&mut next);
+            assert_eq!(next.reply.as_ref().map(|r| r.text.as_str()), Some("ran /status\nwith a second line"), "the reply is kept");
+            assert!(next.status().is_none());
+            next.on_key(code(KeyCode::Esc));
+            assert!(!next.on_key(code(KeyCode::Esc)), "with nothing running, esc closes the view");
         }
-        go.send(()).unwrap();
-        wait(&mut v);
-        assert_eq!(v.reply.as_ref().map(|r| r.text.as_str()), Some("ran /status\nwith a second line"), "the reply is kept");
-        assert!(v.status().is_none());
-        v.on_key(code(KeyCode::Esc));
-        assert!(!v.on_key(code(KeyCode::Esc)), "with nothing running, esc closes the view");
+    }
+
+    #[test]
+    fn a_parked_command_line_ends_when_its_thread_is_gone() {
+        let (mut v, _, _) = BuildView::for_tests(snap(), true);
+        let (tx, rx) = channel();
+        *v.parked.lock().unwrap() = Some(Parked { rx, sent: None, running: "Running /status…".into() });
+        v.unpark();
+        assert!(v.running.is_some());
+        drop(tx);
+        v.tick();
+        assert!(v.running.is_none() && v.late.is_none(), "a reply that can never come stops blocking the view");
     }
 
     #[test]
@@ -1277,7 +1575,7 @@ mod tests {
         };
         reply(&mut v);
         assert_eq!(v.task().map(|t| t.id), Some(3), "an approval is selected");
-        for k in ['y', 'y', 'd', 'd'] {
+        for k in ['y', 'y', 'n', 'd'] {
             assert!(v.on_key(key(k)));
             assert!(v.pending.is_none(), "{k}");
         }
@@ -1333,6 +1631,48 @@ mod tests {
         }
         v.on_key(code(KeyCode::Enter));
         assert!(text(&v).contains("by jazari. It picked the worker's recommended option"));
+    }
+
+    // chat view
+    #[test]
+    fn c_and_slash_discuss_open_the_chat_view_and_esc_comes_back() {
+        use crate::chat_view::tests::FakeTalk;
+        let (mut v, _, _) = BuildView::for_tests(snap(), true);
+        let talk = Arc::new(FakeTalk::default());
+        v.talk = talk.clone();
+        let opened = |v: &mut BuildView| {
+            let start = std::time::Instant::now();
+            while !v.chat.as_ref().is_some_and(|c| c.thread.is_some()) {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                v.tick();
+                std::thread::yield_now();
+            }
+        };
+        v.on_key(key('j'));
+        v.on_key(code(KeyCode::Enter));
+        assert!(v.keys().contains(&("c/C", "discuss")));
+        v.on_key(key('c'));
+        opened(&mut v);
+        assert!(v.asking(), "q and ? are typed into the chat");
+        assert_eq!(v.keys()[0], ("enter", "send"));
+        v.on_key(code(KeyCode::Esc));
+        assert!(v.chat.is_none() && v.details && v.task().map(|t| t.id) == Some(7), "back on the details");
+        v.on_key(code(KeyCode::Esc));
+        v.on_key(key('C'));
+        opened(&mut v);
+        v.on_key(code(KeyCode::Esc));
+        v.on_key(key('/'));
+        v.line.reset("/");
+        typed(&mut v, "discuss #9 what is left?");
+        v.on_key(code(KeyCode::Enter));
+        opened(&mut v);
+        let start = std::time::Instant::now();
+        while !talk.log.lock().unwrap().iter().any(|l| l == "say 9 what is left?") {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            v.tick();
+            std::thread::yield_now();
+        }
+        assert_eq!(talk.log.lock().unwrap()[..3], ["start Task(7) Some(\"shop\")", "start Product(\"shop\") Some(\"shop\")", "start Task(9) Some(\"shop\")"]);
     }
 
 }

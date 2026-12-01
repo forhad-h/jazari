@@ -1,0 +1,283 @@
+//! The keys of each dashboard view, one table per view. The footer shows the most useful keys of
+//! the table (at most [`FOOTER_MAX`], by rank), and the `?` box lists the whole table in its order,
+//! so the two never disagree. A table can depend on the selected row: a row that waits for an
+//! answer puts `r` first.
+
+use crate::app::App;
+use crate::model::{Group, Session, Status};
+
+/// One row of a key table.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Key {
+    /// The key or keys, as the user reads them: `r`, `s/S`, `↑↓`.
+    pub keys: String,
+    pub label: String,
+    /// Lower comes first in the footer. [`LEAVE`] marks the key that leaves the view.
+    pub rank: u8,
+}
+
+/// The most keys the footer shows; the rest are in the `?` box.
+pub const FOOTER_MAX: usize = 8;
+/// The rank of the key that quits or goes back: the footer always shows it, last.
+pub const LEAVE: u8 = u8::MAX;
+
+impl Key {
+    pub fn new(keys: impl Into<String>, label: impl Into<String>, rank: u8) -> Key {
+        Key { keys: keys.into(), label: label.into(), rank }
+    }
+}
+
+/// A table whose order is its rank: the first pair is the most useful. The last pair leaves the
+/// view when it names `esc` or `q`.
+pub fn ranked<K: Into<String>, L: Into<String>>(pairs: impl IntoIterator<Item = (K, L)>) -> Vec<Key> {
+    let mut keys: Vec<Key> = pairs.into_iter().enumerate().map(|(i, (k, l))| Key::new(k, l, i.min(usize::from(LEAVE - 1)) as u8)).collect();
+    if let Some(last) = keys.last_mut()
+        && last.keys.split(['/', ' ']).any(|k| k == "esc" || k == "q")
+    {
+        last.rank = LEAVE;
+    }
+    keys
+}
+
+/// The footer's keys: the [`FOOTER_MAX`] best by rank, with the leaving key last, and whether the
+/// table has more.
+pub fn footer(keys: &[Key]) -> (Vec<&Key>, bool) {
+    let mut sorted: Vec<&Key> = keys.iter().collect();
+    sorted.sort_by_key(|k| k.rank);
+    let leave = sorted.iter().position(|k| k.rank == LEAVE).map(|i| sorted.remove(i));
+    let room = FOOTER_MAX - usize::from(leave.is_some());
+    let more = sorted.len() > room;
+    sorted.truncate(room);
+    sorted.extend(leave);
+    (sorted, more)
+}
+
+/// What the session list's table depends on.
+#[derive(Default)]
+pub struct ListState {
+    /// Prompts that wait for an answer from the dashboard, in every session.
+    pub waiting: usize,
+    /// Build questions and approvals that wait.
+    pub build: usize,
+    /// The selected row is jazari's: a team or a worker.
+    pub jazari: bool,
+    /// The selected row has not ended.
+    pub live: bool,
+    /// `r` on the selected row answers something now.
+    pub row_waits: bool,
+    pub show_ended: bool,
+    pub pinned: bool,
+    pub workers_folded: bool,
+    pub alerts_on: bool,
+    pub sort: String,
+}
+
+impl ListState {
+    pub fn of(app: &App) -> ListState {
+        let row = app.selected_session();
+        ListState {
+            waiting: app.answers.as_ref().map_or(0, |a| a.count()),
+            build: app.build_watch.as_ref().map_or(0, |w| w.waiting),
+            jazari: row.is_some_and(|s| Group::of(s) == Group::Jazari),
+            live: row.is_some_and(|s| s.status != Status::Ended),
+            row_waits: row.is_some_and(|s| row_waits(app, s)),
+            show_ended: app.show_ended,
+            pinned: app.pin.is_some(),
+            workers_folded: app.workers_folded,
+            alerts_on: app.alerts_on,
+            sort: app.sort.label().to_string(),
+        }
+    }
+}
+
+/// The session list. The selected row decides which keys come first: `r` for a row that waits for
+/// an answer, `r` and `x` for a jazari team, `t` and `x` for a live session of the user's.
+pub fn list(st: &ListState) -> Vec<Key> {
+    let (r_label, r_rank) = match () {
+        _ if st.row_waits => ("answer".to_string(), 0),
+        _ if st.waiting > 0 => (format!("answer ({} waiting)", st.waiting), 1),
+        _ if st.jazari => ("answer".to_string(), 2),
+        _ => ("answer".to_string(), 40),
+    };
+    let build = if st.build > 0 { format!("build ({} question{})", st.build, if st.build == 1 { "" } else { "s" }) } else { "build".into() };
+    vec![
+        Key::new("↑↓", "select", 10),
+        Key::new("enter", "details", 11),
+        Key::new("r", r_label, r_rank),
+        Key::new("t", "message", if st.live && !st.jazari { 12 } else { 44 }),
+        Key::new("x", "stop", if st.jazari { 3 } else if st.live { 13 } else { 45 }),
+        Key::new("X", "interrupt now", 46),
+        Key::new("o", "last reply", 14),
+        Key::new("y", "copy name+id", 20),
+        Key::new("u", "usage", 15),
+        Key::new("D", "disk cleanup", 16),
+        Key::new("B", build, if st.build > 0 { 1 } else { 21 }),
+        Key::new(",", "settings", 22),
+        Key::new("p", "share", 23),
+        Key::new("P", if st.pinned { "unpin" } else { "pin on top" }, 24),
+        Key::new("b", "board", 25),
+        Key::new("c", "launch cmd", 26),
+        Key::new("n", "new prompt", 27),
+        Key::new("a", if st.show_ended { "hide ended" } else { "show ended" }, 28),
+        Key::new("w", if st.workers_folded { "show jazari" } else { "hide jazari" }, 29),
+        Key::new("m", format!("alerts: {}", if st.alerts_on { "on" } else { "off" }), 30),
+        Key::new("s/S", format!("sort: {}", st.sort), 31),
+        Key::new("g/G", "top/bottom", 32),
+        Key::new("q", "quit", LEAVE),
+    ]
+}
+
+/// Whether `r` on the row answers something now: a prompt waiting for jazari, or a team's or
+/// worker's question or approval.
+fn row_waits(app: &App, s: &Session) -> bool {
+    if let Some(t) = s.team() {
+        return t.waiting().is_some();
+    }
+    if s.worker().is_some() {
+        return s.status.needs_user();
+    }
+    app.answers.as_ref().is_some_and(|a| !a.waiting(&s.id).is_empty())
+}
+
+/// Session details (`enter` on a session). `roles` is what `J/K` scroll; `team_run` adds `tab`.
+pub fn history(roles: bool, team_run: bool, roles_focus: bool, filter: &str) -> Vec<Key> {
+    let mut keys = vec![Key::new("↑↓", "scroll", 0), Key::new("J/K", if roles { "scroll roles" } else { "scroll details" }, 1)];
+    if team_run {
+        keys.push(Key::new("tab", if roles_focus { "J/K to details" } else { "J/K to roles" }, 2));
+    }
+    keys.extend([
+        Key::new("f", format!("filter: {filter}"), 3),
+        Key::new("o", "last reply", 4),
+        Key::new("g/G", "top/bottom", 5),
+        Key::new("y", "copy name+id", 6),
+        Key::new("b", "board", 7),
+        Key::new("q/esc", "back to the list", LEAVE),
+    ]);
+    keys
+}
+
+/// The shared board (`b`).
+pub fn board() -> Vec<Key> {
+    ranked([("↑↓", "scroll"), ("g/G", "top/bottom"), ("c", "launch command"), ("q/esc", "back")])
+}
+
+/// The usage history (`u`), or one session's runs in it (`drill`).
+pub fn usage(drill: bool, period: &str) -> Vec<Key> {
+    if drill {
+        return ranked([("↑↓", "scroll"), ("g/G", "top/bottom"), ("q/esc", "back")]);
+    }
+    ranked([
+        ("tab".to_string(), "pane".to_string()),
+        ("↑↓".into(), "move".into()),
+        ("enter".into(), "open session".into()),
+        ("p/P".into(), format!("period: {period}")),
+        ("r".into(), "resync".into()),
+        ("q/esc".into(), "back".into()),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(pairs: &[(&str, u8)]) -> Vec<Key> {
+        pairs.iter().map(|(k, r)| Key::new(*k, "x", *r)).collect()
+    }
+
+    #[test]
+    fn the_footer_shows_the_best_ranked_keys_and_the_leaving_key_last() {
+        let table = keys(&[("a", 5), ("q", LEAVE), ("b", 1), ("c", 9), ("d", 2), ("e", 3), ("f", 4), ("g", 6), ("h", 7), ("i", 8)]);
+        let (shown, more) = footer(&table);
+        let shown: Vec<&str> = shown.iter().map(|k| k.keys.as_str()).collect();
+        assert_eq!(shown, ["b", "d", "e", "f", "a", "g", "h", "q"]);
+        assert!(more);
+        let (shown, more) = footer(&table[..4]);
+        assert_eq!(shown.len(), 4);
+        assert!(!more);
+    }
+
+    #[test]
+    fn a_ranked_table_keeps_its_order_and_marks_the_way_out() {
+        let t = ranked([("↑↓", "move"), ("enter", "open"), ("q/esc", "back")]);
+        assert_eq!(t.iter().map(|k| k.rank).collect::<Vec<_>>(), [0, 1, LEAVE]);
+        let t = ranked([("y", "remove"), ("any key", "keep")]);
+        assert_eq!(t[1].rank, 1, "a confirmation has no way out of its own");
+    }
+
+    #[test]
+    fn the_selected_row_puts_its_keys_first() {
+        let first = |st: &ListState| footer(&list(st)).0.iter().take(2).map(|k| k.keys.clone()).collect::<Vec<_>>();
+        assert_eq!(first(&ListState { row_waits: true, live: true, ..Default::default() }), ["r", "↑↓"]);
+        assert_eq!(first(&ListState { jazari: true, live: true, ..Default::default() }), ["r", "x"]);
+        assert_eq!(first(&ListState { live: true, ..Default::default() }), ["↑↓", "enter"]);
+        let table = list(&ListState { live: true, ..Default::default() });
+        let (shown, more) = footer(&table);
+        assert_eq!(shown.len(), FOOTER_MAX);
+        assert!(more && shown.last().is_some_and(|k| k.keys == "q"));
+    }
+
+    /// The chars a table names: `s/S` names `s` and `S`, `1-4` names 1 to 4, and `↑↓` names `j`
+    /// and `k`, which move like the arrows.
+    fn named(table: &[Key]) -> Vec<char> {
+        let mut out = Vec::new();
+        for k in table {
+            for part in k.keys.split(['/', ' ']) {
+                let chars: Vec<char> = part.chars().collect();
+                match chars.as_slice() {
+                    [c] => out.push(*c),
+                    [a, '-', b] => out.extend(*a..=*b),
+                    ['↑', '↓'] => out.extend(['j', 'k']),
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
+    /// The chars that the `match` arms of `src` handle, in arms whose line contains `scope`.
+    fn handled(src: &str, scope: &str) -> Vec<char> {
+        let mut out = Vec::new();
+        for line in src.lines().filter(|l| l.contains(scope) && l.contains("=>")) {
+            let mut rest = line.split("=>").next().unwrap_or("");
+            while let Some(i) = rest.find("Char(") {
+                rest = &rest[i + 5..];
+                // `Char('x')`, `Char('x' | 'y')` or `Char(k @ ('x' | 'X'))`; a range is a digit key.
+                let inner = &rest[..rest.find(')').unwrap_or(rest.len())];
+                if !inner.contains("..=") {
+                    out.extend(inner.split('\'').skip(1).step_by(2).filter_map(|c| c.chars().next()));
+                }
+            }
+        }
+        out
+    }
+
+    fn assert_named(view: &str, table: &[Key], handled: Vec<char>, hidden: &[char]) {
+        let named = named(table);
+        assert!(!handled.is_empty(), "{view}: no keys found in the source");
+        for c in handled {
+            assert!(named.contains(&c) || hidden.contains(&c), "{view}: `{c}` is handled but not in the key table");
+        }
+    }
+
+    const APP: &str = include_str!("app.rs");
+
+    #[test]
+    fn every_key_the_main_views_handle_is_in_their_table() {
+        // `h` and `l` move like the arrows, and space pages down: they stay out of the tables.
+        assert_named("list", &list(&ListState::default()), handled(APP, "(View::List"), &['h', 'l']);
+        assert_named("details", &history(false, true, false, "all"), handled(APP, "View::History"), &['h', 'l', ' ']);
+        assert_named("board", &board(), handled(APP, "View::Board"), &['h', 'b', ' ']);
+        let both: Vec<Key> = usage(true, "").into_iter().chain(usage(false, "")).collect();
+        assert_named("usage", &both, handled(include_str!("usage.rs"), "KeyCode::Char"), &['h', 'l', ' ', 'u']);
+        let clean = crate::clean_view::CleanView::for_tests(Vec::new());
+        // `x` removes like enter, `r` rescans like `R`, and `D` and `h` go back like esc.
+        assert_named("disk", &ranked(clean.keys()), handled(include_str!("clean_view.rs"), "KeyCode::Char"), &['x', 'r', 'D', 'h', 'y', 'Y']);
+    }
+
+    #[test]
+    fn q_leaves_every_sub_view_and_only_the_list_quits() {
+        assert!(APP.contains("(View::List, KeyCode::Char('q')) => return Action::Quit"));
+        assert_eq!(APP.matches("Action::Quit").count(), 2, "the list's q, and the run loop that ends on it");
+        assert!(!APP.contains("(View::List, KeyCode::Esc) => return Action::Quit"));
+    }
+}

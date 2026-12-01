@@ -257,6 +257,11 @@ pub fn schema() {
 }
 
 pub fn print(r: &QueryResult, format: Format) {
+    print_or(r, format, "(no rows)");
+}
+
+/// [`print`], with the line that a table shows when it has no rows.
+pub fn print_or(r: &QueryResult, format: Format, empty: &str) {
     match format {
         Format::Json => {
             let rows: Vec<Value> = r
@@ -273,7 +278,7 @@ pub fn print(r: &QueryResult, format: Format) {
                 println!("{}", cells.join(","));
             }
         }
-        Format::Table => print_table(r),
+        Format::Table => print_table(r, empty),
     }
 }
 
@@ -307,9 +312,9 @@ fn human(v: &Value) -> String {
     }
 }
 
-fn print_table(r: &QueryResult) {
+fn print_table(r: &QueryResult, empty: &str) {
     if r.rows.is_empty() {
-        println!("(no rows)");
+        println!("{empty}");
         return;
     }
     let cells: Vec<Vec<String>> = r.rows.iter().map(|row| row.iter().map(human).collect()).collect();

@@ -109,7 +109,7 @@ fn status_glyph(s: Status, tick: u64) -> &'static str {
     }
 }
 
-fn fmt_duration(secs: f64) -> String {
+pub(crate) fn fmt_duration(secs: f64) -> String {
     let s = secs.max(0.0) as u64;
     match s {
         0..60 => format!("{s}s"),
@@ -195,110 +195,49 @@ pub fn draw(f: &mut Frame, app: &App) {
         f.render_widget(Paragraph::new(line), status_area);
     }
 
-    let keys: Vec<(&str, String)> = match (app.view, app.selected_session()) {
+    use crate::keys::{Key, ranked};
+    let keys: Vec<Key> = match (app.view, app.selected_session()) {
         (View::Usage, _) if app.usage.drill.is_some() => {
             draw_drill(f, body, &app.usage);
-            vec![("↑↓", "scroll".into()), ("esc", "back".into()), ("q", "quit".into())]
+            crate::keys::usage(true, "")
         }
         (View::Usage, _) => {
             draw_usage(f, body, &app.usage);
-            vec![
-                ("tab", "pane".into()),
-                ("↑↓", "move".into()),
-                ("enter", "open session".into()),
-                ("p/P", format!("period: {}", app.usage.period_label())),
-                ("r", "resync".into()),
-                ("esc", "back".into()),
-                ("q", "quit".into()),
-            ]
+            crate::keys::usage(false, &app.usage.period_label())
         }
         (View::Build, _) if app.build.is_some() => {
             let build = app.build.as_ref().unwrap();
             crate::build_ui::draw(f, body, build);
-            // `q` goes into the command line or a box, so it quits only when none is open.
-            let quit = (!build.asking()).then(|| ("q", "quit".to_string()));
-            build.keys().into_iter().map(|(k, label)| (k, label.to_string())).chain(quit).collect()
+            ranked(build.keys())
         }
         (View::Settings, _) if app.settings.is_some() => {
             let settings = app.settings.as_ref().unwrap();
             crate::settings_view::draw(f, body, settings);
-            settings.keys().into_iter().map(|(k, label)| (k, label.to_string())).chain([("q", "quit".to_string())]).collect()
+            ranked(settings.keys())
         }
         (View::Clean, _) if app.clean.is_some() => {
             let clean = app.clean.as_ref().unwrap();
             draw_clean(f, body, clean, app.system.as_ref(), app.tick);
-            clean.keys().into_iter().map(|(k, label)| (k, label.to_string())).chain([("q", "quit".to_string())]).collect()
+            ranked(clean.keys())
         }
         (View::History, Some(s)) => {
             draw_history(f, body, app, s);
             let team_run = s.team().is_some_and(|t| t.lead.is_some());
-            let jk = if app.scrolls_roles() { "scroll roles" } else { "scroll details" };
-            let mut keys = vec![("↑↓", "scroll".into()), ("J/K", jk.into())];
-            if team_run {
-                keys.push(("tab", if app.roles_focus { "J/K to details" } else { "J/K to roles" }.into()));
-            }
-            keys.extend([
-                ("f", format!("filter: {}", app.history_filter.label())),
-                ("o", "last reply".into()),
-                ("g/G", "top/bottom".into()),
-                ("y", "copy name+id".into()),
-                ("b", "board".into()),
-                ("esc", "back".into()),
-                ("q", "quit".into()),
-            ]);
-            keys
+            crate::keys::history(app.scrolls_roles(), team_run, app.roles_focus, app.history_filter.label())
         }
         (View::Board, _) => {
             draw_board(f, body, app);
-            vec![
-                ("↑↓", "scroll".into()),
-                ("g/G", "top/bottom".into()),
-                ("c", "launch command".into()),
-                ("esc", "back".into()),
-                ("q", "quit".into()),
-            ]
+            crate::keys::board()
         }
         _ => {
             draw_list(f, body, app, &listed);
-            let ended = if app.show_ended { "hide ended" } else { "show ended" };
-            // A prompt waiting for an answer comes first, so a narrow footer still shows it.
-            let waiting = app.answers.as_ref().map_or(0, |a| a.count());
-            let mut first = if waiting > 0 { vec![("r", format!("answer ({waiting} waiting)"))] } else { Vec::new() };
-            // Build questions come next, for the same reason.
-            let build = app.build_watch.as_ref().map_or(0, |w| w.waiting);
-            if build > 0 {
-                first.push(("B", format!("build ({build} question{})", if build == 1 { "" } else { "s" })));
-            }
-            first.into_iter().chain([
-                ("↑↓", "select".into()),
-                ("enter", "details".into()),
-                ("o", "last reply".into()),
-                ("y", "copy name+id".into()),
-                ("u", "usage".into()),
-                ("t/x", "message/stop".into()),
-                ("D", "disk cleanup".into()),
-                ("B", "build".into()),
-                (",", "settings".into()),
-                ("p", "share".into()),
-                ("P", if app.pin.is_some() { "unpin" } else { "pin on top" }.into()),
-                ("b", "board".into()),
-                ("c", "launch cmd".into()),
-                ("n", "new prompt".into()),
-                ("a", ended.into()),
-                ("w", if app.workers_folded { "show jazari" } else { "hide jazari" }.into()),
-                ("m", format!("alerts: {}", if app.alerts_on { "on" } else { "off" })),
-                ("s/S", format!("sort: {}", app.sort.label())),
-                ("q", "quit".into()),
-            ])
-            // With questions waiting, the first hints already name `B`.
-            .filter(|(k, label)| !(build > 0 && *k == "B" && label == "build"))
-            .collect()
+            crate::keys::list(&crate::keys::ListState::of(app))
         }
     };
     let keys = match &app.reply {
         Some(reply) => {
             crate::reply_view::draw(f, body, reply);
-            reply.keys()
+            ranked(reply.keys())
         }
         None => keys,
     };
@@ -306,52 +245,52 @@ pub fn draw(f: &mut Frame, app: &App) {
     let keys = match (&app.share, &app.prompt_view, &app.rules_picker) {
         (Some(share), ..) => {
             draw_share(f, body, share, app.badges.as_ref(), app.cell_aspect, app.tick);
-            share.keys().into_iter().map(|(k, label)| (k, label.to_string())).collect()
+            ranked(share.keys())
         }
         (None, Some(view), _) => {
             draw_prompt_view(f, body, view, app.tick);
-            view.keys().into_iter().map(|(k, label)| (k, label.to_string())).collect()
+            ranked(view.keys())
         }
         (None, None, Some(picker)) => {
             draw_rules_picker(f, body, picker);
             if picker.deleting.is_some() {
-                vec![("y", "delete".into()), ("any key", "keep".into())]
+                ranked([("y", "delete"), ("any key", "keep")])
             } else if picker.versions.is_some() && picker.mode.is_none() {
-                vec![("↑↓", "move".into()), ("enter", "restore".into()), ("esc", "back".into())]
+                ranked([("↑↓", "move"), ("enter", "restore"), ("q/esc", "back")])
             } else if picker.mode.is_some() {
-                let mut keys = vec![("↑↓", "move".into()), ("1-3", "pick".into()), ("enter", "copy".into()), ("esc", "back".into())];
+                let mut keys = vec![("↑↓", "move"), ("1-3", "pick"), ("enter", "copy"), ("c", "close"), ("q/esc", "back")];
                 if picker.project.is_some() {
-                    keys.insert(3, ("s", "save for project".into()));
+                    keys.insert(3, ("s", "save for project"));
                 }
-                keys
+                ranked(keys)
             } else {
                 let mut keys = vec![
-                    ("↑↓", "move".into()),
-                    (picker_digits.as_str(), "tick".into()),
-                    ("enter", "next".into()),
-                    ("n", if picker.library.get(picker.cursor).is_some_and(|r| r.kind == crate::rules::Kind::Skill) { "new skill" } else { "new prompt" }.into()),
-                    ("e", "edit".into()),
-                    ("d", "delete".into()),
-                    ("v", "versions".into()),
-                    ("esc", "cancel".into()),
+                    ("↑↓", "move"),
+                    (picker_digits.as_str(), "tick"),
+                    ("enter", "next"),
+                    ("n", if picker.library.get(picker.cursor).is_some_and(|r| r.kind == crate::rules::Kind::Skill) { "new skill" } else { "new prompt" }),
+                    ("e", "edit"),
+                    ("d", "delete"),
+                    ("v", "versions"),
+                    ("q/esc", "close"),
                 ];
                 if picker.restorable.is_some() {
-                    keys.insert(7, ("u", "undo delete".into()));
+                    keys.insert(7, ("u", "undo delete"));
                 }
                 if picker.project.is_some() {
-                    keys.insert(3, ("s", "save for project".into()));
+                    keys.insert(3, ("s", "save for project"));
                 }
-                keys
+                ranked(keys)
             }
         }
         (None, None, None) => keys,
     };
     let keys = if let Some(v) = &app.answer_view {
-        v.keys()
+        ranked(v.keys())
     } else if app.compose.is_some() {
-        vec![("enter", "send".into()), ("ctrl+v", "paste image".into()), ("esc", "cancel".into())]
+        ranked([("enter", "send"), ("ctrl+v", "paste image"), ("esc", "cancel")])
     } else if let Some(c) = &app.control {
-        vec![("y", if c.interrupt { "interrupt now" } else { "stop" }.into()), ("any key", "keep it running".into())]
+        ranked([("y", if c.interrupt { "interrupt now" } else { "stop" }), ("any key", "keep it running")])
     } else {
         keys
     };
@@ -362,10 +301,10 @@ pub fn draw(f: &mut Frame, app: &App) {
     } else if let Some(c) = &app.control {
         draw_control(f, body, c);
     }
-    // The box lists the very pairs the footer would show, so the two never disagree.
+    // The box lists the whole table that the footer shows the best of, so the two never disagree.
     let keys = if app.keys_open {
         draw_keys(f, body, &keys);
-        vec![("esc", "close".to_string())]
+        ranked([("esc", "close")])
     } else {
         keys
     };
@@ -391,19 +330,22 @@ pub fn draw(f: &mut Frame, app: &App) {
     f.render_widget(Paragraph::new(key_hints(&keys, footer.width as usize)), footer);
 }
 
-/// The footer's `key label` pairs, in order of importance, cut to `width`. When they don't all
-/// fit, the last pair (quit or back) still shows, followed by `? more`, which opens the full list.
-fn key_hints(keys: &[(&str, String)], width: usize) -> Line<'static> {
-    let pair = |(k, label): &(&str, String)| [k.to_string().bold(), format!(" {label}  ").fg(MUTED)];
-    let pair_width = |p: &(&str, String)| p.0.chars().count() + p.1.chars().count() + 3;
+/// The footer: the best keys of the view's table by rank (see [`crate::keys::footer`]), cut to
+/// `width`. When some are left out, the last pair (quit or back) still shows, followed by
+/// `? more`, which opens the whole table.
+fn key_hints(table: &[crate::keys::Key], width: usize) -> Line<'static> {
+    let (shown, hidden) = crate::keys::footer(table);
+    let keys: Vec<(&str, &str)> = shown.iter().map(|k| (k.keys.as_str(), k.label.as_str())).collect();
+    let pair = |(k, label): &(&str, &str)| [k.to_string().bold(), format!(" {label}  ").fg(MUTED)];
+    let pair_width = |p: &(&str, &str)| p.0.chars().count() + p.1.chars().count() + 3;
+    let more = ("?", "more");
     let total = 1 + keys.iter().map(pair_width).sum::<usize>();
     let mut spans = vec![Span::raw(" ")];
-    if total <= width {
+    if !hidden && total <= width {
         spans.extend(keys.iter().flat_map(pair));
         return Line::from(spans);
     }
     let Some((last, rest)) = keys.split_last() else { return Line::default() };
-    let more = ("?", "more".to_string());
     let mut room = width.saturating_sub(1 + pair_width(last) + pair_width(&more));
     for p in rest {
         let w = pair_width(p);
@@ -420,10 +362,11 @@ fn key_hints(keys: &[(&str, String)], width: usize) -> Line<'static> {
 
 /// The `?` box: every key of the current view with what it does, in as many columns as the
 /// height needs.
-fn draw_keys(f: &mut Frame, area: Rect, keys: &[(&str, String)]) {
-    if keys.is_empty() || area.height < 3 {
+fn draw_keys(f: &mut Frame, area: Rect, table: &[crate::keys::Key]) {
+    if table.is_empty() || area.height < 3 {
         return;
     }
+    let keys: Vec<(&str, &str)> = table.iter().map(|k| (k.keys.as_str(), k.label.as_str())).collect();
     let key_w = keys.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(0);
     let label_w = keys.iter().map(|(_, l)| l.chars().count()).max().unwrap_or(0);
     let rows = keys.len().min(area.height as usize - 2);
@@ -671,8 +614,42 @@ fn draw_clean(f: &mut Frame, area: Rect, v: &crate::clean_view::CleanView, sys: 
         (lines, rows)
     });
     let guide_rows = guide.as_ref().map_or(0, |g| g.1);
-    let [list, guide_area, status] =
-        Layout::vertical([Constraint::Min(3), Constraint::Length(guide_rows), Constraint::Length(status_lines)]).areas(inner);
+    // The summary line on top and the space map under the list (see `CleanView::map_lines`).
+    // A line too wide for the view breaks before the split of what is not explained.
+    let summary: Vec<String> = match v.summary() {
+        Some(l) if l.chars().count() + 1 > inner.width as usize && l.contains(" (") => l.splitn(2, " (").enumerate().map(|(i, p)| if i == 0 { p.to_string() } else { format!("({p}") }).collect(),
+        Some(l) => vec![l],
+        None => Vec::new(),
+    };
+    let summary_rows = if summary.is_empty() { 0 } else { summary.len() as u16 + 1 };
+    let map = v.map_lines();
+    const MAP_MAX: usize = 6;
+    let map_rows = if map.is_empty() { 0 } else { map.len().min(MAP_MAX) as u16 + 2 };
+    let [summary_area, list, map_area, guide_area, status] = Layout::vertical([
+        Constraint::Length(summary_rows),
+        Constraint::Min(3),
+        Constraint::Length(map_rows),
+        Constraint::Length(guide_rows),
+        Constraint::Length(status_lines),
+    ])
+    .areas(inner);
+    let summary: Vec<Line> = summary.into_iter().map(|l| Line::from(Span::styled(format!(" {l}"), Style::new().bold()))).collect();
+    f.render_widget(Paragraph::new(summary).wrap(Wrap { trim: false }), summary_area);
+    if !map.is_empty() {
+        let total: u64 = v.map.iter().map(|i| i.bytes).sum();
+        let mut head = vec![Span::styled(" Not explained · the largest folders no item covers (report only)", Style::new().fg(MUTED).bold())];
+        if total > 0 {
+            head.push(dim(format!("  {}", fmt_bytes(total))));
+        }
+        let mut lines = vec![Line::from(head)];
+        let more = map.len().saturating_sub(MAP_MAX);
+        let shown = if more > 0 { MAP_MAX - 1 } else { MAP_MAX };
+        lines.extend(map.iter().take(shown).map(|l| Line::from(dim(format!("   {l}")))));
+        if more > 0 {
+            lines.push(Line::from(dim(format!("   … {} more in `jazari watch clean`", more + 1))));
+        }
+        f.render_widget(Paragraph::new(lines), map_area);
+    }
     if let (Some((lines, _)), Some(item)) = (guide, v.items.get(v.selected)) {
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
@@ -735,7 +712,8 @@ fn draw_clean(f: &mut Frame, area: Rect, v: &crate::clean_view::CleanView, sys: 
     let mut out = Vec::new();
     let spin = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][(tick as usize) % 10];
     if let Some(q) = v.question() {
-        out.push(Line::from(Span::styled(format!(" {q}  y to remove, any other key keeps it"), Style::new().fg(Color::Yellow).bold())));
+        let yes = if v.confirm == Some(crate::clean_view::Confirm::AskClaude) { "y asks, any other key cancels" } else { "y removes, any other key keeps it" };
+        out.push(Line::from(Span::styled(format!(" {q}  {yes}"), Style::new().fg(Color::Yellow).bold())));
     } else if v.running {
         out.push(Line::from(dim(format!(" {spin} removing…"))));
     } else if v.judging {
@@ -770,7 +748,11 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, listed: &[&Session]) {
 }
 
 fn draw_empty(f: &mut Frame, area: Rect, app: &App) {
-    let msg = if app.hooks_installed {
+    draw_empty_with(f, area, app.hooks_installed);
+}
+
+fn draw_empty_with(f: &mut Frame, area: Rect, hooks_installed: bool) {
+    let msg = if hooks_installed {
         vec![
             Line::from("No sessions yet.".bold()),
             Line::from(""),
@@ -781,7 +763,11 @@ fn draw_empty(f: &mut Frame, area: Rect, app: &App) {
                 "c".bold(),
                 " to copy a command that starts Claude Code with coordination or other prompts.".fg(MUTED),
             ]),
+            Line::from(""),
         ]
+        .into_iter()
+        .chain(next_steps())
+        .collect()
     } else {
         vec![
             Line::from("jazari hooks are not installed.".bold()),
@@ -795,6 +781,25 @@ fn draw_empty(f: &mut Frame, area: Rect, app: &App) {
     let height = msg.len() as u16;
     let [_, mid, _] = Layout::vertical([Constraint::Fill(1), Constraint::Length(height), Constraint::Fill(1)]).areas(inner);
     f.render_widget(Paragraph::new(msg).alignment(Alignment::Center), mid);
+}
+
+/// The "Next" block of the empty session list: the Build view and Telegram, with the commands that
+/// start them. Every line is padded to the same width, so the centered block keeps one left edge.
+fn next_steps() -> Vec<Line<'static>> {
+    let rows: [(&str, &str); 3] = [
+        ("B", "opens the Build view: AI roles build a product from your idea"),
+        ("jazari build new <name> \"<idea>\"", "starts a product in a new git repo"),
+        ("jazari build telegram pair", "connects Telegram, to answer and approve from your phone"),
+    ];
+    let key_w = rows.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(0);
+    let width = rows.iter().map(|(_, t)| key_w + 2 + t.chars().count()).max().unwrap_or(0);
+    let pad = |used: usize| " ".repeat(width.saturating_sub(used));
+    let mut lines = vec![Line::from(vec!["Next".bold(), Span::raw(pad(4))])];
+    for (key, text) in rows {
+        let used = key_w + 2 + text.chars().count();
+        lines.push(Line::from(vec![format!("{key:<key_w$}  ").fg(ACCENT).bold(), text.fg(MUTED), Span::raw(pad(used))]));
+    }
+    lines
 }
 
 /// The launch command to copy by hand, drawn without borders so a mouse selection copies only the
@@ -899,6 +904,7 @@ fn draw_rules_picker(f: &mut Frame, area: Rect, picker: &crate::app::RulesPicker
             lines.extend([
                 Line::from(""),
                 Line::from(vec![Span::styled("Prompts", Style::new().bold()), dim(" · rules added to the session's system prompt")]),
+                locked_jazari_row(),
             ]);
             // The skills follow the prompts under a heading of their own.
             let first_skill = picker.library.iter().position(|r| r.kind == crate::rules::Kind::Skill);
@@ -983,6 +989,17 @@ fn draw_rules_picker(f: &mut Frame, area: Rect, picker: &crate::app::RulesPicker
     let visible = inner.height as usize;
     let scroll = (cursor_line + 2).saturating_sub(visible).min(body_len.saturating_sub(1));
     f.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), inner);
+}
+
+/// The row for "Working with jazari" at the top of the prompts: every launch file starts with it,
+/// so it shows as ticked and the cursor never lands on it.
+pub(crate) fn locked_jazari_row() -> Line<'static> {
+    Line::from(vec![
+        Span::raw("    "),
+        Span::styled("[x] ", Style::new().fg(MUTED)),
+        Span::styled("Working with jazari", Style::new().fg(MUTED).bold()),
+        Span::styled(" · always on", Style::new().fg(MUTED)),
+    ])
 }
 
 /// Where the picker's ticks come from, and what `s` saves them for.
@@ -3024,11 +3041,8 @@ mod tests {
         assert!(rows[row("Plan")].contains("running") && rows[row("Explore")].contains("done"));
     }
 
-    fn list_keys() -> Vec<(&'static str, String)> {
-        [("r", "answer (2 waiting)"), ("↑↓", "select"), ("enter", "details"), ("y", "copy name+id"), ("u", "usage"), ("t/x", "message/stop"), ("D", "disk cleanup"), ("B", "build"), ("p", "share"), ("q", "quit")]
-            .into_iter()
-            .map(|(k, l)| (k, l.to_string()))
-            .collect()
+    fn list_keys() -> Vec<crate::keys::Key> {
+        crate::keys::ranked([("r", "answer (2 waiting)"), ("↑↓", "select"), ("enter", "details"), ("y", "copy name+id"), ("u", "usage"), ("t", "message"), ("D", "disk cleanup"), ("q", "quit")])
     }
 
     fn line_text(l: &Line) -> String {
@@ -3046,8 +3060,18 @@ mod tests {
             assert!(line.width() <= width, "{width}: {text:?}");
             assert!(text.starts_with(" r answer (2 waiting)  "), "the most important key comes first: {text:?}");
             assert!(text.trim_end().ends_with("q quit  ? more"), "quit stays, then `? more`: {text:?}");
-            assert!(!text.contains("p share"), "{width}: the later keys are left out");
+            assert!(!text.contains("D disk"), "{width}: the later keys are left out");
         }
+    }
+
+    #[test]
+    fn the_footer_holds_at_most_eight_keys_and_the_rest_are_behind_more() {
+        let mut keys = list_keys();
+        keys.insert(7, crate::keys::Key::new("p", "share", 7));
+        keys.insert(8, crate::keys::Key::new("b", "board", 8));
+        let text = line_text(&key_hints(&keys, 500));
+        assert!(text.contains("D disk cleanup") && !text.contains("p share") && !text.contains("b board"), "{text:?}");
+        assert!(text.trim_end().ends_with("q quit  ? more"), "{text:?}");
     }
 
     #[test]
@@ -3057,10 +3081,37 @@ mod tests {
             let rows = screen(w, h, |f| draw_keys(f, f.area(), &keys));
             let all = rows.join("|");
             assert!(all.contains("Keys") && all.contains("esc close"), "{w}x{h}: {all}");
-            for (k, label) in &keys {
+            for crate::keys::Key { keys: k, label, .. } in &keys {
                 assert!(rows.iter().any(|r| r.contains(&format!("{k}  ")) && r.contains(label.as_str())), "{w}x{h}: {k} {label} missing");
             }
         }
+    }
+
+    #[test]
+    fn the_launch_picker_shows_working_with_jazari_as_always_on() {
+        let r = |k: &str, kind| crate::rules::Rule::new(k.into(), format!("{k} title"), format!("{k} summary"), "b".into(), false, kind);
+        let library = vec![r("coordination", crate::rules::Kind::Prompt), r("easy-english", crate::rules::Kind::Skill)];
+        let picker = crate::app::RulesPicker { library, ticked: vec![true, false], cursor: 0, mode: None, deleting: None, versions: None, restorable: None, project: None };
+        for (w, h) in [(182, 37), (110, 33)] {
+            let rows = screen(w, h, |f| draw_rules_picker(f, f.area(), &picker));
+            let row = |needle: &str| rows.iter().position(|r| r.contains(needle)).unwrap_or_else(|| panic!("{w}x{h}: {needle} missing"));
+            assert!(row("[x] Working with jazari · always on") < row("1 [x] coordination title"), "{w}x{h}: the locked row comes first and takes no digit");
+        }
+    }
+
+    #[test]
+    fn the_empty_session_list_shows_the_next_steps() {
+        for (w, h) in [(182, 37), (110, 33)] {
+            let rows = screen(w, h, |f| draw_empty_with(f, f.area(), true));
+            let all = rows.join("\n");
+            for needle in ["No sessions yet.", "Next", "B ", "Build view", "jazari build new <name> \"<idea>\"", "jazari build telegram pair"] {
+                assert!(all.contains(needle), "{w}x{h}: {needle} missing");
+            }
+            let col = |needle: &str| rows.iter().find_map(|r| r.find(needle)).unwrap();
+            assert_eq!(col("jazari build new"), col("jazari build telegram"), "{w}x{h}: the block keeps one left edge");
+        }
+        let rows = screen(110, 33, |f| draw_empty_with(f, f.area(), false));
+        assert!(!rows.join("").contains("Next"), "without hooks, installing them comes first");
     }
 
     #[test]

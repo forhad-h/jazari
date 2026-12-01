@@ -196,16 +196,28 @@ pub fn args(task: &Task, s: &Setup) -> Vec<String> {
 /// code. Only a Claude run gets the login token (`with_token`); checks and git never do.
 pub trait Runner {
     fn run(&self, container: &str, workdir: &str, command: &[String], with_token: bool, line: &mut dyn FnMut(&str)) -> anyhow::Result<i32>;
+
+    /// [`Runner::run`] with the Claude login token to use, for a Claude run (`Some`). The run
+    /// keeps that token to its end; the next run can get another one.
+    fn run_as(&self, container: &str, workdir: &str, command: &[String], token: Option<&str>, line: &mut dyn FnMut(&str)) -> anyhow::Result<i32> {
+        self.run(container, workdir, command, token.is_some(), line)
+    }
 }
 
 /// `docker exec` into the product's container. The Claude login token reaches docker through
 /// its environment (`-e NAME` with no value), never through its arguments.
-pub struct Docker {
-    pub token: String,
-}
+pub struct Docker;
 
 impl Runner for Docker {
+    /// A Claude run gets the token that the supervisor picked before the task ([`run_with`]), so
+    /// this runs only checks and git, which never get one.
     fn run(&self, container: &str, workdir: &str, command: &[String], with_token: bool, line: &mut dyn FnMut(&str)) -> anyhow::Result<i32> {
+        anyhow::ensure!(!with_token, "a Claude run needs the token that the supervisor picked for it");
+        self.run_as(container, workdir, command, None, line)
+    }
+
+    fn run_as(&self, container: &str, workdir: &str, command: &[String], token: Option<&str>, line: &mut dyn FnMut(&str)) -> anyhow::Result<i32> {
+        let with_token = token.is_some();
         let git = [
             "GIT_AUTHOR_NAME=jazari", "GIT_AUTHOR_EMAIL=jazari@localhost", "GIT_COMMITTER_NAME=jazari", "GIT_COMMITTER_EMAIL=jazari@localhost",
             // The repo is mounted from the host, so its owner differs from the container user.
@@ -213,8 +225,8 @@ impl Runner for Docker {
         ];
         let mut cmd = Command::new("docker");
         cmd.args(["exec", "-i", "-w", workdir]);
-        if with_token {
-            cmd.args(["-e", "CLAUDE_CODE_OAUTH_TOKEN"]).env("CLAUDE_CODE_OAUTH_TOKEN", &self.token);
+        if let Some(token) = token {
+            cmd.args(["-e", "CLAUDE_CODE_OAUTH_TOKEN"]).env("CLAUDE_CODE_OAUTH_TOKEN", token);
         }
         for g in git {
             cmd.args(["-e", g]);
@@ -502,10 +514,16 @@ impl Reader {
     }
 }
 
-/// Runs one task and reads its outcome. A worker that can't start is a failure, not an error.
-pub fn run(runner: &dyn Runner, task: &Task, s: &Setup) -> Outcome {
+/// Runs one task on the Claude token `token` (the secret of the token that the supervisor picked
+/// before the task), and reads its outcome. The run keeps this token to its end, even when the
+/// saved tokens change meanwhile. A worker that can't start is a failure, not an error.
+pub fn run_with(runner: &dyn Runner, task: &Task, s: &Setup, token: &str) -> Outcome {
     let mut reader = Reader::new(s.workdir);
-    match runner.run(s.container, s.workdir, &args(task, s), true, &mut |l| reader.line(l)) {
+    finish(runner.run_as(s.container, s.workdir, &args(task, s), Some(token), &mut |l| reader.line(l)), reader, s)
+}
+
+fn finish(ran: anyhow::Result<i32>, reader: Reader, s: &Setup) -> Outcome {
+    match ran {
         Ok(_) => reader.outcome(s.max_follow_ups),
         Err(e) => Outcome::new(Kind::Failed, format!("the worker couldn't start: {e}")),
     }
@@ -554,6 +572,33 @@ pub mod tests {
             "usage": {"input_tokens": 10, "cache_creation_input_tokens": 5, "output_tokens": 20, "cache_read_input_tokens": 300},
             "structured_output": structured})
         .to_string()
+    }
+
+    /// Records the token each run gets.
+    #[derive(Default)]
+    struct Tokens(std::cell::RefCell<Vec<Option<String>>>);
+
+    impl Runner for Tokens {
+        fn run(&self, _c: &str, _w: &str, _cmd: &[String], with_token: bool, _line: &mut dyn FnMut(&str)) -> anyhow::Result<i32> {
+            self.0.borrow_mut().push(with_token.then(|| "the runner's own".to_string()));
+            Ok(0)
+        }
+
+        fn run_as(&self, _c: &str, _w: &str, _cmd: &[String], token: Option<&str>, _line: &mut dyn FnMut(&str)) -> anyhow::Result<i32> {
+            self.0.borrow_mut().push(token.map(String::from));
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn each_run_gets_the_token_it_is_given() {
+        let r = Tokens::default();
+        let s = Setup { container: "c", workdir: "/w", base: "main", model: "m", max_turns: 1, system_prompt: "", max_follow_ups: 0, read_only: false };
+        run_with(&r, &task(), &s, "token-a");
+        run_with(&r, &task(), &s, "token-b");
+        assert_eq!(*r.0.borrow(), [Some("token-a".to_string()), Some("token-b".to_string())]);
+        let refused = Docker.run("c", "/w", &["true".to_string()], true, &mut |_| {});
+        assert!(refused.is_err(), "a Claude run never starts without the token picked for it");
     }
 
     fn read(lines: &[String]) -> Outcome {

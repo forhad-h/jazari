@@ -62,11 +62,13 @@ pub struct Message {
     /// The last status line.
     pub detail: String,
     pub updated: f64,
+    /// The saved Telegram bot it came through; None for `default` and for messages from elsewhere.
+    pub bot: Option<String>,
 }
 
-const MESSAGE_COLUMNS: &str = "id, channel, update_id, chat_message_id, ack_message_id, card, received, text, kind, tapped, product, task, run, status, effect, detail, updated, chat, form, reply_to, redacted";
+const MESSAGE_COLUMNS: &str = "id, channel, update_id, chat_message_id, ack_message_id, card, received, text, kind, tapped, product, task, run, status, effect, detail, updated, chat, form, reply_to, redacted, bot";
 /// How many columns [`MESSAGE_COLUMNS`] has.
-const MESSAGE_COLUMN_COUNT: usize = 21;
+const MESSAGE_COLUMN_COUNT: usize = 22;
 
 fn message_from(r: &rusqlite::Row) -> rusqlite::Result<Message> {
     Ok(Message {
@@ -91,6 +93,7 @@ fn message_from(r: &rusqlite::Row) -> rusqlite::Result<Message> {
         form: r.get(18)?,
         reply_to: r.get(19)?,
         redacted: r.get(20)?,
+        bot: r.get(21)?,
     })
 }
 
@@ -119,7 +122,12 @@ pub struct Incoming<'a> {
     pub card: Option<i64>,
     /// jazari never acts on this message: (kind, reason). It is stored as ignored at once.
     pub refusal: Option<(&'a str, &'a str)>,
+    /// The saved Telegram bot it came through (`accounts.rs`). None means `default`.
+    pub bot: Option<&'a str>,
 }
+
+/// A stored bot: NULL in a row means `default`.
+const BOT: &str = "COALESCE(bot, 'default')";
 
 fn clock(ts: f64) -> String {
     chrono::DateTime::from_timestamp(ts as i64, 0).map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string()).unwrap_or_default()
@@ -134,11 +142,12 @@ pub fn received(store: &Store, m: &Incoming, now: f64) -> anyhow::Result<Option<
     let text = telegram::redact(m.text.trim());
     if let Some(u) = m.update_id {
         // Telegram counts update ids per bot and starts again after a week with no updates. So
-        // the same update id is a repeat only when it brings the same message from the same chat.
+        // the same update id is a repeat only when it brings the same message from the same chat
+        // through the same bot.
         let repeat: Option<(i64, String)> = c
             .query_row(
-                "SELECT id, status FROM messages WHERE chat IS ?1 AND update_id = ?2 AND chat_message_id IS ?3 AND text = ?4 ORDER BY id DESC LIMIT 1",
-                params![m.chat, u, m.chat_message_id, text],
+                &format!("SELECT id, status FROM messages WHERE chat IS ?1 AND update_id = ?2 AND chat_message_id IS ?3 AND text = ?4 AND {BOT} = ?5 ORDER BY id DESC LIMIT 1"),
+                params![m.chat, u, m.chat_message_id, text, m.bot.unwrap_or(super::accounts::DEFAULT)],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
@@ -149,9 +158,9 @@ pub fn received(store: &Store, m: &Incoming, now: f64) -> anyhow::Result<Option<
     let form = if m.form.is_empty() { "typed" } else { m.form };
     store.atomically(|| {
         c.execute(
-            "INSERT INTO messages (channel, chat, update_id, chat_message_id, form, reply_to, redacted, card, received, text, tapped, updated)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?9)",
-            params![m.channel, m.chat, m.update_id, m.chat_message_id, form, m.reply_to, text != m.text.trim(), m.card, now, text, m.tapped],
+            "INSERT INTO messages (channel, chat, update_id, chat_message_id, form, reply_to, redacted, card, received, text, tapped, updated, bot)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?9, ?12)",
+            params![m.channel, m.chat, m.update_id, m.chat_message_id, form, m.reply_to, text != m.text.trim(), m.card, now, text, m.tapped, m.bot],
         )?;
         let id = c.last_insert_rowid();
         let detail = match m.update_id {
@@ -502,9 +511,11 @@ pub struct Outgoing {
     pub tries: i64,
     pub error: Option<String>,
     pub open: bool,
+    /// The saved Telegram bot that sent it; None for `default`, and for a card not sent yet.
+    pub bot: Option<String>,
 }
 
-const CARD_COLUMNS: &str = "id, task, question, text, buttons, sent, chat_message_id, tries, error, open";
+const CARD_COLUMNS: &str = "id, task, question, text, buttons, sent, chat_message_id, tries, error, open, bot";
 
 fn card_from(r: &rusqlite::Row) -> rusqlite::Result<Outgoing> {
     let buttons: String = r.get(4)?;
@@ -519,6 +530,7 @@ fn card_from(r: &rusqlite::Row) -> rusqlite::Result<Outgoing> {
         tries: r.get(7)?,
         error: r.get(8)?,
         open: r.get(9)?,
+        bot: r.get(10)?,
     })
 }
 
@@ -548,16 +560,17 @@ pub fn card(store: &Store, id: i64) -> anyhow::Result<Option<Outgoing>> {
     Ok(store.conn().query_row(&format!("SELECT {CARD_COLUMNS} FROM cards WHERE id = ?1"), [id], card_from).optional()?)
 }
 
-/// The card whose Telegram message is `chat_message_id`: a reply to it answers its task.
-pub fn card_in_chat(store: &Store, chat_message_id: i64) -> anyhow::Result<Option<Outgoing>> {
-    Ok(store.conn().query_row(&format!("SELECT {CARD_COLUMNS} FROM cards WHERE chat_message_id = ?1"), [chat_message_id], card_from).optional()?)
+/// The card whose Telegram message is `chat_message_id` in the chat of the saved bot `bot`: a
+/// reply to it answers its task. Another bot's card with the same message id never matches.
+pub fn card_in_chat(store: &Store, bot: &str, chat_message_id: i64) -> anyhow::Result<Option<Outgoing>> {
+    Ok(store.conn().query_row(&format!("SELECT {CARD_COLUMNS} FROM cards WHERE chat_message_id = ?1 AND {BOT} = ?2"), params![chat_message_id, bot], card_from).optional()?)
 }
 
 /// What a typed reply to the chat message `chat_message_id` answers. None when that message is
 /// not a task's card. Otherwise the card's task, or the reason the reply is refused when the card
 /// is closed, so a reply to an old card never answers a newer question.
-pub fn replied_card(store: &Store, chat_message_id: i64) -> anyhow::Result<Option<Result<i64, String>>> {
-    let Some(c) = card_in_chat(store, chat_message_id)? else { return Ok(None) };
+pub fn replied_card(store: &Store, bot: &str, chat_message_id: i64) -> anyhow::Result<Option<Result<i64, String>>> {
+    let Some(c) = card_in_chat(store, bot, chat_message_id)? else { return Ok(None) };
     let Some(task) = c.task else { return Ok(None) };
     Ok(Some(if c.open { Ok(task) } else { Err(closed_reason(store, &c, "This reply is to")) }))
 }
@@ -593,8 +606,12 @@ pub fn outbox(store: &Store, now: f64) -> anyhow::Result<Vec<Outgoing>> {
 
 /// Telegram took part `part` (from 0) of a card that is sent in several parts, and that part is
 /// `chat_message_id`. A next try starts at the part after it, so no part is sent twice.
+/// The card keeps the bot that sent it ([`super::accounts::sending_bot`]).
 pub fn card_part_sent(store: &Store, id: i64, part: usize, chat_message_id: Option<i64>) -> anyhow::Result<()> {
-    store.conn().execute("UPDATE cards SET parts_sent = ?2, chat_message_id = ?3 WHERE id = ?1", params![id, part as i64 + 1, chat_message_id])?;
+    store.conn().execute(
+        "UPDATE cards SET parts_sent = ?2, chat_message_id = ?3, bot = ?4 WHERE id = ?1",
+        params![id, part as i64 + 1, chat_message_id, super::accounts::sending_bot()],
+    )?;
     Ok(())
 }
 
@@ -603,9 +620,13 @@ pub fn parts_sent(store: &Store, id: i64) -> anyhow::Result<usize> {
     Ok(store.conn().query_row("SELECT parts_sent FROM cards WHERE id = ?1", [id], |r| r.get::<_, i64>(0))? as usize)
 }
 
-/// Telegram took the card. `chat_message_id` lets later edits change it.
+/// Telegram took the card. `chat_message_id` lets later edits change it, through the bot that sent
+/// it ([`super::accounts::sending_bot`]), which the card keeps.
 pub fn card_sent(store: &Store, id: i64, chat_message_id: Option<i64>, now: f64) -> anyhow::Result<()> {
-    store.conn().execute("UPDATE cards SET sent = ?2, chat_message_id = ?3, tries = tries + 1, error = NULL WHERE id = ?1", params![id, now, chat_message_id])?;
+    store.conn().execute(
+        "UPDATE cards SET sent = ?2, chat_message_id = ?3, tries = tries + 1, error = NULL, bot = ?4 WHERE id = ?1",
+        params![id, now, chat_message_id, super::accounts::sending_bot()],
+    )?;
     Ok(())
 }
 
@@ -687,17 +708,18 @@ fn never_editable(e: &anyhow::Error) -> bool {
 /// each acknowledgement shows its message's status above jazari's reply, and each card shows its
 /// note (answered, closed, the result) and loses its buttons once it is closed. Only messages
 /// that changed since the last round are read. A failed edit doesn't stop the others: it is tried
-/// again in the next round, or given up when the chat message can never be edited.
+/// again in the next round, or given up when the chat message can never be edited. Only the
+/// messages and cards of `bot`'s own chat are edited, because a bot can't edit another bot's.
 pub fn sync<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, now: f64) -> anyhow::Result<usize> {
     let mut edits = 0;
     let c = store.conn();
     let mut st = c.prepare(&format!(
         "SELECT {MESSAGE_COLUMNS}, shown, ack_body, ack_buttons, version FROM messages
-         WHERE ack_message_id IS NOT NULL AND status != 'received' AND version != synced ORDER BY id"
+         WHERE ack_message_id IS NOT NULL AND status != 'received' AND version != synced AND {BOT} = ?1 ORDER BY id"
     ))?;
     let n = MESSAGE_COLUMN_COUNT;
     let acks = st
-        .query_map([], |r| Ok((message_from(r)?, r.get::<_, String>(n)?, r.get::<_, String>(n + 1)?, r.get::<_, String>(n + 2)?, r.get::<_, i64>(n + 3)?)))?
+        .query_map([&bot.account], |r| Ok((message_from(r)?, r.get::<_, String>(n)?, r.get::<_, String>(n + 1)?, r.get::<_, String>(n + 2)?, r.get::<_, i64>(n + 3)?)))?
         .collect::<Result<Vec<_>, _>>()?;
     let done = |id: i64, shown: &str, version: i64| c.execute("UPDATE messages SET shown = ?2, synced = ?3 WHERE id = ?1", params![id, shown, version]);
     for (m, shown, body, buttons, version) in acks {
@@ -725,8 +747,8 @@ pub fn sync<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, now: f64) -> a
             Err(e) => eprintln!("[jazari] couldn't update M{}'s reply; the next round tries again: {e}", m.id),
         }
     }
-    let mut st = c.prepare(&format!("SELECT {CARD_COLUMNS}, note FROM cards WHERE chat_message_id IS NOT NULL AND note != shown ORDER BY id"))?;
-    let cards = st.query_map([], |r| Ok((card_from(r)?, r.get::<_, String>(10)?)))?.collect::<Result<Vec<_>, _>>()?;
+    let mut st = c.prepare(&format!("SELECT {CARD_COLUMNS}, note FROM cards WHERE chat_message_id IS NOT NULL AND note != shown AND {BOT} = ?1 ORDER BY id"))?;
+    let cards = st.query_map([&bot.account], |r| Ok((card_from(r)?, r.get::<_, String>(11)?)))?.collect::<Result<Vec<_>, _>>()?;
     for (card, note) in cards {
         let Some(id) = card.chat_message_id else { continue };
         let buttons = if card.open { button_data(&card) } else { Vec::new() };
@@ -779,6 +801,29 @@ mod tests {
         let b = received(&s, &Incoming { channel: "terminal", text: "x", ..Default::default() }, 5.0).unwrap();
         assert!(a.is_some() && b.is_some() && a != b);
         assert!(understood(&s, id, "chatter", None, None, 6.0).is_err());
+    }
+
+    #[test]
+    fn message_ids_are_looked_up_only_in_the_chat_of_the_bot_that_has_them() {
+        let s = Store::memory();
+        // Each bot counts its own update ids: the same update from another bot is a new message.
+        let a = received(&s, &Incoming { bot: Some("default"), ..tg(7, "/status") }, 1.0).unwrap();
+        let b = received(&s, &Incoming { bot: Some("alerts"), ..tg(7, "/status") }, 1.0).unwrap();
+        assert!(a.is_some() && b.is_some() && a != b);
+        assert_eq!(message(&s, b.unwrap()).unwrap().unwrap().bot.as_deref(), Some("alerts"));
+        // A card sent through the default bot is found and edited only through it.
+        let t = blocked_task(&s);
+        let card = store_card(&s, None, Some(t), Some("How do we get Rust?"), "❓ How?", &[], 1.0).unwrap().unwrap();
+        card_sent(&s, card, Some(500), 1.0).unwrap();
+        assert_eq!(card_in_chat(&s, "default", 500).unwrap().map(|c| c.id), Some(card));
+        assert_eq!(card_in_chat(&s, "alerts", 500).unwrap(), None, "the new bot's message 500 is another message");
+        assert_eq!(replied_card(&s, "alerts", 500).unwrap(), None);
+        s.conn().execute("UPDATE cards SET open = 0, note = 'Answered.' WHERE id = ?1", [card]).unwrap();
+        let other = Bot::of("alerts", Fake::default());
+        assert_eq!(sync(&other, 42, &s, 2.0).unwrap(), 0, "a bot never edits another bot's card");
+        assert!(other.transport.calls.borrow().is_empty());
+        let own = Bot::new(Fake::default());
+        assert_eq!(sync(&own, 42, &s, 2.0).unwrap(), 1);
     }
 
     #[test]
@@ -887,7 +932,7 @@ mod tests {
         assert_eq!((c.tries, c.error.as_deref()), (2, Some("down")));
         card_sent(&s, id, Some(77), 101.0).unwrap();
         assert!(outbox(&s, 1e9).unwrap().is_empty());
-        assert_eq!(card_in_chat(&s, 77).unwrap().unwrap().id, id);
+        assert_eq!(card_in_chat(&s, "default", 77).unwrap().unwrap().id, id);
     }
 
     #[test]
@@ -924,7 +969,7 @@ mod tests {
         acted(&s, m, "back in the queue", 2.0).unwrap();
         acked(&s, m, Some(901), "", &[]).unwrap();
         answered(&s, m, t, 2.0).unwrap();
-        let bot = Bot { transport: Fake::default() };
+        let bot = Bot::new(Fake::default());
         assert_eq!(sync(&bot, 42, &s, 5.0).unwrap(), 1, "only the card changed");
         {
             let calls = bot.transport.calls.borrow();
@@ -982,11 +1027,11 @@ mod tests {
         let t = blocked_task(&s);
         let old = store_card(&s, None, Some(t), Some("How?"), "❓ How?", &[], 1.0).unwrap().unwrap();
         card_sent(&s, old, Some(500), 1.0).unwrap();
-        assert_eq!(replied_card(&s, 500).unwrap(), Some(Ok(t)));
+        assert_eq!(replied_card(&s, "default", 500).unwrap(), Some(Ok(t)));
         let new = store_card(&s, None, Some(t), Some("Image or host?"), "❓ Image or host?", &[], 2.0).unwrap().unwrap();
-        let why = replied_card(&s, 500).unwrap().unwrap().unwrap_err();
+        let why = replied_card(&s, "default", 500).unwrap().unwrap().unwrap_err();
         assert!(why.starts_with(&format!("This reply is to an old card (C{old})")) && why.contains(&format!("C{new}")), "{why}");
-        assert_eq!(replied_card(&s, 999).unwrap(), None, "not a card");
+        assert_eq!(replied_card(&s, "default", 999).unwrap(), None, "not a card");
     }
 
     /// Fails the edits of some chat messages with a given error.
@@ -1022,7 +1067,7 @@ mod tests {
             acked(&s, *id, Some(900 + i as i64), "", &[]).unwrap();
             understood(&s, *id, "command", None, None, 2.0).unwrap();
         }
-        let bot = Bot { transport: FailingEdits::default() };
+        let bot = Bot::new(FailingEdits::default());
         bot.transport.fail.borrow_mut().extend([(900, "message to edit not found"), (901, "Too Many Requests: retry after 5")]);
         assert_eq!(sync(&bot, 42, &s, 2.0).unwrap(), 1, "the third reply is edited after two failures");
         assert_eq!(edited(&bot).iter().map(|e| e.0).collect::<Vec<_>>(), [900, 901, 902]);
@@ -1043,7 +1088,7 @@ mod tests {
         understood(&s, held, "answer", Some("shop"), Some(t), 100.0).unwrap();
         acked(&s, held, Some(901), "ok\nTask #1 is back in the queue.", &buttons).unwrap();
         acted(&s, held, "back in the queue", 100.0).unwrap();
-        let bot = Bot { transport: FailingEdits::default() };
+        let bot = Bot::new(FailingEdits::default());
         sync(&bot, 42, &s, 200.0).unwrap();
         let (_, text, markup) = edited(&bot).remove(0);
         assert_eq!(text, format!("M{held} · answer to #{t} · back in the queue\n\nok\nTask #1 is back in the queue."));
