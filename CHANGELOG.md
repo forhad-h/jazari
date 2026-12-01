@@ -11,6 +11,20 @@ GitHub release. Keep each bullet to one short line.
 - `/discuss #24` or `/discuss <text>`: talk a task or a product through with follow-up questions
 - A discussion offers up to 3 ways to settle as buttons: answer the task, add an idea or a task, or save feedback or a preference
 - `/threads` lists the discussions, and `/done [settled]` closes the current one; they also work in Telegram
+- New names: `jazari build supervisor`, `jazari build job` and `/job`, `jazari watch answering on|off`; the old names still work
+- `/cancel`, `/retry` and `/top` (and `jazari build cancel|retry|top`) cancel a task, queue it again, or move it to the top
+- `jazari build ask <question>` asks about the work from the command line, like `/ask`
+- `/status`, `/new`, `/idea`, `/task`, `/job` and `/retry` say when the supervisor is not running, and how to start it
+- Commands that start work name the next command, and the command line names command lines, not slash commands
+- `/idea shop …` asks "Is 'shop' the product?" when shop is not the current product
+- An unknown product name gets the list of products, for example "No product named 'webb'. Products: web, notes."
+- The product is optional in `jazari build idea|task|mode|feedback|auto-answer|ci`; `--product` names it
+- `jazari build pause --for 2h` works like `jazari watch pause`, and `/auto-answer` works like `/autoanswer`
+- `jazari build status`, `tasks` and `limits` take `--format json`, and every `jazari build` argument has help text
+- Without Touch ID, an answer typed in the build shell is sent and recorded in the actions log; approvals still need it
+- `jazari watch status` says "No live Claude Code sessions." when there are none
+- `jazari install` ends with the next commands to run
+- Fix: `jazari update --check` no longer changes Claude Code's settings
 
 ## 1.1.7 - 2026-12-01
 
