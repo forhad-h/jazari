@@ -25,6 +25,10 @@ jazari watch focus       # free memory: choose apps to close (macOS; see "Free m
 
 Restart running Claude Code sessions after `install` so they load the hooks.
 
+When no session runs yet, the session list shows a "Next" block. It names the Build view (`B`), and
+the commands that start a product (`jazari build new <name> "<idea>"`) and connect Telegram
+(`jazari build telegram pair`).
+
 Keys in the session list:
 
 - `↑↓`/`jk` select.

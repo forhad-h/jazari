@@ -714,7 +714,11 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, listed: &[&Session]) {
 }
 
 fn draw_empty(f: &mut Frame, area: Rect, app: &App) {
-    let msg = if app.hooks_installed {
+    draw_empty_with(f, area, app.hooks_installed);
+}
+
+fn draw_empty_with(f: &mut Frame, area: Rect, hooks_installed: bool) {
+    let msg = if hooks_installed {
         vec![
             Line::from("No sessions yet.".bold()),
             Line::from(""),
@@ -725,7 +729,11 @@ fn draw_empty(f: &mut Frame, area: Rect, app: &App) {
                 "c".bold(),
                 " to copy a command that starts Claude Code with coordination or other prompts.".fg(MUTED),
             ]),
+            Line::from(""),
         ]
+        .into_iter()
+        .chain(next_steps())
+        .collect()
     } else {
         vec![
             Line::from("jazari hooks are not installed.".bold()),
@@ -739,6 +747,25 @@ fn draw_empty(f: &mut Frame, area: Rect, app: &App) {
     let height = msg.len() as u16;
     let [_, mid, _] = Layout::vertical([Constraint::Fill(1), Constraint::Length(height), Constraint::Fill(1)]).areas(inner);
     f.render_widget(Paragraph::new(msg).alignment(Alignment::Center), mid);
+}
+
+/// The "Next" block of the empty session list: the Build view and Telegram, with the commands that
+/// start them. Every line is padded to the same width, so the centered block keeps one left edge.
+fn next_steps() -> Vec<Line<'static>> {
+    let rows: [(&str, &str); 3] = [
+        ("B", "opens the Build view: AI roles build a product from your idea"),
+        ("jazari build new <name> \"<idea>\"", "starts a product in a new git repo"),
+        ("jazari build telegram pair", "connects Telegram, to answer and approve from your phone"),
+    ];
+    let key_w = rows.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(0);
+    let width = rows.iter().map(|(_, t)| key_w + 2 + t.chars().count()).max().unwrap_or(0);
+    let pad = |used: usize| " ".repeat(width.saturating_sub(used));
+    let mut lines = vec![Line::from(vec!["Next".bold(), Span::raw(pad(4))])];
+    for (key, text) in rows {
+        let used = key_w + 2 + text.chars().count();
+        lines.push(Line::from(vec![format!("{key:<key_w$}  ").fg(ACCENT).bold(), text.fg(MUTED), Span::raw(pad(used))]));
+    }
+    lines
 }
 
 /// The launch command to copy by hand, drawn without borders so a mouse selection copies only the
@@ -3036,6 +3063,21 @@ mod tests {
             let row = |needle: &str| rows.iter().position(|r| r.contains(needle)).unwrap_or_else(|| panic!("{w}x{h}: {needle} missing"));
             assert!(row("[x] Working with jazari · always on") < row("1 [x] coordination title"), "{w}x{h}: the locked row comes first and takes no digit");
         }
+    }
+
+    #[test]
+    fn the_empty_session_list_shows_the_next_steps() {
+        for (w, h) in [(182, 37), (110, 33)] {
+            let rows = screen(w, h, |f| draw_empty_with(f, f.area(), true));
+            let all = rows.join("\n");
+            for needle in ["No sessions yet.", "Next", "B ", "Build view", "jazari build new <name> \"<idea>\"", "jazari build telegram pair"] {
+                assert!(all.contains(needle), "{w}x{h}: {needle} missing");
+            }
+            let col = |needle: &str| rows.iter().find_map(|r| r.find(needle)).unwrap();
+            assert_eq!(col("jazari build new"), col("jazari build telegram"), "{w}x{h}: the block keeps one left edge");
+        }
+        let rows = screen(110, 33, |f| draw_empty_with(f, f.area(), false));
+        assert!(!rows.join("").contains("Next"), "without hooks, installing them comes first");
     }
 
     #[test]
