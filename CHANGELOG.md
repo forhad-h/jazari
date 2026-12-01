@@ -5,6 +5,8 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- A skill counts as loaded as soon as Claude calls the Skill tool, so the next step is no longer refused
+- The skill check installs a missing skill, asks at most 2 times, and then lets the work go on with a warning
 - A product's details show its roles and tasks in their own Roles box, which `J`/`K` scroll
 - The team retro leaves out checks failures from before the current jazari version, so it doesn't propose fixes for solved problems
 
