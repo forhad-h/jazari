@@ -6,6 +6,10 @@
 //! Tiers: A is rebuilt automatically and holds no data, so jazari runs it on its own once the disk
 //! reaches the warning level. B is rebuilt but slow to get back and runs only when asked. C holds
 //! data and is only reported.
+//!
+//! The plan also measures what jazari can't free: build output kept while a session runs, Docker
+//! Desktop's disk image, and a space map of the largest folders it doesn't know. With these, the
+//! summary line says how much of the used disk the plan explains.
 
 use crate::report::Format;
 use clap::Args;
@@ -21,6 +25,10 @@ const MIN_BYTES: u64 = 50_000_000;
 const BUILD_IDLE_SECS: f64 = 86_400.0;
 /// `node_modules` is offered only for projects idle this long.
 const DEPS_IDLE_SECS: f64 = 14.0 * 86_400.0;
+/// A week is enough when a lockfile next to `node_modules` gets the same packages back.
+const DEPS_LOCKED_IDLE_SECS: f64 = 7.0 * 86_400.0;
+/// Downloaded models are offered once nothing in them changed for this many days.
+const MODEL_IDLE_DAYS: u64 = 30;
 /// A worktree changed more recently than this may have a subagent working in it.
 const WORKTREE_QUIET: Duration = Duration::from_secs(3600);
 /// An automatic cleanup runs at most this often.
@@ -34,6 +42,8 @@ pub enum Tier {
     /// Space jazari leaves to its owner (an app, the system, a version manager): reported with
     /// the command that frees it.
     Info,
+    /// The space map: large folders in the home folder that no other item covers.
+    Unknown,
 }
 
 impl Tier {
@@ -43,6 +53,7 @@ impl Tier {
             Tier::B => "B",
             Tier::C => "C",
             Tier::Info => "info",
+            Tier::Unknown => "unknown",
         }
     }
 }
@@ -59,6 +70,10 @@ pub enum Action {
     DockerVolumeRm(String),
     /// `docker rm` of one stopped container, by id.
     DockerContainerRm(String),
+    /// `ollama rm` of one model, by a name checked with `valid_ollama_name`.
+    OllamaRm(String),
+    /// `xcrun` with fixed arguments, such as `simctl delete unavailable`.
+    Xcrun(&'static [&'static str]),
     /// Delete an old Claude Code CLI version file (never the current one or the newest other).
     RemoveClaudeVersion(PathBuf),
     /// Report only.
@@ -75,6 +90,11 @@ pub enum DirKind {
     Backup { original: PathBuf },
     /// A Claude Code session's scratch folder under `/tmp/claude-<uid>/<project>/`.
     Scratch,
+    /// Debug symbols Xcode copied from one OS version of a device; never the newest in its folder.
+    DeviceSupport,
+    /// Downloaded models (the Hugging Face hub), removed only when nothing in them changed for
+    /// `days` days and none of `tools` runs.
+    Models { days: u64, tools: &'static [&'static str] },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -108,6 +128,10 @@ pub struct Env {
     pub scratch: Option<PathBuf>,
     /// Ids of sessions that haven't ended; each one's scratch folder is named after it.
     pub live_ids: HashSet<String>,
+    /// How long the space map may walk the home folder; None leaves the space map out.
+    pub space_limit: Option<Duration>,
+    /// Where the space map is kept for a day, so it isn't walked again on each plan.
+    pub space_cache: Option<PathBuf>,
     pub run: Runner,
 }
 
@@ -145,6 +169,8 @@ impl Env {
             cwds,
             scratch: scratch_root(),
             live_ids,
+            space_limit: Some(SPACE_LIMIT),
+            space_cache: Some(crate::data_dir().join("clean-space-map.json")),
             run: Box::new(run_with_timeout),
         }
     }
@@ -275,6 +301,14 @@ const CACHES: &[Cache] = &[
     Cache { id: "cargo-registry-cache", what: "Cargo downloaded crates", paths: &[".cargo/registry/cache"], tools: &["cargo", "rustc"], tier: Tier::A },
     Cache { id: "cargo-registry-src", what: "Cargo unpacked crates", paths: &[".cargo/registry/src"], tools: &["cargo", "rustc", "rust-analyzer"], tier: Tier::A },
     Cache { id: "gradle-cache", what: "Gradle caches", paths: &[".gradle/caches"], tools: &["gradle", "java"], tier: Tier::A },
+    Cache { id: "bun-cache", what: "Bun cache", paths: &[".bun/install/cache"], tools: &["bun"], tier: Tier::A },
+    Cache { id: "deno-cache", what: "Deno cache", paths: &["Library/Caches/deno", ".cache/deno"], tools: &["deno"], tier: Tier::A },
+    Cache { id: "cocoapods-cache", what: "CocoaPods cache", paths: &["Library/Caches/CocoaPods"], tools: &["pod"], tier: Tier::A },
+    Cache { id: "swiftpm-cache", what: "Swift package cache", paths: &["Library/Caches/org.swift.swiftpm"], tools: &["swift", "xcodebuild", "xcode"], tier: Tier::A },
+    Cache { id: "electron-cache", what: "Electron downloads", paths: &["Library/Caches/electron", ".cache/electron"], tools: &[], tier: Tier::A },
+    Cache { id: "sccache", what: "sccache compiler cache", paths: &["Library/Caches/Mozilla.sccache", ".cache/sccache"], tools: &["sccache"], tier: Tier::A },
+    Cache { id: "act-cache", what: "act (GitHub Actions runner) actions", paths: &[".cache/act"], tools: &["act"], tier: Tier::A },
+    Cache { id: "act-action-cache", what: "act (GitHub Actions runner) cache", paths: &[".cache/actcache"], tools: &["act"], tier: Tier::A },
     Cache { id: "pnpm-store", what: "pnpm store", paths: &["Library/pnpm/store", ".local/share/pnpm/store"], tools: &["pnpm"], tier: Tier::B },
     Cache { id: "maven-repository", what: "Maven repository (also holds artifacts you installed)", paths: &[".m2/repository"], tools: &["mvn", "java"], tier: Tier::B },
 ];
@@ -282,7 +316,8 @@ const CACHES: &[Cache] = &[
 /// Folder names `RemoveDir` may delete; anything else is refused however it got into a plan.
 const REMOVABLE_NAMES: &[&str] = &[
     "_cacache", "_npx", "Yarn", "yarn", "pip", "uv", "Homebrew", "go-build", "DerivedData", "cache", "src", "caches", "store",
-    "repository", ".next", ".turbo", ".parcel-cache", "target", "node_modules", ".venv", "venv",
+    "repository", ".next", ".turbo", ".parcel-cache", "target", "node_modules", ".venv", "venv", "deno", "CocoaPods",
+    "org.swift.swiftpm", "electron", "Mozilla.sccache", "sccache", "act", "actcache",
 ];
 
 /// Build output and dependency folders inside a project.
@@ -381,13 +416,44 @@ fn age_days(path: &Path) -> u64 {
     std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map_or(0, |d| d.as_secs() / 86_400)
 }
 
+/// Days since anything in `path`, down to `depth` levels, last changed.
+fn newest_age_days(path: &Path, depth: usize) -> u64 {
+    let mut age = age_days(path);
+    if depth > 0 {
+        for e in std::fs::read_dir(path).into_iter().flatten().flatten() {
+            let p = e.path();
+            let dir = e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink());
+            age = age.min(if dir { newest_age_days(&p, depth - 1) } else { age_days(&p) });
+        }
+    }
+    age
+}
+
+/// Whether a lockfile next to `node_modules` pins what an install brings back.
+fn has_lockfile(node_modules: &Path) -> bool {
+    let locks = ["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb"];
+    node_modules.parent().is_some_and(|p| locks.iter().any(|f| p.join(f).is_file()))
+}
+
 /// Backup copies next to their original, in project folders and the folders that hold them.
 fn backup_items(roots: &[(PathBuf, f64)], env: &Env) -> Vec<Item> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     for (root, _) in roots {
-        for d in [Some(root.as_path()), root.parent()].into_iter().flatten() {
-            if d != env.home && d.starts_with(&env.home) && !dirs.iter().any(|x| x == d) {
-                dirs.push(d.to_path_buf());
+        // The project's own subfolders too: tools often keep `src.bak-*` copies in a work folder.
+        let subs: Vec<PathBuf> = std::fs::read_dir(root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()))
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                !n.starts_with('.') && backup_base(&n).is_none() && !matches!(n.as_str(), "node_modules" | "target" | "vendor")
+            })
+            .map(|e| e.path())
+            .collect();
+        for d in [Some(root.clone()), root.parent().map(Path::to_path_buf)].into_iter().flatten().chain(subs) {
+            if d != env.home && d.starts_with(&env.home) && !dirs.contains(&d) {
+                dirs.push(d);
             }
         }
     }
@@ -485,13 +551,46 @@ fn worktree_items(roots: &[(PathBuf, f64)], env: &Env) -> Vec<Item> {
     out
 }
 
-/// Docker's reclaimable space by kind, when the daemon answers.
+/// Docker's reclaimable space by kind, when the daemon answers, and Docker Desktop's disk image.
 fn docker_items(env: &Env) -> Vec<Item> {
-    let Some(text) = (env.run)("docker", &["system", "df", "--format", "{{json .}}"], Duration::from_secs(8)) else { return Vec::new() };
+    let (mut out, used) = docker_engine_items(env);
+    let listed: u64 = out.iter().map(|i| i.bytes).sum();
+    out.extend(docker_disk_image(env, used, listed));
+    out
+}
+
+/// Where Docker Desktop on macOS keeps everything Docker stores, as one disk file.
+fn docker_raw(home: &Path) -> PathBuf {
+    home.join("Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw")
+}
+
+/// Docker Desktop's disk image: the part of it the Docker items don't already list. The file
+/// grows as Docker stores more but rarely shrinks on its own, so it can be far bigger than what
+/// Docker uses.
+fn docker_disk_image(env: &Env, used: Option<u64>, listed: u64) -> Option<Item> {
+    let meta = std::fs::symlink_metadata(docker_raw(&env.home)).ok().filter(|m| m.is_file())?;
+    let real = on_disk(&meta, &mut HashSet::new());
+    let note = match used {
+        Some(u) if real > u + 2_000_000_000 && real > u + u / 4 => {
+            format!("Docker uses {} of its {}; the rest is empty space it hasn't given back", fmt_bytes(u), fmt_bytes(real))
+        }
+        Some(u) => format!("Docker uses {} of its {}", fmt_bytes(u), fmt_bytes(real)),
+        None => format!("{} on disk; Docker isn't running, so jazari can't see what is inside", fmt_bytes(real)),
+    };
+    let what = if listed > 0 { "Docker Desktop's disk image (besides the Docker items above)" } else { "Docker Desktop's disk image" };
+    let bytes = real.saturating_sub(listed);
+    (bytes >= MIN_BYTES).then(|| Item { id: "docker-disk-image".into(), tier: Tier::Info, what: what.into(), bytes, action: Action::None, note })
+}
+
+/// The Docker items jazari can remove, and the space Docker says it uses (None when it doesn't answer).
+fn docker_engine_items(env: &Env) -> (Vec<Item>, Option<u64>) {
+    let Some(text) = (env.run)("docker", &["system", "df", "--format", "{{json .}}"], Duration::from_secs(8)) else { return (Vec::new(), None) };
     let mut out = Vec::new();
+    let mut used = 0;
     let note = "Docker Desktop's disk image may give the space back only after Docker restarts".to_string();
     for line in text.lines() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        used += parse_size(v["Size"].as_str().unwrap_or(""));
         let bytes = parse_size(v["Reclaimable"].as_str().unwrap_or(""));
         let (id, tier, what, action): (&str, Tier, &str, Action) = match v["Type"].as_str().unwrap_or("") {
             "Build Cache" => ("docker-build-cache", Tier::A, "Docker build cache", Action::Docker(&["builder", "prune", "-a", "-f"])),
@@ -504,8 +603,8 @@ fn docker_items(env: &Env) -> Vec<Item> {
     }
     out.extend(stopped_containers(env));
     // Each volume no container uses, named, since one may hold a database.
-    let Some(text) = (env.run)("docker", &["system", "df", "-v", "--format", "{{json .}}"], Duration::from_secs(15)) else { return out };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim()) else { return out };
+    let Some(text) = (env.run)("docker", &["system", "df", "-v", "--format", "{{json .}}"], Duration::from_secs(15)) else { return (out, Some(used)) };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim()) else { return (out, Some(used)) };
     for vol in v["Volumes"].as_array().into_iter().flatten() {
         let name = vol["Name"].as_str().unwrap_or("");
         let bytes = parse_size(vol["Size"].as_str().unwrap_or(""));
@@ -525,7 +624,7 @@ fn docker_items(env: &Env) -> Vec<Item> {
             note: "no container uses it; may hold a database".into(),
         });
     }
-    out
+    (out, Some(used))
 }
 
 /// How long a container must have been stopped before it is offered.
@@ -624,22 +723,34 @@ pub fn plan(env: &Env) -> Vec<Item> {
         }
     }
     for (root, last) in &roots {
-        if is_live(root, env) {
-            continue;
-        }
+        let live = is_live(root, env);
         let idle = env.now - last;
+        let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         for path in find_project_dirs(root) {
             let Some((what, tier)) = project_dir_kind(&path) else { continue };
-            let enough = if tier == Tier::A { BUILD_IDLE_SECS } else { DEPS_IDLE_SECS };
+            let enough = match tier {
+                Tier::A => BUILD_IDLE_SECS,
+                _ if what == "node_modules" && has_lockfile(&path) => DEPS_LOCKED_IDLE_SECS,
+                _ => DEPS_IDLE_SECS,
+            };
             // What runs on its own must be provably uncommitted; tier B waits for a confirmation.
-            if idle < enough || (tier == Tier::A && !(path.join("CACHEDIR.TAG").exists() || git_ignored(&path, env))) {
+            if tier == Tier::A && !(path.join("CACHEDIR.TAG").exists() || git_ignored(&path, env)) {
                 continue;
             }
             let bytes = dir_size(&path);
             if bytes < MIN_BYTES {
                 continue;
             }
-            let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            // Build output in a busy project is reported, so the summary can account for it.
+            if live || idle < enough {
+                let note = if live {
+                    "kept while a session runs in this project".to_string()
+                } else {
+                    format!("kept until the project has no session for {} days", (enough / 86_400.0).round())
+                };
+                items.push(Item { id: format!("kept:{}", path.display()), tier: Tier::Info, what: format!("{what} in {name}"), bytes, action: Action::None, note });
+                continue;
+            }
             items.push(Item {
                 id: path.display().to_string(),
                 tier,
@@ -649,6 +760,15 @@ pub fn plan(env: &Env) -> Vec<Item> {
                 note: format!("no session for {} days", (idle / 86_400.0).floor()),
             });
         }
+        // Worktrees of a busy project are left alone (`worktree_items` skips them) but counted.
+        let worktrees = root.join(".claude/worktrees");
+        if live && worktrees.is_dir() {
+            let bytes = dir_size(&worktrees);
+            if bytes >= MIN_BYTES {
+                let what = format!("Claude Code worktrees in {name}");
+                items.push(Item { id: format!("kept:{}", worktrees.display()), tier: Tier::Info, what, bytes, action: Action::None, note: "kept while a session runs in this project".into() });
+            }
+        }
     }
 
     items.extend(worktree_items(&roots, env));
@@ -657,6 +777,13 @@ pub fn plan(env: &Env) -> Vec<Item> {
     items.extend(report_items(env));
     items.extend(backup_items(&roots, env));
     items.extend(docker_items(env));
+    items.extend(xcode_items(env));
+    items.extend(model_items(env));
+    items.extend(ollama_items(env));
+    if let Some(limit) = env.space_limit {
+        let covered: Vec<(PathBuf, u64)> = items.iter().filter_map(|i| Some((item_path(i, &env.home)?, i.bytes))).collect();
+        items.extend(space_map(env, &covered, limit));
+    }
     items.sort_by(|a, b| a.tier.cmp(&b.tier).then(b.bytes.cmp(&a.bytes)).then(a.id.cmp(&b.id)));
     items
 }
