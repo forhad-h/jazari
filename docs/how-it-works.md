@@ -1,6 +1,7 @@
 # How it works
 
-Where jazari keeps data, how it finds each status, and its known limits.
+Where jazari keeps data, how it finds each status, and its known limits. For the design and the
+source files, see [Architecture](ARCHITECTURE.md).
 
 - **Data** lives in `~/.jazari` (`%USERPROFILE%\.jazari` on Windows). `JAZARI_HOME` moves it. The
   settings, usage history, prompts and launch files are at the top. Claude Code's own files are in

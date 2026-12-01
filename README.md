@@ -104,6 +104,7 @@ The full key list is in [Commands and keys](docs/watch.md#commands-and-keys).
 | [docs/skills.md](docs/skills.md) | Skills, and prompts and skills for each project |
 | [docs/usage-history.md](docs/usage-history.md) | Usage history, retention, export, import and reports |
 | [docs/badges.md](docs/badges.md) | Badges and sharing |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Data flow, the usage database, the build gates and where each feature lives in `src/` |
 | [docs/how-it-works.md](docs/how-it-works.md) | Data folder, status rules and known limitations |
 | [docs/development.md](docs/development.md) | Tests, the quality gate and releases |
 
