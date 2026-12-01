@@ -43,7 +43,7 @@ Keys in the session list:
 - `u` shows usage history.
 - `B` opens the Build view. It shows products, tasks and what jazari's workers ask you. It has a `/` command line for the build commands. See "Build view".
 - `,` opens settings, where you see every setting and change it. See "Settings view".
-- `D` opens disk cleanup. Inside it, `enter` removes. On a report-only item, `enter` shows how to free it yourself. `A` removes all tier A. `J` asks Claude. `o` turns auto-clean on or off. `r` rescans.
+- `D` opens disk cleanup. The top line says how much disk is used, how much jazari found, and how much is not explained. Inside it, `enter` removes. On a report-only item, `enter` shows how to free it yourself. `A` removes all tier A. `c` asks Claude. `o` turns auto-clean on or off. `R` rescans and maps the folders that no item explains.
 - `p` opens badges and share to LinkedIn.
 - `P` pins a status window on top of other apps (macOS).
 - `b` opens the agent board.
