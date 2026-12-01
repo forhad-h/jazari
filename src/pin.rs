@@ -92,9 +92,11 @@ pub fn text(sessions: &[&Session], ctx: Option<ContextInfo>, limits: Option<(Opt
     if live.is_empty() {
         out.push_str(if idle > 0 { "no session works now\n" } else { "no live sessions\n" });
     }
-    // At the bottom, as in the dashboard: the machine, jazari's share, then context and the limit.
+    // At the bottom, as in the dashboard: the machine, jazari's share, then context and the limit,
+    // after an empty line so they stand apart from the sessions.
+    let mut info = String::new();
     if let Some(s) = sys {
-        out.push_str(&system_lines(s));
+        info.push_str(&system_lines(s));
     }
     let mut gauges = Vec::new();
     if let Some(ctx) = ctx {
@@ -106,8 +108,12 @@ pub fn text(sessions: &[&Session], ctx: Option<ContextInfo>, limits: Option<(Opt
         gauges.push(format!("{}{reset}", gauge(&format!("5h {:.0}%", w.used_pct), w.used_pct / 100.0)));
     }
     if !gauges.is_empty() {
-        out.push_str(&gauges.join(" · "));
+        info.push_str(&gauges.join(" · "));
+        info.push('\n');
+    }
+    if !info.is_empty() {
         out.push('\n');
+        out.push_str(&info);
     }
     out
 }
@@ -185,8 +191,9 @@ mod tests {
         assert_eq!(lines[0], "jazari · 1 needs you");
         assert_eq!(lines[1], "Which database should we us…  web             QUESTION ?");
         assert_eq!(lines[2], "Dark mode                     web               ACTIVE ◐");
-        assert_eq!(lines[3], "[ok]ctx 18%[/] · 82.0k left · [warn]5h 64%[/]", "context and the limit at the bottom; the 7-day limit is left out");
-        assert_eq!(lines.len(), 4, "idle and ended sessions are left out");
+        assert_eq!(lines[3], "", "an empty line between the sessions and the info");
+        assert_eq!(lines[4], "[ok]ctx 18%[/] · 82.0k left · [warn]5h 64%[/]", "context and the limit at the bottom; the 7-day limit is left out");
+        assert_eq!(lines.len(), 5, "idle and ended sessions are left out");
         assert_eq!(super::text(&[&d], None, None, None), "jazari · 1 idle\nno session works now\n");
     }
 
@@ -204,8 +211,9 @@ mod tests {
         let text = super::text(&[], None, None, Some(&sys));
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[1], "no live sessions");
-        assert_eq!(lines[2], "[ok]cpu 42%[/] · [warn]mem 75%[/] 4.0G free");
-        assert!(lines[3].starts_with("jazari cpu 1.2% · mem 85 MB · data "), "{}", lines[3]);
+        assert_eq!(lines[2], "");
+        assert_eq!(lines[3], "[ok]cpu 42%[/] · [warn]mem 75%[/] 4.0G free");
+        assert!(lines[4].starts_with("jazari cpu 1.2% · mem 85 MB · data "), "{}", lines[4]);
         assert_eq!(super::text(&[], None, None, None), "jazari · 0 idle\nno live sessions\n");
     }
 }

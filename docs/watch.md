@@ -44,7 +44,7 @@ Keys in the session list:
 - `u` shows usage history.
 - `B` opens the Build view. It shows products, tasks and what jazari's workers ask you. It has a `/` command line for the build commands. See "Build view".
 - `,` opens settings, where you see every setting and change it. See "Settings view".
-- `D` opens disk cleanup. The top line says how much disk is used, how much jazari found, and how much is not explained. Inside it, `enter` removes. On a report-only item, `enter` shows how to free it yourself. `A` removes all tier A. `c` asks Claude. `o` turns auto-clean on or off. `R` rescans and maps the folders that no item explains.
+- `D` opens disk cleanup. The top line says how much disk is used, how much jazari found, and how much is not explained. Inside it, `enter` removes. On a report-only item, `enter` shows how to free it yourself, and `y` copies its command or path. `A` removes all tier A. `c` asks Claude. `o` turns auto-clean on or off. `R` rescans and maps the folders that no item explains.
 - `p` opens badges and share to LinkedIn.
 - `P` pins a status window on top of other apps (macOS).
 - `b` opens the agent board.
@@ -70,7 +70,7 @@ History lists the newest events first. By default, sessions that are working or 
 `P` opens a small window in the top-right corner. It stays on top of every other app. It lists
 each session that works or needs you (ACTIVE, QUESTION, APPROVE or ERROR) in the dashboard's order:
 name, project, then its status in the dashboard's color. Idle and ended sessions are left out; the
-title line still counts the idle ones. At the bottom, as in the dashboard, it shows two short
+title line still counts the idle ones. After an empty line, at the bottom as in the dashboard, it shows two short
 lines: the machine (CPU, memory and disk, with what is free) and jazari's own CPU, memory and data.
 The last line is the selected session's context and the 5-hour limit, colored as on the dashboard. So you can watch sessions while you read or browse, without switching back to the terminal.
 The window doesn't take focus when clicked. Drag it anywhere. `P` again or its close button closes

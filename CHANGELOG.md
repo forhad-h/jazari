@@ -3,6 +3,11 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- Disk cleanup: `y` on a report-only item copies its command or path
+- The pinned window leaves an empty line between the sessions and the machine lines
+
 ## 1.1.8 - 2026-12-01
 
 - The pinned window lists only sessions that work or need you; idle and ended sessions are left out
