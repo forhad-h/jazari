@@ -3,6 +3,12 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- With automatic switching on, a Claude token keeps the work until it hits a hard limit; being ahead of the weekly pace no longer moves work
+- jazari's own model calls (sorting, discussions, judge checks, learning, retro) count against its token caps
+- A task run that crashed or timed out counts the tokens it showed, or its estimate when it showed none
+
 ## 1.1.9 - 2026-12-01
 
 - `D` opens the same disk cleanup view again while it still removes items, so the queue and progress stay

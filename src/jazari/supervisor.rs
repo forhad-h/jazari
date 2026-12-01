@@ -336,6 +336,13 @@ fn needs_no_tokens(d: &Deps, t: &Task) -> bool {
     d.repo.head(Path::new(&product.repo), &format!("refs/heads/{}", worker::branch(t))).as_ref() != Some(approved)
 }
 
+/// The tokens a run counts in the budget: what it reported, or its estimate when it stopped with
+/// none known ([`super::store::ESTIMATED`]).
+fn counted_tokens(o: &Outcome, estimate: Option<u64>) -> u64 {
+    let known = (o.input.max(0) + o.output.max(0)) as u64;
+    if o.counted == Some(super::store::ESTIMATED) { known + estimate.unwrap_or(0) } else { known }
+}
+
 /// Records a run that took jazari's tokens past a cap, once per window. The run is never stopped
 /// for the budget; this tells how far the estimates were off.
 fn note_overshoot(d: &Deps, task: &Task, estimate: Option<u64>, used: u64, token: &str) {
@@ -993,7 +1000,7 @@ pub fn tick(d: &Deps) -> anyhow::Result<Tick> {
     // budget. A stopped token starts only work that needs no tokens.
     let tokens = (d.tokens)();
     let named = tokens.named();
-    let mut on: Vec<schedule::OnToken> = tokens.list.iter().map(|t| schedule::on_token(d.store, t, named, now)).collect();
+    let mut on: Vec<schedule::OnToken> = tokens.list.iter().map(|t| schedule::on_token(d.store, t, named, tokens.pace(), now)).collect();
     // jazari's own calls on the host use the token in use, so they wait while it is stopped.
     let host = schedule::choose(&[], &on, tokens.auto_switch, named, now).token.map(|i| &on[i]);
     if let Some(t) = host.filter(|t| t.gate.is_none()) {
@@ -1137,7 +1144,7 @@ struct RunOn<'a> {
     token: &'a schedule::Token,
     /// Only the run's environment gets it; records keep the token's id.
     secret: String,
-    /// Automatic switching chose it, because the tokens before it can't run a task now.
+    /// Automatic switching chose it, because the tokens before it are at a hard limit.
     auto: bool,
     /// Why this token, for the audit record of a switch.
     why: String,
@@ -1151,7 +1158,7 @@ fn switch_why(on: &[schedule::OnToken], chosen: &schedule::Chosen, i: usize) -> 
     match (&on[0].gate, &chosen.plans[0].choice) {
         (Some((_, reason, _)), _) => reason.clone(),
         (None, schedule::Choice::Wait { reason, .. }) => format!("{}: {reason}", on[0].token.name),
-        _ => format!("{} can't run a task now", on[0].token.name),
+        _ => format!("{} is at a limit", on[0].token.name),
     }
 }
 
@@ -1250,8 +1257,9 @@ fn run_task(d: &Deps, task: &Task, now: f64, estimate: Option<u64>, on: Option<&
             used_7d: outcome.limits.and_then(|l| l.seven_day).map(|w| w.used_pct),
             estimate: estimate.map(|e| e as i64),
             token: Some(token.into()),
+            counted: outcome.counted.map(String::from),
         })?;
-        note_overshoot(d, task, estimate, (outcome.input.max(0) + outcome.output.max(0)) as u64, token);
+        note_overshoot(d, task, estimate, counted_tokens(&outcome, estimate), token);
         (d.audit)("task.cancelled", json!({ "task": task.id, "branch": branch }));
         return Ok(Tick::Ran { task: task.id, kind: Kind::Failed });
     }
@@ -1499,8 +1507,9 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
         used_7d: o.limits.and_then(|l| l.seven_day).map(|w| w.used_pct),
         estimate: estimate.map(|e| e as i64),
         token: Some(token.into()),
+        counted: o.counted.map(String::from),
     })?;
-    note_overshoot(d, task, estimate, (o.input.max(0) + o.output.max(0)) as u64, token);
+    note_overshoot(d, task, estimate, counted_tokens(o, estimate), token);
     // The founder's answers that this run used, and what came of them.
     let effect = effect_of(o, run, asked_before.as_deref());
     if let Some((effect, detail)) = &effect {
@@ -3003,6 +3012,18 @@ mod tests {
         w.store.set_status(old, "done", None, None, 0.0).unwrap();
         w.store.add_run(&Run { task: old, started: 800.0, ended: 900.0, outcome: "done".into(), input: tokens, ..Default::default() }).unwrap();
         w.caps.set(limits::Caps { max_tokens_5h: Some(cap), ..Default::default() });
+    }
+
+    #[test]
+    fn a_run_that_crashed_with_no_usage_counts_its_estimate_in_the_budget() {
+        // The worker ends with no line at all, as a crash or a timeout leaves it.
+        let w = World::new(vec![vec![]]);
+        spent_before(&w, 0, 1_000_000);
+        let id = w.add("Build login");
+        assert_eq!(w.tick(), Tick::Ran { task: id, kind: Kind::Failed });
+        let run = &w.store.runs_for(id).unwrap()[0];
+        assert_eq!((run.input + run.output, run.estimate, run.counted.as_deref()), (0, Some(40_000), Some(super::super::store::ESTIMATED)));
+        assert_eq!(limits::spent(&w.store, &limits::reading(&w.store), 1_000.0).unwrap().tokens_5h, 40_000);
     }
 
     #[test]

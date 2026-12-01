@@ -94,6 +94,15 @@ CREATE TABLE IF NOT EXISTS kv (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS host_calls (
+    id INTEGER PRIMARY KEY,
+    at REAL NOT NULL,
+    kind TEXT NOT NULL,
+    token TEXT,
+    input INTEGER NOT NULL DEFAULT 0,
+    output INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS host_calls_at ON host_calls(at);
 CREATE TABLE IF NOT EXISTS cards (
     id INTEGER PRIMARY KEY,
     key TEXT UNIQUE,
@@ -222,7 +231,7 @@ fn add_bot_columns(conn: &Connection) -> anyhow::Result<()> {
 }
 
 /// Columns added to other tables after their first schema: (table, column, definition).
-const LATER_COLUMNS: [(&str, &str, &str); 14] = [
+const LATER_COLUMNS: [(&str, &str, &str); 15] = [
     // The run that used a founder's reply, and what came of it: `changed` or `no_effect`.
     ("replies", "run", "INTEGER"),
     ("replies", "effect", "TEXT"),
@@ -242,6 +251,8 @@ const LATER_COLUMNS: [(&str, &str, &str); 14] = [
     ("runs", "estimate", "INTEGER"),
     // The Claude token a run used; NULL is the default token.
     ("runs", "token", "TEXT"),
+    // How a run's tokens were counted, when not from its final report ([`Run::counted`]).
+    ("runs", "counted", "TEXT"),
 ];
 
 /// Columns added after the first schema, so older databases gain them.
@@ -535,6 +546,28 @@ pub struct Run {
     pub estimate: Option<i64>,
     /// The Claude token the run used; None is the default token.
     pub token: Option<String>,
+    /// How the tokens were counted when the run gave no final report (it crashed or timed out):
+    /// [`PARTIAL`], the usage seen before it stopped, or [`ESTIMATED`], nothing seen, so the
+    /// estimate counts in the budget. None: the run's own final report.
+    pub counted: Option<String>,
+}
+
+/// [`Run::counted`]: the usage the run reported before it stopped.
+pub const PARTIAL: &str = "partial";
+/// [`Run::counted`]: no usage is known, so the run's estimate counts in the budget.
+pub const ESTIMATED: &str = "estimate";
+
+/// One of jazari's own model calls on the host, for the budget.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HostCall {
+    pub at: f64,
+    /// What the call was for, such as `classify` or `retro`.
+    pub kind: String,
+    /// The Claude token it ran on; None is the default token.
+    pub token: Option<String>,
+    /// Input tokens, with the tokens written to the cache.
+    pub input: i64,
+    pub output: i64,
 }
 
 /// What one finished run of a task cost, for estimating the next ones: the task's kind and role,
@@ -1022,11 +1055,20 @@ impl Store {
     /// Records a finished run and returns its id.
     pub fn add_run(&self, r: &Run) -> anyhow::Result<i64> {
         self.conn.execute(
-            "INSERT INTO runs (task, started, ended, outcome, session, input, output, cache_read, used_5h, used_7d, estimate, token)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![r.task, r.started, r.ended, r.outcome, r.session, r.input, r.output, r.cache_read, r.used_5h, r.used_7d, r.estimate, r.token],
+            "INSERT INTO runs (task, started, ended, outcome, session, input, output, cache_read, used_5h, used_7d, estimate, token, counted)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![r.task, r.started, r.ended, r.outcome, r.session, r.input, r.output, r.cache_read, r.used_5h, r.used_7d, r.estimate, r.token, r.counted],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Records one of jazari's own model calls on the host.
+    pub fn add_host_call(&self, c: &HostCall) -> anyhow::Result<()> {
+        self.conn.execute(
+            "INSERT INTO host_calls (at, kind, token, input, output) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![c.at, c.kind, c.token, c.input, c.output],
+        )?;
+        Ok(())
     }
 
     /// Whether the product already has this task: the same title (ignoring case and punctuation)
@@ -1184,12 +1226,17 @@ impl Store {
         Ok(n.max(0) as u64)
     }
 
-    /// [`Store::tokens_since`] for the runs on one Claude token. A run recorded without a token
-    /// ran on the default one.
+    /// The input and output tokens that jazari used on one Claude token from `t` on: its worker
+    /// runs that ended then or later, and its own model calls on the host. A run with no known
+    /// usage ([`ESTIMATED`]) counts its estimate. A run or call recorded without a token ran on
+    /// the default one. Cached reads are not counted.
     pub fn tokens_since_on(&self, t: f64, token: &str) -> anyhow::Result<u64> {
         let n: i64 = self.conn.query_row(
-            "SELECT COALESCE(SUM(MAX(input, 0) + MAX(output, 0)), 0) FROM runs WHERE ended >= ?1 AND COALESCE(token, ?3) = ?2",
-            params![t, token, super::limits::DEFAULT_TOKEN],
+            "SELECT
+               (SELECT COALESCE(SUM(MAX(input, 0) + MAX(output, 0) + CASE WHEN counted = ?4 THEN MAX(COALESCE(estimate, 0), 0) ELSE 0 END), 0)
+                FROM runs WHERE ended >= ?1 AND COALESCE(token, ?3) = ?2)
+             + (SELECT COALESCE(SUM(MAX(input, 0) + MAX(output, 0)), 0) FROM host_calls WHERE at >= ?1 AND COALESCE(token, ?3) = ?2)",
+            params![t, token, super::limits::DEFAULT_TOKEN, ESTIMATED],
             |r| r.get(0),
         )?;
         Ok(n.max(0) as u64)
@@ -1197,7 +1244,7 @@ impl Store {
 
     /// A task's worker runs, oldest first.
     pub fn runs_for(&self, task: i64) -> anyhow::Result<Vec<Run>> {
-        let mut st = self.conn.prepare("SELECT task, started, ended, outcome, session, input, output, cache_read, used_5h, used_7d, estimate, token FROM runs WHERE task = ?1 ORDER BY id")?;
+        let mut st = self.conn.prepare("SELECT task, started, ended, outcome, session, input, output, cache_read, used_5h, used_7d, estimate, token, counted FROM runs WHERE task = ?1 ORDER BY id")?;
         let rows = st.query_map([task], |r| {
             Ok(Run {
                 task: r.get(0)?,
@@ -1212,18 +1259,20 @@ impl Store {
                 used_7d: r.get(9)?,
                 estimate: r.get(10)?,
                 token: r.get(11)?,
+                counted: r.get(12)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// What the newest `limit` runs cost, newest first. A run that a usage limit refused, or that
-    /// reported no tokens, says nothing about cost, so it is left out.
+    /// What the newest `limit` runs cost, newest first. A run that a usage limit refused, that
+    /// reported no tokens, or that stopped before its final report says nothing sure about cost,
+    /// so it is left out.
     pub fn cost_history(&self, limit: usize) -> anyhow::Result<Vec<CostSample>> {
         let mut st = self.conn.prepare(
             "SELECT t.kind, t.role, t.kind = 'work' AND t.round > 0, MAX(r.input, 0) + MAX(r.output, 0), LENGTH(t.brief)
              FROM runs r JOIN tasks t ON t.id = r.task
-             WHERE r.outcome != 'limited' AND r.input + r.output > 0
+             WHERE r.outcome != 'limited' AND r.input + r.output > 0 AND r.counted IS NULL
              ORDER BY r.id DESC LIMIT ?1",
         )?;
         let rows = st.query_map([limit as i64], |r| {
@@ -1698,6 +1747,18 @@ mod tests {
         assert_eq!(s.tokens_since_on(300.0, "default").unwrap(), 3 + 55);
         assert_eq!(s.tokens_since_on(300.0, "work").unwrap(), 7);
         assert_eq!(s.runs_for(id).unwrap().last().unwrap().token.as_deref(), Some("default"));
+        // A run that stopped with partial usage counts that usage; one with none counts its
+        // estimate. Neither teaches the estimates.
+        s.add_run(&Run { task: id, ended: 500.0, input: 40, output: 2, estimate: Some(9_000), token: Some("work".into()), counted: Some(PARTIAL.into()), ..Default::default() }).unwrap();
+        s.add_run(&Run { task: id, ended: 500.0, estimate: Some(30_000), token: Some("work".into()), counted: Some(ESTIMATED.into()), ..Default::default() }).unwrap();
+        assert_eq!(s.tokens_since_on(450.0, "work").unwrap(), 42 + 30_000);
+        assert_eq!(s.runs_for(id).unwrap().last().unwrap().counted.as_deref(), Some(ESTIMATED));
+        assert!(s.cost_history(10).unwrap().iter().all(|c| c.tokens != 42), "a partial run is not a cost sample");
+        // jazari's own model calls on the host count on their token too.
+        s.add_host_call(&HostCall { at: 450.0, kind: "classify".into(), token: Some("work".into()), input: 100, output: 8 }).unwrap();
+        s.add_host_call(&HostCall { at: 450.0, kind: "retro".into(), token: None, input: 5, output: 1 }).unwrap();
+        assert_eq!(s.tokens_since_on(450.0, "work").unwrap(), 42 + 30_000 + 108);
+        assert_eq!(s.tokens_since_on(450.0, "default").unwrap(), 6);
     }
 
     #[test]

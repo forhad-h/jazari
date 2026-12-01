@@ -88,10 +88,11 @@ fn jazari_settings() -> Value {
 /// The window percentages that runs report count the whole account: the founder's own sessions
 /// and jazari's runs together. So a percent cap limits the total use. A percent cap replaces the
 /// plan's reserve for its window. For example, a 5-hour cap of 40 stops work when the account
-/// has used 40% of the 5-hour window. A token cap limits only jazari's own runs: it adds up the
-/// input and output tokens of jazari's task runs in the current window. jazari's other small model
-/// calls (learning preferences, lessons from rework, the team retro) are not counted. The token
-/// caps are jazari's budget: before a task starts, the scheduler ([`super::schedule`]) compares the
+/// has used 40% of the 5-hour window. A token cap limits only jazari's own use: it adds up the
+/// input and output tokens of jazari's task runs and of its own model calls on the host (sorting
+/// messages, discussions, the judges' checks, learning, lessons, the retro) in the current window.
+/// A run that crashed or timed out counts the usage seen before it stopped, or its estimate when
+/// none was seen. The token caps are jazari's budget: before a task starts, the scheduler ([`super::schedule`]) compares the
 /// task's estimated cost with the tokens left. A running task is never stopped, so a task that
 /// costs more than its estimate can still go past a cap; the overshoot is recorded.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -214,8 +215,9 @@ pub fn spent(store: &Store, l: &Limits, now: f64) -> anyhow::Result<Spent> {
     spent_on(store, l, DEFAULT_TOKEN, now)
 }
 
-/// Adds up the input and output tokens of the task runs on one Claude token that ended in each
-/// window. Cached reads and jazari's other small model calls are not counted.
+/// Adds up the input and output tokens that jazari used on one Claude token in each window: its
+/// task runs and its own model calls on the host ([`Store::tokens_since_on`]). Cached reads are
+/// not counted.
 pub fn spent_on(store: &Store, l: &Limits, token: &str, now: f64) -> anyhow::Result<Spent> {
     Ok(Spent {
         tokens_5h: store.tokens_since_on(window_start(l.five_hour, FIVE_HOURS, now), token)?,
@@ -327,21 +329,28 @@ pub fn reading(store: &Store) -> Limits {
 /// are left out of this decision.
 #[cfg(test)]
 pub fn check(store: &Store, p: &Profile, caps: &Caps, now: f64) -> Decision {
-    check_token(store, p, caps, DEFAULT_TOKEN, now)
+    check_token(store, p, caps, DEFAULT_TOKEN, true, now)
 }
 
-/// [`check`] on one Claude token: its own reading and the tokens of its own runs.
-pub fn check_token(store: &Store, p: &Profile, caps: &Caps, token: &str, now: f64) -> Decision {
+/// [`check`] on one Claude token: its own reading and the tokens of its own runs. `pace`: whether
+/// the weekly pace may slow work on this token. It may only when the work can't move to another
+/// token, so the pace never makes the work change tokens (see [`super::schedule::Tokens::pace`]).
+pub fn check_token(store: &Store, p: &Profile, caps: &Caps, token: &str, pace: bool, now: f64) -> Decision {
     let l = reading_on(store, token);
-    if caps.max_tokens_5h.is_none() && caps.max_tokens_7d.is_none() {
-        return decide_capped(&l, p, caps, &Spent::default(), now);
-    }
-    match spent_on(store, &l, token, now) {
-        Ok(spent) => decide_capped(&l, p, caps, &spent, now),
-        Err(e) => {
-            eprintln!("jazari: can't read jazari's own tokens, so the token caps are skipped this time: {e:#}");
-            decide_capped(&l, p, &Caps { max_tokens_5h: None, max_tokens_7d: None, ..*caps }, &Spent::default(), now)
+    let hard = if caps.max_tokens_5h.is_none() && caps.max_tokens_7d.is_none() {
+        decide_hard(&l, p, caps, &Spent::default(), now)
+    } else {
+        match spent_on(store, &l, token, now) {
+            Ok(spent) => decide_hard(&l, p, caps, &spent, now),
+            Err(e) => {
+                eprintln!("jazari: can't read jazari's own tokens, so the token caps are skipped this time: {e:#}");
+                decide_hard(&l, p, &Caps { max_tokens_5h: None, max_tokens_7d: None, ..*caps }, &Spent::default(), now)
+            }
         }
+    };
+    match hard {
+        Decision::Go if pace => pace_stop(&l, p, caps, now).unwrap_or(Decision::Go),
+        d => d,
     }
 }
 
@@ -423,7 +432,20 @@ pub fn pace(l: &Limits, p: &Profile, caps: &Caps, now: f64) -> Option<f64> {
     Some(allowance_7d * (1.0 - left / WEEK_HOURS) + PACE_SLACK)
 }
 
-pub fn decide_capped(l: &Limits, p: &Profile, caps: &Caps, spent: &Spent, now: f64) -> Decision {
+/// [`decide_hard`], then the weekly pace.
+#[cfg(test)]
+fn decide_capped(l: &Limits, p: &Profile, caps: &Caps, spent: &Spent, now: f64) -> Decision {
+    match decide_hard(l, p, caps, spent, now) {
+        Decision::Go => pace_stop(l, p, caps, now).unwrap_or(Decision::Go),
+        d => d,
+    }
+}
+
+/// The hard limits of one token: Claude refused a window, a window reached the point where work
+/// stops (the plan's reserve, [`super::accounts::FULL_PCT`] on an account that only jazari uses,
+/// or the founder's percent cap), or jazari's own tokens reached a token cap. Only these make the
+/// work change tokens.
+fn decide_hard(l: &Limits, p: &Profile, caps: &Caps, spent: &Spent, now: f64) -> Decision {
     let windows = [
         ("5-hour", l.five_hour, FIVE_HOURS, p.reserve_5h, caps.max_5h_pct, caps.max_tokens_5h, spent.tokens_5h),
         ("7-day", l.seven_day, SEVEN_DAYS, p.reserve_7d, caps.max_7d_pct, caps.max_tokens_7d, spent.tokens_7d),
@@ -458,17 +480,19 @@ pub fn decide_capped(l: &Limits, p: &Profile, caps: &Caps, spent: &Spent, now: f
             key: format!("tokens-{name}:{:.0}", w.map_or((now / span).floor() * span, |w| w.resets_at)),
         };
     }
-    if let (Some(w), Some(pace)) = (l.seven_day, pace(l, p, caps, now))
-        && w.used_pct > pace
-    {
-        return Decision::Sleep {
-            until: now + PACE_WAIT,
-            reason: format!("ahead of the weekly pace (7-day usage {:.0}%, pace {:.0}%)", w.used_pct, pace.min(100.0)),
-            // One notice per week: the pace check repeats every few minutes.
-            key: format!("pace:{:.0}", w.resets_at),
-        };
-    }
     Decision::Go
+}
+
+/// A short wait when the 7-day use is ahead of the weekly pace. It slows work on a token; it is
+/// not a limit, so it never moves work to another token.
+fn pace_stop(l: &Limits, p: &Profile, caps: &Caps, now: f64) -> Option<Decision> {
+    let (w, pace) = (l.seven_day?, pace(l, p, caps, now)?);
+    (w.used_pct > pace).then(|| Decision::Sleep {
+        until: now + PACE_WAIT,
+        reason: format!("ahead of the weekly pace (7-day usage {:.0}%, pace {:.0}%)", w.used_pct, pace.min(100.0)),
+        // One notice per week: the pace check repeats every few minutes.
+        key: format!("pace:{:.0}", w.resets_at),
+    })
 }
 
 #[cfg(test)]
@@ -542,6 +566,19 @@ mod tests {
         assert_eq!(key, later, "the same pace sleep keeps its key, so it is announced once");
         // On the last day the whole allowance is open.
         assert_eq!(decide(&limits(0.0, 70.0, now + 3600.0), &p, now), Decision::Go);
+    }
+
+    #[test]
+    fn the_weekly_pace_is_left_out_when_it_must_not_stop_a_token() {
+        let store = Store::memory();
+        let p = Plan::Pro.profile();
+        let now = 1_000_000.0;
+        save_reading(&store, "work", &limits(0.0, 30.0, now + 6.0 * 86_400.0)).unwrap();
+        assert!(matches!(check_token(&store, &p, &Caps::default(), "work", true, now), Decision::Sleep { reason, .. } if reason.contains("weekly pace")));
+        assert_eq!(check_token(&store, &p, &Caps::default(), "work", false, now), Decision::Go);
+        // A hard limit stops the token either way.
+        save_reading(&store, "work", &limits(0.0, 80.0, now + 6.0 * 86_400.0)).unwrap();
+        assert!(matches!(check_token(&store, &p, &Caps::default(), "work", false, now), Decision::Sleep { reason, .. } if reason.contains("7-day usage is 80%")));
     }
 
     #[test]
