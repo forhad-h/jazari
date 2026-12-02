@@ -5,6 +5,7 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- `S` in the Build view starts the supervisor after Touch ID, or stops it after the running task
 - The pinned window labels the machine's line `system`, like the `jazari` line under it
 
 ## 1.1.11 - 2026-12-01

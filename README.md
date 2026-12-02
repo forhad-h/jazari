@@ -88,6 +88,7 @@ jazari build status                                                  # products,
 | `u` | usage history |
 | `B` | Build view: products, tasks and questions |
 | `c` / `C` | in the Build view: chat about the selected task / the product |
+| `S` | in the Build view: start or stop the supervisor |
 | `,` | settings |
 | `D` | disk cleanup |
 | `?` | every key of the current view |

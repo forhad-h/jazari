@@ -63,7 +63,8 @@ A product name that does not exist gets the list of products, for example:
 **What to run next.** After a command that starts work, jazari names the next command, for example
 `Next: jazari build tasks shows the queue.` The supervisor starts the tasks. If it is not running,
 `status`, `new`, `idea`, `task`, `job` and `retry` say so. To start it, run `jazari build supervisor`.
-To start it at login, run `jazari build service install supervisor`.
+To start it at login, run `jazari build service install supervisor`. `S` in the Build view also starts
+and stops it. See "Starting the supervisor from the Build view".
 
 In a terminal, `jazari build supervisor` shows a status line under its messages. The line has a spinner and
 the task that runs now. When no task runs, it says why the supervisor waits. It also shows how long
@@ -667,6 +668,7 @@ questions that workers ask you. Each product's team also shows in the session li
 
 Keys:
 
+- `S` start the supervisor when it is stopped, or stop it when it runs.
 - `↑↓`/`jk` select.
 - `tab` switch between Needs you, Products and Tasks.
 - `enter` task details.
@@ -692,6 +694,29 @@ or your Mac password first. A deny needs no check. On a computer without Touch I
 Windows), the Build view refuses approvals. It still sends answers and picked options, and it
 records them in the actions log. Its command line refuses the other commands that need the check,
 such as `/new`, `/idea` and `/task`. Use `jazari build ...` in a terminal for them.
+
+**Starting the supervisor from the Build view.** When the supervisor is stopped, the Now line says
+`Press S to start it`, and `S` is the first key in the footer.
+
+- `S` asks for Touch ID or the Mac password first. If you cancel the check, nothing starts.
+- On macOS, `S` installs the supervisor's background service, the same as
+  `jazari build service install supervisor`. So the supervisor keeps running after the dashboard
+  closes, and it starts again at login. On other systems, `S` starts `jazari build supervisor` in the
+  background, with its output in `logs/supervisor.log` in jazari's data folder.
+- A computer that can't ask for Touch ID (Linux and Windows) starts nothing. The status line gives the
+  command to run in a terminal instead: `jazari build supervisor`.
+- While the supervisor starts, the title says `starting the supervisor…`. It checks the roles and
+  the judges before its first heartbeat, and this can take a few minutes. When the heartbeat comes,
+  the title says `supervisor running`. If the supervisor stops before that, the status line gives
+  the last line of its log and the log's path. On macOS the background service is then removed, so
+  launchd does not start it again every minute.
+
+When the supervisor runs, `S` stops it. It asks first, for example
+`Stop the supervisor? Task #42 finishes first, and no new task starts. y stops it, any other key keeps it`.
+A stop needs no Touch ID. The supervisor finishes the task that runs, and then it exits. Until then,
+the title says `supervisor stopping…`. When the supervisor runs as the macOS background service, the
+stop also removes the service, so it does not start again at login. A supervisor that you started in
+a terminal gets the same signal as Ctrl-C.
 
 **Command line.** `/` opens a command line at the bottom of the view. It runs the same commands as
 the build shell (`jazari build`) and Telegram. Examples are `/idea`, `/task`, `/new`, `/mode`,
