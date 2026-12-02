@@ -121,6 +121,7 @@ pub fn apply(sessions: &mut HashMap<String, Session>, ev: &Value) {
         "PermissionRequest" => {
             session.set_status(Status::Approve, ts);
             session.detail = tool_detail();
+            session.approve_command = (tool == "Bash").then(|| summary.to_string()).filter(|c| !c.is_empty());
         }
         "Notification" => match s("notification_type").unwrap_or("") {
             "permission_prompt" if session.status == Status::Question => {}
@@ -174,6 +175,15 @@ pub fn apply(sessions: &mut HashMap<String, Session>, ev: &Value) {
             session.set_status(Status::Ended, ts);
             session.detail = s("reason").unwrap_or("").to_string();
         }
+        // The user answered the prompt from jazari, and the hook passed the answer to Claude Code.
+        // Claude Code fires no hook until the tool ends, so the session goes on from here.
+        crate::answer::CLOSED_EVENT if s("outcome") == Some("dashboard") && session.status.needs_user() => {
+            if session.status == Status::Question {
+                session.detail.clear();
+            }
+            session.approve_command = None;
+            session.set_status(Status::Active, ts);
+        }
         crate::risk::FLAGGED_EVENT => {
             let decision = if s("decision") == Some("block") { "refused" } else { "asked" };
             let who = if ev.get("agent_id").is_some() { "a subagent's call " } else { "" };
@@ -222,6 +232,9 @@ pub fn apply(sessions: &mut HashMap<String, Session>, ev: &Value) {
     if let Some(halted) = &session.halted {
         session.detail = halted.clone();
         session.set_status(Status::Error, ts);
+    }
+    if session.status != Status::Approve {
+        session.approve_command = None;
     }
 }
 
@@ -692,6 +705,109 @@ mod tests {
         // Its turn started 25 minutes ago, but its last hook came 1 minute ago.
         crate::model::reconcile_all(&mut map, 1560.0);
         assert_eq!((map[lead].status, map[lead].detail.as_str()), (Status::Active, "waiting for your prompt · 1 teammate running"));
+    }
+
+    #[test]
+    fn an_answer_from_jazari_ends_the_prompt_at_once() {
+        let closed = |outcome: &str| json!({"hook_event_name": crate::answer::CLOSED_EVENT, "tool": "Bash", "outcome": outcome});
+        let ask = json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash", "summary": "cargo build"});
+        // The tool runs for minutes, and its PostToolUse comes only at the end.
+        let s = run(&[ask.clone(), json!({"hook_event_name": crate::answer::OPENED_EVENT}), closed("dashboard")]);
+        assert_eq!((s.status, s.detail.as_str()), (Status::Active, "Bash: cargo build"));
+        assert_eq!(s.approve_command, None);
+        // The terminal decides when jazari did not answer.
+        for outcome in ["desk", "timeout", "dropped", "not-confirmed"] {
+            assert_eq!(run(&[ask.clone(), closed(outcome)]).status, Status::Approve, "{outcome}");
+        }
+        // A question answered from jazari.
+        let question = json!({"hook_event_name": "PermissionRequest", "tool_name": "AskUserQuestion", "summary": "Which?"});
+        let s = run(&[question, closed("dashboard")]);
+        assert_eq!((s.status, s.detail.as_str()), (Status::Active, ""));
+    }
+
+    fn shell(started: f64, command: &str) -> crate::model::ChildProcess {
+        let cmd = format!("/bin/zsh -c source /Users/u/.claude/shell-snapshots/snapshot-zsh-1-abc.sh 2>/dev/null || true && eval '{command}' < /dev/null");
+        crate::model::ChildProcess { started, cmd }
+    }
+
+    /// After an approval at the terminal, Claude Code fires no hook until the tool ends: the
+    /// PermissionRequest is followed only by the permission notification, then the PostToolUse.
+    #[test]
+    fn an_approval_at_the_terminal_shows_when_the_command_starts() {
+        let mut map = HashMap::new();
+        apply_all(&mut map, &[
+            ("s1", 100.0, json!({"hook_event_name": "UserPromptSubmit", "pid": 77})),
+            ("s1", 101.0, json!({"hook_event_name": "PreToolUse", "tool_name": "Bash", "summary": "cargo build --release"})),
+            ("s1", 101.1, json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash", "summary": "cargo build --release"})),
+            ("s1", 107.1, json!({"hook_event_name": "Notification", "notification_type": "permission_prompt", "message": "Claude needs your permission"})),
+            // A background subagent's tool call doesn't end the prompt.
+            ("s1", 108.0, json!({"hook_event_name": "PreToolUse", "tool_name": "Read", "agent_id": "a1"})),
+        ]);
+        assert_eq!(crate::model::awaiting_bash_approval(&map), [77]);
+        // Not yet approved: a shell that ran the same command before the prompt, a hook's process,
+        // and a shell with another command.
+        let waiting = vec![
+            shell(99.0, "cargo build --release"),
+            crate::model::ChildProcess { started: 107.0, cmd: "/bin/sh -c jazari hook cargo build --release".into() },
+            shell(105.0, "npm test"),
+        ];
+        crate::model::mark_approved(&mut map, |_| waiting.clone(), 110.0);
+        assert_eq!(map["s1"].status, Status::Approve);
+        // Approved: the command runs, with a prefix that a hook added. Another pid's shell doesn't count.
+        let mut approved = waiting.clone();
+        approved.push(shell(112.0, "rtk cargo build --release"));
+        crate::model::mark_approved(&mut map, |pid| if pid == 78 { approved.clone() } else { waiting.clone() }, 113.0);
+        assert_eq!(map["s1"].status, Status::Approve);
+        crate::model::mark_approved(&mut map, |_| approved.clone(), 113.0);
+        let s = &map["s1"];
+        assert_eq!((s.status, s.status_since, s.detail.as_str()), (Status::Active, 113.0, "Bash: cargo build --release"));
+        assert!(crate::model::awaiting_bash_approval(&map).is_empty());
+        // The tool's end changes nothing more.
+        apply_all(&mut map, &[("s1", 185.0, json!({"hook_event_name": "PostToolUse", "tool_name": "Bash"}))]);
+        assert_eq!(map["s1"].status, Status::Active);
+    }
+
+    #[test]
+    fn a_cut_or_quoted_command_still_matches_its_shell() {
+        let mut map = HashMap::new();
+        apply_all(&mut map, &[
+            // A summary cut at 120 characters ends in "…" and loses the end of its last word.
+            ("s1", 10.0, json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash", "summary": "cd /repo && cargo test --all-feat…", "pid": 5})),
+            ("s2", 10.0, json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash", "summary": "echo \"it's\" done", "pid": 6})),
+            ("s3", 10.0, json!({"hook_event_name": "PermissionRequest", "tool_name": "Edit", "summary": "main.rs", "pid": 7})),
+        ]);
+        let children = |pid: u32| match pid {
+            5 => vec![shell(11.0, "cd /repo && cargo test --all-features")],
+            // The shell's command line escapes the single quote.
+            6 => vec![shell(11.0, r#"echo "it'"'"'s" done"#)],
+            _ => vec![shell(11.0, "main.rs")],
+        };
+        crate::model::mark_approved(&mut map, children, 12.0);
+        assert_eq!(map["s1"].status, Status::Active);
+        assert_eq!(map["s2"].status, Status::Active);
+        assert_eq!(map["s3"].status, Status::Approve, "only a Bash command has a shell to find");
+    }
+
+    #[test]
+    fn an_unsure_match_keeps_the_prompt() {
+        let mut map = HashMap::new();
+        apply_all(&mut map, &[
+            ("s1", 10.0, json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash", "summary": "ls", "pid": 5})),
+            ("s2", 10.0, json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash", "summary": "'x'", "pid": 6})),
+            ("s3", 10.0, json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash", "summary": "cargo build", "pid": 7})),
+        ]);
+        let children = |pid: u32| match pid {
+            // A word inside a longer word is not the word.
+            5 => vec![shell(11.0, "cargo tools")],
+            // No word to compare: every word holds a quote.
+            6 => vec![shell(11.0, "'x'")],
+            // No command line could be read.
+            _ => vec![crate::model::ChildProcess { started: 11.0, cmd: String::new() }],
+        };
+        crate::model::mark_approved(&mut map, children, 12.0);
+        for id in ["s1", "s2", "s3"] {
+            assert_eq!(map[id].status, Status::Approve, "{id}");
+        }
     }
 
     #[test]

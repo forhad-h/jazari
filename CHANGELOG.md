@@ -6,6 +6,7 @@ GitHub release. Keep each bullet to one short line.
 ## Unreleased
 
 - A session stays ACTIVE while its teammates, subagents or background shells still run
+- After an approval, a session shows ACTIVE when the approved command starts, not when it ends
 
 ## 1.1.12 - 2026-12-02
 

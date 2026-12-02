@@ -30,7 +30,10 @@ pub(crate) fn load_sessions(include_ended: bool) -> HashMap<String, Session> {
             events::apply(&mut sessions, &ev);
         }
     }
-    crate::app::mark_exited(&mut sessions, &mut sysinfo::System::new());
+    let mut sys = sysinfo::System::new();
+    crate::app::mark_exited(&mut sessions, &mut sys);
+    let shells = crate::app::tool_shells(&mut sys, &crate::model::awaiting_bash_approval(&sessions));
+    crate::model::mark_approved(&mut sessions, |pid| shells.get(&pid).cloned().unwrap_or_default(), crate::now());
     sessions.retain(|_, s| include_ended || s.status != Status::Ended);
     crate::app::load_snapshots(&mut sessions);
     for s in sessions.values_mut() {

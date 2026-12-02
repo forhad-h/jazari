@@ -41,6 +41,22 @@ pub fn mark_exited(sessions: &mut HashMap<String, Session>, sys: &mut System) {
     }
 }
 
+/// The child processes of each Claude Code process in `pids`, with their command lines. It reads
+/// the process table only when some session waits for approval of a Bash command.
+pub fn tool_shells(sys: &mut System, pids: &[u32]) -> HashMap<u32, Vec<crate::model::ChildProcess>> {
+    let mut out: HashMap<u32, Vec<crate::model::ChildProcess>> = HashMap::new();
+    if pids.is_empty() {
+        return out;
+    }
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::Always));
+    for p in sys.processes().values() {
+        let Some(parent) = p.parent().map(Pid::as_u32).filter(|parent| pids.contains(parent)) else { continue };
+        let cmd = p.cmd().iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" ");
+        out.entry(parent).or_default().push(crate::model::ChildProcess { started: p.start_time() as f64, cmd });
+    }
+    out
+}
+
 /// Attaches the latest status line report (exact context window, rate limits) to each session.
 pub fn load_snapshots(sessions: &mut HashMap<String, Session>) {
     let dir = crate::statusline::status_dir();
@@ -1398,6 +1414,11 @@ impl App {
         if self.last_slow_refresh.elapsed() >= Duration::from_secs(1) {
             self.last_slow_refresh = Instant::now();
             self.check_processes();
+            let pids = crate::model::awaiting_bash_approval(&self.sessions);
+            if !pids.is_empty() {
+                let shells = tool_shells(&mut self.sys, &pids);
+                crate::model::mark_approved(&mut self.sessions, |pid| shells.get(&pid).cloned().unwrap_or_default(), crate::now());
+            }
             self.refresh_transcripts();
             self.refresh_snapshots();
             self.counter.reload_if_due();

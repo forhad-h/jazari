@@ -124,6 +124,9 @@ idle, even when its Claude Code pane stays open. A subagent or teammate that has
 answer shows APPROVE or QUESTION instead. The pinned window and `jazari watch status` show the same
 status.
 
+After you approve a prompt from jazari, the session shows ACTIVE at once. After you approve a Bash
+command at the terminal, it shows ACTIVE within about a second, when the command starts.
+
 ## Alerts
 
 While the dashboard is open, it plays a sound when a session starts waiting on you. The states are

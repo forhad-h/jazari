@@ -576,6 +576,8 @@ pub struct Session {
     pub held: bool,
     /// When that work was last seen running.
     work_seen: f64,
+    /// The first line of the Bash command that waits for approval, while one does.
+    pub approve_command: Option<String>,
     pub stats: TranscriptStats,
     pub snapshot: Option<StatusSnapshot>,
 }
@@ -611,6 +613,7 @@ impl Session {
             teammates: Vec::new(),
             held: false,
             work_seen: 0.0,
+            approve_command: None,
             stats: TranscriptStats::default(),
             snapshot: None,
         }
@@ -870,6 +873,63 @@ impl Session {
             }
         }
         out
+    }
+}
+
+/// A child process of a Claude Code process.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChildProcess {
+    /// Unix time it started, in whole seconds.
+    pub started: f64,
+    /// Its command line.
+    pub cmd: String,
+}
+
+impl Session {
+    /// Whether the Bash command that waits for approval runs now in one of `children`. Claude Code
+    /// runs an approved command in a shell that sources its shell snapshot and contains the command.
+    /// Hooks can rewrite a command, for example with a prefix, so each word of the command's first
+    /// line must be a word of the shell's command line. A word with a single quote is skipped,
+    /// because the shell's command line escapes it. When no word is left, the match is unsure, and
+    /// the prompt stays: a false ACTIVE would hide a prompt that waits for the user.
+    fn runs_approved_command(&self, children: &[ChildProcess]) -> bool {
+        let Some(command) = &self.approve_command else { return false };
+        // A summary cut at its end loses part of its last word.
+        let (text, cut) = match command.strip_suffix('…') {
+            Some(t) => (t, true),
+            None => (command.as_str(), false),
+        };
+        let mut words: Vec<&str> = text.split_whitespace().collect();
+        if cut {
+            words.pop();
+        }
+        words.retain(|w| !w.contains('\''));
+        let bare = |w: &str| w.trim_matches(|c| c == '\'' || c == '"').to_string();
+        let words: Vec<String> = words.into_iter().map(bare).filter(|w| !w.is_empty()).collect();
+        !words.is_empty()
+            && children.iter().any(|c| {
+                let shell: std::collections::HashSet<String> = c.cmd.split_whitespace().map(bare).collect();
+                c.started >= self.status_since.floor() && c.cmd.contains("shell-snapshots") && words.iter().all(|w| shell.contains(w))
+            })
+    }
+}
+
+/// Pids of the Claude Code processes whose session waits for approval of a Bash command.
+pub fn awaiting_bash_approval(sessions: &HashMap<String, Session>) -> Vec<u32> {
+    sessions.values().filter(|s| s.status == Status::Approve && s.approve_command.is_some()).filter_map(|s| s.pid).collect()
+}
+
+/// Claude Code fires no hook between an approval at the terminal and the end of the tool. An
+/// approved Bash command runs in a shell that Claude Code starts as its own child, so that shell
+/// shows the approval at once. `children` lists the child processes of a Claude Code pid.
+pub fn mark_approved(sessions: &mut HashMap<String, Session>, children: impl Fn(u32) -> Vec<ChildProcess>, now: f64) {
+    for s in sessions.values_mut().filter(|s| s.status == Status::Approve) {
+        if let Some(pid) = s.pid
+            && s.runs_approved_command(&children(pid))
+        {
+            s.approve_command = None;
+            s.set_status(Status::Active, now);
+        }
     }
 }
 
