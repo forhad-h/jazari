@@ -51,6 +51,21 @@ CREATE TABLE IF NOT EXISTS evals (
     version TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS evals_role ON evals(role, at);
+CREATE TABLE IF NOT EXISTS choice_results (
+    id INTEGER PRIMARY KEY,
+    task INTEGER NOT NULL,
+    branch TEXT NOT NULL,
+    bucket TEXT NOT NULL,
+    role TEXT NOT NULL,
+    model TEXT NOT NULL,
+    effort TEXT NOT NULL DEFAULT '',
+    planned INTEGER NOT NULL,
+    passed INTEGER NOT NULL,
+    rework INTEGER NOT NULL DEFAULT 0,
+    tokens INTEGER NOT NULL DEFAULT 0,
+    at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS choice_results_bucket ON choice_results(bucket, role, planned, id);
 CREATE TABLE IF NOT EXISTS signals (
     id INTEGER PRIMARY KEY,
     product TEXT NOT NULL,
@@ -231,7 +246,7 @@ fn add_bot_columns(conn: &Connection) -> anyhow::Result<()> {
 }
 
 /// Columns added to other tables after their first schema: (table, column, definition).
-const LATER_COLUMNS: [(&str, &str, &str); 15] = [
+const LATER_COLUMNS: [(&str, &str, &str); 17] = [
     // The run that used a founder's reply, and what came of it: `changed` or `no_effect`.
     ("replies", "run", "INTEGER"),
     ("replies", "effect", "TEXT"),
@@ -253,10 +268,13 @@ const LATER_COLUMNS: [(&str, &str, &str); 15] = [
     ("runs", "token", "TEXT"),
     // How a run's tokens were counted, when not from its final report ([`Run::counted`]).
     ("runs", "counted", "TEXT"),
+    // The model and effort a run used ([`super::model_choice`]).
+    ("runs", "model", "TEXT"),
+    ("runs", "effort", "TEXT"),
 ];
 
 /// Columns added after the first schema, so older databases gain them.
-const NEW_COLUMNS: [(&str, &str); 12] = [
+const NEW_COLUMNS: [(&str, &str); 15] = [
     ("kind", "TEXT NOT NULL DEFAULT 'work'"),
     ("owner_role", "TEXT"),
     ("round", "INTEGER NOT NULL DEFAULT 0"),
@@ -269,6 +287,9 @@ const NEW_COLUMNS: [(&str, &str); 12] = [
     ("hard_line", "INTEGER NOT NULL DEFAULT 0"),
     ("answered_by", "TEXT"),
     ("auto_answers", "INTEGER NOT NULL DEFAULT 0"),
+    ("model", "TEXT"),
+    ("effort", "TEXT"),
+    ("model_why", "TEXT"),
 ];
 
 /// What a task is: `work` builds; `eval`, `review` and `security` judge a branch before it merges.
@@ -325,6 +346,11 @@ pub struct Task {
     pub auto_answers: i64,
     /// Unix time the task last changed, for example when a run of it started.
     pub updated: f64,
+    /// The model and effort jazari chose for the task's next or current run, and why, or why the
+    /// task waits for its model ([`super::model_choice`]).
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub model_why: Option<String>,
 }
 
 /// A task to queue. `kind` defaults to `work`.
@@ -550,6 +576,9 @@ pub struct Run {
     /// [`PARTIAL`], the usage seen before it stopped, or [`ESTIMATED`], nothing seen, so the
     /// estimate counts in the budget. None: the run's own final report.
     pub counted: Option<String>,
+    /// The model and effort the run used.
+    pub model: Option<String>,
+    pub effort: Option<String>,
 }
 
 /// [`Run::counted`]: the usage the run reported before it stopped.
@@ -579,6 +608,28 @@ pub struct CostSample {
     pub fix: bool,
     pub tokens: u64,
     pub brief_len: usize,
+    /// The model the run used; empty for runs from before models were recorded.
+    pub model: String,
+}
+
+/// One evaluated branch, for learning which model a bucket of tasks needs
+/// ([`super::model_choice::learn`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChoiceResult {
+    pub task: i64,
+    pub branch: String,
+    pub bucket: String,
+    pub role: String,
+    pub model: String,
+    pub effort: String,
+    /// The rung before failures that the branch's work was planned on.
+    pub planned: i64,
+    /// Whether the branch passed its first evaluation.
+    pub passed: bool,
+    /// The fix rounds the branch needed.
+    pub rework: i64,
+    pub tokens: i64,
+    pub at: f64,
 }
 
 /// One gate judgment of a task, from the `evals` table.
@@ -693,10 +744,13 @@ fn task_from(r: &rusqlite::Row) -> rusqlite::Result<Task> {
         answered_by: r.get(19)?,
         auto_answers: r.get(20)?,
         updated: r.get(21)?,
+        model: r.get(22)?,
+        effort: r.get(23)?,
+        model_why: r.get(24)?,
     })
 }
 
-const TASK_COLUMNS: &str = "id, product, role, title, brief, priority, status, attempts, summary, branch, kind, parent, owner_role, round, question, approval, after_task, spec, head, answered_by, auto_answers, updated";
+const TASK_COLUMNS: &str = "id, product, role, title, brief, priority, status, attempts, summary, branch, kind, parent, owner_role, round, question, approval, after_task, spec, head, answered_by, auto_answers, updated, model, effort, model_why";
 
 impl Store {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
@@ -1055,9 +1109,9 @@ impl Store {
     /// Records a finished run and returns its id.
     pub fn add_run(&self, r: &Run) -> anyhow::Result<i64> {
         self.conn.execute(
-            "INSERT INTO runs (task, started, ended, outcome, session, input, output, cache_read, used_5h, used_7d, estimate, token, counted)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            params![r.task, r.started, r.ended, r.outcome, r.session, r.input, r.output, r.cache_read, r.used_5h, r.used_7d, r.estimate, r.token, r.counted],
+            "INSERT INTO runs (task, started, ended, outcome, session, input, output, cache_read, used_5h, used_7d, estimate, token, counted, model, effort)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![r.task, r.started, r.ended, r.outcome, r.session, r.input, r.output, r.cache_read, r.used_5h, r.used_7d, r.estimate, r.token, r.counted, r.model, r.effort],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -1117,11 +1171,58 @@ impl Store {
         )?)
     }
 
-    /// The role's last `n` evaluator judgments, newest first: (passed, score).
-    pub fn recent_evals(&self, role: &str, n: usize) -> anyhow::Result<Vec<(bool, Option<i64>)>> {
-        let mut st = self.conn.prepare("SELECT passed, score FROM evals WHERE role = ?1 AND stage = 'eval' ORDER BY at DESC, id DESC LIMIT ?2")?;
-        let rows = st.query_map(params![role, n as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    pub fn add_choice_result(&self, c: &ChoiceResult) -> anyhow::Result<()> {
+        self.conn.execute(
+            "INSERT INTO choice_results (task, branch, bucket, role, model, effort, planned, passed, rework, tokens, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![c.task, c.branch, c.bucket, c.role, c.model, c.effort, c.planned, c.passed, c.rework, c.tokens, c.at],
+        )?;
+        Ok(())
+    }
+
+    /// Whether a branch already has its result: only its first evaluation counts.
+    pub fn has_choice_result(&self, branch: &str) -> anyhow::Result<bool> {
+        Ok(self.conn.query_row("SELECT COUNT(*) FROM choice_results WHERE branch = ?1", [branch], |r| r.get::<_, i64>(0))? > 0)
+    }
+
+    /// Counts one more fix round on a branch's result.
+    pub fn add_rework(&self, branch: &str) -> anyhow::Result<()> {
+        self.conn.execute("UPDATE choice_results SET rework = rework + 1 WHERE id = (SELECT MAX(id) FROM choice_results WHERE branch = ?1)", [branch])?;
+        Ok(())
+    }
+
+    /// The last `n` results of a bucket and role on one planned rung, newest first:
+    /// (passed, rework).
+    pub fn choice_results(&self, bucket: &str, role: &str, planned: usize, n: usize) -> anyhow::Result<Vec<(bool, i64)>> {
+        let mut st = self.conn.prepare("SELECT passed, rework FROM choice_results WHERE bucket = ?1 AND role = ?2 AND planned = ?3 ORDER BY id DESC LIMIT ?4")?;
+        let rows = st.query_map(params![bucket, role, planned as i64, n as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The input and output tokens of a task's runs.
+    pub fn task_tokens(&self, task: i64) -> anyhow::Result<i64> {
+        Ok(self.conn.query_row("SELECT COALESCE(SUM(MAX(input, 0) + MAX(output, 0)), 0) FROM runs WHERE task = ?1", [task], |r| r.get(0))?)
+    }
+
+    /// How much the 5-hour window rose over each of the newest `n` runs of `model`: the run's
+    /// reading less the reading of the run before it on the same token. A fall means the window
+    /// reset between them, so it is left out.
+    pub fn window_rises(&self, model: &str, n: usize) -> anyhow::Result<Vec<f64>> {
+        let mut st = self.conn.prepare(
+            "SELECT r.used_5h - (SELECT p.used_5h FROM runs p WHERE p.id < r.id AND COALESCE(p.token, 'default') = COALESCE(r.token, 'default') AND p.used_5h IS NOT NULL ORDER BY p.id DESC LIMIT 1)
+             FROM runs r WHERE r.model = ?1 AND r.used_5h IS NOT NULL ORDER BY r.id DESC LIMIT ?2",
+        )?;
+        let rows = st.query_map(params![model, n as i64], |r| r.get::<_, Option<f64>>(0))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?.into_iter().flatten().filter(|d| *d >= 0.0).collect())
+    }
+
+    /// Writes the model, effort and reason for a task when they changed. The task's `updated`
+    /// time stays, because the scheduler reads it as the time the task started to wait.
+    pub fn set_choice(&self, id: i64, model: Option<&str>, effort: Option<&str>, why: &str) -> anyhow::Result<()> {
+        self.conn.execute(
+            "UPDATE tasks SET model = ?2, effort = ?3, model_why = ?4 WHERE id = ?1 AND (model IS NOT ?2 OR effort IS NOT ?3 OR model_why IS NOT ?4)",
+            params![id, model, effort, why],
+        )?;
+        Ok(())
     }
 
     /// Per role and stage: judgments, how many passed, the average score.
@@ -1244,7 +1345,7 @@ impl Store {
 
     /// A task's worker runs, oldest first.
     pub fn runs_for(&self, task: i64) -> anyhow::Result<Vec<Run>> {
-        let mut st = self.conn.prepare("SELECT task, started, ended, outcome, session, input, output, cache_read, used_5h, used_7d, estimate, token, counted FROM runs WHERE task = ?1 ORDER BY id")?;
+        let mut st = self.conn.prepare("SELECT task, started, ended, outcome, session, input, output, cache_read, used_5h, used_7d, estimate, token, counted, model, effort FROM runs WHERE task = ?1 ORDER BY id")?;
         let rows = st.query_map([task], |r| {
             Ok(Run {
                 task: r.get(0)?,
@@ -1260,6 +1361,8 @@ impl Store {
                 estimate: r.get(10)?,
                 token: r.get(11)?,
                 counted: r.get(12)?,
+                model: r.get(13)?,
+                effort: r.get(14)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -1270,13 +1373,13 @@ impl Store {
     /// so it is left out.
     pub fn cost_history(&self, limit: usize) -> anyhow::Result<Vec<CostSample>> {
         let mut st = self.conn.prepare(
-            "SELECT t.kind, t.role, t.kind = 'work' AND t.round > 0, MAX(r.input, 0) + MAX(r.output, 0), LENGTH(t.brief)
+            "SELECT t.kind, t.role, t.kind = 'work' AND t.round > 0, MAX(r.input, 0) + MAX(r.output, 0), LENGTH(t.brief), COALESCE(r.model, '')
              FROM runs r JOIN tasks t ON t.id = r.task
              WHERE r.outcome != 'limited' AND r.input + r.output > 0 AND r.counted IS NULL
              ORDER BY r.id DESC LIMIT ?1",
         )?;
         let rows = st.query_map([limit as i64], |r| {
-            Ok(CostSample { kind: r.get(0)?, role: r.get(1)?, fix: r.get(2)?, tokens: r.get::<_, i64>(3)?.max(0) as u64, brief_len: r.get::<_, i64>(4)?.max(0) as usize })
+            Ok(CostSample { kind: r.get(0)?, role: r.get(1)?, fix: r.get(2)?, tokens: r.get::<_, i64>(3)?.max(0) as u64, brief_len: r.get::<_, i64>(4)?.max(0) as usize, model: r.get(5)? })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -1691,7 +1794,6 @@ mod tests {
         s.add_eval(2, "backend-engineer", "eval", false, Some(2), "Tests prove the behavior", 2.0, "v2").unwrap();
         s.add_eval(2, "backend-engineer", "checks", false, None, "pytest failed", 2.0, "v2").unwrap();
         assert_eq!(s.version_split("backend-engineer", "v2").unwrap(), (0, 1, 1, 1));
-        assert_eq!(s.recent_evals("backend-engineer", 5).unwrap(), vec![(false, Some(2)), (true, Some(5))]);
         let q = s.quality().unwrap();
         assert_eq!(q[0], ("backend-engineer".into(), "checks".into(), 1, 0, None));
         assert_eq!(q[1], ("backend-engineer".into(), "eval".into(), 2, 1, Some(3.5)));
@@ -1774,7 +1876,7 @@ mod tests {
         s.add_run(&Run { task: eval, input: 900, output: 1, outcome: "limited".into(), ..Default::default() }).unwrap();
         s.add_run(&Run { task: eval, input: 400, output: 50, outcome: "done".into(), ..Default::default() }).unwrap();
         let h = s.cost_history(10).unwrap();
-        let row = |kind: &str, role: &str, fix: bool, tokens: u64, brief_len: usize| CostSample { kind: kind.into(), role: role.into(), fix, tokens, brief_len };
+        let row = |kind: &str, role: &str, fix: bool, tokens: u64, brief_len: usize| CostSample { kind: kind.into(), role: role.into(), fix, tokens, brief_len, model: String::new() };
         // Newest first; a refused run and a run with no tokens are left out; a judge of round 1 is not a fix.
         assert_eq!(h, vec![row("eval", "evaluator", false, 450, 0), row("work", "engineer", true, 330, 0), row("work", "engineer", false, 1200, 4)]);
         assert_eq!(s.cost_history(1).unwrap().len(), 1);

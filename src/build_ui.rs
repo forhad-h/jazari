@@ -229,6 +229,9 @@ fn draw_details(f: &mut Frame, area: Rect, t: &TaskRow, v: &BuildView) {
     if !step.is_empty() && !t.waits() {
         lines.push(Line::from(vec![label(if t.status == "running" { "now" } else { "reason" }), Span::raw(step)]));
     }
+    if let Some(m) = t.model_why.as_ref().filter(|_| ["queued", "running"].contains(&t.status.as_str())) {
+        lines.push(Line::from(vec![label("model"), Span::raw(m.clone())]));
+    }
     if let Some(b) = &t.branch {
         lines.push(Line::from(vec![label("branch"), Span::raw(b.clone())]));
     }

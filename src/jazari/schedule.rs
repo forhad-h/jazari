@@ -24,6 +24,7 @@
 
 use super::accounts;
 use super::limits::{self, Budget, Caps, Decision, Profile};
+use super::model_choice::{self, Diff};
 use super::store::{CostSample, Store, Task};
 use serde_json::Value;
 use std::cmp::Ordering;
@@ -96,6 +97,30 @@ pub fn estimate(history: &[CostSample], kind: &str, role: &str, fix: bool, brief
     Estimate { tokens: (base as f64 * scale).round() as u64, samples: samples.len(), basis }
 }
 
+/// How much more a run above high effort is expected to use, when no run of the model is known.
+/// Runs from before the effort flag used Claude Code's default effort, so up to high counts as
+/// they did.
+fn effort_factor(effort: Option<&str>) -> f64 {
+    match effort {
+        Some("xhigh") => 1.3,
+        Some("max") => 1.6,
+        _ => 1.0,
+    }
+}
+
+/// [`estimate`] for a run of `model` at `effort`: from past runs of the same model first, else
+/// from all runs, scaled by the effort.
+#[allow(clippy::too_many_arguments)]
+pub fn estimate_for(history: &[CostSample], kind: &str, role: &str, fix: bool, brief_len: usize, model: &str, effort: Option<&str>) -> Estimate {
+    let own: Vec<CostSample> = history.iter().filter(|s| s.model == model).cloned().collect();
+    let e = estimate(&own, kind, role, fix, brief_len);
+    if e.samples > 0 {
+        return Estimate { basis: "past runs of this model", ..e };
+    }
+    let e = estimate(history, kind, role, fix, brief_len);
+    Estimate { tokens: (e.tokens as f64 * effort_factor(effort)).round() as u64, ..e }
+}
+
 /// A fix that unblocks a merge, or a task the founder answered: it may use the reserve.
 pub fn urgent(store: &Store, t: &Task) -> anyhow::Result<bool> {
     if t.kind == "work" && (t.title.starts_with("Fix: ") || t.title.starts_with("Resolve conflicts: ")) {
@@ -105,7 +130,7 @@ pub fn urgent(store: &Store, t: &Task) -> anyhow::Result<bool> {
 }
 
 /// A ready task as the picker sees it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Candidate {
     pub id: i64,
     pub priority: i64,
@@ -114,17 +139,79 @@ pub struct Candidate {
     /// The estimated tokens; 0 for work that needs none.
     pub estimate: u64,
     pub urgent: bool,
+    /// The model the task needs, named when it waits: `Opus`.
+    pub model: Option<&'static str>,
+    /// Why the task can't start now whatever the budget, and until when.
+    pub blocked: Option<(String, f64)>,
+    /// The task on each token, in the order of the tokens. Empty: the same on every token.
+    pub fits: Vec<Fit>,
 }
 
-/// The ready tasks, in queue order, as candidates. `free` says which need no tokens.
-pub fn candidates(store: &Store, tasks: &[Task], free: &dyn Fn(&Task) -> bool) -> anyhow::Result<Vec<Candidate>> {
+/// A task on one token: the model and effort it runs with there, its estimate, and why it can't
+/// start there now, if it can't.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fit {
+    pub choice: model_choice::Choice,
+    pub estimate: u64,
+    pub blocked: Option<(String, f64)>,
+}
+
+impl Candidate {
+    /// The candidate as token `i` sees it.
+    fn on(&self, i: usize) -> Candidate {
+        match self.fits.get(i) {
+            Some(f) => Candidate { estimate: f.estimate, model: Some(model_choice::short(f.choice.model)), blocked: f.blocked.clone(), fits: Vec::new(), ..self.clone() },
+            None => Candidate { fits: Vec::new(), ..self.clone() },
+        }
+    }
+}
+
+/// The ready tasks, in queue order, as candidates. `free` says which need no tokens, and `diff`
+/// gives what a task's branch changes so far, when it has one.
+///
+/// Each task gets its model and effort on each token ([`model_choice::choose`]). The strongest
+/// choice over the tokens is the one the task needs: a token whose plan can't reach it does not
+/// run the task, so the task never moves to a weaker model. Near the stop point of the 5-hour
+/// window, a task waits unless the window has room for a run of its model.
+pub fn candidates(store: &Store, tasks: &[Task], free: &dyn Fn(&Task) -> bool, on: &[OnToken], diff: &dyn Fn(&Task) -> Option<Diff>, now: f64) -> anyhow::Result<Vec<Candidate>> {
     let history = store.cost_history(HISTORY)?;
+    let rooms: Vec<Option<(f64, f64)>> = on.iter().map(|o| limits::room_5h(store, &o.token.profile, &o.token.caps, &o.token.id, now)).collect();
+    let allowed: Vec<Vec<&'static str>> = on.iter().map(|o| model_choice::allowed(store, o.token.profile.plan, &o.token.id)).collect();
     tasks
         .iter()
         .map(|t| {
             let fix = t.kind == "work" && t.round > 0;
-            let estimate = if free(t) { 0 } else { estimate(&history, &t.kind, &t.role, fix, t.brief.len()).tokens };
-            Ok(Candidate { id: t.id, priority: t.priority, waiting_since: t.updated, estimate, urgent: urgent(store, t)? })
+            let base = Candidate { id: t.id, priority: t.priority, waiting_since: t.updated, urgent: urgent(store, t)?, ..Default::default() };
+            if free(t) {
+                return Ok(base);
+            }
+            let signals = model_choice::Signals::of(t, diff(t).as_ref());
+            let step = model_choice::step(store, &signals.bucket(), &super::personas::resolve(&t.role));
+            let failures = model_choice::failures(store, t);
+            let choices: Vec<model_choice::Choice> =
+                on.iter().zip(&allowed).map(|(o, a)| model_choice::choose(&signals, step, failures, a, model_choice::effort_ok(store, &o.token.id, now))).collect();
+            let best = choices.iter().max_by_key(|c| c.strength()).cloned();
+            let fits: Vec<Fit> = choices
+                .into_iter()
+                .zip(on)
+                .zip(&rooms)
+                .map(|((choice, o), room)| {
+                    let estimate = estimate_for(&history, &t.kind, &t.role, fix, t.brief.len(), choice.model, choice.effort).tokens;
+                    let name = model_choice::short(choice.model);
+                    let blocked = match (&best, room) {
+                        (Some(b), _) if b.strength() > choice.strength() => {
+                            Some((format!("paused: {} needed, {} can't use it", model_choice::short(b.model), o.token.name), now + UNKNOWN_RESET_WAIT))
+                        }
+                        (_, Some((left, resets))) if *left < model_choice::room(store, choice.model) => {
+                            Some((format!("paused: {name} needed, 5h window resets in {}", model_choice::wait_text(resets - now)), *resets))
+                        }
+                        _ => None,
+                    };
+                    Fit { choice, estimate, blocked }
+                })
+                .collect();
+            let estimate = fits.first().map_or_else(|| estimate(&history, &t.kind, &t.role, fix, t.brief.len()).tokens, |f| f.estimate);
+            Ok(Candidate { estimate, fits, ..base })
         })
         .collect()
 }
@@ -161,6 +248,9 @@ fn reserve(cap: u64) -> u64 {
 /// than a whole window counts as needing the whole window less the reserve, so it starts when the
 /// window is fresh.
 fn blocker(c: &Candidate, budget: &Budget, now: f64) -> Option<(String, f64)> {
+    if let Some(b) = &c.blocked {
+        return Some(b.clone());
+    }
     for (name, room) in budget.rooms() {
         let kept = reserve(room.cap);
         let need = c.estimate.min(room.cap.saturating_sub(kept));
@@ -174,6 +264,11 @@ fn blocker(c: &Candidate, budget: &Budget, now: f64) -> Option<(String, f64)> {
             Some(t) => (t, format!("resets {}", super::supervisor::clock(t))),
             None => (now + UNKNOWN_RESET_WAIT, "tokens free up as older runs leave the window".to_string()),
         };
+        // A task whose model is known names it, and when the window resets.
+        if let Some(model) = c.model {
+            let when = room.resets.map_or(when, |t| format!("resets in {}", model_choice::wait_text(t - now)));
+            return Some((format!("paused: {model} needed, {name} window {when} (needs ~{}, {} left{after})", count(need), count(usable)), until));
+        }
         return Some((format!("waits for the {name} window: needs ~{}, {} left{after}, {when}", count(need), count(usable)), until));
     }
     None
@@ -405,7 +500,14 @@ pub struct Chosen {
 /// the first one. A token is passed over only while its own stop lasts, so the work comes back to
 /// the first token once its window resets, and a token changes at most once per reset.
 pub fn choose(cands: &[Candidate], on: &[OnToken], auto_switch: bool, named: bool, now: f64) -> Chosen {
-    let plans: Vec<Plan> = on.iter().map(|o| pick(cands, &o.budget, o.gate.as_ref().map(|(u, r, _)| (*u, r.as_str())), o.was_low, now)).collect();
+    let plans: Vec<Plan> = on
+        .iter()
+        .enumerate()
+        .map(|(i, o)| {
+            let mine: Vec<Candidate> = cands.iter().map(|c| c.on(i)).collect();
+            pick(&mine, &o.budget, o.gate.as_ref().map(|(u, r, _)| (*u, r.as_str())), o.was_low, now)
+        })
+        .collect();
     if plans.is_empty() {
         let plan = pick(cands, &Budget::default(), Some((now + NO_TOKEN_WAIT, NO_TOKEN)), false, now);
         return Chosen { token: None, plan, auto: false, plans };
@@ -442,7 +544,7 @@ pub fn outlook<'a>(store: &Store, tokens: &'a Tokens, now: f64) -> anyhow::Resul
     let named = tokens.named();
     let on: Vec<OnToken> = tokens.list.iter().map(|t| on_token(store, t, named, tokens.pace(), now)).collect();
     let tasks = store.ready_tasks_except(&[])?;
-    let cands = candidates(store, &tasks, &|_| false)?;
+    let cands = candidates(store, &tasks, &|_| false, &on, &|_| None, now)?;
     let chosen = choose(&cands, &on, tokens.auto_switch, named, now);
     Ok(Outlook { on, chosen, auto_switch: tokens.auto_switch, named })
 }
@@ -572,7 +674,7 @@ mod tests {
     use super::super::store::{NewTask, Run};
 
     fn sample(kind: &str, role: &str, fix: bool, tokens: u64, brief_len: usize) -> CostSample {
-        CostSample { kind: kind.into(), role: role.into(), fix, tokens, brief_len }
+        CostSample { kind: kind.into(), role: role.into(), fix, tokens, brief_len, model: String::new() }
     }
 
     #[test]
@@ -592,6 +694,17 @@ mod tests {
     }
 
     #[test]
+    fn an_estimate_uses_runs_of_the_same_model_else_scales_by_effort() {
+        let mut h: Vec<CostSample> = (0..3).map(|_| sample("work", "engineer", false, 10_000, 0)).collect();
+        assert_eq!(estimate_for(&h, "work", "engineer", false, 0, "claude-opus-5-5", Some("max")).tokens, 16_000);
+        assert_eq!(estimate_for(&h, "work", "engineer", false, 0, "claude-opus-5-5", Some("high")).tokens, 10_000);
+        assert_eq!(estimate_for(&h, "work", "engineer", false, 0, "claude-sonnet-5-5", Some("medium")).tokens, 10_000);
+        h.extend((0..3).map(|_| CostSample { model: "claude-opus-5-5".into(), ..sample("work", "engineer", false, 25_000, 0) }));
+        let e = estimate_for(&h, "work", "engineer", false, 0, "claude-opus-5-5", Some("max"));
+        assert_eq!((e.tokens, e.basis), (25_000, "past runs of this model"));
+    }
+
+    #[test]
     fn a_longer_brief_raises_the_estimate_within_bounds() {
         let h: Vec<CostSample> = (0..4).map(|_| sample("work", "engineer", false, 10_000, 1000)).collect();
         assert_eq!(estimate(&h, "work", "engineer", false, 1000).tokens, 10_000);
@@ -601,7 +714,7 @@ mod tests {
     }
 
     fn cand(id: i64, priority: i64, estimate: u64) -> Candidate {
-        Candidate { id, priority, waiting_since: 0.0, estimate, urgent: false }
+        Candidate { id, priority, waiting_since: 0.0, estimate, ..Default::default() }
     }
 
     fn budget(cap: u64, used: u64) -> Budget {
@@ -728,10 +841,13 @@ mod tests {
             s.add_run(&Run { task: plain, input: 9_000, output: 1_000, outcome: "done".into(), ..Default::default() }).unwrap();
         }
         let tasks = s.ready_tasks_except(&[]).unwrap();
-        let c = candidates(&s, &tasks, &|t| t.id == review).unwrap();
+        let tokens = Tokens::single(Caps::default(), limits::Plan::Max5.profile());
+        let on: Vec<OnToken> = tokens.list.iter().map(|t| on_token(&s, t, false, true, 0.0)).collect();
+        let c = candidates(&s, &tasks, &|t| t.id == review, &on, &|_| None, 0.0).unwrap();
         let of = |id: i64| c.iter().find(|c| c.id == id).unwrap().clone();
         assert_eq!((of(plain).estimate, of(plain).urgent), (10_000, false));
         assert_eq!((of(fix).estimate, of(fix).urgent), (30_000, true));
+        assert_eq!(of(fix).fits[0].choice.line(), "Sonnet · high: fix round 1");
         assert_eq!(of(review).estimate, 0);
         assert!(of(asked).urgent);
     }
@@ -751,15 +867,15 @@ mod tests {
         s.add_run(&Run { task: id, ended: now - 10.0, input: 50_000, output: 5_000, outcome: "failed".into(), ..Default::default() }).unwrap();
         let Decision::Sleep { until, reason, .. } = would(&s, &one(caps), now).unwrap() else { panic!() };
         assert_eq!(until, 5_000.0);
-        assert!(reason.starts_with(&format!("#{id} waits for the 5-hour window: needs ~40k, 35k left after the 10k kept")), "{reason}");
+        assert_eq!(reason, format!("#{id} paused: Sonnet needed, 5-hour window resets in 1h 7m (needs ~40k, 35k left after the 10k kept for urgent work)"));
         let lines = report(&s, &one(caps), now).unwrap();
         assert!(lines[0].starts_with("jazari's budget: 5-hour 45k of 100k left (resets "), "{lines:?}");
-        assert!(lines.iter().any(|l| l.starts_with(&format!("#{id} waits for the 5-hour window"))), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with(&format!("#{id} paused: Sonnet needed, 5-hour window"))), "{lines:?}");
         assert!(!lines.iter().any(|l| l.contains("Claude token")), "the default token alone is not named: {lines:?}");
         assert!(report(&s, &one(Caps::default()), now).unwrap().is_empty());
         let status = status_lines(&s, &one(caps), now).unwrap();
         assert_eq!(status.len(), 2, "{status:?}");
-        assert!(status[1].starts_with(&format!("Next task: #{id} waits for the 5-hour window")), "{status:?}");
+        assert!(status[1].starts_with(&format!("Next task: #{id} paused: Sonnet needed, 5-hour window")), "{status:?}");
     }
 
     fn token(id: &str, caps: Caps) -> Token {
@@ -919,7 +1035,7 @@ mod tests {
         let o = outlook(&s, &none, 1_000.0).unwrap();
         assert!(o.in_use().is_none());
         assert!(matches!(o.decision(), Decision::Sleep { reason, .. } if reason == NO_TOKEN));
-        let cands = [Candidate { id: 7, priority: 0, waiting_since: 0.0, estimate: 0, urgent: false }];
+        let cands = [Candidate { id: 7, ..Default::default() }];
         assert_eq!(choose(&cands, &[], true, false, 1_000.0).plan.choice, Choice::Run { id: 7, estimate: 0 });
     }
 

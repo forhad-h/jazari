@@ -581,6 +581,7 @@ pub(crate) mod tests {
             kind: "work".into(),
             round: 0,
             attempts: 0,
+            model_why: None,
         };
         Snapshot { tasks: vec![task], current: Some("shop".into()), exists: true, ..Default::default() }
     }

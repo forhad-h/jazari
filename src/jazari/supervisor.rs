@@ -31,6 +31,7 @@ use super::card::Card;
 use super::ci::{self, GitHub};
 use super::git::{Stage, Staged};
 use super::limits::{self, Profile};
+use super::model_choice::{self, Choice};
 use super::personas::{self, Tier};
 use super::routine;
 use super::schedule;
@@ -56,8 +57,6 @@ pub const MAX_QUEUED: i64 = 25;
 const BACKOFF_SECS: f64 = 900.0;
 /// How long a product whose container or clone can't be set up is passed over.
 const HOLD_SECS: f64 = 600.0;
-/// Evaluations looked at to decide whether a role needs a stronger model.
-const UPGRADE_WINDOW: usize = 8;
 /// The product's own checks: build, tests, lint, type checks.
 pub const CHECKS: &str = "team/checks.sh";
 /// The longest the checks may run, in seconds.
@@ -75,6 +74,10 @@ pub trait Repo {
     fn import_bundle(&self, repo: &Path, bundle: &Path, branch: &str) -> anyhow::Result<()>;
     fn commits_ahead(&self, repo: &Path, base: &str, rev: &str) -> usize;
     fn changed_files(&self, repo: &Path, base: &str, rev: &str) -> Vec<String>;
+    /// The lines added and removed from `base` to `rev`.
+    fn diff_lines(&self, _repo: &Path, _base: &str, _rev: &str) -> usize {
+        0
+    }
     /// The commits from `base` to `rev`, one `<sha> <subject>` line each, newest first.
     fn log(&self, _repo: &Path, _base: &str, _rev: &str) -> Vec<String> {
         Vec::new()
@@ -109,6 +112,9 @@ impl Repo for Git {
     }
     fn changed_files(&self, repo: &Path, base: &str, rev: &str) -> Vec<String> {
         super::git::changed_files(repo, base, rev)
+    }
+    fn diff_lines(&self, repo: &Path, base: &str, rev: &str) -> usize {
+        super::git::diff_lines(repo, base, rev)
     }
     fn log(&self, repo: &Path, base: &str, rev: &str) -> Vec<String> {
         super::git::log(repo, base, rev)
@@ -968,10 +974,28 @@ fn feature(title: &str) -> &str {
     t
 }
 
-/// The model for a role: the profile's, or the lead model once the role was moved up.
-fn model_for(d: &Deps, persona: &personas::Persona) -> &'static str {
-    let upgraded = persona.tier == Tier::Build && d.store.get(&format!("upgrade:{}", persona.key)).ok().flatten().is_some();
-    if upgraded { d.profile.lead_model } else { persona.model(&d.profile) }
+/// What a task's branch changes so far, for the model choice. None for a task with no branch
+/// yet, or a repo that can't be read.
+fn diff_of(d: &Deps, t: &Task) -> Option<model_choice::Diff> {
+    let branch = t.branch.as_ref()?;
+    let product = d.store.product(&t.product).ok().flatten()?;
+    let repo = PathBuf::from(&product.repo);
+    let base = d.repo.default_branch(&repo).ok()?;
+    let rev = t.head.clone().unwrap_or_else(|| branch.clone());
+    Some(model_choice::Diff { files: d.repo.changed_files(&repo, &base, &rev), lines: d.repo.diff_lines(&repo, &base, &rev) })
+}
+
+/// The model choice for a task on a token, when the scheduler gave none: the task needs no
+/// tokens by its estimate, so it is the same on every token.
+fn choice_on(d: &Deps, task: &Task, token: &schedule::Token, now: f64) -> Choice {
+    let signals = model_choice::Signals::of(task, diff_of(d, task).as_ref());
+    let step = model_choice::step(d.store, &signals.bucket(), &personas::resolve(&task.role));
+    let allowed = model_choice::allowed(d.store, token.profile.plan, &token.id);
+    model_choice::choose(&signals, step, model_choice::failures(d.store, task), &allowed, model_choice::effort_ok(d.store, &token.id, now))
+}
+
+fn planned_key(task: i64) -> String {
+    format!("model:planned:{task}")
 }
 
 /// Products passed over for now, after their container or clone couldn't be set up.
@@ -1000,6 +1024,7 @@ pub fn tick(d: &Deps) -> anyhow::Result<Tick> {
     // budget. A stopped token starts only work that needs no tokens.
     let tokens = (d.tokens)();
     let named = tokens.named();
+    model_choice::migrate(d.store)?;
     let mut on: Vec<schedule::OnToken> = tokens.list.iter().map(|t| schedule::on_token(d.store, t, named, tokens.pace(), now)).collect();
     // jazari's own calls on the host use the token in use, so they wait while it is stopped.
     let host = schedule::choose(&[], &on, tokens.auto_switch, named, now).token.map(|i| &on[i]);
@@ -1014,8 +1039,19 @@ pub fn tick(d: &Deps) -> anyhow::Result<Tick> {
     let mut held = held(d, now)?;
     loop {
         let ready = d.store.ready_tasks_except(&held)?;
-        let cands = schedule::candidates(d.store, &ready, &|t| needs_no_tokens(d, t))?;
+        let diffs = std::cell::RefCell::new(std::collections::HashMap::new());
+        let diff = |t: &Task| diffs.borrow_mut().entry(t.id).or_insert_with(|| diff_of(d, t)).clone();
+        let cands = schedule::candidates(d.store, &ready, &|t| needs_no_tokens(d, t), &on, &diff, now)?;
         let chosen = schedule::choose(&cands, &on, tokens.auto_switch, named, now);
+        // Each ready task shows its model and why, or why it waits for its model, on the token in
+        // use.
+        let shown = chosen.token.unwrap_or(0);
+        for c in &cands {
+            if let Some(f) = c.fits.get(shown) {
+                let why = f.blocked.as_ref().map_or_else(|| f.choice.line(), |(why, _)| why.clone());
+                d.store.set_choice(c.id, Some(f.choice.model), f.choice.effort, &why)?;
+            }
+        }
         for (o, plan) in on.iter().zip(&chosen.plans) {
             schedule::remember_low(d.store, &o.token.id, plan.low);
         }
@@ -1063,7 +1099,8 @@ pub fn tick(d: &Deps) -> anyhow::Result<Tick> {
             },
             None => None,
         };
-        match run_task(d, &task, now, Some(estimate).filter(|e| *e > 0), run_on.as_ref()) {
+        let choice = chosen.token.and_then(|i| cands.iter().find(|c| c.id == task.id).and_then(|c| c.fits.get(i))).map(|f| f.choice.clone());
+        match run_task(d, &task, now, Some(estimate).filter(|e| *e > 0), run_on.as_ref(), choice) {
             Ok(t) => return Ok(t),
             Err(e) => {
                 d.store.set_status(task.id, "queued", None, None, now)?;
@@ -1182,7 +1219,7 @@ fn note_token(d: &Deps, on: &RunOn, task: i64) {
 
 /// Runs one task on a Claude token, with the tokens the scheduler expects it to use. An error
 /// means its product couldn't be set up, or no token is stored; nothing was spent.
-fn run_task(d: &Deps, task: &Task, now: f64, estimate: Option<u64>, on: Option<&RunOn>) -> anyhow::Result<Tick> {
+fn run_task(d: &Deps, task: &Task, now: f64, estimate: Option<u64>, on: Option<&RunOn>, choice: Option<Choice>) -> anyhow::Result<Tick> {
     let product = d.store.product(&task.product)?.ok_or_else(|| anyhow::anyhow!("task #{} names a missing product", task.id))?;
     let repo = PathBuf::from(&product.repo);
     let branch = worker::branch(task);
@@ -1226,11 +1263,15 @@ fn run_task(d: &Deps, task: &Task, now: f64, estimate: Option<u64>, on: Option<&
         format!("{}{taught}{lessons}", persona.system_prompt())
     };
     let workdir = super::sandbox::inside(&item);
+    let choice = choice.unwrap_or_else(|| choice_on(d, task, on.token, now));
+    d.store.set_choice(task.id, Some(choice.model), choice.effort, &choice.line())?;
+    d.store.put(&planned_key(task.id), &choice.planned.to_string())?;
     let setup = Setup {
         container: &container,
         workdir: &workdir,
         base: &base,
-        model: model_for(d, &persona),
+        model: choice.model,
+        effort: choice.effort,
         max_turns: d.profile.max_turns,
         system_prompt: &system_prompt,
         max_follow_ups: persona.max_follow_ups(),
@@ -1258,6 +1299,8 @@ fn run_task(d: &Deps, task: &Task, now: f64, estimate: Option<u64>, on: Option<&
             estimate: estimate.map(|e| e as i64),
             token: Some(token.into()),
             counted: outcome.counted.map(String::from),
+            model: Some(choice.model.into()),
+            effort: choice.effort.map(String::from),
         })?;
         note_overshoot(d, task, estimate, counted_tokens(&outcome, estimate), token);
         (d.audit)("task.cancelled", json!({ "task": task.id, "branch": branch }));
@@ -1282,7 +1325,7 @@ fn run_task(d: &Deps, task: &Task, now: f64, estimate: Option<u64>, on: Option<&
     let gates = built.then(|| gates(d, task, &container, &repo, &work, &base, &branch));
     let rev = task.head.clone().unwrap_or_else(|| branch.clone());
     let docs = super::git::docs_only(&d.repo.changed_files(&repo, &base, &rev));
-    record(d, task, &outcome, gates, docs, &branch, now, (estimate, token))?;
+    record(d, task, &outcome, gates, docs, &branch, now, (estimate, token, &choice))?;
     Ok(Tick::Ran { task: task.id, kind: if hollow(&outcome) { Kind::Failed } else { outcome.kind } })
 }
 
@@ -1310,6 +1353,8 @@ fn fix(d: &Deps, task: &Task, branch: &str, title: &str, findings: &str) -> anyh
         },
         (d.now)(),
     )?;
+    // The branch's evaluated result counts each fix round as rework.
+    d.store.add_rework(branch)?;
     if round >= MAX_ROUNDS {
         let q = format!("`{branch}` failed its checks or reviews {round} times. Latest: {}", crate::hook::truncate(findings, 500));
         d.store.wait_for_founder(id, Some(&q), None, (d.now)())?;
@@ -1443,20 +1488,41 @@ fn retro(d: &Deps, now: f64) {
     }
 }
 
-/// Moves a role to the lead model when it fails most of its recent evaluations.
-fn maybe_upgrade(d: &Deps, role: &str) -> anyhow::Result<()> {
-    let persona = personas::find(role);
-    let key = format!("upgrade:{}", persona.key);
-    if persona.tier != Tier::Build || d.store.get(&key)?.is_some() {
+/// Records the first evaluation of a branch with the model and effort that built it, then lets
+/// the results move the model of the branch's bucket and role ([`model_choice::learn`]). The
+/// bucket comes from the branch's first task as it was queued, so it matches the bucket of the
+/// next task like it.
+fn learn_choice(d: &Deps, task: &Task, passed: bool) -> anyhow::Result<()> {
+    let Some(branch) = task.branch.as_deref() else { return Ok(()) };
+    if d.store.has_choice_result(branch)? {
         return Ok(());
     }
-    let recent = d.store.recent_evals(role, UPGRADE_WINDOW)?;
-    let passed = recent.iter().filter(|(p, _)| *p).count();
-    if recent.len() >= 6 && passed * 2 < recent.len() {
-        d.store.put(&key, d.profile.lead_model)?;
-        (d.audit)("upgrade", json!({ "role": role, "passed": passed, "of": recent.len(), "model": d.profile.lead_model }));
-        let card = Card::new("📈", format!("{} now uses a stronger model", persona.title), format!("It passed only {passed} of its last {} evaluations.", recent.len()))
-            .detail(format!("New model: {}", d.profile.lead_model));
+    let root = branch.strip_prefix("jazari/task-").and_then(|id| id.parse::<i64>().ok()).and_then(|id| d.store.task(id).ok().flatten());
+    let (Some(root), Some(built)) = (root, task.parent.and_then(|id| d.store.task(id).ok().flatten())) else { return Ok(()) };
+    let Some(run) = d.store.runs_for(built.id)?.into_iter().rev().find(|r| r.model.is_some()) else { return Ok(()) };
+    let planned: i64 = d.store.get(&planned_key(root.id))?.and_then(|t| t.parse().ok()).unwrap_or(0);
+    let signals = model_choice::Signals::of(&root, None);
+    let role = personas::resolve(&owner(task));
+    d.store.add_choice_result(&super::store::ChoiceResult {
+        task: built.id,
+        branch: branch.into(),
+        bucket: signals.bucket(),
+        role: role.clone(),
+        model: run.model.unwrap_or_default(),
+        effort: run.effort.unwrap_or_default(),
+        planned,
+        passed,
+        rework: task.round,
+        tokens: d.store.task_tokens(built.id)?,
+        at: (d.now)(),
+    })?;
+    if let Some(m) = model_choice::learn(d.store, &signals, &role, planned.max(0) as usize)? {
+        (d.audit)("model.moved", json!({ "bucket": m.bucket, "role": m.role, "up": m.up, "passed": m.passed, "of": m.of }));
+        let title = personas::find(&role).title;
+        let card = match m.up {
+            true => Card::new("📈", format!("{title} moves to a stronger model for {} tasks", m.bucket), format!("Only {} of its last {} evaluations passed the first time.", m.passed, m.of)),
+            false => Card::new("📉", format!("{title} moves down one model step for {} tasks", m.bucket), format!("{} of its last {} evaluations passed the first time, with little rework.", m.passed, m.of)),
+        };
         note(&card);
     }
     Ok(())
@@ -1482,8 +1548,8 @@ fn effect_of(o: &Outcome, run: i64, asked_before: Option<&str>) -> Option<(&'sta
 /// Records a finished run and acts on its outcome. `spend` is the run's estimate and its Claude
 /// token.
 #[allow(clippy::too_many_arguments)]
-fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, branch: &str, started: f64, spend: (Option<u64>, &str)) -> anyhow::Result<()> {
-    let (estimate, token) = spend;
+fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, branch: &str, started: f64, spend: (Option<u64>, &str, &Choice)) -> anyhow::Result<()> {
+    let (estimate, token, choice) = spend;
     let failed;
     let o = if hollow(o) {
         failed = Outcome { kind: Kind::Failed, summary: format!("the worker stopped without saying what it needs (it said: {})", o.summary), ..o.clone() };
@@ -1508,8 +1574,31 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
         estimate: estimate.map(|e| e as i64),
         token: Some(token.into()),
         counted: o.counted.map(String::from),
+        model: Some(choice.model.into()),
+        effort: choice.effort.map(String::from),
     })?;
     note_overshoot(d, task, estimate, counted_tokens(o, estimate), token);
+    // Claude Code refused the model or the effort flag for this token: the run did no work. The
+    // task goes back in the queue without a failed attempt, and the next run uses the strongest
+    // choice the token has left. Sonnet is the base of every plan, so a refusal of it is a
+    // failure like any other.
+    let rejected = o.rejected.filter(|r| *r == worker::Rejected::Effort || choice.model != model_choice::SONNET);
+    if let Some(r) = rejected {
+        let what = match r {
+            worker::Rejected::Model => {
+                model_choice::reject(s, token, choice.model)?;
+                format!("this token can't use {}", model_choice::short(choice.model))
+            }
+            worker::Rejected::Effort => {
+                model_choice::reject_effort(s, token, now)?;
+                "this token's Claude Code doesn't take the effort flag".to_string()
+            }
+        };
+        s.set_status(task.id, "queued", Some(&format!("{}. The task runs again.", capital(&what))), None, now)?;
+        (d.audit)("model.rejected", json!({ "task": task.id, "token": token, "model": choice.model, "effort": choice.effort, "what": what }));
+        note(&Card::new("🔁", format!("#{} runs again", task.id), format!("{}.", capital(&what))));
+        return end(d, task, o, branch);
+    }
     // The founder's answers that this run used, and what came of them.
     let effect = effect_of(o, run, asked_before.as_deref());
     if let Some((effect, detail)) = &effect {
@@ -1539,7 +1628,7 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
                         propose_check(d, &task.product)?;
                     }
                     if task.kind == "eval" {
-                        maybe_upgrade(d, &owner)?;
+                        learn_choice(d, task, approved)?;
                         let version = super::evals::version(&personas::find(&owner));
                         if let Some(warning) = super::evals::canary(s, &owner, &version)? {
                             say(d, &Card::new("⚠️", format!("{} got worse after a change", personas::find(&owner).title), warning).detail("Check the last change to personas.md, or undo it.")); // push: a persona got worse after a change, and the founder should check or undo it
@@ -1654,6 +1743,10 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
         }
         Kind::Failed => {
             s.put(&repeat_key(task.id), "")?;
+            // Only a run that reported that it failed moves the next run up a model step.
+            if o.reported_failure {
+                model_choice::note_failure(s, task.id)?;
+            }
             let why = o.summary.clone();
             let attempts = s.bump_attempts(task.id)?;
             if attempts >= MAX_ATTEMPTS {
@@ -2452,15 +2545,25 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_evaluation_sends_the_criteria_back_and_repeated_failures_upgrade_the_role() {
+    fn a_failed_evaluation_sends_the_criteria_back_and_repeated_failures_move_the_bucket_up() {
         let fail = || done(json!({"verdict": "changes", "score": 2, "summary": "No test for lockout.",
             "criteria": [{"name": "Tests prove the behavior", "pass": false}, {"name": "Scope", "pass": true}]}));
         let w = World::new(vec![]);
-        w.repo.heads.borrow_mut().insert("jazari/task-1".into(), "h".into());
-        for i in 0..6 {
+        let probe = w.add("F");
+        let bucket = model_choice::Signals::of(&w.store.task(probe).unwrap().unwrap(), None).bucket();
+        w.store.cancel(probe, 0.0).unwrap();
+        for i in 0..5 {
             *w.runner.runs.borrow_mut() = vec![fail()];
-            let mut t = judge_task("eval", &format!("Evaluate: F{i}"), "h");
-            t.owner_role = Some("backend-engineer");
+            // The branch's work ran on Sonnet before its evaluation.
+            let root = w.add(&format!("F{i}"));
+            w.store.set_status(root, "done", None, None, 0.0).unwrap();
+            w.store.add_run(&Run { task: root, outcome: "done".into(), model: Some(model_choice::SONNET.into()), effort: Some("medium".into()), input: 10, ..Default::default() }).unwrap();
+            w.store.put(&planned_key(root), "1").unwrap();
+            let branch = format!("jazari/task-{root}");
+            w.repo.heads.borrow_mut().insert(branch.clone(), "h".into());
+            let branch: &'static str = Box::leak(branch.into_boxed_str());
+            let title: &'static str = Box::leak(format!("Evaluate: F{i}").into_boxed_str());
+            let t = NewTask { branch: Some(branch), parent: Some(root), owner_role: Some("backend-engineer"), ..judge_task("eval", title, "h") };
             w.store.add_task(&t, 0.0).unwrap();
             w.tick();
             let fix = w.store.tasks(None, 100).unwrap().into_iter().find(|t| t.title == format!("Fix: F{i}")).unwrap();
@@ -2468,8 +2571,119 @@ mod tests {
             assert_eq!(fix.role, "backend-engineer");
             w.store.set_status(fix.id, "done", None, None, 0.0).unwrap();
         }
-        assert!(!w.said("📈"), "the upgrade is automatic, so it isn't pushed");
-        assert_eq!(w.store.get("upgrade:backend-engineer").unwrap().as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(w.store.choice_results(&bucket, "backend-engineer", 1, 10).unwrap(), vec![(false, 1); 5], "each fix round counts as rework");
+        assert_eq!(model_choice::step(&w.store, &bucket, "backend-engineer"), 1, "5 of 5 failed, under the bar");
+        assert!(w.audit.borrow().iter().any(|k| k == "model.moved"));
+        assert!(!w.said("📈"), "the move is automatic, so it isn't pushed");
+        // The next task like it starts a rung higher, and says why.
+        *w.runner.runs.borrow_mut() = vec![done(json!({}))];
+        let next = w.add("F9");
+        w.tick();
+        let t = w.store.task(next).unwrap().unwrap();
+        assert_eq!(t.model_why.as_deref(), Some("Sonnet · high: small change; moved up after failed evaluations"));
+    }
+
+    fn model_args(w: &World) -> (String, Option<String>) {
+        let claude = w.runner.of("claude");
+        let c = &claude.last().unwrap().command;
+        let after = |k: &str| c.windows(2).find(|p| p[0] == k).map(|p| p[1].clone());
+        (after("--model").unwrap(), after("--effort"))
+    }
+
+    #[test]
+    fn a_task_runs_with_the_model_its_score_gives_on_the_plan_of_its_token() {
+        let w = World::new(vec![done(json!({}))]);
+        let id = w.add("Add OAuth login");
+        w.tick();
+        assert_eq!(model_args(&w), ("claude-opus-5-5".into(), Some("high".into())));
+        let t = w.store.task(id).unwrap().unwrap();
+        assert_eq!((t.model.as_deref(), t.effort.as_deref(), t.model_why.as_deref()), (Some("claude-opus-5-5"), Some("high"), Some("Opus · high: touches auth")));
+        let run = &w.store.runs_for(id).unwrap()[0];
+        assert_eq!((run.model.as_deref(), run.effort.as_deref()), (Some("claude-opus-5-5"), Some("high")));
+        // A Pro token: the global plan is Max, but the token's plan decides.
+        let w = World::new(vec![done(json!({}))]);
+        let pro = schedule::Token { profile: schedule::token_profile(Plan::Pro, false), ..tok("pro") };
+        *w.tokens.borrow_mut() = Some(schedule::Tokens { list: vec![pro], auto_switch: false });
+        let id = w.add("Add OAuth logout");
+        w.tick();
+        assert_eq!(model_args(&w), ("claude-sonnet-5-5".into(), Some("xhigh".into())));
+        assert_eq!(w.store.task(id).unwrap().unwrap().model_why.as_deref(), Some("Sonnet · xhigh: this token can't use Opus"));
+    }
+
+    #[test]
+    fn a_task_never_moves_to_a_token_that_would_give_it_a_weaker_model() {
+        let w = World::new(vec![done(json!({}))]);
+        let max = tok("max");
+        let pro = schedule::Token { profile: schedule::token_profile(Plan::Pro, false), ..tok("pro") };
+        *w.tokens.borrow_mut() = Some(schedule::Tokens { list: vec![max, pro], auto_switch: true });
+        // The Max token is at its limit.
+        let l = limits::Limits { five_hour: Some(limits::Window { used_pct: 100.0, resets_at: 9000.0, allowed: false }), seven_day: None };
+        limits::save_reading(&w.store, "max", &l).unwrap();
+        let id = w.add("Add OAuth login");
+        assert!(matches!(w.tick(), Tick::Sleeping { .. }), "the auth task waits for the Opus token");
+        assert!(w.runner.of("claude").is_empty());
+        let plain = w.add("Write the changelog");
+        assert_eq!(w.tick(), Tick::Ran { task: plain, kind: Kind::Done }, "a task that needs only Sonnet runs on the Pro token");
+        assert_eq!(w.store.task(id).unwrap().unwrap().status, "queued");
+    }
+
+    #[test]
+    fn near_the_5_hour_stop_a_task_waits_for_room_for_its_own_model() {
+        let w = World::new(vec![done(json!({}))]);
+        // The plan keeps 30% for the founder, so work stops at 70%: 4 points are left.
+        let l = limits::Limits { five_hour: Some(limits::Window { used_pct: 66.0, resets_at: 1000.0 + 4800.0, allowed: true }), seven_day: None };
+        limits::save_reading(&w.store, limits::DEFAULT_TOKEN, &l).unwrap();
+        let auth = w.store.add_task(&NewTask { product: "shop", role: "backend-engineer", title: "Add OAuth login", priority: 9, ..Default::default() }, 0.0).unwrap();
+        let plain = w.add("Write the changelog");
+        assert_eq!(w.tick(), Tick::Ran { task: plain, kind: Kind::Done }, "Sonnet needs 3 points, so the plain task runs");
+        let t = w.store.task(auth).unwrap().unwrap();
+        assert_eq!(t.status, "queued");
+        assert_eq!(t.model.as_deref(), Some("claude-opus-5-5"), "never a weaker model");
+        assert_eq!(t.model_why.as_deref(), Some("paused: Opus needed, 5h window resets in 1h 20m"));
+    }
+
+    #[test]
+    fn a_rejected_model_runs_again_on_the_strongest_model_the_token_has_without_a_failed_attempt() {
+        let rejected = json!({"type": "result", "subtype": "success", "is_error": true, "api_error_status": 404,
+            "result": "There's an issue with the selected model (claude-opus-5-5). It may not exist or you may not have access to it."}).to_string();
+        let w = World::new(vec![vec![rejected], done(json!({}))]);
+        let id = w.add("Add OAuth login");
+        w.tick();
+        let t = w.store.task(id).unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.attempts), ("queued", 0));
+        assert!(t.summary.starts_with("This token can't use Opus."), "{}", t.summary);
+        w.tick();
+        assert_eq!(model_args(&w), ("claude-sonnet-5-5".into(), Some("xhigh".into())));
+        assert_eq!(w.store.task(id).unwrap().unwrap().model_why.as_deref(), Some("Sonnet · xhigh: this token can't use Opus"));
+    }
+
+    #[test]
+    fn a_rejected_effort_flag_runs_again_without_it() {
+        let rejected = json!({"type": "result", "subtype": "success", "is_error": true, "result": "error: invalid value 'xhigh' for '--effort'"}).to_string();
+        let w = World::new(vec![vec![rejected], done(json!({}))]);
+        let id = w.add("Add OAuth login");
+        w.tick();
+        assert_eq!(w.store.task(id).unwrap().unwrap().attempts, 0);
+        w.tick();
+        assert_eq!(model_args(&w), ("claude-opus-5-5".into(), None));
+    }
+
+    #[test]
+    fn only_quality_failures_move_a_task_up_a_model_step() {
+        let failed = vec![result_line(json!({"status": "failed", "summary": "The tests fail and I can't find why."}))];
+        let w = World::new(vec![vec![], failed, done(json!({}))]);
+        // The branch changes no risky file.
+        w.repo.files.borrow_mut().clear();
+        let id = w.add("Write the changelog");
+        w.tick();
+        assert_eq!(model_args(&w), ("claude-sonnet-5-5".into(), Some("medium".into())));
+        // The run crashed: the next try keeps its model.
+        w.tick();
+        assert_eq!(model_args(&w), ("claude-sonnet-5-5".into(), Some("medium".into())));
+        // The run reported that it failed: the next try moves up.
+        w.tick();
+        assert_eq!(model_args(&w), ("claude-sonnet-5-5".into(), Some("high".into())));
+        assert_eq!(w.store.task(id).unwrap().unwrap().model_why.as_deref(), Some("Sonnet · high: the last try failed"));
     }
 
     #[test]

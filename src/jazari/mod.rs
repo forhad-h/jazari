@@ -22,6 +22,7 @@ mod ledger;
 mod limits;
 mod llm;
 pub mod manifest;
+mod model_choice;
 mod personas;
 mod profile;
 mod report;
@@ -1138,7 +1139,12 @@ fn quality_text(store: &store::Store) -> anyhow::Result<String> {
     for (role, stage, n, passed, score) in rows {
         let pct = if n > 0 { passed * 100 / n } else { 0 };
         let score = score.map(|s| format!("{s:.1}")).unwrap_or_else(|| "-".into());
-        let up = if stage == "eval" && store.get(&format!("upgrade:{role}"))?.is_some() { "  ↑ moved to the lead model" } else { "" };
+        let moved = if stage == "eval" { model_choice::moved_up(store, &role) } else { 0 };
+        let up = match moved {
+            0 => String::new(),
+            1 => "  ↑ model moved up in 1 bucket".to_string(),
+            n => format!("  ↑ model moved up in {n} buckets"),
+        };
         out.push(format!("{role:<26} {stage:<9} {n:>6} {pct:>6}% {score:>6}{up}"));
     }
     Ok(out.join("\n"))
@@ -1437,7 +1443,13 @@ pub(crate) fn task_summary(store: &store::Store, product: Option<&str>) -> anyho
     }
     let tasks = store.tasks(product, 200)?;
     let mut out = Vec::new();
-    let line = |t: &store::Task| format!("#{} {} · {} · {}", t.id, t.product, t.role, crate::hook::truncate(&t.title, 70));
+    let line = |t: &store::Task| {
+        let model = match (t.status.as_str(), t.model_why.as_deref()) {
+            ("queued" | "running", Some(why)) => format!(" · {why}"),
+            _ => String::new(),
+        };
+        format!("#{} {} · {} · {}{model}", t.id, t.product, t.role, crate::hook::truncate(&t.title, 70))
+    };
     let running: Vec<_> = tasks.iter().filter(|t| t.status == "running").map(line).collect();
     let waiting: Vec<_> = tasks
         .iter()

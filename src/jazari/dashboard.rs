@@ -52,11 +52,14 @@ pub struct TaskRow {
     pub round: i64,
     /// How many runs of the task failed.
     pub attempts: i64,
+    /// The model and effort of the task's next or current run, and why (`Opus · high: touches
+    /// auth`), or why it waits for its model.
+    pub model_why: Option<String>,
 }
 
 impl TaskRow {
     fn of(t: store::Task) -> Self {
-        TaskRow { id: t.id, product: t.product, role: t.role, title: t.title, status: t.status, summary: t.summary, brief: t.brief, branch: t.branch, question: t.question, approval: t.approval, answered_by: t.answered_by, answered: None, updated: t.updated, kind: t.kind, round: t.round, attempts: t.attempts }
+        TaskRow { id: t.id, product: t.product, role: t.role, title: t.title, status: t.status, summary: t.summary, brief: t.brief, branch: t.branch, question: t.question, approval: t.approval, answered_by: t.answered_by, answered: None, updated: t.updated, kind: t.kind, round: t.round, attempts: t.attempts, model_why: t.model_why }
     }
 
     /// The row with its last answer, read from the store.

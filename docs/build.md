@@ -134,7 +134,7 @@ Elsewhere, set `JAZARI_CLAUDE_TOKEN`. You can also save it with `jazari build cl
 This red-team process is strong automated testing, but it does not replace a human penetration test before a high-stakes launch.
 - **Growth:** market, research, growth, communications, support.
 
-Planning roles use the plan's lead model (Opus on Max). Roles that build use Sonnet, and support uses Haiku. A new idea
+jazari picks the model and effort for each task from the task itself (see "How jazari picks the model"). A new idea
 goes to the Chief of Staff. It writes `team/VISION.md`, the roadmap, an architecture ADR, the threat model and
 `SECURITY.md`, and then queues the first milestone's tasks. They run in order: each starts once the one before it
 is merged. These files are in the `team/` folder of the product's repo, and they are the team's memory.
@@ -211,7 +211,59 @@ products have CI on.
 - how often it passed.
 - the average score.
 
-A building role that fails most of its last 8 evaluations moves up to the plan's lead model. jazari tells you.
+When fewer than 80% of a role's recent work passes its first evaluation, that kind of task moves up to a stronger
+model. `jazari build quality` marks such a role with `↑ model moved up in N buckets`. See "How jazari picks the model".
+
+**How jazari picks the model.** Before a task runs, jazari scores it and picks a model and an effort. Quality comes
+first: jazari never picks a weaker model to save usage.
+
+The score has four parts:
+- **Kind:** new work, a fix, an evaluation, a code review or a security review.
+- **Role:** planning roles count as larger work. Support roles can use Haiku for small, plain tasks. The work of
+  a role with the security rubric counts as risky.
+- **Size:** for a branch that exists, the files and lines it changes. Small is at most 3 files and under 150
+  lines. Large is more than 10 files or more than 600 lines. For new work, jazari counts the file paths that the
+  brief names and the length of the brief.
+- **Risk:** words and paths in the title, the brief, the spec and the changed files. The classes are auth (login,
+  session, token, password, secret and similar words), migrations, data deletion, and CI or release config. A
+  false match only costs a stronger model.
+
+The score picks a step on this ladder, from weak to strong:
+
+| Step | Model and effort | Used for |
+|---|---|---|
+| 0 | Haiku | small, plain tasks of support roles |
+| 1 | Sonnet · medium | small, plain work |
+| 2 | Sonnet · high | medium work, planning roles, evaluations and reviews of plain changes |
+| 3 | Opus · high | risky or large work, every security review, and judges of risky or large changes |
+| 4 | Opus · xhigh | work that is both risky and large |
+| 5 | Opus · max | the highest step that the score or learning can reach |
+| 6 | Fable · max | only after failures |
+
+- **The token's plan.** The token that runs the task decides which models it can use. Max 5x and Max 20x can use
+  every model. jazari assumes that Pro can't use Opus or Fable, so on Pro the Opus steps run on Sonnet at
+  `xhigh` or `max`. Claude Code can refuse a model for a token. Then jazari records the refusal and runs the task
+  again on the strongest model that the token has left. The reason says so, for example
+  `Sonnet · max: this token can't use Opus`. When
+  Claude Code refuses the effort flag, the token runs without it for a day. A refusal does not count as a failed
+  try.
+- **Several tokens.** A task needs the strongest choice that any of the saved tokens can make. A token that can't
+  reach that model does not run the task, so automatic switching never moves a task to a weaker model.
+- **Failures move a task up.** Each fix round moves the next run up one step. A fix round follows a failing
+  evaluation, review, check or test. A run that reports that it failed also moves the next try up one step.
+  A usage limit, a timeout, a crash, a refused model or a pause for the caps does not move a task up.
+- **Learning.** After the first evaluation of a branch, jazari records the result for the bucket of the branch's
+  first task. A bucket is the kind, plain or risky, and the size, for example `work:plain:small`. The record
+  also keeps the role, the model, the effort, the tokens and the fix rounds. When fewer than 80% of at least 5
+  of the last 10 results passed, the bucket and role move up one step. A bucket moves down one step only when
+  all of these are true:
+  - the bucket is plain.
+  - at least 12 results are known, and at least 95% of them passed.
+  - the branches needed 0.2 fix rounds or fewer on average.
+  - at least 20 results came in after its last move up.
+
+  A move down never goes under Sonnet for work, and never more than one step under the score. A role that moved
+  to the lead model in an earlier version starts one step up in every bucket. Its results then move each bucket.
 
 **Changing the team.** `jazari build personas --export` copies the built-in `personas.md` and `rubrics.md` to
 `~/.jazari/build/`. jazari uses your copies from then on. `jazari build evals` checks a change with effort
@@ -224,7 +276,8 @@ matched to its size, so a small edit costs little or nothing:
 - **A minor edit (a few words):** lint only, then the canary watches live results.
 - **A moderate edit:** the judges see only the known-bad calibration cases (`assets/jazari/evals.json`).
   It is one batched call per rubric group, on the small model at low effort.
-- **A major change:** every case, on the production judge model at high effort. A change counts as major in four cases.
+- **A major change:** every case, on the plan's build model (Sonnet) at high effort. This is the model that
+  judges plain changes. A change counts as major in four cases.
   First, a criterion is added, removed or re-weighted. Second, a role's tier or rubric changes.
   Third, more than a third of the text changes. Fourth, it is the first check.
 
@@ -414,6 +467,10 @@ and jazari says so when it builds that image.
 - It sleeps when it is ahead of an even pace through the week. This weekly pace applies only when the work
   can't move to another token. That is the case with one token, or with automatic switching off (see Claude tokens).
 - A task refused for usage goes back in the queue without counting as a failure.
+- Near the point where work stops, a task waits unless the 5-hour window has room for a run of its own model.
+  Opus and Fable need 6 points of the window, Sonnet 3 and Haiku 1. After 5 runs of a model, jazari uses the
+  median rise of the window over those runs instead. The task keeps its model and shows why it waits, for
+  example `paused: Opus needed, 5h window resets in 1h 20m`. A smaller task that fits can start first.
 - `jazari build limits` shows the last reading, your caps, jazari's own tokens and whether it would start a task.
 
 **Usage caps.** You can set your own limits in place of the plan's share. jazari saves them in `settings.json`,
@@ -656,9 +713,11 @@ questions that workers ask you. Each product's team also shows in the session li
   question jazari answered by itself shows "answered by jazari", so you can check the answer.
   After its title, each task shows its step or its reason. A running task shows its step
   (building, reviewing or evaluating), the review round, the try number after a failed run, and
-  how long it has run. For example: `reviewing, round 2, try 2, running for 4m`. A blocked task
+  how long it has run, with its model. For example: `reviewing, round 2, try 2, Opus · high, running for 4m`.
+  A queued task shows its model, its effort and why, for example `Opus · high: touches auth`, or why it waits
+  for its model, for example `paused: Opus needed, 5h window resets in 1h 20m`. A blocked task
   shows what it waits for. A failed task shows the first line of its summary.
-  The details show the same text on a `now` or `reason` line.
+  The details show the same text on a `now` or `reason` line. A queued or running task also has a `model` line.
   The details of an answered task show the last answer and where it came from, for example
   `Answered from Telegram: Try again · 14:02`.
 - An answer applies only once. If you answer a task that was answered already in another place,
