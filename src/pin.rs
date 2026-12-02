@@ -123,7 +123,7 @@ pub fn text(sessions: &[&Session], ctx: Option<ContextInfo>, limits: Option<(Opt
 }
 
 /// The machine on one line and jazari's own share on the next, as in the dashboard's System panel:
-/// `cpu 42% · mem 78% 3.6G free · disk 91% 23G free`, then `jazari cpu 1.2% · mem 85 MB · data 1.3 GB`.
+/// `system cpu 42% · mem 78% 3.6G free · disk 91% 23G free`, then `jazari cpu 1.2% · mem 85 MB · data 1.3 GB`.
 fn system_lines(s: &crate::system::Snapshot) -> String {
     let mut parts = Vec::new();
     if let Some(cpu) = s.cpu_pct {
@@ -138,8 +138,7 @@ fn system_lines(s: &crate::system::Snapshot) -> String {
     }
     let mut out = String::new();
     if !parts.is_empty() {
-        out.push_str(&parts.join(" · "));
-        out.push('\n');
+        out.push_str(&format!("system {}\n", parts.join(" · ")));
     }
     let mut own = vec![];
     if let Some(cpu) = s.own_cpu {
@@ -221,7 +220,7 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[1], "no live sessions");
         assert_eq!(lines[2], "");
-        assert_eq!(lines[3], "[ok]cpu 42%[/] · [warn]mem 75%[/] 4.0G free");
+        assert_eq!(lines[3], "system [ok]cpu 42%[/] · [warn]mem 75%[/] 4.0G free");
         assert!(lines[4].starts_with("jazari cpu 1.2% · mem 85 MB · data "), "{}", lines[4]);
         assert_eq!(super::text(&[], None, None, None), "jazari · 0 idle\nno live sessions\n");
     }
