@@ -6,6 +6,7 @@ GitHub release. Keep each bullet to one short line.
 ## Unreleased
 
 - `c` keeps the last ticks for a project that has a saved set
+- The first `c` ticks every built-in prompt and skill
 
 ## 1.1.12 - 2026-12-02
 
