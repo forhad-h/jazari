@@ -46,11 +46,11 @@ Keys in the session list:
 - `B` opens the Build view. It shows products, tasks and what jazari's workers ask you. It has a `/` command line for the build commands. See "Build view".
 - `,` opens settings, where you see every setting and change it. See "Settings view".
 - `D` opens disk cleanup. The top line says how much disk is used, how much jazari found, and how much is not explained. Inside it, `F` frees space now: it removes every tier A and tier B item at once, without a question, and the first line says how much goes from each tier. `enter` removes the selected item. `space` ticks an item, and `a` ticks or unticks its whole group. With items ticked, `enter` asks one question for all of them, and `esc` clears the ticks. Removals run in the background, so you can move, tick and remove more while they run. On a report-only item, `enter` shows how to free it yourself, and `y` copies its command or path. A path with a space is copied in quotes, for example `~/"Library/Application Support/Claude/vm_bundles"`, so that it pastes as one path. `A` removes all tier A. `c` asks Claude. `o` turns auto-clean on or off. `R` rescans. The view lists only what can be freed; `jazari watch clean` also lists the large folders that no item explains.
-- `p` opens badges and share to LinkedIn.
+- `p` opens badges and share to LinkedIn. While a share is hidden, `p` opens it again. The footer then shows `p open share`, or `p share ready` when the line is ready.
 - `P` pins a status window on top of other apps (macOS).
 - `b` opens the agent board.
 - `c` copies a launch command with your choice of prompts and skills. It works for a session or an agent team. It can also copy only the prompts' file path, to paste into a running session. The selected session's project set is ticked, and `s` saves the ticks as that project's set. You can write your own: `n` new prompt or skill, `e` edit, `d` delete, `v` versions, `u` undo a delete.
-- `n` writes a new prompt from a rough idea.
+- `n` writes a new prompt from a rough idea. While a prompt writer is hidden, `n` opens it again. The footer then shows `n open prompt`, or `n prompt ready` when the draft is ready.
 - `a` shows or hides ended sessions.
 - `w` shows or hides jazari's team rows.
 - `m` turns alerts on or off.
@@ -383,6 +383,8 @@ Press `enter` to copy the command. Your choice is remembered, so next time `c`, 
 - `alt+enter` starts a new line.
 - `ctrl+e` opens the idea in `$EDITOR`.
 - `esc` cancels.
+
+Claude can take a minute or two to write or revise the draft. In that time, `m` hides the writer, and Claude keeps working. You can use the dashboard as usual. The status row under the header shows how the writer is doing: `◐ prompt: writing 1:05`, then `✓ prompt ready` or `✗ prompt failed`. The footer also says when the draft is ready. On the session list, `n` opens the writer again in the state it is in. While a writer is hidden, `n` and `e` never start a new one. They open the hidden writer instead, so a hidden draft is never lost. If you quit while Claude still works, jazari stops that run, like `esc`. If a hidden draft is ready but not saved, `q` asks first, and a second `q` quits.
 
 Claude turns the idea into a prompt file. It has explicit, checkable rules with their reasons, and it is short enough to follow. The review shows the draft, what Claude assumed, and the questions the idea left open. Keys in the review:
 

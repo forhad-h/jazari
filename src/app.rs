@@ -187,6 +187,12 @@ pub struct App {
     pub project_sets: HashMap<String, ProjectSet>,
     /// Writing or revising a prompt from the picker, drawn over it and given its keys while open.
     pub prompt_view: Option<crate::prompt_view::PromptView>,
+    /// The prompt writer hidden with `m` while Claude works. It keeps ticking, and `n` opens it again.
+    pub prompt_hidden: Option<crate::prompt_view::PromptView>,
+    /// The share view hidden with `m` while Claude drafts. It keeps ticking, and `p` opens it again.
+    pub share_hidden: Option<ShareView>,
+    /// `q` was pressed while a hidden writer or share holds unsaved work; a second `q` quits.
+    quit_armed: bool,
     pub board: BoardState,
     /// The rank and achievements for the badge view, refreshed after each sync.
     pub badges: Option<Badges>,
@@ -770,6 +776,9 @@ impl App {
             rules_picker: None,
             project_sets: HashMap::new(),
             prompt_view: None,
+            prompt_hidden: None,
+            share_hidden: None,
+            quit_armed: false,
             board: BoardState::default(),
             badges: None,
             share: None,
@@ -948,6 +957,11 @@ impl App {
             Outcome::Stay => {}
             Outcome::Close => self.prompt_view = None,
             Outcome::Edit(text) => return Action::EditPrompt(text),
+            Outcome::Hide => {
+                let noun = view.kind().noun();
+                hide_prompt(&mut self.prompt_view, &mut self.prompt_hidden);
+                self.info = Some(format!("Claude keeps writing the {noun} · n opens it "));
+            }
             Outcome::Saved { key, replaced } => {
                 let kind = view.kind();
                 self.prompt_view = None;
@@ -1075,6 +1089,12 @@ impl App {
         let highlighted = picker.library.get(picker.cursor);
         match code {
             KeyCode::Esc | KeyCode::Char('q' | 'c') => self.rules_picker = None,
+            // A hidden writer opens again instead of a new one, so its run or draft is never dropped.
+            KeyCode::Char('n' | 'e') if self.prompt_hidden.is_some() => {
+                if let Some(noun) = reopen_prompt(&mut self.prompt_view, &mut self.prompt_hidden) {
+                    self.info = Some(format!("this {noun} is still open: save or close it to start another "));
+                }
+            }
             // A new entry of the highlighted group: a prompt among the prompts, a skill among the skills.
             KeyCode::Char('n') => {
                 let kind = highlighted.map(|r| r.kind).unwrap_or_default();
@@ -1278,6 +1298,10 @@ impl App {
     }
 
     fn open_share(&mut self) {
+        // A hidden share opens again instead of a new one, so its run or line is never dropped.
+        if reopen_share(&mut self.share, &mut self.share_hidden) {
+            return;
+        }
         // The badges show beside the post while the share syncs and freezes its own.
         if self.badges.is_none() {
             self.badges = self.load_badges().ok();
@@ -1366,6 +1390,44 @@ impl App {
         self.detail_scroll = 0;
     }
 
+    /// Takes a finished run of the hidden prompt writer and says so in the footer. The status row
+    /// keeps showing it until `n` opens the writer.
+    fn tick_hidden_prompt(&mut self) {
+        match tick_hidden_prompt(&mut self.prompt_hidden) {
+            Some(Ok(note)) => self.info = Some(note),
+            Some(Err(note)) => self.error = Some(note),
+            None => {}
+        }
+    }
+
+    /// Takes a finished run of the hidden share and says so in the footer. The status row keeps
+    /// showing it until `p` opens the share.
+    fn tick_hidden_share(&mut self) {
+        match tick_hidden_share(&mut self.share_hidden) {
+            Some(Ok(note)) => self.info = Some(note),
+            Some(Err(note)) => self.error = Some(note),
+            None => {}
+        }
+    }
+
+    /// Whether `q` waits for a second press: a hidden prompt writer or share holds a draft that
+    /// isn't saved or posted, and `armed` says `q` was not just pressed. Otherwise it stops the
+    /// hidden runs, as `esc` would, so the dashboard can quit.
+    fn quit_held(&mut self, armed: bool) -> bool {
+        if let Some(note) = unsaved_note(self.prompt_hidden.as_ref(), self.share_hidden.as_ref()).filter(|_| !armed) {
+            self.quit_armed = true;
+            self.error = Some(note);
+            return true;
+        }
+        if let Some(view) = self.prompt_hidden.as_mut() {
+            view.stop(Duration::from_secs(2));
+        }
+        if let Some(view) = self.share_hidden.as_mut() {
+            view.stop(Duration::from_secs(2));
+        }
+        false
+    }
+
     fn refresh(&mut self) {
         if let Some(stats) = self.usage.tick() {
             self.after_sync(stats);
@@ -1373,10 +1435,14 @@ impl App {
         if let Some(view) = self.prompt_view.as_mut() {
             view.tick();
         }
+        self.tick_hidden_prompt();
+        self.tick_hidden_share();
+        // A hidden share syncs too, so its badges are taken the same way.
         let prepared = self.share.as_mut().and_then(|share| {
             share.tick();
             share.take_prepared()
         });
+        let prepared = prepared.or_else(|| self.share_hidden.as_mut().and_then(ShareView::take_prepared));
         // The share synced on its own thread, so the dashboard's next sync finds nothing new: take its
         // rows and any badge level they raised here.
         if let Some(b) = prepared {
@@ -1714,6 +1780,10 @@ impl App {
                 Outcome::Stay => {}
                 Outcome::Close => self.share = None,
                 Outcome::EditPost(text) => return Action::EditPost(text),
+                Outcome::Hide => {
+                    hide_share(&mut self.share, &mut self.share_hidden);
+                    self.info = Some("Claude keeps drafting your line · p opens it ".into());
+                }
             }
             return Action::None;
         }
@@ -1761,8 +1831,13 @@ impl App {
             return Action::None;
         }
         (self.error, self.info, self.note_shown, self.copy_note) = (None, None, None, None);
+        let quit_armed = std::mem::take(&mut self.quit_armed);
         match (self.view, key.code) {
+            (View::List, KeyCode::Char('q')) if self.quit_held(quit_armed) => {}
             (View::List, KeyCode::Char('q')) => return Action::Quit,
+            (View::List, KeyCode::Char('n')) if self.prompt_hidden.is_some() => {
+                reopen_prompt(&mut self.prompt_view, &mut self.prompt_hidden);
+            }
             // Enter opens; it never goes back from a session's runs.
             (View::Usage, KeyCode::Enter) if self.usage.drill.is_some() => {}
             (View::Usage, code) => {
@@ -1886,6 +1961,76 @@ impl App {
             _ => {}
         }
         Action::None
+    }
+}
+
+/// Hides the open prompt writer while Claude works; its run goes on.
+fn hide_prompt(open: &mut Option<crate::prompt_view::PromptView>, hidden: &mut Option<crate::prompt_view::PromptView>) {
+    if let Some(view) = open.take() {
+        *hidden = Some(view);
+    }
+}
+
+/// Opens the hidden prompt writer again, in whatever state it is in, and returns its noun. Nothing
+/// happens when none is hidden.
+fn reopen_prompt(open: &mut Option<crate::prompt_view::PromptView>, hidden: &mut Option<crate::prompt_view::PromptView>) -> Option<&'static str> {
+    let view = hidden.take()?;
+    let noun = view.kind().noun();
+    *open = Some(view);
+    Some(noun)
+}
+
+/// Ticks a hidden share that is still drafting. When its run has just finished, returns the footer
+/// note: `Ok` for a line that is ready, `Err` for a failure.
+fn tick_hidden_share(hidden: &mut Option<ShareView>) -> Option<Result<String, String>> {
+    use crate::share_view::Background;
+    let view = hidden.as_mut().filter(|v| v.drafting())?;
+    view.tick();
+    match view.background() {
+        Background::Running { .. } => None,
+        Background::Ready => Some(Ok("your share line is ready · p opens it ".into())),
+        Background::Failed => Some(Err("Claude couldn't draft the share line · p shows why".into())),
+    }
+}
+
+/// Hides the open share while Claude drafts; its run goes on.
+fn hide_share(open: &mut Option<ShareView>, hidden: &mut Option<ShareView>) {
+    if let Some(view) = open.take() {
+        *hidden = Some(view);
+    }
+}
+
+/// Opens the hidden share again, in whatever state it is in. False when none is hidden.
+fn reopen_share(open: &mut Option<ShareView>, hidden: &mut Option<ShareView>) -> bool {
+    let Some(view) = hidden.take() else { return false };
+    *open = Some(view);
+    true
+}
+
+/// What `q` says before it quits while a hidden prompt writer's draft or a hidden share's line is
+/// ready and not saved or posted. None when nothing waits.
+fn unsaved_note(prompt: Option<&crate::prompt_view::PromptView>, share: Option<&ShareView>) -> Option<String> {
+    let prompt = prompt.filter(|v| v.background() == crate::prompt_view::Background::Ready).map(|v| v.kind().noun());
+    let share = share.is_some_and(|v| v.background() == crate::share_view::Background::Ready);
+    Some(match (prompt, share) {
+        (Some(noun), true) => format!("the {noun} draft and the share line aren't saved: n and p open them, q again quits"),
+        (Some(noun), false) => format!("the {noun} draft isn't saved: n opens it, q again quits"),
+        (None, true) => "the share line isn't posted: p opens it, q again quits".into(),
+        (None, false) => return None,
+    })
+}
+
+/// Ticks a hidden prompt writer that is still running. When its run has just finished, returns
+/// the footer note: `Ok` for a draft that is ready, `Err` for a failure.
+fn tick_hidden_prompt(hidden: &mut Option<crate::prompt_view::PromptView>) -> Option<Result<String, String>> {
+    use crate::prompt_view::Background;
+    let view = hidden.as_mut().filter(|v| v.generating())?;
+    view.tick();
+    let noun = view.kind().noun();
+    match view.background() {
+        Background::Running { .. } => None,
+        Background::Ready => Some(Ok(format!("the {noun} draft is ready · n opens it "))),
+        Background::Failed => Some(Err(format!("Claude couldn't write the {noun} · n shows why"))),
     }
 }
 
@@ -2188,6 +2333,165 @@ mod tests {
         sessions.retain(|s| s.id != "w-active");
         let after = in_list_order(&sessions, SortKey::Status);
         assert_eq!(step_selection(&after, Some("w-active"), 0).as_deref(), Some("mine-active"));
+    }
+
+    /// A prompt writer whose Claude run waits until `release` is set or the run is cancelled.
+    fn writer(release: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> crate::prompt_view::PromptView {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        let r = release.clone();
+        let env = crate::prompt_view::Env {
+            generate: Arc::new(move |_, cancel| {
+                while !r.load(Ordering::SeqCst) {
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err("cancelled".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Ok(crate::prompt_gen::Draft { key: "short".into(), title: "Short".into(), body: "# Short\n\nShort.\n".into(), ..Default::default() })
+            }),
+            save: Arc::new(|k, _, _, _| Ok(PathBuf::from(k))),
+            library: Arc::new(Vec::new),
+            files: Arc::new(|_| Vec::new()),
+            model: "fable".into(),
+            kind: crate::rules::Kind::Prompt,
+        };
+        let mut view = crate::prompt_view::PromptView::new(env);
+        for c in "idea".chars() {
+            view.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        view.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        view
+    }
+
+    #[test]
+    fn a_hidden_prompt_writer_runs_on_and_opens_again_ready() {
+        use crate::prompt_view::{Background, Outcome as Prompt};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let release = std::sync::Arc::new(AtomicBool::new(false));
+        let (mut open, mut hidden) = (Some(writer(&release)), None);
+        assert_eq!(open.as_mut().unwrap().on_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE)), Prompt::Hide);
+        hide_prompt(&mut open, &mut hidden);
+        assert!(open.is_none() && hidden.as_ref().is_some_and(|v| v.generating()), "hidden, still running");
+        assert_eq!(tick_hidden_prompt(&mut hidden), None, "no note while it runs");
+
+        release.store(true, Ordering::SeqCst);
+        let start = Instant::now();
+        let note = loop {
+            if let Some(note) = tick_hidden_prompt(&mut hidden) {
+                break note;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "the hidden run never finished");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(note, Ok("the prompt draft is ready · n opens it ".to_string()));
+        assert_eq!(tick_hidden_prompt(&mut hidden), None, "the note is posted once");
+        assert_eq!(hidden.as_ref().unwrap().background(), Background::Ready);
+
+        assert_eq!(reopen_prompt(&mut open, &mut hidden), Some("prompt"));
+        assert!(hidden.is_none());
+        assert!(matches!(open.as_ref().unwrap().screen(), crate::prompt_view::Screen::Review { .. }), "it opens on the draft");
+        assert_eq!(reopen_prompt(&mut open, &mut hidden), None, "with none hidden, nothing changes");
+        assert!(open.is_some());
+    }
+
+    #[test]
+    fn a_reopened_prompt_writer_still_cancels_with_esc() {
+        use std::sync::atomic::AtomicBool;
+        let release = std::sync::Arc::new(AtomicBool::new(false));
+        let (mut open, mut hidden) = (Some(writer(&release)), None);
+        hide_prompt(&mut open, &mut hidden);
+        reopen_prompt(&mut open, &mut hidden);
+        let view = open.as_mut().unwrap();
+        assert!(view.generating(), "it opens in the state it is in");
+        view.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!view.generating());
+        assert_eq!(view.notice.as_deref(), Some("Cancelled."));
+    }
+
+    #[test]
+    fn a_new_prompt_writer_opens_the_hidden_one_instead() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let release = std::sync::Arc::new(AtomicBool::new(false));
+        let (mut open, mut hidden) = (Some(writer(&release)), None);
+        hide_prompt(&mut open, &mut hidden);
+        // The picker's `n` and `e` and the dashboard's `n` reopen before they make a writer.
+        assert_eq!(reopen_prompt(&mut open, &mut hidden), Some("prompt"));
+        assert!(open.as_ref().is_some_and(|v| v.generating()), "the run that was hidden, not a new writer");
+        release.store(true, Ordering::SeqCst);
+    }
+
+    /// A share view whose draft takes `wait`, or ends early when cancelled.
+    fn share(name: &str, wait: Duration) -> ShareView {
+        use crate::share_view::tests::{env, scratch};
+        let (e, _) = env(&scratch(name), "A line drafted while hidden.", wait, crate::clipboard::Copied::Native("pbcopy"));
+        ShareView::start(e)
+    }
+
+    /// Ticks a hidden share until its run has finished, and returns the footer note.
+    fn finished(hidden: &mut Option<ShareView>) -> Result<String, String> {
+        let start = Instant::now();
+        loop {
+            if let Some(note) = tick_hidden_share(hidden) {
+                return note;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "the hidden share never finished");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_hidden_share_drafts_on_and_opens_again_ready() {
+        let (mut open, mut hidden) = (Some(share("app-hide", Duration::from_millis(200))), None);
+        assert_eq!(open.as_mut().unwrap().on_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE)), Outcome::Hide);
+        hide_share(&mut open, &mut hidden);
+        assert!(open.is_none() && hidden.as_ref().is_some_and(|v| v.drafting()), "hidden, still drafting");
+        assert_eq!(tick_hidden_share(&mut hidden), None, "no note while it drafts");
+
+        assert_eq!(finished(&mut hidden), Ok("your share line is ready · p opens it ".to_string()));
+        assert_eq!(tick_hidden_share(&mut hidden), None, "the note is posted once");
+        assert!(hidden.as_mut().unwrap().take_prepared().is_some(), "the share's badges still reach the dashboard");
+
+        assert!(reopen_share(&mut open, &mut hidden));
+        assert!(hidden.is_none());
+        assert!(matches!(open.as_ref().unwrap().screen(), crate::share_view::Screen::Preview { .. }), "it opens on the line");
+        assert!(!reopen_share(&mut open, &mut hidden), "with none hidden, nothing changes");
+        assert!(open.is_some());
+    }
+
+    #[test]
+    fn a_reopened_share_still_cancels_and_p_never_drops_it() {
+        let (mut open, mut hidden) = (Some(share("app-reopen", Duration::from_secs(20))), None);
+        hide_share(&mut open, &mut hidden);
+        // `p` on the list reopens before it starts a share.
+        assert!(reopen_share(&mut open, &mut hidden));
+        let view = open.as_mut().unwrap();
+        assert!(view.drafting(), "the run that was hidden, not a new share");
+        assert_eq!(view.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)), Outcome::Close, "esc cancels as before");
+    }
+
+    #[test]
+    fn quit_names_every_hidden_draft_that_waits_and_stops_hidden_runs() {
+        let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut prompt = Some(writer(&release));
+        let start = Instant::now();
+        while prompt.as_ref().unwrap().generating() {
+            tick_hidden_prompt(&mut prompt);
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let mut ready = Some(share("app-quit", Duration::ZERO));
+        finished(&mut ready).unwrap();
+
+        assert_eq!(unsaved_note(prompt.as_ref(), ready.as_ref()).as_deref(), Some("the prompt draft and the share line aren't saved: n and p open them, q again quits"));
+        assert_eq!(unsaved_note(None, ready.as_ref()).as_deref(), Some("the share line isn't posted: p opens it, q again quits"));
+        assert_eq!(unsaved_note(prompt.as_ref(), None).as_deref(), Some("the prompt draft isn't saved: n opens it, q again quits"));
+
+        // A share still drafting has nothing to lose, so q quits at once and stops the run.
+        let mut running = share("app-quit-running", Duration::from_secs(20));
+        assert_eq!(unsaved_note(None, Some(&running)), None);
+        running.stop(Duration::from_secs(5));
+        assert!(!running.drafting());
     }
 
     #[test]
