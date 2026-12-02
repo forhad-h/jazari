@@ -50,6 +50,8 @@ rank. You see the whole post beside your badges first. These keys work there:
 - `v` shows the next of three variants of the line.
 - `q`/`esc` cancels without writing or opening anything.
 
+Claude Code can take a while to draft the line. While it drafts, `m` hides the share view, and Claude keeps working. The `m` key works for the first line and for a new line after `r`. You can use the dashboard as usual. The status row under the header shows how the share is doing: `◐ share: drafting 0:20`, then `✓ share ready` or `✗ share failed`. The footer also says when the line is ready. On the session list, `p` opens the share again in the state it is in. While a share is hidden, `p` never starts a new one. If you quit while Claude still drafts, jazari stops that run, like `q`. If a hidden line is ready but not shared or copied, `q` asks first, and a second `q` quits.
+
 Each variant names the features you worked on that day. It uses your busiest session titles, with
 project names taken out. jazari keeps lines you shared or copied in the last 10 days in
 `~/.jazari/share/posts.jsonl`, so new drafts don't repeat them. When you confirm, jazari:

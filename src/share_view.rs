@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// LinkedIn's limit on a post's length, in characters.
 pub const MAX_POST: usize = 3000;
@@ -82,6 +83,19 @@ pub enum Outcome {
     Close,
     /// Suspend the dashboard and open this post text in the user's editor.
     EditPost(String),
+    /// Hide the share while Claude drafts; the run goes on, and the dashboard reopens it later.
+    Hide,
+}
+
+/// How a hidden share is doing, for the dashboard's status row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Background {
+    /// Claude is still drafting (or drafting a new line) since `secs` seconds.
+    Running { secs: u64, again: bool },
+    /// A line waits in the preview.
+    Ready,
+    /// The share failed, or a new line couldn't be drafted; the view shows why.
+    Failed,
 }
 
 /// One confirm step's result, for the Done screen.
@@ -175,6 +189,8 @@ pub struct ShareView {
     image: Option<Receiver<Result<String, String>>>,
     /// Set when the share is cancelled or closed, which kills a running `claude`.
     cancel: Arc<AtomicBool>,
+    /// When the current drafting run started.
+    since: Instant,
     /// The badges of a snapshot just frozen after the share's own sync, until the dashboard takes them.
     prepared: Option<crate::badges::Badges>,
     pub scroll: u16,
@@ -214,6 +230,7 @@ impl ShareView {
             notice: None,
             image: None,
             cancel,
+            since: Instant::now(),
             prepared: None,
             scroll: 0,
             max_scroll: Cell::new(0),
@@ -255,8 +272,8 @@ impl ShareView {
         match &self.phase {
             Phase::Preview => vec![("enter", "share to LinkedIn"), ("v", "next variant"), ("c", "copy text"), ("s", "save image"), ("e", "edit line"), ("E", "edit post"), ("r", "regenerate"), ("↑↓", "scroll"), ("q/esc", "cancel")],
             Phase::Editing { .. } => vec![("enter", "keep"), ("esc", "discard")],
-            Phase::Drafting(_) => vec![("q/esc", "cancel")],
-            Phase::Regenerating(_) => vec![("esc", "keep the current line"), ("q", "cancel")],
+            Phase::Drafting(_) => vec![("m", "hide"), ("q/esc", "cancel")],
+            Phase::Regenerating(_) => vec![("m", "hide"), ("esc", "keep the current line"), ("q", "cancel")],
             Phase::Saving(_) | Phase::Opening { .. } => vec![],
             Phase::Done(_) => vec![("c", "copy text"), ("s", "save image"), ("enter", "close")],
             Phase::Failed(_) => vec![("enter", "close")],
@@ -411,7 +428,40 @@ impl ShareView {
             let _ = tx.send(draft(&s, &flag));
         });
         (self.warning, self.notice) = (None, None);
+        self.since = Instant::now();
         self.phase = Phase::Regenerating(rx);
+    }
+
+    /// Whether Claude is drafting a line now.
+    pub fn drafting(&self) -> bool {
+        matches!(self.phase, Phase::Drafting(_) | Phase::Regenerating(_))
+    }
+
+    /// How the share is doing while it is hidden.
+    pub fn background(&self) -> Background {
+        match &self.phase {
+            Phase::Drafting(_) | Phase::Regenerating(_) => Background::Running { secs: self.since.elapsed().as_secs(), again: self.snapshot.is_some() },
+            Phase::Failed(_) => Background::Failed,
+            _ if self.warning.is_some() => Background::Failed,
+            _ => Background::Ready,
+        }
+    }
+
+    /// Stops a drafting run, as `q` does, and waits up to `wait` for its thread to end, so the
+    /// `claude` process is gone before the dashboard exits.
+    pub fn stop(&mut self, wait: Duration) {
+        self.cancel.store(true, Ordering::SeqCst);
+        match &self.phase {
+            Phase::Drafting(rx) => {
+                _ = rx.recv_timeout(wait);
+                self.phase = Phase::Failed("Cancelled.".into());
+            }
+            Phase::Regenerating(rx) => {
+                _ = rx.recv_timeout(wait);
+                self.phase = Phase::Preview;
+            }
+            _ => {}
+        }
     }
 
     /// The badges the share's sync produced, once: the dashboard announces them as after its own sync.
@@ -451,6 +501,7 @@ impl ShareView {
     pub fn on_key(&mut self, key: KeyEvent) -> Outcome {
         let code = key.code;
         match &mut self.phase {
+            Phase::Drafting(_) | Phase::Regenerating(_) if code == KeyCode::Char('m') => return Outcome::Hide,
             Phase::Drafting(_) => {
                 if matches!(code, KeyCode::Char('q') | KeyCode::Esc) {
                     return Outcome::Close;
@@ -606,17 +657,16 @@ pub fn edit_in_editor(text: &str, kind: &str, ext: &str) -> Result<String, Strin
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::path::Path;
     use std::sync::Mutex;
-    use std::time::{Duration, Instant};
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
-    fn scratch(name: &str) -> PathBuf {
+    pub(crate) fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("jazari-share-view-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -641,14 +691,14 @@ mod tests {
     }
 
     /// Records every copy and launch; the card goes to `dir`; drafting answers `line` (after `wait`).
-    struct Fake {
+    pub(crate) struct Fake {
         copies: Arc<Mutex<Vec<String>>>,
         runs: Arc<Mutex<Vec<Step>>>,
         /// Every remembered (day, line).
         records: Arc<Mutex<Vec<(String, String)>>>,
     }
 
-    fn env(dir: &Path, line: &'static str, wait: Duration, copied: Copied) -> (Env, Fake) {
+    pub(crate) fn env(dir: &Path, line: &'static str, wait: Duration, copied: Copied) -> (Env, Fake) {
         let (copies, runs) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
         let (c, r, dir) = (copies.clone(), runs.clone(), dir.to_path_buf());
         let records = Arc::new(Mutex::new(Vec::new()));
@@ -969,5 +1019,56 @@ mod tests {
         v.on_key(key(KeyCode::Char('r')));
         settle(&mut v);
         assert_eq!(v.post(), "My own words.", "the edited post survives too");
+    }
+
+    #[test]
+    fn m_hides_a_draft_that_goes_on_and_the_keys_still_work() {
+        let dir = scratch("hide");
+        let (e, _) = env(&dir, "A line drafted while hidden.", Duration::from_millis(100), Copied::Native("pbcopy"));
+        let mut v = ShareView::start(e);
+        assert_eq!(v.keys()[0], ("m", "hide"));
+        assert_eq!(v.on_key(key(KeyCode::Char('m'))), Outcome::Hide);
+        assert!(v.drafting(), "hiding doesn't stop the run");
+        assert!(matches!(v.background(), Background::Running { again: false, .. }));
+        settle(&mut v);
+        assert_eq!(v.background(), Background::Ready);
+        assert!(v.post().starts_with("A line drafted while hidden."), "the line waits in the preview");
+
+        // Drafting a new line hides the same way, and esc still keeps the current line after it.
+        v.on_key(key(KeyCode::Char('r')));
+        assert!(matches!(v.background(), Background::Running { again: true, .. }));
+        assert_eq!(v.on_key(key(KeyCode::Char('m'))), Outcome::Hide);
+        assert_eq!(v.on_key(key(KeyCode::Esc)), Outcome::Stay);
+        assert!(!v.drafting() && matches!(v.screen(), Screen::Preview { .. }));
+
+        let (e, _) = env(&dir, "never shown", Duration::from_secs(20), Copied::Native("pbcopy"));
+        let mut v = ShareView::start(e);
+        assert_eq!(v.on_key(key(KeyCode::Char('m'))), Outcome::Hide);
+        assert_eq!(v.on_key(key(KeyCode::Char('q'))), Outcome::Close, "opened again, q cancels as before");
+    }
+
+    #[test]
+    fn stop_cancels_a_draft_and_waits_for_it() {
+        let dir = scratch("stop");
+        let seen = Arc::new(AtomicBool::new(false));
+        let (mut e, _) = env(&dir, "", Duration::ZERO, Copied::Failed);
+        let flag = seen.clone();
+        e.draft = Arc::new(move |_, cancel| {
+            while !cancel.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            flag.store(true, Ordering::SeqCst);
+            Draft::line("")
+        });
+        let mut v = ShareView::start(e);
+        v.stop(Duration::from_secs(5));
+        assert!(seen.load(Ordering::SeqCst), "the draft ended before stop returned");
+        assert!(!v.drafting());
+
+        let (mut e, _) = env(&dir, "", Duration::ZERO, Copied::Failed);
+        e.prepare = Arc::new(|| Err("no data".into()));
+        let mut v = ShareView::start(e);
+        settle(&mut v);
+        assert_eq!(v.background(), Background::Failed, "a failed share shows as failed");
     }
 }
