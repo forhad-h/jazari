@@ -1997,18 +1997,48 @@ pub struct Guide {
     pub how: String,
 }
 
+/// A path in the home folder as a shell reads it: `~/` and then `rest`. When `rest` holds a space or
+/// another character that the shell reads, it is put in double quotes after `~/`, so that it pastes
+/// as one word and `~` still expands: `~/"Library/Application Support/Claude/vm_bundles"`.
+fn home_path(rest: &str) -> String {
+    if rest.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+:@%=".contains(c)) {
+        return format!("~/{rest}");
+    }
+    let mut quoted = String::new();
+    for c in rest.chars() {
+        // Inside double quotes the shell still reads these four.
+        if matches!(c, '"' | '$' | '`' | '\\') {
+            quoted.push('\\');
+        }
+        quoted.push(c);
+    }
+    format!("~/\"{quoted}\"")
+}
+
 /// What `y` copies from a guide's `how`: the commands in backticks (one per line), else the first
 /// `~/` path, else the whole line. A backticked part counts as a command when it has a space, so
-/// names to check, such as `.nvmrc`, are left out.
+/// names to check, such as `.nvmrc`, are left out. A path is copied in the form that `home_path`
+/// gives, so a path with a space still pastes as one word.
 pub fn how_to_copy(how: &str) -> String {
     let cmds: Vec<&str> = how.split('`').skip(1).step_by(2).filter(|c| c.trim().contains(' ')).collect();
     if !cmds.is_empty() {
         return cmds.join("\n");
     }
     if let Some(at) = how.find("~/") {
-        let rest = &how[at..];
+        let rest = &how[at + 2..];
+        // A quoted path ends at its closing quote; one without quotes ends at a comma or a semicolon.
+        if let Some(body) = rest.strip_prefix('"') {
+            let mut escaped = false;
+            for (i, c) in body.char_indices() {
+                match c {
+                    '"' if !escaped => return format!("~/{}", &rest[..i + 2]),
+                    '\\' => escaped = !escaped,
+                    _ => escaped = false,
+                }
+            }
+        }
         let end = rest.find([',', ';']).unwrap_or(rest.len());
-        return rest[..end].trim_end().to_string();
+        return home_path(rest[..end].trim_end());
     }
     how.trim().to_string()
 }
@@ -2042,20 +2072,20 @@ pub fn guide(id: &str) -> Option<Guide> {
             return g(
                 "yes, with the app quit",
                 "it holds a downloaded update; the app downloads it again",
-                &format!("quit the app, then delete ~/Library/Caches/{name}"),
+                &format!("quit the app, then delete {}", home_path(&format!("Library/Caches/{name}"))),
             );
         }
         return g(
             "yes, with the app quit",
             "the app fills it again as it runs; its first start may be slower; no data is lost",
-            &format!("clear it in the app's settings, or quit the app and delete ~/Library/Caches/{name}"),
+            &format!("clear it in the app's settings, or quit the app and delete {}", home_path(&format!("Library/Caches/{name}"))),
         );
     }
     match id {
         "claude-vm-bundles" => g(
             "yes, with Claude desktop quit; never while it runs",
             "Claude desktop downloads the image again (several GB) when a task needs it; files inside the VM are lost",
-            "quit Claude desktop, then delete ~/Library/Application Support/Claude/vm_bundles",
+            &format!("quit Claude desktop, then delete {}", home_path("Library/Application Support/Claude/vm_bundles")),
         ),
         "claude-transcripts" => g(
             "yes for old ones; recent ones are needed to resume sessions",
@@ -2467,7 +2497,11 @@ mod tests {
     fn y_copies_the_command_else_the_path_else_the_line() {
         assert_eq!(how_to_copy("check `.nvmrc` and `engines`, then `nvm uninstall v18`"), "nvm uninstall v18");
         assert_eq!(how_to_copy("`tmutil thinlocalsnapshots / 1 4`, or `tmutil deletelocalsnapshots <date>`"), "tmutil thinlocalsnapshots / 1 4\ntmutil deletelocalsnapshots <date>");
-        assert_eq!(how_to_copy("quit Claude desktop, then delete ~/Library/Application Support/Claude/vm_bundles"), "~/Library/Application Support/Claude/vm_bundles");
+        // A path with a space is quoted after `~/`, so that it pastes as one word and `~` expands.
+        assert_eq!(how_to_copy("quit Claude desktop, then delete ~/Library/Application Support/Claude/vm_bundles"), r#"~/"Library/Application Support/Claude/vm_bundles""#);
+        assert_eq!(how_to_copy(r#"delete ~/"Library/Application Support/x", then restart"#), r#"~/"Library/Application Support/x""#);
+        assert_eq!(how_to_copy("delete ~/Library/Caches/Google, or not"), "~/Library/Caches/Google");
+        assert_eq!(home_path(r#"Caches/a "b" $c"#), r#"~/"Caches/a \"b\" \$c""#);
         assert_eq!(how_to_copy("empty the Trash in Finder"), "empty the Trash in Finder");
     }
 
@@ -3064,6 +3098,37 @@ mod tests {
         }
         let n = dir_size(&t.0.join("d"));
         assert!((100_000..200_000).contains(&n), "{n}");
+    }
+
+    /// Every guide that names a folder with a space shows and copies it quoted, so that it works when
+    /// it is typed or pasted into a shell.
+    #[test]
+    fn every_guide_quotes_a_path_with_a_space() {
+        let home = Path::new("/h");
+        let ids = [
+            "claude-vm-bundles", "claude-transcripts", "ios-simulators", "trash", "time-machine-snapshots", "app-cache:Google",
+            "app-cache:ms-playwright", "app-cache:com.microsoft.VSCode.ShipIt", "app-cache:Adobe Media Cache", "app-cache:My App.ShipIt",
+            "xcode-archives", "ollama-models", "lmstudio-models", "docker-disk-image", "hf-shared-blobs",
+        ];
+        let mut spaced = 0;
+        for id in ids {
+            let item = Item { id: id.into(), tier: Tier::Info, what: String::new(), bytes: 1, action: Action::None, note: String::new() };
+            let (Some(g), Some(path)) = (guide(id), item_path(&item, home)) else { continue };
+            let rest = path.strip_prefix(home).unwrap().to_str().unwrap();
+            if !rest.contains(' ') {
+                continue;
+            }
+            spaced += 1;
+            let quoted = home_path(rest);
+            assert!(quoted.starts_with("~/\"") && quoted.ends_with('"'), "{quoted}");
+            assert!(g.how.contains(&quoted) && !g.how.contains(&format!("~/{rest}")), "{id}: {}", g.how);
+            let copied = how_to_copy(&g.how);
+            assert!(copied.contains(&quoted), "{id} copies {copied:?}");
+            // In a backticked command too: no part of the copy names the path without quotes.
+            assert!(!copied.contains(&format!("~/{rest}")), "{id} copies {copied:?}");
+        }
+        assert_eq!(spaced, 3, "the VM image and the two app caches with a space");
+        assert_eq!(how_to_copy(&guide("claude-vm-bundles").unwrap().how), r#"~/"Library/Application Support/Claude/vm_bundles""#);
     }
 
     #[test]

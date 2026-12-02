@@ -9,6 +9,7 @@ GitHub release. Keep each bullet to one short line.
 - Build output of a project in use is tier B, and Rust's incremental cache is tier A
 - A Rust build folder is freed with `cargo clean`, also a shared one such as `.claude/team-target`
 - Dev servers such as `next dev` and `vite` keep their build output, like a build does
+- `y` in disk cleanup copies a path with a space in quotes, so it pastes as one path
 
 ## 1.1.12 - 2026-12-02
 
