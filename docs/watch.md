@@ -107,13 +107,33 @@ A session can type keys into the dashboard, so the view sorts changes by how saf
 
 Changes go through the same code as the matching command, so `jazari watch actions` lists them.
 
+## Idle and active
+
+A session is IDLE only when nothing in it runs. While its main agent waits for your prompt, the
+session stays ACTIVE if it started work that still runs:
+
+- a teammate of an agent team that works now, in its own Claude Code session
+- a subagent, also one that Claude started in the background
+- a background shell
+
+The `now` line then says what runs. Examples: `waiting for your prompt · 2 teammates and 1
+subagent running`, or `waiting for your prompt · background shell: cargo build`. After the last of
+them ends, the session goes back to IDLE. A teammate that waits for its next message counts as
+idle, even when its Claude Code pane stays open. A subagent or teammate that has sent no hook for
+15 minutes no longer counts, because its stop might not have reached jazari. A session that waits for your approval or your
+answer shows APPROVE or QUESTION instead. The pinned window and `jazari watch status` show the same
+status.
+
+After you approve a prompt from jazari, the session shows ACTIVE at once. After you approve a Bash
+command at the terminal, it shows ACTIVE within about a second, when the command starts.
+
 ## Alerts
 
 While the dashboard is open, it plays a sound when a session starts waiting on you. The states are
 QUESTION or APPROVE. It plays another sound when a session finishes its work. It also shows a
 desktop notification that names the project and what it is waiting on. If you press Esc or
-interrupt a turn, that doesn't count as finishing. A session that leaves a background shell
-running finishes only when that work is done. `m` turns alerts off and on. jazari keeps the choice
+interrupt a turn, that doesn't count as finishing. A session that still has work running
+finishes only when that work is done. `m` turns alerts off and on. jazari keeps the choice
 in `~/.jazari/settings.json`.
 
 macOS uses its Ping and Glass sounds. It shows notifications on the lock screen if Script Editor
@@ -277,8 +297,11 @@ session works. Every session that jazari starts gets the **Working with jazari**
 covers the `c` launch command, an agent team's lead and teammates, and a session started from a
 handoff. The prompt tells Claude to read jazari's notes and post its progress with
 `jazari watch say`. It also tells Claude to wait for resources with `jazari watch system --wait`,
-and to stop when asked. It is always first in the launch file. So you cannot untick it. The `c`
-list and the `jazari claude --pick` list show it as a locked row,
+and to stop when asked. It also tells Claude which model and effort to give each subagent and
+teammate that it spawns. The job decides: haiku for lookups, sonnet for ordinary changes, and opus
+for risky or hard work, one step higher after a failed attempt. It is always first in the launch
+file. So you cannot untick it. The `c` list and the `jazari claude --pick` list show it as a
+locked row,
 "Working with jazari · always on", above the prompts that you can tick.
 
 ## Session details
@@ -337,10 +360,12 @@ When several Claude Code sessions work in one repo, jazari's coordination rules 
   - The lead manages and teammates do the work, so the lead's tokens go to planning and checking.
   - Split the work and spawn a teammate for each task. The lead does a task itself only when it is a lookup or a change of a line or two.
   - Give each teammate its own files or worktree.
-  - Shut a teammate down when it has no next task.
-  - Check each result before merging it, and send a wrong result back to its teammate to fix.
+  - Shut a teammate down right after its result is accepted, or when its work is no longer needed. Its idle notice after the final report is the cue. Before the final report to you, no teammate without a task is left. The lead sends the shutdown request as an object, `{"type": "shutdown_request", "reason": "..."}`.
+  - Check each result before building on it, and send a wrong result back to its teammate to fix. The project's rules and you decide when work is pushed or merged.
+  - A message to a busy teammate arrives after its turn ends, so the lead does not send it again.
+  - A teammate that needs a file outside its list asks the lead with the file name and the exact change. The lead answers at once.
 
-  Coordination stays with the lead. Teammates coordinate through the team's task list and messages. The lead claims files on the board for them.
+  Coordination stays with the lead. Teammates coordinate through the team's task list and messages. The lead claims files on the board for them. The teammates' file also tells each teammate to edit only its own files, to go on with other parts of its task while it waits for an answer, and to leave the usage-limit handoff to the lead.
 
 Press `enter` to copy the command. Your choice is remembered, so next time `c`, `enter`, `enter` is enough.
 

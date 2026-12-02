@@ -5,6 +5,19 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- Sessions that jazari starts choose each subagent's and teammate's model and effort from the job
+- An agent team's lead shuts each teammate down once its result is accepted, and again before the final report
+- An agent team's lead no longer merges on its own: the project's rules and you decide when work is pushed or merged
+- Teammates ask the lead for a file outside their list, and go on with other work while they wait
+- `c` keeps the last ticks for a project that has a saved set
+- The first `c` ticks every built-in prompt and skill
+- Each task gets its model and effort from its kind, size and risk, on the plan of its token
+- A failing evaluation, check or fix round moves the next run of a task to a stronger model
+- Near the usage caps, a task waits for its own model and never runs on a weaker one
+- Evaluation results move the model of each kind of task up or down; this replaces the per-role upgrade
+- The Build view and `jazari build tasks` show each task's model, effort and why
+- A session stays ACTIVE while its teammates, subagents or background shells still run
+- After an approval, a session shows ACTIVE when the approved command starts, not when it ends
 - Disk cleanup keeps build output only while a build uses it, not while a session works in the project
 - Build output of a project in use is tier B, and Rust's incremental cache is tier A
 - A Rust build folder is freed with `cargo clean`, also a shared one such as `.claude/team-target`
