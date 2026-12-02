@@ -41,6 +41,22 @@ pub fn mark_exited(sessions: &mut HashMap<String, Session>, sys: &mut System) {
     }
 }
 
+/// The child processes of each Claude Code process in `pids`, with their command lines. It reads
+/// the process table only when some session waits for approval of a Bash command.
+pub fn tool_shells(sys: &mut System, pids: &[u32]) -> HashMap<u32, Vec<crate::model::ChildProcess>> {
+    let mut out: HashMap<u32, Vec<crate::model::ChildProcess>> = HashMap::new();
+    if pids.is_empty() {
+        return out;
+    }
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::Always));
+    for p in sys.processes().values() {
+        let Some(parent) = p.parent().map(Pid::as_u32).filter(|parent| pids.contains(parent)) else { continue };
+        let cmd = p.cmd().iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" ");
+        out.entry(parent).or_default().push(crate::model::ChildProcess { started: p.start_time() as f64, cmd });
+    }
+    out
+}
+
 /// Attaches the latest status line report (exact context window, rate limits) to each session.
 pub fn load_snapshots(sessions: &mut HashMap<String, Session>) {
     let dir = crate::statusline::status_dir();
@@ -432,6 +448,16 @@ impl PickerProject {
         crate::project::save_in(data, &self.project, &saved)?;
         self.saved = Some(saved);
         Ok(())
+    }
+}
+
+/// Keeps the ticks of a copied launch command for the next `c`: in the project's saved set when
+/// it has one (keeping its teammates' set), else in the global defaults through `set_global`. A
+/// project's own set never becomes the defaults of every other folder.
+fn remember_ticks(data: &Path, project: Option<PickerProject>, keys: Vec<String>, set_global: impl FnOnce(&[&str]) -> anyhow::Result<()>) -> anyhow::Result<()> {
+    match project {
+        Some(mut p) if p.saved.is_some() => p.save(data, keys),
+        _ => set_global(&keys.iter().map(String::as_str).collect::<Vec<_>>()),
     }
 }
 
@@ -1022,13 +1048,12 @@ impl App {
                 KeyCode::Enter => {
                     let keys: Vec<String> = picker.chosen().iter().map(|r| r.key.clone()).collect();
                     let library = std::mem::take(&mut picker.library);
-                    // A project's own set stays its own: it doesn't become the defaults of every other folder.
-                    let project_set = picker.project.as_ref().is_some_and(|p| p.saved.is_some());
+                    let project = picker.project.take();
                     self.rules_picker = None;
                     let chosen = crate::rules::known(&library, &keys);
                     if self.copy_launch_command(&chosen, mode) {
-                        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
-                        let saved = if project_set { Ok(()) } else { crate::settings::set_rules(&keys) };
+                        let saved = remember_ticks(&crate::data_dir(), project, keys, crate::settings::set_rules);
+                        self.project_sets.clear();
                         if let Err(e) = saved.and_then(|()| crate::settings::set_launch_mode(mode)) {
                             self.error = Some(format!("couldn't save the chosen prompts: {e:#}"));
                         }
@@ -1403,6 +1428,11 @@ impl App {
         if self.last_slow_refresh.elapsed() >= Duration::from_secs(1) {
             self.last_slow_refresh = Instant::now();
             self.check_processes();
+            let pids = crate::model::awaiting_bash_approval(&self.sessions);
+            if !pids.is_empty() {
+                let shells = tool_shells(&mut self.sys, &pids);
+                crate::model::mark_approved(&mut self.sessions, |pid| shells.get(&pid).cloned().unwrap_or_default(), crate::now());
+            }
             self.refresh_transcripts();
             self.refresh_snapshots();
             self.counter.reload_if_due();
@@ -1416,10 +1446,7 @@ impl App {
             }
         }
         // Every refresh, so a Stop that leaves a background shell never shows as idle.
-        let now = crate::now();
-        for s in self.sessions.values_mut() {
-            s.reconcile(now);
-        }
+        crate::model::reconcile_all(&mut self.sessions, crate::now());
         if let Some(found) = &self.workers_found {
             self.teams = workers::teams(&self.sessions, found);
         }
@@ -2390,6 +2417,45 @@ mod tests {
         assert_eq!(keys, ["output-hygiene", "easy-english"]);
         let set = project_set_of(&data, &dir, &no_git);
         assert_eq!((set.name.as_str(), set.keys), ("shop", Some(vec!["output-hygiene".to_string(), "easy-english".to_string()])));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_copied_command_keeps_its_ticks_for_the_next_picker() {
+        let root = std::env::temp_dir().join(format!("jazari-app-ticks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (data, dir) = (root.join("data"), root.join("shop"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let no_git = |_: &Path| None;
+        let library = vec![rule("coordination"), rule("output-hygiene"), rule("mine")];
+        let defaults = vec!["coordination".to_string(), "output-hygiene".to_string()];
+        let global = std::cell::RefCell::new(Vec::<String>::new());
+        let set_global = |keys: &[&str]| -> anyhow::Result<()> {
+            *global.borrow_mut() = keys.iter().map(|k| k.to_string()).collect();
+            Ok(())
+        };
+
+        // Without a saved set, the ticks become the global defaults and the project gets no set.
+        let (p, _) = PickerProject::find(&data, &dir, &no_git, &library, &defaults);
+        remember_ticks(&data, Some(p), vec!["output-hygiene".into()], set_global).unwrap();
+        assert_eq!(*global.borrow(), ["output-hygiene"]);
+        assert!(crate::project::load_in(&data, &crate::project::find(&dir, &no_git)).is_none());
+
+        // A saved set without coordination: ticking it at launch is kept for the next picker.
+        let (mut p, _) = PickerProject::find(&data, &dir, &no_git, &library, &defaults);
+        p.saved = Some(crate::project::Saved { teammates: Some(vec!["mine".into()]), ..Default::default() });
+        p.save(&data, vec!["output-hygiene".into(), "mine".into()]).unwrap();
+        let (p, keys) = PickerProject::find(&data, &dir, &no_git, &library, &defaults);
+        assert_eq!(keys, ["output-hygiene", "mine"], "a built-in left out of a saved set stays out");
+        global.borrow_mut().clear();
+        remember_ticks(&data, Some(p), vec!["coordination".into(), "output-hygiene".into(), "mine".into()], |_: &[&str]| -> anyhow::Result<()> {
+            panic!("a project's set never becomes the global defaults")
+        })
+        .unwrap();
+        let (_, keys) = PickerProject::find(&data, &dir, &no_git, &library, &defaults);
+        assert_eq!(keys, ["coordination", "output-hygiene", "mine"], "the tick made at launch comes back");
+        let saved = crate::project::load_in(&data, &crate::project::find(&dir, &no_git)).unwrap();
+        assert_eq!(saved.teammates, Some(vec!["mine".to_string()]), "the teammates' set is kept");
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -354,6 +354,14 @@ pub fn check_token(store: &Store, p: &Profile, caps: &Caps, token: &str, pace: b
     }
 }
 
+/// The points of the 5-hour window left before work stops on a token (at the cap, or where the
+/// plan's reserve starts), and when the window resets. None without a current reading.
+pub fn room_5h(store: &Store, p: &Profile, caps: &Caps, token: &str, now: f64) -> Option<(f64, f64)> {
+    let w = reading_on(store, token).five_hour.filter(|w| w.resets_at > now)?;
+    let stop = caps.max_5h_pct.map_or(100.0 - p.reserve_5h, f64::from);
+    Some((stop - w.used_pct, w.resets_at))
+}
+
 /// One usage window as a run last reported it.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Window {

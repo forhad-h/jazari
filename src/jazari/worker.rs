@@ -122,6 +122,31 @@ pub struct Outcome {
     pub counted: Option<&'static str>,
     /// Tool calls that the risk check refused: `(rule, reason)`.
     pub refused: Vec<(String, String)>,
+    /// Claude Code refused the run's model or its effort flag for this token. The run did no
+    /// work, so it is not a failure: it runs again without what was refused.
+    pub rejected: Option<Rejected>,
+    /// The worker reported that it failed. A crash, a timeout or an error is not such a report.
+    pub reported_failure: bool,
+}
+
+/// What Claude Code refused before a run started.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Rejected {
+    Model,
+    Effort,
+}
+
+/// Which part of the command an error from Claude Code refuses, if any. The model counts as
+/// refused only on status 404 or on Claude Code's own words for it, because a refused model is
+/// left out of the token's runs for a day. Other errors that name a model, such as an invalid
+/// token, are ordinary failures. The effort flag counts as refused when the error names it.
+pub fn rejected(error: &str, status: Option<u64>) -> Option<Rejected> {
+    let e = error.to_ascii_lowercase();
+    if e.contains("effort") && ["invalid", "unknown", "not supported", "unrecognized", "unexpected argument"].iter().any(|w| e.contains(w)) {
+        return Some(Rejected::Effort);
+    }
+    let model_words = e.split_once("model").is_some_and(|(_, after)| ["not available", "isn't available", "does not exist", "doesn't exist", "no access", "not have access"].iter().any(|w| after.contains(w)));
+    (status == Some(404) || e.contains("issue with the selected model") || model_words).then_some(Rejected::Model)
 }
 
 impl Outcome {
@@ -142,6 +167,8 @@ impl Outcome {
             cache_read: 0,
             counted: None,
             refused: Vec::new(),
+            rejected: None,
+            reported_failure: false,
         }
     }
 }
@@ -166,6 +193,8 @@ pub struct Setup<'a> {
     pub workdir: &'a str,
     pub base: &'a str,
     pub model: &'a str,
+    /// The effort flag; None runs without it.
+    pub effort: Option<&'a str>,
     pub max_turns: u32,
     pub system_prompt: &'a str,
     pub max_follow_ups: usize,
@@ -187,6 +216,9 @@ pub fn args(task: &Task, s: &Setup) -> Vec<String> {
     let mut a: Vec<String> = ["timeout", "--kill-after=30", &RUN_TIMEOUT_SECS.to_string(), "claude", "-p"].map(String::from).to_vec();
     a.push(prompt(task, s.base));
     a.extend(["--output-format", "stream-json", "--verbose", "--model", s.model, "--max-turns", &s.max_turns.to_string()].map(String::from));
+    if let Some(effort) = s.effort {
+        a.extend(["--effort", effort].map(String::from));
+    }
     if s.read_only {
         // In print mode a tool that isn't allowed is refused, never asked about.
         a.extend(["--permission-mode", "default", "--allowedTools", READ_ONLY_TOOLS, "--disallowedTools", "Write,Edit,NotebookEdit"].map(String::from));
@@ -237,11 +269,25 @@ impl Runner for Docker {
             cmd.args(["-e", g]);
         }
         cmd.arg(container).args(command);
-        // stderr joins stdout for checks (`2>&1` is in their command); a worker's stderr is noise.
-        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        // stderr joins stdout for checks (`2>&1` is in their command). A worker's stderr is kept
+        // only for its last lines, which tell whether Claude Code refused a flag.
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(if with_token { Stdio::piped() } else { Stdio::null() });
         // Only a Claude run is logged for the dashboard; checks and git are not sessions.
         let mut log = if with_token { RunLog::open(&logs_dir(), container, workdir, command) } else { None };
         let mut child = cmd.spawn()?;
+        // Read stderr on a thread so that a full pipe can't stall the run.
+        let stderr = child.stderr.take().map(|e| {
+            std::thread::spawn(move || {
+                let mut tail = std::collections::VecDeque::new();
+                for l in BufReader::new(e).lines().map_while(Result::ok) {
+                    if tail.len() >= MAX_PLAIN {
+                        tail.pop_front();
+                    }
+                    tail.push_back(l);
+                }
+                tail
+            })
+        });
         if let Some(out) = child.stdout.take() {
             for l in BufReader::new(out).lines().map_while(Result::ok) {
                 if let Some(log) = log.as_mut() {
@@ -251,6 +297,10 @@ impl Runner for Docker {
             }
         }
         let code = child.wait()?.code().unwrap_or(-1);
+        // stderr lines are not JSON, so the reader keeps them apart from the run's output.
+        for l in stderr.and_then(|h| h.join().ok()).unwrap_or_default() {
+            line(&l);
+        }
         if let Some(mut log) = log
             && log.take_stop()
         {
@@ -388,6 +438,11 @@ pub struct Reader {
     result: Option<Value>,
     session: Option<String>,
     refused: Vec<(String, String)>,
+    /// Whether the run printed any JSON line.
+    seen: bool,
+    /// The last lines that are not JSON: Claude Code's errors on stderr, such as a flag it does
+    /// not know.
+    plain: std::collections::VecDeque<String>,
     /// Where the run works in the container: the folder the hook checked each call in.
     workdir: String,
     /// The run's tool calls by id: (tool, input).
@@ -400,6 +455,8 @@ pub struct Reader {
 
 /// The most refusals a run records.
 const MAX_REFUSED: usize = 20;
+/// The most lines of plain output a run keeps.
+const MAX_PLAIN: usize = 20;
 
 impl Reader {
     pub fn new(workdir: &str) -> Reader {
@@ -430,7 +487,14 @@ impl Reader {
 
 impl Reader {
     pub fn line(&mut self, text: &str) {
-        let Ok(v) = serde_json::from_str::<Value>(text) else { return };
+        let Ok(v) = serde_json::from_str::<Value>(text) else {
+            if self.plain.len() >= MAX_PLAIN {
+                self.plain.pop_front();
+            }
+            self.plain.push_back(crate::hook::truncate(text, 300));
+            return;
+        };
+        self.seen = true;
         if let Some(l) = Limits::from_event(&v) {
             self.limits = Some(l);
         }
@@ -476,7 +540,9 @@ impl Reader {
                 let why = r["result"].as_str().or(r["subtype"].as_str()).unwrap_or("unknown error");
                 // A run refused for usage can end before any rate_limit_event arrives.
                 let kind = if why.to_ascii_lowercase().contains("usage limit") || why.contains("rate limit") { Kind::Limited } else { Kind::Failed };
-                Outcome::new(kind, crate::hook::truncate(why, 300))
+                let mut o = Outcome::new(kind, crate::hook::truncate(why, 300));
+                o.rejected = rejected(why, r["api_error_status"].as_u64()).filter(|_| kind == Kind::Failed);
+                o
             }
             Some(r) if r["structured_output"].is_null() => Outcome::new(Kind::Failed, "the worker ended without its report, so jazari can't tell whether the work is done"),
             Some(r) => {
@@ -487,6 +553,7 @@ impl Reader {
                     _ => Kind::Failed,
                 };
                 let mut o = Outcome::new(kind, crate::hook::truncate(s["summary"].as_str().unwrap_or("no summary"), 600));
+                o.reported_failure = kind == Kind::Failed;
                 o.verdict = s["verdict"].as_str().map(String::from);
                 o.score = s["score"].as_i64().filter(|n| (1..=5).contains(n));
                 o.failed = s["criteria"]
@@ -549,6 +616,15 @@ pub fn run_with(runner: &dyn Runner, task: &Task, s: &Setup, token: &str) -> Out
 
 fn finish(ran: anyhow::Result<i32>, reader: Reader, s: &Setup) -> Outcome {
     match ran {
+        // Claude Code prints a flag it does not know to stderr and stops before any output. Only
+        // an error that names the effort flag counts as its refusal. Any other early exit, such
+        // as a missing container, is an ordinary crash.
+        Ok(code) if code != 0 && !reader.seen && s.effort.is_some() && reader.plain.iter().any(|l| rejected(l, None) == Some(Rejected::Effort)) => {
+            let why = reader.plain.iter().find(|l| l.to_ascii_lowercase().contains("effort")).cloned().unwrap_or_default();
+            let mut o = Outcome::new(Kind::Failed, format!("claude refused the effort flag: {why}"));
+            o.rejected = Some(Rejected::Effort);
+            o
+        }
         Ok(_) => reader.outcome(s.max_follow_ups),
         Err(e) => Outcome::new(Kind::Failed, format!("the worker couldn't start: {e}")),
     }
@@ -583,6 +659,9 @@ pub mod tests {
             answered_by: None,
             auto_answers: 0,
             updated: 0.0,
+            model: None,
+            effort: None,
+            model_why: None,
         }
     }
 
@@ -618,7 +697,7 @@ pub mod tests {
     #[test]
     fn each_run_gets_the_token_it_is_given() {
         let r = Tokens::default();
-        let s = Setup { container: "c", workdir: "/w", base: "main", model: "m", max_turns: 1, system_prompt: "", max_follow_ups: 0, read_only: false };
+        let s = Setup { container: "c", workdir: "/w", base: "main", model: "m", effort: None, max_turns: 1, system_prompt: "", max_follow_ups: 0, read_only: false };
         run_with(&r, &task(), &s, "token-a");
         run_with(&r, &task(), &s, "token-b");
         assert_eq!(*r.0.borrow(), [Some("token-a".to_string()), Some("token-b".to_string())]);
@@ -648,9 +727,42 @@ pub mod tests {
     }
 
     #[test]
+    fn a_refused_model_or_effort_flag_is_told_apart_from_a_failure() {
+        assert_eq!(rejected("There's an issue with the selected model (fable). It may not exist or you may not have access to it.", None), Some(Rejected::Model));
+        assert_eq!(rejected("anything", Some(404)), Some(Rejected::Model));
+        assert_eq!(rejected("error: invalid value 'xhigh' for '--effort'", None), Some(Rejected::Effort));
+        assert_eq!(rejected("The tests failed", None), None);
+        assert_eq!(rejected("invalid token for model claude-opus-5-5", None), None, "an unrelated error does not take a model away");
+        assert_eq!(rejected("API Error: model claude-opus-5-5 not found in the cache", None), None);
+        assert_eq!(rejected("The model claude-opus-5-5 is not available on your plan", None), Some(Rejected::Model));
+        assert_eq!(rejected("error: unexpected argument '--effort' found", None), Some(Rejected::Effort));
+        let refused = json!({"type": "result", "subtype": "success", "is_error": true, "api_error_status": 404, "result": "model not found"}).to_string();
+        let o = read(&[refused]);
+        assert_eq!((o.kind, o.rejected, o.reported_failure), (Kind::Failed, Some(Rejected::Model), false));
+        let failed = read(&[result_line(json!({"status": "failed", "summary": "Can't."}))]);
+        assert!(failed.reported_failure && failed.rejected.is_none());
+        // A run that stops before any output with the effort flag on: the flag is the likely cause.
+        let s = Setup { container: "c", workdir: "/w", base: "main", model: "m", effort: Some("max"), max_turns: 1, system_prompt: "", max_follow_ups: 0, read_only: false };
+        let early = |lines: &[&str]| {
+            let mut r = Reader::new("/w");
+            lines.iter().for_each(|l| r.line(l));
+            r
+        };
+        let o = finish(Ok(2), early(&["error: unknown option '--effort'"]), &s);
+        assert_eq!((o.rejected, o.reported_failure), (Some(Rejected::Effort), false));
+        assert_eq!(finish(Ok(2), early(&["error: unknown option '--effort'"]), &Setup { effort: None, ..s }).rejected, None);
+        // Any other early exit, such as a missing container, is an ordinary crash.
+        let o = finish(Ok(1), early(&["Error response from daemon: No such container: jazari-shop"]), &s);
+        assert_eq!((o.kind, o.rejected, o.reported_failure), (Kind::Failed, None, false));
+        assert_eq!(finish(Ok(1), early(&[]), &s).rejected, None);
+    }
+
+    #[test]
     fn the_prompt_names_the_task_and_its_branch() {
-        let mut setup = Setup { container: "c", workdir: "/w", base: "main", model: "claude-sonnet-5-5", max_turns: 30, system_prompt: "rules", max_follow_ups: 3, read_only: false };
+        let mut setup = Setup { container: "c", workdir: "/w", base: "main", model: "claude-sonnet-5-5", effort: Some("high"), max_turns: 30, system_prompt: "rules", max_follow_ups: 3, read_only: false };
         let a = args(&task(), &setup);
+        assert!(a.windows(2).any(|w| w[0] == "--effort" && w[1] == "high"));
+        assert!(!args(&task(), &Setup { effort: None, ..setup }).contains(&"--effort".to_string()), "no effort, no flag");
         setup.read_only = true;
         let judge = args(&task(), &setup);
         let has_j = |k: &str, v: &str| judge.windows(2).any(|w| w[0] == k && w[1] == v);
@@ -790,7 +902,7 @@ pub mod tests {
         assert_eq!((o.input, o.output, o.counted), (15, 20, None));
         assert_eq!(read(&[limit_line(1.0, "rejected")]).counted, None);
         // A worker that never started used nothing.
-        let s = Setup { container: "c", workdir: "/w", base: "main", model: "m", max_turns: 1, system_prompt: "", max_follow_ups: 0, read_only: false };
+        let s = Setup { container: "c", workdir: "/w", base: "main", model: "m", effort: None, max_turns: 1, system_prompt: "", max_follow_ups: 0, read_only: false };
         assert_eq!(finish(Err(anyhow::anyhow!("no docker")), Reader::default(), &s).counted, None);
     }
 

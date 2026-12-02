@@ -120,6 +120,13 @@ pub fn changed_files(repo: &Path, base: &str, rev: &str) -> Vec<String> {
     run(repo, &["diff", "--name-only", &format!("{base}...{rev}")]).map(|o| o.lines().map(String::from).collect()).unwrap_or_default()
 }
 
+/// The lines added and removed from `base` to `rev`; binary files count none.
+pub fn diff_lines(repo: &Path, base: &str, rev: &str) -> usize {
+    run(repo, &["diff", "--numstat", &format!("{base}...{rev}")])
+        .map(|o| o.lines().map(|l| l.split_whitespace().take(2).filter_map(|n| n.parse::<usize>().ok()).sum::<usize>()).sum())
+        .unwrap_or_default()
+}
+
 pub fn log(repo: &Path, base: &str, rev: &str) -> Vec<String> {
     run(repo, &["log", "--format=%h %s", "--no-decorate", &format!("{base}..{rev}")]).map(|o| o.lines().map(String::from).collect()).unwrap_or_default()
 }

@@ -68,10 +68,15 @@ fn rules_at(path: &Path) -> Vec<String> {
         .and_then(Value::as_array)
         .map(|keys| keys.iter().filter_map(Value::as_str).map(String::from).collect())
         .unwrap_or_default();
-    if keys.is_empty() { vec![crate::rules::COORDINATION.into()] } else { keys }
+    if keys.is_empty() { builtin_keys() } else { keys }
 }
 
-/// The prompt keys `c` last copied a command for (coordination until one is chosen). Keys no
+/// Every built-in prompt and skill that the picker offers: the ticks before the user chooses any.
+fn builtin_keys() -> Vec<String> {
+    crate::rules::pickable().into_iter().filter(|r| !r.own).map(|r| r.key).collect()
+}
+
+/// The prompt keys `c` last copied a command for (every built-in until one is chosen). Keys no
 /// longer in the library are dropped when they are resolved.
 pub fn rules() -> Vec<String> {
     rules_at(&path())
@@ -312,15 +317,15 @@ mod tests {
     }
 
     #[test]
-    fn rules_default_to_coordination_and_mode_to_session() {
+    fn rules_default_to_every_builtin_and_mode_to_session() {
         use crate::rules::Choice as Mode;
         let (file, _) = temp("rules");
-        assert_eq!(rules_at(&file), ["coordination"], "never chosen");
+        assert_eq!(rules_at(&file), ["coordination", "output-hygiene", "easy-english"], "never chosen: every built-in but the one that is always on");
         assert_eq!(launch_mode_at(&file), Mode::Session);
         set_at(&file, "rules", json!(["output-hygiene", "mine"])).unwrap();
         assert_eq!(rules_at(&file), ["output-hygiene", "mine"]);
         set_at(&file, "rules", json!([])).unwrap();
-        assert_eq!(rules_at(&file), ["coordination"], "an empty choice falls back");
+        assert_eq!(rules_at(&file), ["coordination", "output-hygiene", "easy-english"], "an empty choice falls back");
         set_at(&file, "launch_mode", json!("team")).unwrap();
         assert_eq!(launch_mode_at(&file), Mode::Team);
         set_at(&file, "launch_mode", json!("path")).unwrap();
