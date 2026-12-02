@@ -318,6 +318,130 @@ pub fn status(e: &Env, out: &mut dyn FnMut(String)) -> anyhow::Result<()> {
     Ok(())
 }
 
+// ---------- starting and stopping the supervisor from the dashboard ----------
+
+/// The file that the running supervisor locks. It holds the supervisor's process id.
+pub fn lock_path(data: &Path) -> PathBuf {
+    data.join("build").join("supervisor.lock")
+}
+
+/// How many times [`start_supervisor`] looks for the first heartbeat, one `wait` apart. With the
+/// dashboard's 2-second wait, that is 20 minutes: the judges' check can take a while.
+pub const START_CHECKS: u32 = 600;
+
+/// How [`start_supervisor`] started the supervisor.
+enum Launched {
+    Service,
+    Process(std::process::Child),
+}
+
+/// Starts the supervisor in the background and waits for its first heartbeat (`alive`). On macOS
+/// it is the LaunchAgent that `jazari build service install supervisor` writes, so it keeps running
+/// after the dashboard closes and starts again at login. Elsewhere it is a detached
+/// `jazari build supervisor` that writes to the same log. When the supervisor stops before its
+/// first heartbeat, the error gives the last line of its log and the log's path, and the
+/// LaunchAgent is removed, so launchd doesn't start it again every minute.
+pub fn start_supervisor(e: &Env, alive: &dyn Fn() -> bool, wait: &dyn Fn()) -> anyhow::Result<String> {
+    let log = log_path(&e.data, Part::Supervisor);
+    let mut launched = if cfg!(target_os = "macos") {
+        install(e, &[Part::Supervisor], &mut |_| {})?;
+        Launched::Service
+    } else {
+        Launched::Process(spawn_detached(e, &log)?)
+    };
+    let target = format!("{}/{}", e.domain, Part::Supervisor.label());
+    for _ in 0..START_CHECKS {
+        if alive() {
+            return Ok(format!("The supervisor runs. Log: {}", short(&log)));
+        }
+        let ended = match &mut launched {
+            // `(never exited)` until the first exit.
+            Launched::Service => {
+                let s = parse_print(&(e.launchctl)(&["print".into(), target.clone()]).1);
+                !s.running && s.last_exit.as_deref().is_some_and(|c| !c.starts_with('('))
+            }
+            Launched::Process(child) => child.try_wait().ok().flatten().is_some(),
+        };
+        if ended {
+            if matches!(launched, Launched::Service) {
+                let _ = (e.launchctl)(&["bootout".into(), target.clone()]);
+                let _ = std::fs::remove_file(plist_path(&e.agents, Part::Supervisor));
+            }
+            let why = last_log_line(&log).unwrap_or_else(|| "it stopped".into());
+            anyhow::bail!("The supervisor didn't start: {why}. Log: {}", short(&log));
+        }
+        wait();
+    }
+    anyhow::bail!("The supervisor wrote no heartbeat in 20 minutes. Log: {}", short(&log))
+}
+
+/// A path with the home folder as `~`, to fit the dashboard's status line.
+fn short(path: &Path) -> String {
+    match dirs::home_dir().and_then(|h| path.strip_prefix(h).ok().map(Path::to_path_buf)) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
+/// Starts `jazari build supervisor` in its own process group, with its output in `log`.
+fn spawn_detached(e: &Env, log: &Path) -> anyhow::Result<std::process::Child> {
+    std::fs::create_dir_all(e.data.join("logs"))?;
+    let out = std::fs::OpenOptions::new().create(true).append(true).open(log)?;
+    let mut cmd = std::process::Command::new(&e.exe);
+    cmd.args(Part::Supervisor.args());
+    crate::hook::detached(&mut cmd).stdout(out.try_clone()?).stderr(out);
+    Ok(cmd.spawn()?)
+}
+
+/// The process id in the supervisor's lock file, only while a supervisor holds the lock. A stale
+/// id from a supervisor that has ended is never returned.
+pub fn lock_holder(lock: &Path) -> Option<u32> {
+    let f = std::fs::OpenOptions::new().read(true).write(true).open(lock).ok()?;
+    if f.try_lock().is_ok() {
+        return None;
+    }
+    std::fs::read_to_string(lock).ok()?.trim().parse().ok()
+}
+
+/// Sends SIGTERM to `pid`: the supervisor finishes the task it is on, saves the audit head and
+/// exits.
+pub fn terminate(pid: u32) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        let pid = libc::pid_t::try_from(pid)?;
+        anyhow::ensure!(unsafe { libc::kill(pid, libc::SIGTERM) } == 0, "couldn't signal process {pid}: {}", std::io::Error::last_os_error());
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        anyhow::bail!("couldn't signal process {pid}: stop the supervisor with Ctrl-C in its terminal")
+    }
+}
+
+/// Asks the running supervisor to stop. It finishes the task it is on, and no new task starts.
+/// When it runs as the LaunchAgent, launchd sends the signal and the agent's file is removed, so
+/// it doesn't start again at login (launchd doesn't restart a clean exit). Otherwise the process
+/// that holds the lock gets the signal.
+pub fn stop_supervisor(e: &Env, signal: &dyn Fn(u32) -> anyhow::Result<()>) -> anyhow::Result<String> {
+    let plist = plist_path(&e.agents, Part::Supervisor);
+    if cfg!(target_os = "macos") && plist.exists() {
+        let target = format!("{}/{}", e.domain, Part::Supervisor.label());
+        let (loaded, said) = (e.launchctl)(&["print".into(), target.clone()]);
+        if loaded && parse_print(&said).running {
+            let (ok, said) = (e.launchctl)(&["kill".into(), "SIGTERM".into(), target]);
+            anyhow::ensure!(ok, "launchctl couldn't stop {}: {}", Part::Supervisor.label(), said.trim());
+            let _ = std::fs::remove_file(&plist);
+            return Ok(format!("{STOPPING} Its background service is removed, so it doesn't start at login."));
+        }
+    }
+    let pid = lock_holder(&lock_path(&e.data)).ok_or_else(|| anyhow::anyhow!("couldn't find the supervisor's process. Stop it with Ctrl-C in its terminal"))?;
+    signal(pid)?;
+    Ok(STOPPING.into())
+}
+
+/// What a stop says when the signal was sent.
+pub const STOPPING: &str = "The supervisor is stopping: a running task finishes first, and no new task starts.";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,6 +569,81 @@ mod tests {
         uninstall(&e, &Part::ALL, &mut |l| lines.push(l)).unwrap();
         assert!(!plist_path(&e.agents, Part::Bridge).exists());
         assert!(lines.contains(&"Removed the bridge.".to_string()), "{lines:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hand_started_supervisor_is_found_through_its_lock_and_gets_the_signal() {
+        let root = std::env::temp_dir().join(format!("jazari-service-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let none = |_: &[String]| (false, String::new());
+        let e = Env { agents: root.join("LaunchAgents"), data: root.join("data"), exe: "/bin/jazari".into(), env: vec![], domain: "gui/501".into(), launchctl: &none, task_running: &|| false, act: &pass_any };
+        let lock = lock_path(&e.data);
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        std::fs::write(&lock, "4242").unwrap();
+        let signalled = std::cell::RefCell::new(Vec::new());
+        let signal = |pid: u32| {
+            signalled.borrow_mut().push(pid);
+            Ok(())
+        };
+        // A stale id from a supervisor that has ended is never signalled.
+        assert!(lock_holder(&lock).is_none());
+        let err = stop_supervisor(&e, &signal).unwrap_err().to_string();
+        assert!(err.contains("Ctrl-C"), "{err}");
+        let held = std::fs::OpenOptions::new().write(true).open(&lock).unwrap();
+        held.try_lock().unwrap();
+        assert_eq!(stop_supervisor(&e, &signal).unwrap(), STOPPING);
+        assert_eq!(*signalled.borrow(), [4242]);
+        drop(held);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    fn pass_any(_: &crate::act::Action, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        f()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_service_starts_and_waits_for_the_heartbeat_and_stops_with_sigterm() {
+        let root = std::env::temp_dir().join(format!("jazari-service-start-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let calls = std::cell::RefCell::new(Vec::<String>::new());
+        let state = std::cell::RefCell::new("\tstate = running\n\tlast exit code = (never exited)\n".to_string());
+        let fake = |args: &[String]| {
+            calls.borrow_mut().push(args.join(" "));
+            match args[0].as_str() {
+                "print" => (true, state.borrow().clone()),
+                _ => (true, String::new()),
+            }
+        };
+        let e = Env { agents: root.join("LaunchAgents"), data: root.join("data"), exe: "/bin/jazari".into(), env: vec![], domain: "gui/501".into(), launchctl: &fake, task_running: &|| false, act: &pass };
+        let beats = std::cell::Cell::new(0);
+        let alive = || beats.get() >= 2;
+        let wait = || beats.set(beats.get() + 1);
+        let said = start_supervisor(&e, &alive, &wait).unwrap();
+        assert!(said.starts_with("The supervisor runs. Log: "), "{said}");
+        let plist = plist_path(&e.agents, Part::Supervisor);
+        assert!(plist.exists());
+        assert!(calls.borrow().contains(&format!("bootstrap gui/501 {}", plist.display())));
+
+        // Stop: launchd sends SIGTERM, and the agent's file goes, so login doesn't start it again.
+        calls.borrow_mut().clear();
+        let no_signal = |_: u32| -> anyhow::Result<()> { panic!("the service is stopped through launchd") };
+        let said = stop_supervisor(&e, &no_signal).unwrap();
+        assert!(said.starts_with(STOPPING) && said.contains("doesn't start at login"), "{said}");
+        assert_eq!(*calls.borrow(), ["print gui/501/jazari.supervisor", "kill SIGTERM gui/501/jazari.supervisor"]);
+        assert!(!plist.exists());
+
+        // A supervisor that stops before its first beat: the reason from its log, and no agent
+        // left for launchd to start every minute.
+        *state.borrow_mut() = "\tstate = not running\n\tlast exit code = 1\n".to_string();
+        std::fs::write(log_path(&e.data, Part::Supervisor), "Error: no Claude login token for the workers\n").unwrap();
+        let err = start_supervisor(&e, &|| false, &|| {}).unwrap_err().to_string();
+        assert!(err.starts_with("The supervisor didn't start: Error: no Claude login token for the workers. Log: "), "{err}");
+        assert!(err.ends_with("supervisor.log"), "{err}");
+        assert!(!plist.exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

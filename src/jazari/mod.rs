@@ -1661,6 +1661,20 @@ pub(crate) fn supervisor_running(store: &store::Store, now: f64) -> bool {
     store.get("supervisor:alive").ok().flatten().and_then(|t| t.parse::<f64>().ok()).is_some_and(|t| t > 0.0 && now - t < 120.0)
 }
 
+/// Starts the supervisor in the background, as the dashboard's Build view does, and waits for its
+/// first heartbeat. It blocks for minutes, so only a worker thread calls it.
+pub(crate) fn start_supervisor_in_background() -> Result<String, String> {
+    let e = service::Env::real().map_err(|e| e.to_string())?;
+    let alive = || open().is_ok_and(|s| supervisor_running(&s, crate::now()));
+    service::start_supervisor(&e, &alive, &|| std::thread::sleep(std::time::Duration::from_secs(2))).map_err(|e| e.to_string())
+}
+
+/// Asks the running supervisor to stop after the task it is on.
+pub(crate) fn stop_supervisor() -> Result<String, String> {
+    let e = service::Env::real().map_err(|e| e.to_string())?;
+    service::stop_supervisor(&e, &service::terminate).map_err(|e| e.to_string())
+}
+
 /// Prints a card, and sends it to the founder on Telegram when Telegram is set up. Returns the
 /// Telegram message id, or the error when Telegram did not take the card, so the supervisor keeps
 /// it in its outbox and tries again.
@@ -1685,6 +1699,8 @@ fn run_supervisor(once: bool, skip_evals: bool) -> anyhow::Result<()> {
     std::fs::create_dir_all(&dir)?;
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("supervisor.lock"))?;
     lock.try_lock().map_err(|_| anyhow::anyhow!("a jazari supervisor is already running"))?;
+    // The process id, so the dashboard's Build view can ask this supervisor to stop.
+    let _ = lock.set_len(0).and_then(|()| std::io::Write::write_all(&mut &lock, std::process::id().to_string().as_bytes()));
     // The start check: some saved token can run work. The supervisor reads the saved tokens
     // again before each task, so a `jazari build claude use` takes effect at the next task, with
     // no restart.
