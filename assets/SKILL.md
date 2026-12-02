@@ -163,7 +163,7 @@ next compact.
 
 ```sh
 jazari watch usage-guard                 # the 5-hour and 7-day usage, when each resets, and the guard levels
-jazari watch usage-guard --format json   # windows: window / used_pct / resets_at / reported_at, warn_pct, block_pct
+jazari watch usage-guard --format json   # windows: window / used_pct / resets_at / reported_at, warn_pct, block_pct, resume
 ```
 
 The 5-hour and 7-day usage limits belong to the whole Claude account. jazari reads the newest
@@ -184,6 +184,12 @@ reading, searching, `git status|diff|log`, `jazari watch context|usage-guard|sta
 the handoff. A subagent is refused too, and it should stop and report back. The block ends when the
 window resets or the user switches to another Claude account. Only the user changes the levels
 (`--warn <pct|off>`, `--block <pct|off>`).
+
+When `resume` is true (the default), jazari tells a session that stopped at the limit to go on after
+the reset. You get a short line that asks for a tool call, then the note "[jazari] The usage limit has
+reset (...). Go on with the work from where you stopped". Read your handoff and go on from its next
+step. If you lead an agent team, tell your teammates to go on. Only the user turns this off
+(`--resume off`).
 
 ## Several sessions in one repo
 

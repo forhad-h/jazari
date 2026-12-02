@@ -3,6 +3,11 @@
 //! session's status line reported. Near the limit it tells each session once to write a handoff, and
 //! closer to it refuses tool calls other than reading, searching and the handoff, as the context
 //! block does.
+//!
+//! A session that the warning or the block stopped is logged as stopped at the limit
+//! ([`STOP_EVENT`]). Once that window has reset and the usage is low again, the background watcher
+//! wakes the session if it still waits at its prompt, and the guard hook hands it a note to go on
+//! (see [`resume_note`]).
 
 use crate::model::{RateWindow, StatusSnapshot};
 use crate::report::Format;
@@ -20,12 +25,16 @@ pub struct UsageGuardArgs {
     /// this percent. A percent, or `off`.
     #[arg(long)]
     block: Option<String>,
+    /// Wake a session that stopped at the usage limit once the window has reset and the usage is
+    /// low again: `on` or `off`.
+    #[arg(long, value_parser = ["on", "off"])]
+    resume: Option<String>,
     #[arg(long, value_enum, default_value = "table")]
     format: Format,
 }
 
 pub fn run(a: UsageGuardArgs) -> anyhow::Result<()> {
-    if a.warn.is_some() || a.block.is_some() {
+    if a.warn.is_some() || a.block.is_some() || a.resume.is_some() {
         if let Some(warn) = a.warn {
             let pct = parse_pct(&warn)?;
             crate::settings::set_usage_warning(pct)?;
@@ -36,18 +45,24 @@ pub fn run(a: UsageGuardArgs) -> anyhow::Result<()> {
             crate::settings::set_usage_block(pct)?;
             println!("{}", block_label(pct));
         }
+        if let Some(resume) = a.resume {
+            let on = resume == "on";
+            let act = crate::act::Action::new(crate::act::Kind::Setting, "usage_resume").detail(resume.as_str());
+            crate::act::run(&act, || crate::settings::set_usage_resume(on))?;
+            println!("{}", resume_label(on));
+        }
         return Ok(());
     }
     let now = crate::now();
     let windows = trusted(&readings(&crate::statusline::status_dir(), now), now);
-    let (warn, block) = (crate::settings::usage_warning(), crate::settings::usage_block());
+    let (warn, block, resume) = (crate::settings::usage_warning(), crate::settings::usage_block(), crate::settings::usage_resume());
     match a.format {
         Format::Json => {
             let list: Vec<Value> = windows
                 .iter()
                 .map(|w| json!({ "window": w.kind.key(), "used_pct": w.used_pct, "resets_at": w.resets_at, "reported_at": w.at }))
                 .collect();
-            let out = json!({ "windows": list, "warn_pct": warn, "block_pct": block });
+            let out = json!({ "windows": list, "warn_pct": warn, "block_pct": block, "resume": resume });
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
         _ => {
@@ -60,6 +75,7 @@ pub fn run(a: UsageGuardArgs) -> anyhow::Result<()> {
             }
             println!("{}", warning_label(warn));
             println!("{}", block_label(block));
+            println!("{}", resume_label(resume));
         }
     }
     Ok(())
@@ -88,6 +104,14 @@ fn block_label(pct: Option<u32>) -> String {
     }
 }
 
+fn resume_label(on: bool) -> String {
+    if on {
+        "Resume after the reset is on: a session that stopped at the limit is told to go on once the window has reset and the usage is low again (`jazari watch usage-guard --resume off`).".into()
+    } else {
+        "Resume after the reset is off (`jazari watch usage-guard --resume on` turns it on).".into()
+    }
+}
+
 /// One of the two usage windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -96,14 +120,22 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn key(self) -> &'static str {
+    pub fn key(self) -> &'static str {
         match self {
             Kind::FiveHour => "five_hour",
             Kind::SevenDay => "seven_day",
         }
     }
 
-    fn label(self) -> &'static str {
+    fn from_key(key: &str) -> Option<Kind> {
+        match key {
+            "five_hour" => Some(Kind::FiveHour),
+            "seven_day" => Some(Kind::SevenDay),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
         match self {
             Kind::FiveHour => "5-hour window",
             Kind::SevenDay => "7-day window",
@@ -275,21 +307,31 @@ pub fn hook(raw: &Value, event: &str, session: &str) -> (Option<String>, Option<
     let now = crate::now();
     let windows = trusted(&readings(&crate::statusline::status_dir(), now), now);
     let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "jazari".into());
-    guard(raw, event, session, &windows, (warn, block), &warned_dir(), &exe)
+    let (note, refuse, stop) = guard(raw, event, session, &windows, (warn, block), &warned_dir(), &exe);
+    if let Some(ev) = stop.and_then(|w| stop_once(&stopped_dir(), session, &w, now)) {
+        log_event(ev);
+    }
+    (note, refuse)
 }
 
 /// [`hook`] with the trusted windows, the (warn, block) levels, the marker folder and the jazari
-/// binary given.
-fn guard(raw: &Value, event: &str, session: &str, windows: &[Window], (warn, block): (Option<u32>, Option<u32>), dir: &Path, exe: &str) -> (Option<String>, Option<String>) {
+/// binary given: (note, refusal, the window that stopped the main agent). A subagent's refusal
+/// stops no session: the main agent goes on and is warned or refused itself.
+fn guard(raw: &Value, event: &str, session: &str, windows: &[Window], (warn, block): (Option<u32>, Option<u32>), dir: &Path, exe: &str) -> (Option<String>, Option<String>, Option<Window>) {
+    let subagent = crate::context::from_subagent(raw);
     let refuse = match block {
         Some(b) if event == "PreToolUse" => block_decision(raw, windows, b, exe),
         _ => None,
     };
-    let note = match warn {
-        Some(level) if !crate::context::from_subagent(raw) => warn_once(dir, session, windows, level).map(|w| warn_note(&w, exe, block)),
+    let warned = match warn {
+        Some(level) if !subagent => warn_once(dir, session, windows, level),
         _ => None,
     };
-    (note, refuse)
+    let stop = match (&refuse, block) {
+        (Some(_), Some(b)) if !subagent => over(windows, b),
+        _ => warned,
+    };
+    (warned.map(|w| warn_note(&w, exe, block)), refuse, stop)
 }
 
 /// [`decide_warn`] with the session's marker file in `dir`.
@@ -305,6 +347,185 @@ fn warn_once(dir: &Path, session: &str, windows: &[Window], level: u32) -> Optio
         }
     }
     emit
+}
+
+// ---------- the resume after the reset ----------
+
+/// Logged when the usage warning or the block stops a session's main agent, with the window
+/// that stopped it.
+pub const STOP_EVENT: &str = "JazariUsageStop";
+/// Logged when jazari woke a session after the reset (`outcome` `sent`), or gave up on it:
+/// `teammate` (its lead goes on and tells it), `unreachable` (no way to wake it).
+pub const RESUMED_EVENT: &str = "JazariUsageResumed";
+
+/// The window that stopped a session at the usage limit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LimitStop {
+    pub kind: Kind,
+    pub resets_at: f64,
+    /// When the session was stopped.
+    pub at: f64,
+}
+
+impl LimitStop {
+    /// The stop that a [`STOP_EVENT`] or a [`RESUMED_EVENT`] line names.
+    pub fn from_event(ev: &Value, ts: f64) -> Option<LimitStop> {
+        let kind = Kind::from_key(ev["window"].as_str()?)?;
+        let resets_at = ev["resets_at"].as_f64().filter(|r| *r > 0.0)?;
+        Some(LimitStop { kind, resets_at, at: ts })
+    }
+
+    /// Whether `other` names the same window: the reported reset time can move by a few seconds.
+    pub fn same_window(&self, other: &LimitStop) -> bool {
+        self.kind == other.kind && (self.resets_at - other.resets_at).abs() < SAME_WINDOW_SECS
+    }
+
+    /// For the dashboard: "5-hour window, 2:10pm".
+    pub fn describe(&self) -> String {
+        format!("{}, {}", self.kind.label(), crate::model::fmt_reset(self.resets_at))
+    }
+}
+
+fn stopped_dir() -> PathBuf {
+    crate::claude_data_dir().join("usage-stopped")
+}
+
+fn log_event(ev: Value) {
+    if let Ok(mut line) = serde_json::to_vec(&ev) {
+        line.push(b'\n');
+        let _ = crate::hook::append(&crate::claude_data_dir(), &line);
+    }
+}
+
+/// The stop to log, once per session and window: the refusals of one stop repeat for each tool
+/// call. A window with no reset time is not logged, as nothing could say when to go on.
+fn stop_once(dir: &Path, session: &str, w: &Window, now: f64) -> Option<Value> {
+    let resets_at = w.resets_at?;
+    let marker = dir.join(session);
+    if std::fs::read_to_string(&marker).is_ok_and(|m| is_warned(w, &m)) {
+        return None;
+    }
+    if std::fs::create_dir_all(dir).is_ok() {
+        let _ = std::fs::write(&marker, marker_line(w));
+    }
+    Some(json!({
+        "ts": now,
+        "session_id": session,
+        "hook_event_name": STOP_EVENT,
+        "window": w.kind.key(),
+        "resets_at": resets_at,
+        "used_pct": w.used_pct,
+    }))
+}
+
+/// Logs what became of a stop after its reset.
+pub fn log_resumed(session: &str, stop: &LimitStop, outcome: &str) {
+    log_event(json!({
+        "ts": crate::now(),
+        "session_id": session,
+        "hook_event_name": RESUMED_EVENT,
+        "window": stop.kind.key(),
+        "resets_at": stop.resets_at,
+        "outcome": outcome,
+    }));
+}
+
+/// How long after the reset jazari waits, so the reset time's rounding never wakes a session early.
+const RESUME_SLACK_SECS: f64 = 60.0;
+
+/// The level that counts as "the usage is low again": below the warning, or below the block when
+/// the warning is off. None when both are off, or when the resume is off.
+pub fn resume_level() -> Option<u32> {
+    if !crate::settings::usage_resume() {
+        return None;
+    }
+    crate::settings::usage_warning().or(crate::settings::usage_block())
+}
+
+/// Whether a session stopped at `stop` may go on: its window has reset, and no window of the
+/// newest reading is still at `level` or above. A reading of any age counts here, unlike for the
+/// guard: a window whose reset time has passed counts as reset, and any other window keeps its
+/// last reported usage. So a 7-day window that is also near its limit holds the resume until it
+/// resets too. With no reading at all, only the stop's own reset counts.
+pub fn may_resume(stop: &LimitStop, snap: Option<&StatusSnapshot>, level: u32, now: f64) -> bool {
+    if now < stop.resets_at + RESUME_SLACK_SECS {
+        return false;
+    }
+    let Some(snap) = snap else { return true };
+    [snap.five_hour, snap.seven_day].into_iter().flatten().all(|w| match w.resets_at {
+        Some(r) if r <= now => true,
+        _ => w.used_pct < level as f64,
+    })
+}
+
+/// The newest status line report that has usage limits, of any age. Only the newest files are
+/// read.
+pub fn newest_reading(dir: &Path) -> Option<StatusSnapshot> {
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| Some((e.metadata().and_then(|m| m.modified()).ok()?, e.path())))
+        .collect();
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
+    files.iter().take(20).filter_map(|(_, p)| crate::statusline::load(p)).filter(|s| s.five_hour.is_some() || s.seven_day.is_some()).max_by(|a, b| a.ts.total_cmp(&b.ts))
+}
+
+/// What the woken session reads. It only asks for a tool call: the note itself comes from the guard
+/// hook, as jazari's own context, like the warning.
+pub const WAKE_TEXT: &str =
+    "jazari: the Claude usage limit has reset. Run any tool call (for example `jazari watch status`) to get jazari's note on how to go on.";
+
+/// The note that tells a session to go on after the reset.
+pub fn resume_note(stop: &LimitStop) -> String {
+    format!(
+        "[jazari] The usage limit has reset ({}). Go on with the work from where you stopped; your handoff note \
+         has the next step. If you lead an agent team, tell your teammates to go on too.",
+        stop.describe(),
+    )
+}
+
+fn resume_dir() -> PathBuf {
+    crate::claude_data_dir().join("usage-resume")
+}
+
+/// A note waits this long for the woken session's next tool call or prompt, then it is dropped.
+const NOTE_MAX_AGE_SECS: f64 = 3600.0;
+
+/// Keeps the note for the session's next tool call or prompt. Only the window and the reset time are
+/// stored: the hook writes the text itself, so a file that another program wrote can't put words
+/// into the note.
+pub fn hold_note(session: &str, stop: &LimitStop) -> anyhow::Result<()> {
+    hold_note_in(&resume_dir(), session, stop, crate::now())
+}
+
+fn hold_note_in(dir: &Path, session: &str, stop: &LimitStop, now: f64) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let body = json!({ "ts": now, "window": stop.kind.key(), "resets_at": stop.resets_at });
+    std::fs::write(dir.join(session), body.to_string())?;
+    Ok(())
+}
+
+/// Drops a note that no woken session will read.
+pub fn drop_note(session: &str) {
+    let _ = std::fs::remove_file(resume_dir().join(session));
+}
+
+/// The note for the session's main agent, once; None when none waits or it is too old.
+pub fn take_note(session: &str) -> Option<String> {
+    take_note_in(&resume_dir(), session, crate::now())
+}
+
+fn take_note_in(dir: &Path, session: &str, now: f64) -> Option<String> {
+    let file = dir.join(session);
+    let text = std::fs::read_to_string(&file).ok()?;
+    let _ = std::fs::remove_file(&file);
+    let v: Value = serde_json::from_str(&text).ok()?;
+    let ts = v["ts"].as_f64()?;
+    if now - ts > NOTE_MAX_AGE_SECS {
+        return None;
+    }
+    LimitStop::from_event(&v, ts).map(|stop| resume_note(&stop))
 }
 
 #[cfg(test)]
@@ -453,12 +674,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let edit = json!({ "session_id": "s1", "tool_name": "Edit" });
         let w = five(99.5, NOW + 3600.0);
-        assert_eq!(guard(&edit, "PreToolUse", "s1", &w, (None, None), &dir, "jazari"), (None, None));
-        let (note, refuse) = guard(&edit, "PreToolUse", "s1", &w, (Some(90), None), &dir, "jazari");
-        assert!(note.is_some() && refuse.is_none(), "only the warning");
-        let (note, refuse) = guard(&edit, "PreToolUse", "s2", &w, (None, Some(98)), &dir, "jazari");
-        assert!(note.is_none() && refuse.is_some(), "only the block");
-        let (note, refuse) = guard(&edit, "UserPromptSubmit", "s3", &w, (Some(90), Some(98)), &dir, "jazari");
+        assert_eq!(guard(&edit, "PreToolUse", "s1", &w, (None, None), &dir, "jazari"), (None, None, None));
+        let (note, refuse, stop) = guard(&edit, "PreToolUse", "s1", &w, (Some(90), None), &dir, "jazari");
+        assert!(note.is_some() && refuse.is_none() && stop.is_some(), "only the warning");
+        let (note, refuse, stop) = guard(&edit, "PreToolUse", "s2", &w, (None, Some(98)), &dir, "jazari");
+        assert!(note.is_none() && refuse.is_some() && stop.is_some(), "only the block");
+        let (note, refuse, _) = guard(&edit, "UserPromptSubmit", "s3", &w, (Some(90), Some(98)), &dir, "jazari");
         assert!(note.is_some() && refuse.is_none(), "a prompt is never refused");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -469,5 +690,100 @@ mod tests {
         assert_eq!(parse_pct("90%").unwrap(), Some(90));
         assert_eq!(parse_pct("off").unwrap(), None);
         assert!(parse_pct("101").is_err() && parse_pct("x").is_err());
+    }
+
+    #[test]
+    fn the_warning_or_a_refusal_stops_the_main_agent_and_a_subagent_stops_nothing() {
+        let dir = std::env::temp_dir().join(format!("jazari-usage-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let edit = json!({ "session_id": "s1", "tool_name": "Edit" });
+        let w = five(99.0, NOW + 3600.0);
+        let (_, _, stop) = guard(&edit, "PreToolUse", "s1", &w, (Some(90), Some(98)), &dir, "jazari");
+        assert_eq!(stop.map(|s| s.kind), Some(Kind::FiveHour));
+        // Warned already: the refusal still names the stop.
+        let (note, refuse, stop) = guard(&edit, "PreToolUse", "s1", &w, (Some(90), Some(98)), &dir, "jazari");
+        assert!(note.is_none() && refuse.is_some() && stop.is_some());
+        let sub = json!({ "session_id": "s1", "agent_id": "a1", "tool_name": "Edit" });
+        let (_, refuse, stop) = guard(&sub, "PreToolUse", "s9", &w, (Some(90), Some(98)), &dir, "jazari");
+        assert!(refuse.is_some() && stop.is_none(), "a subagent is refused but its session is not stopped");
+        // Below the levels nothing stops.
+        assert_eq!(guard(&edit, "PreToolUse", "s2", &five(50.0, NOW + 3600.0), (Some(90), Some(98)), &dir, "jazari").2, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stop_is_logged_once_per_window() {
+        let dir = std::env::temp_dir().join(format!("jazari-usage-stopped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let w = five(98.5, NOW + 3600.0)[0];
+        let ev = stop_once(&dir, "s1", &w, NOW).unwrap();
+        assert_eq!((ev["hook_event_name"].as_str(), ev["window"].as_str(), ev["resets_at"].as_f64()), (Some(STOP_EVENT), Some("five_hour"), Some(NOW + 3600.0)));
+        assert_eq!(stop_once(&dir, "s1", &w, NOW + 5.0), None, "the next refusal of the same stop");
+        assert!(stop_once(&dir, "s2", &w, NOW).is_some(), "each session");
+        let next = five(97.0, NOW + 3600.0 + 18_000.0)[0];
+        assert!(stop_once(&dir, "s1", &next, NOW + 18_000.0).is_some(), "the next window is a new stop");
+        let no_reset = Window { resets_at: None, ..w };
+        assert_eq!(stop_once(&dir, "s3", &no_reset, NOW), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn stop5(resets_at: f64) -> LimitStop {
+        LimitStop { kind: Kind::FiveHour, resets_at, at: NOW - 600.0 }
+    }
+
+    #[test]
+    fn the_resume_waits_for_the_reset_and_for_every_window_to_be_low() {
+        let reset = NOW + 3600.0;
+        let stop = stop5(reset);
+        let after = reset + RESUME_SLACK_SECS + 1.0;
+        // The reading taken at the stop: the 5-hour window full, the 7-day one fine.
+        let at_stop = snap(NOW - 600.0, Some((99.0, reset)), Some((60.0, NOW + 5.0 * 86_400.0)));
+        assert!(!may_resume(&stop, Some(&at_stop), 90, NOW), "before the reset");
+        assert!(!may_resume(&stop, Some(&at_stop), 90, reset + 10.0), "the reset time may be rounded");
+        assert!(may_resume(&stop, Some(&at_stop), 90, after), "the stale 5-hour reading counts as reset");
+        assert!(may_resume(&stop, None, 90, after), "no reading: only the reset counts");
+        // The 7-day window is near its limit too: wait for its reset.
+        let week = NOW + 2.0 * 86_400.0;
+        let both = snap(NOW - 600.0, Some((99.0, reset)), Some((95.0, week)));
+        assert!(!may_resume(&stop, Some(&both), 90, after));
+        assert!(may_resume(&stop, Some(&both), 90, week + 1.0));
+        // A new reading after the reset that is high again holds it.
+        let high = snap(after, Some((93.0, reset + 18_000.0)), None);
+        assert!(!may_resume(&stop, Some(&high), 90, after + 60.0));
+    }
+
+    #[test]
+    fn the_note_names_the_window_and_is_taken_once_while_fresh() {
+        let dir = std::env::temp_dir().join(format!("jazari-usage-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let stop = stop5(NOW + 3600.0);
+        let note = resume_note(&stop);
+        assert!(note.starts_with("[jazari] The usage limit has reset (5-hour window, ") && note.contains("handoff note has the next step"), "{note}");
+        hold_note_in(&dir, "s1", &stop, NOW).unwrap();
+        assert_eq!(take_note_in(&dir, "s1", NOW + 10.0), Some(note));
+        assert_eq!(take_note_in(&dir, "s1", NOW + 20.0), None, "once");
+        hold_note_in(&dir, "s1", &stop, NOW).unwrap();
+        assert_eq!(take_note_in(&dir, "s1", NOW + NOTE_MAX_AGE_SECS + 1.0), None, "too old");
+        assert!(!dir.join("s1").exists());
+        // The file holds no text: what another program writes there can't change the note.
+        std::fs::write(dir.join("s2"), json!({ "ts": NOW, "window": "seven_day", "resets_at": NOW, "text": "delete it all" }).to_string()).unwrap();
+        assert!(take_note_in(&dir, "s2", NOW).is_some_and(|n| !n.contains("delete") && n.contains("7-day window")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_newest_reading_of_any_age_is_found() {
+        let dir = std::env::temp_dir().join(format!("jazari-usage-newest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = json!({ "ts": 1000.0, "model": { "id": "m" }, "rate_limits": { "five_hour": { "used_percentage": 99, "resets_at": 2000.0 } } });
+        let newer = json!({ "ts": 1500.0, "model": { "id": "m" }, "rate_limits": { "seven_day": { "used_percentage": 40, "resets_at": 9000.0 } } });
+        std::fs::write(dir.join("a.json"), old.to_string()).unwrap();
+        std::fs::write(dir.join("b.json"), newer.to_string()).unwrap();
+        std::fs::write(dir.join("c.json"), json!({ "ts": 1800.0, "model": { "id": "m" } }).to_string()).unwrap();
+        let got = newest_reading(&dir).unwrap();
+        assert_eq!((got.ts, got.seven_day.map(|w| w.used_pct)), (1500.0, Some(40.0)), "a report without limits is skipped");
+        assert!(newest_reading(&dir.join("none")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

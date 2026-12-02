@@ -140,6 +140,21 @@ pub enum Rejected {
 /// refused only on status 404 or on Claude Code's own words for it, because a refused model is
 /// left out of the token's runs for a day. Other errors that name a model, such as an invalid
 /// token, are ordinary failures. The effort flag counts as refused when the error names it.
+/// Whether an error or a final reply says that a usage limit stopped the run: Claude Code's own
+/// texts ("Claude usage limit reached", "5-hour limit reached ∙ resets 2pm", "You've hit your
+/// limit"), or the API's 429. Such a run is put back in the queue without a failed attempt.
+fn is_limit(text: &str, status: Option<u64>) -> bool {
+    let t = text.to_lowercase();
+    status == Some(429) || ["usage limit", "rate limit", "rate_limit", "limit reached", "hit your limit"].iter().any(|w| t.contains(w))
+}
+
+/// Whether a plain final reply is Claude Code's notice that the usage limit stopped the run. Only
+/// the notice's own words count, so a reply about a rate limiter the worker built is not one.
+fn says_limit_reached(text: &str) -> bool {
+    let t = text.to_lowercase();
+    ["usage limit reached", "hit your limit", "hour limit reached", "weekly limit reached", "session limit reached"].iter().any(|w| t.contains(w))
+}
+
 pub fn rejected(error: &str, status: Option<u64>) -> Option<Rejected> {
     let e = error.to_ascii_lowercase();
     if e.contains("effort") && ["invalid", "unknown", "not supported", "unrecognized", "unexpected argument"].iter().any(|w| e.contains(w)) {
@@ -539,10 +554,15 @@ impl Reader {
             Some(r) if r["is_error"] == true || r["subtype"] != "success" => {
                 let why = r["result"].as_str().or(r["subtype"].as_str()).unwrap_or("unknown error");
                 // A run refused for usage can end before any rate_limit_event arrives.
-                let kind = if why.to_ascii_lowercase().contains("usage limit") || why.contains("rate limit") { Kind::Limited } else { Kind::Failed };
+                let kind = if is_limit(why, r["api_error_status"].as_u64()) { Kind::Limited } else { Kind::Failed };
                 let mut o = Outcome::new(kind, crate::hook::truncate(why, 300));
                 o.rejected = rejected(why, r["api_error_status"].as_u64()).filter(|_| kind == Kind::Failed);
                 o
+            }
+            // A run cut off by the limit in the middle of its work can end as a plain reply that
+            // says so, without its report.
+            Some(r) if r["structured_output"].is_null() && r["result"].as_str().is_some_and(says_limit_reached) => {
+                Outcome::new(Kind::Limited, crate::hook::truncate(r["result"].as_str().unwrap_or_default(), 300))
             }
             Some(r) if r["structured_output"].is_null() => Outcome::new(Kind::Failed, "the worker ended without its report, so jazari can't tell whether the work is done"),
             Some(r) => {
@@ -911,6 +931,20 @@ pub mod tests {
         assert_eq!(read(&[limit_line(1.0, "rejected")]).kind, Kind::Limited);
         let err = json!({"type": "result", "subtype": "success", "is_error": true, "result": "Claude usage limit reached. Resets 5pm"}).to_string();
         assert_eq!(read(&[err]).kind, Kind::Limited);
+        // Claude Code's other texts for a stop at the limit, and the API's 429.
+        for text in ["5-hour limit reached ∙ resets 2pm", "Weekly limit reached · resets Dec 9, 10am", "You've hit your limit · resets 2:10pm", "API Error: Rate limit exceeded"] {
+            let err = json!({"type": "result", "subtype": "success", "is_error": true, "result": text}).to_string();
+            assert_eq!(read(&[err]).kind, Kind::Limited, "{text}");
+        }
+        let err = json!({"type": "result", "subtype": "success", "is_error": true, "result": "API Error", "api_error_status": 429}).to_string();
+        assert_eq!(read(&[err]).kind, Kind::Limited);
+        // Cut off in the middle of the work: a plain reply that names the limit, and no report.
+        let cut = json!({"type": "result", "subtype": "success", "is_error": false, "result": "Usage limit reached · resets 2:10pm"}).to_string();
+        assert_eq!(read(&[cut]).kind, Kind::Limited);
+        let silent = json!({"type": "result", "subtype": "success", "is_error": false, "result": "Done for now."}).to_string();
+        assert_eq!(read(&[silent]).kind, Kind::Failed, "a reply without the report and without a limit is still a failure");
+        let about = json!({"type": "result", "subtype": "success", "is_error": false, "result": "Added the login rate limit."}).to_string();
+        assert_eq!(read(&[about]).kind, Kind::Failed, "a reply about a rate limit is not a stop at the limit");
         let err = json!({"type": "result", "subtype": "error_max_turns", "is_error": false}).to_string();
         let o = read(&[err]);
         assert_eq!((o.kind, o.summary.as_str()), (Kind::Failed, "error_max_turns"));

@@ -3,6 +3,14 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- A session that stopped at the usage limit continues by itself after the reset, also with the dashboard closed
+- The dashboard shows such a session as waiting for the usage reset, then as resumed
+- "Resume after the reset" in Settings, or `jazari watch usage-guard --resume off`, turns it off
+- A worker run that the usage limit cuts off goes back in the queue without a failed attempt
+- A usage warning (`allowed_warning`) no longer counts as a refused run
+
 ## 1.1.13 - 2026-12-02
 
 - Sessions that jazari starts choose each subagent's and teammate's model and effort from the job

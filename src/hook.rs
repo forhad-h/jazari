@@ -47,7 +47,12 @@ pub fn run() -> anyhow::Result<()> {
             let _ = detached(std::process::Command::new(std::env::current_exe()?).args(["watch", "sync"])).spawn();
             after_task(&raw);
         }
-        Some("Stop") => after_task(&raw),
+        Some("Stop") => {
+            after_task(&raw);
+            // A session that stops at the usage limit waits for the watcher to wake it after the
+            // reset, so the watcher must run even if it exited or crashed since the session started.
+            crate::watch::ensure_running();
+        }
         Some("SessionStart") => {
             // The disk watcher runs while any session does.
             crate::watch::ensure_running();
