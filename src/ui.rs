@@ -176,7 +176,32 @@ fn context_spans(ctx: &ContextInfo, width: usize, long: bool) -> Vec<Span<'stati
     spans
 }
 
+/// The smallest terminal the dashboard draws in: 100 columns hold the session table beside the
+/// System panel's longest line, and 24 rows hold the table, the selected session's details at
+/// their tallest and the footer. Smaller than this, the dashboard asks for a larger window.
+pub const MIN_COLS: u16 = 100;
+pub const MIN_ROWS: u16 = 24;
+
+pub fn too_small(area: Rect) -> bool {
+    area.width < MIN_COLS || area.height < MIN_ROWS
+}
+
+/// The one thing drawn below the minimum size, centered and wrapped to the window.
+fn draw_too_small(f: &mut Frame, area: Rect) {
+    let lines = wrap_line(Line::from("Make the window larger".bold()), area.width as usize)
+        .into_iter()
+        .chain(wrap_line(Line::from(format!("jazari needs at least {MIN_COLS}×{MIN_ROWS} (now {}×{})", area.width, area.height)).fg(MUTED), area.width as usize))
+        .collect::<Vec<_>>();
+    let height = (lines.len() as u16).min(area.height);
+    let [_, middle, _] = Layout::vertical([Constraint::Fill(1), Constraint::Length(height), Constraint::Fill(1)]).areas(area);
+    f.render_widget(Paragraph::new(lines).alignment(Alignment::Center), middle);
+}
+
 pub fn draw(f: &mut Frame, app: &App) {
+    if too_small(f.area()) {
+        draw_too_small(f, f.area());
+        return;
+    }
     let listed = app.listed();
     let note_height = if app.copy_note.is_some() { 4 } else { 0 };
     let status = status_row(app);
@@ -3119,5 +3144,56 @@ mod tests {
     fn hint_keys_are_bold_and_their_text_muted() {
         let line = hint(&[("", "Edit the line · "), ("enter", " keeps it")]);
         assert_eq!(line.spans, vec![dim("Edit the line · "), "enter".bold(), dim(" keeps it")]);
+    }
+
+    #[test]
+    fn below_the_minimum_size_only_the_request_for_a_larger_window_is_drawn() {
+        let mut app = App::for_tests();
+        let mut a = listed_session("a", "web", Status::Active, 1.0, None);
+        a.title = Some("Dark mode".into());
+        a.said = Some("hello there".into());
+        a.flag = Some("needs the staging key".into());
+        app.sessions.insert("a".into(), a);
+        app.selected = Some("a".into());
+        app.system = Some(crate::system::Snapshot {
+            cpu_pct: Some(42.0),
+            mem_total: 16 << 30,
+            mem_available: 4 << 30,
+            swap_total: 4 << 30,
+            swap_used: 1 << 30,
+            cores: 8,
+            disk: Some((crate::disk::Level::Ok, crate::disk::Reading { path: "/".into(), total: 1 << 40, available: 200 << 30, system: true })),
+            own_cpu: Some(12.5),
+            own_mem: 250_000_000,
+            own_data: Some(12_300_000_000),
+            ..Default::default()
+        });
+        for view in [View::List, View::Usage, View::History, View::Board] {
+            app.view = view;
+            for (w, h) in [(80, 24), (MIN_COLS, MIN_ROWS - 1), (MIN_COLS - 1, MIN_ROWS), (30, 6), (10, 2), (1, 1), (0, 0)] {
+                let rows = screen(w, h, |f| draw(f, &app));
+                let text = rows.join("\n");
+                assert!(!text.contains("Sessions") && !text.contains("System") && !text.contains("quit"), "{w}x{h} draws the view:\n{text}");
+                if w >= 60 && h >= 2 {
+                    assert!(text.contains("Make the window larger"), "{w}x{h}:\n{text}");
+                    assert!(text.contains(&format!("jazari needs at least {MIN_COLS}×{MIN_ROWS} (now {w}×{h})")), "{w}x{h}:\n{text}");
+                }
+            }
+        }
+        // The message is centered both ways.
+        let rows = screen(80, 24, |f| draw(f, &app));
+        let row = rows.iter().position(|r| r.contains("Make the window larger")).unwrap();
+        assert!((10..=12).contains(&row), "row {row}");
+        assert!(rows[row].find('M').unwrap() > 20);
+
+        // At the minimum the list view draws in full: the table, the details and the System panel.
+        app.view = View::List;
+        let rows = screen(MIN_COLS, MIN_ROWS, |f| draw(f, &app));
+        let text = rows.join("\n");
+        assert!(!text.contains("Make the window larger"), "{text}");
+        for needle in ["Dark mode", "ACTIVE", "SESSION", "check    needs the staging key", "says: hello there", "disk ", "swap ", "cpu 12.5% · mem 250 MB · data 12.3 GB"] {
+            assert!(text.contains(needle), "{needle} missing at {MIN_COLS}x{MIN_ROWS}:\n{text}");
+        }
+        assert!(rows.last().unwrap().contains("quit") || rows.last().unwrap().contains("? more"), "{}", rows.last().unwrap());
     }
 }

@@ -713,6 +713,22 @@ impl App {
         }
         let hooks_installed = std::fs::read_to_string(crate::claude_dir().join("settings.json"))
             .is_ok_and(|s| s.contains("jazari") && s.contains(" hook"));
+        Self::with(sessions, hooks_installed, crate::update::background(), crate::clean::daily_scan())
+    }
+
+    /// An app with no sessions and no background work, for drawing in tests.
+    #[cfg(test)]
+    pub(crate) fn for_tests() -> Self {
+        Self::with(HashMap::new(), true, std::sync::mpsc::channel().1, None)
+    }
+
+    fn with(
+        sessions: HashMap<String, Session>,
+        hooks_installed: bool,
+        update_rx: std::sync::mpsc::Receiver<crate::update::Notice>,
+        clean_hint_rx: Option<std::sync::mpsc::Receiver<u64>>,
+    ) -> Self {
+        let dir = crate::claude_data_dir();
         Self {
             sessions,
             selected: None,
@@ -746,8 +762,8 @@ impl App {
             cell_aspect: crate::ui::DEFAULT_CELL_ASPECT,
             announcement: None,
             alerts: crate::alerts::Detector::default(),
-            update_rx: crate::update::background(),
-            clean_hint_rx: crate::clean::daily_scan(),
+            update_rx,
+            clean_hint_rx,
             log: JsonlTail::new(dir.join("events.jsonl")),
             readers: HashMap::new(),
             sys: System::new(),

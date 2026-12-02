@@ -224,4 +224,49 @@ mod tests {
         assert!(lines[4].starts_with("jazari cpu 1.2% · mem 85 MB · data "), "{}", lines[4]);
         assert_eq!(super::text(&[], None, None, None), "jazari · 0 idle\nno live sessions\n");
     }
+
+    /// The `MIN_COLS` and `MIN_ROWS` the window script keeps its size above.
+    fn script_minimum() -> (usize, usize) {
+        let at = SCRIPT.find("const MIN_COLS = ").expect("the script sets a minimum size");
+        let nums: Vec<usize> = SCRIPT[at..].lines().next().unwrap().split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok()).collect();
+        (nums[0], nums[1])
+    }
+
+    /// A line's width once the `[ok]…[/]` marks are removed.
+    fn shown_width(line: &str) -> usize {
+        let mut plain = line.to_string();
+        for mark in ["[ok]", "[warn]", "[crit]", "[/]"] {
+            plain = plain.replace(mark, "");
+        }
+        plain.chars().count()
+    }
+
+    #[test]
+    fn the_windows_minimum_size_holds_the_longest_lines_and_a_typical_set_of_rows() {
+        let (cols, rows) = script_minimum();
+        // Every number at its widest.
+        let sys = crate::system::Snapshot {
+            cpu_pct: Some(100.0),
+            mem_total: 128 << 30,
+            mem_available: 99 << 30,
+            disk: Some((crate::disk::Level::Critical, crate::disk::Reading { path: "/".into(), total: 10 << 40, available: 999 << 30, system: true })),
+            own_cpu: Some(100.0),
+            own_mem: 9_999_000_000,
+            own_data: Some(999_900_000_000),
+            ..Default::default()
+        };
+        let mut s = session("a", "A very long name that is cut at the column", Status::Approve);
+        s.cwd = "/p/a-project-with-a-long-name".into();
+        let ctx = ContextInfo { used: 999_000, window: 1_000_000, limit: 1_000_000, estimated: true };
+        let limits = Some((Some(RateWindow { used_pct: 100.0, resets_at: Some(chrono::Local::now().timestamp() as f64 + 3.0 * 86_400.0) }), None));
+        let text = text(&[&s], Some(ctx), limits, Some(&sys));
+        let lines: Vec<&str> = text.lines().skip(1).collect();
+        for line in &lines {
+            assert!(shown_width(line) <= cols, "{} columns: {line:?}", shown_width(line));
+        }
+        assert!(lines.iter().any(|l| l.starts_with("system ") && shown_width(l) >= 55), "the longest line is close to the minimum: {lines:?}");
+        assert!(lines.iter().any(|l| l.contains("QUESTION") || l.contains("APPROVE")));
+        // One session, the machine, jazari and the context line is the typical smallest window.
+        assert_eq!(lines.len(), rows, "{lines:?}");
+    }
 }

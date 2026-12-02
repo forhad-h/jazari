@@ -3,6 +3,11 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- The dashboard asks for a larger window when the terminal is under 100×24, instead of drawing a cut layout
+- The pinned window cannot be resized smaller than its text, and its text follows the window's width
+
 ## 1.1.12 - 2026-12-02
 
 - `S` in the Build view starts the supervisor after Touch ID, or stops it after the running task

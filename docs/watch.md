@@ -60,6 +60,9 @@ Keys in the session list:
 - `q` quits.
 
 When the window is too narrow for every key hint, the footer ends with `? more`. `?` opens a box with every key of the current view and what each key does. `esc` or `?` closes the box. In a text box, `?` is text, the same as any other letter.
+
+The dashboard needs a terminal of at least 100 columns by 24 rows. In a smaller window it draws only the message "Make the window larger". The message shows the size that jazari needs and the size that the window has. A smaller window would cut the session table, the details and the System panel. Keys still work. You cannot make the window that `P` pins smaller than one full session row and the machine lines. So its text is never cut.
+
 The mouse wheel works like `↑↓` in every list and pane. To select text with the mouse, hold `Shift` while you drag. In macOS Terminal and iTerm2, hold `Option` instead.
 After `kill -9`, the dashboard cannot restore the terminal. Then mouse moves appear in the shell as text such as `35;32;21M`. Run `reset` to fix the terminal.
 In session details: `↑↓` scroll · `g`/`G` top/bottom · `esc` back.
