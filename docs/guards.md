@@ -257,9 +257,30 @@ tiers. jazari already knows which projects have live sessions and when each was 
 
 | Tier | What | How it is removed |
 |---|---|---|
-| **A** rebuilt automatically, no data | npm, npx, Yarn, pip, uv, Go, Gradle, Bun, Deno, CocoaPods, Swift, Composer, conda, pre-commit, node-gyp, TypeScript, Electron, sccache and act caches, Cargo crates and git checkouts, Homebrew downloads, Xcode DerivedData, simulator caches, Docker build cache. Also `.next`, `.turbo`, `.parcel-cache`, Cargo `target/` and any folder with a standard `CACHEDIR.TAG` file, such as a shared Cargo target folder, in projects and in their worktrees with no session for a day | on its own once the disk reaches the warning level. At critical it runs even with auto-clean off. It runs at most every 30 minutes, then sends one notification saying what was freed |
-| **B** rebuilt, but slow to get back | `node_modules` in projects idle 14 days, or 7 days when a lockfile is next to it, Docker images no container uses, pnpm store, Maven repository, Puppeteer browsers, Gradle wrapper versions and NuGet packages. Also Xcode device symbols for older OS versions (the newest stays), Hugging Face models that nothing changed for 30 days, Claude Code worktrees whose branch is merged and clean, and old Claude Code versions | on its own after tier A, while the disk is still at the warning level. It removes the largest first, one at a time, until the disk is below the warning level. With auto-clean tier B off, after one confirmation |
+| **A** rebuilt automatically, no data | npm, npx, Yarn, pip, uv, Go, Gradle, Bun, Deno, CocoaPods, Swift, Composer, conda, pre-commit, node-gyp, TypeScript, Electron, sccache and act caches, Cargo crates and git checkouts, Homebrew downloads, Xcode DerivedData, simulator caches, Docker build cache. Also `.next`, `.turbo`, `.parcel-cache`, Cargo `target/` and any folder with a standard `CACHEDIR.TAG` file, such as a shared Cargo target folder, in projects and in their worktrees with no session for a day. Also Rust's incremental cache (`target/debug/incremental`) in a project that had a session in the last day | on its own once the disk reaches the warning level. At critical it runs even with auto-clean off. It runs at most every 30 minutes, then sends one notification saying what was freed |
+| **B** rebuilt, but slow to get back | `node_modules` in projects idle 14 days, or 7 days when a lockfile is next to it, Docker images no container uses, pnpm store, Maven repository, Puppeteer browsers, Gradle wrapper versions and NuGet packages. Also Xcode device symbols for older OS versions (the newest stays), Hugging Face models that nothing changed for 30 days, Claude Code worktrees whose branch is merged and clean, and old Claude Code versions. Also build output in a project that had a session in the last day, including a project where a session runs now | on its own after tier A, while the disk is still at the warning level. It removes the largest first, one at a time, until the disk is below the warning level. With auto-clean tier B off, after one confirmation |
 | **C** holds data | backup copies next to their original (`src.bak-1119`, `app-backup`, `site_old`) and Docker volumes no container uses. Also each container stopped over 7 days, because its own files can hold data. Also simulators whose iOS version is no longer installed (`xcrun simctl delete unavailable`) and Ollama models, because a model made with `ollama create` can't be downloaded again. Worktrees with changes or unmerged commits are listed but never removed. Their build output is listed apart, in tier A or B | only from `D`, never from `--run`. You tick the items, and one confirmation for the ticked items says how many of them can't be brought back. jazari then removes them one at a time and checks each one again right before it deletes it |
+
+Build output (in tier A or tier B) is never removed while a build uses it. A build uses a build
+folder in these cases:
+
+- A build tool runs in the project or in the build folder. A build tool in a folder that holds
+  the project counts too, for example in the root of a monorepo. The home folder doesn't count.
+  A build in the main folder of a repository doesn't count for its worktrees. The build tools for a Rust build folder are `cargo`, `rustc`,
+  `rust-analyzer`, Clippy and `rustdoc`. For `.next`, `.turbo` and `.parcel-cache` they are
+  `npm`, `pnpm`, `yarn`, `bun`, `deno`, `next`, `vite`, `tsc`, `turbo`, `parcel` and other
+  bundlers. `node` alone doesn't count, because MCP servers and language servers also run as
+  `node`. jazari counts `node` only when the script that it runs is one of these tools.
+- Something wrote to the build folder in the last 10 minutes. A build writes to its folder
+  all the time while it compiles. The 10 minutes cover a long link step, and the short time
+  between two builds.
+
+A Claude Code session that only works in the project doesn't keep its build output. jazari
+frees a Rust build folder with `cargo clean --manifest-path <project>/Cargo.toml --target-dir
+<folder>`, so a shared folder such as `.claude/team-target` is cleaned the same way. Without
+cargo, or when `cargo clean` fails, jazari deletes the folder itself. The incremental cache
+alone is deleted as a folder. `node_modules` and Python virtual environments are dependencies,
+not build output: a session in the project still keeps them.
 
 A fourth group, **Report only**, lists two kinds of space:
 
@@ -268,8 +289,8 @@ A fourth group, **Report only**, lists two kinds of space:
   Rust toolchains, LM Studio models and Time Machine local snapshots. Also Hugging Face downloads
   that several models share, and the largest app caches. Examples of these caches are Google,
   ms-playwright and an app's `ShipIt` update cache.
-- What jazari keeps for now: build output and worktrees of a project where a session runs or ran
-  recently, and models that were used in the last 30 days. jazari never deletes these items. Select one
+- What jazari keeps for now: build output that a build uses, dependencies and worktrees of a
+  project where a session runs or ran recently, and models that were used in the last 30 days. jazari never deletes these items. Select one
 and press `enter` to see a short guide in a box under the list:
 
 - **safe?** yes, yes with a condition (for example "with the app quit"), or no.
@@ -328,9 +349,10 @@ What keeps it safe:
   - It is a plain folder, not a link, and no link is in its path.
   - It is inside the home or temp folder and at least two levels down.
   - It isn't in `.git`, `.ssh` or `.env*`.
-  - No session runs in its project.
+  - For build output: no build uses it, which jazari checks again with a new list of the
+    running processes. For dependencies: no session runs in its project.
   - The tool that uses a cache isn't running (Xcode for device symbols, Python for models).
-  - No process works in a worktree whose build output is deleted.
+  - No process works in a worktree whose dependencies are deleted.
 
   Build output removed on its own must be ignored by git or marked by Cargo. A backup is removed
   only while the folder it copies still exists.

@@ -3,6 +3,12 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- Disk cleanup keeps build output only while a build uses it, not while a session works in the project
+- Build output of a project in use is tier B, and Rust's incremental cache is tier A
+- A Rust build folder is freed with `cargo clean`, also a shared one such as `.claude/team-target`
+
 ## 1.1.12 - 2026-12-02
 
 - `S` in the Build view starts the supervisor after Touch ID, or stops it after the running task

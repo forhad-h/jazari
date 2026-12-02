@@ -7,7 +7,10 @@
 //! reaches the warning level. B is rebuilt but slow to get back and runs only when asked. C holds
 //! data and is only reported.
 //!
-//! The plan also measures what jazari can't free: build output kept while a session runs, Docker
+//! Build output stays only while a build uses it: a build tool runs in its project, or something
+//! wrote to it in the last few minutes. A session alone doesn't keep it.
+//!
+//! The plan also measures what jazari can't free: build output a build is using, Docker
 //! Desktop's disk image, and a space map of the largest folders it doesn't know. With these, the
 //! summary line says how much of the used disk the plan explains.
 
@@ -21,8 +24,27 @@ use std::time::Duration;
 const GB: f64 = 1_000_000_000.0;
 /// Smaller items aren't worth listing.
 const MIN_BYTES: u64 = 50_000_000;
-/// Build output is removed only from projects with no session for this long.
+/// Build output in projects with no session for this long is tier A; in other projects it is tier B.
 const BUILD_IDLE_SECS: f64 = 86_400.0;
+/// Build output written to this recently counts as in use. A build writes to its folder all the
+/// time it compiles, and a build tool between two compiles still shows in the process list; the
+/// window covers a link step or a test run that writes nothing for a while.
+const BUILD_QUIET: Duration = Duration::from_secs(10 * 60);
+const RUST_BUILD: &str = "Rust build output";
+/// Processes that write to a Rust build folder.
+const RUST_TOOLS: &[&str] = &["cargo", "rustc", "rust-analyzer", "cargo-clippy", "clippy-driver", "rustdoc"];
+/// Processes that write to `.next`, `.turbo` and `.parcel-cache`. Most run as `node`, so they are
+/// also found by the script `node` runs (see `build_tool`).
+const NODE_TOOLS: &[&str] =
+    &["npm", "npx", "pnpm", "yarn", "bun", "deno", "next", "vite", "tsc", "turbo", "parcel", "webpack", "esbuild", "rollup", "nuxt", "astro"];
+/// Any of these may write to a folder that only has the standard cache tag.
+const BUILD_TOOLS: &[&str] = &[
+    "cargo", "rustc", "rust-analyzer", "cargo-clippy", "clippy-driver", "rustdoc", "npm", "npx", "pnpm", "yarn", "bun", "deno",
+    "next", "vite", "tsc", "turbo", "parcel", "webpack", "esbuild", "rollup", "nuxt", "astro", "pytest", "mypy", "ruff",
+];
+/// Interpreters that also run language servers and MCP servers, so they count as a build only by
+/// the script they run.
+const INTERPRETERS: &[&str] = &["node", "python", "python3"];
 /// `node_modules` is offered only for projects idle this long.
 const DEPS_IDLE_SECS: f64 = 14.0 * 86_400.0;
 /// A week is enough when a lockfile next to `node_modules` gets the same packages back.
@@ -124,6 +146,11 @@ pub struct Env {
     pub running: HashSet<String>,
     /// Working folders of running processes, so a subagent busy in a worktree keeps it.
     pub cwds: Vec<PathBuf>,
+    /// The running processes, read again at each call, so the last check before a removal sees a
+    /// build that started after the plan.
+    pub procs: Box<dyn Fn() -> Vec<Proc>>,
+    /// Build output written to within this long counts as in use (`BUILD_QUIET`).
+    pub build_quiet: Duration,
     /// Claude Code's scratch folder root (`/tmp/claude-<uid>`), when there is one.
     pub scratch: Option<PathBuf>,
     /// Ids of sessions that haven't ended; each one's scratch folder is named after it.
@@ -153,11 +180,7 @@ impl Env {
             .collect();
         let mut sys = System::new();
         sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_cwd(sysinfo::UpdateKind::Always));
-        let running = sys
-            .processes()
-            .values()
-            .map(|p| p.name().to_string_lossy().to_lowercase().trim_end_matches(".exe").to_string())
-            .collect();
+        let running = sys.processes().values().map(process_name).collect();
         let cwds = sys.processes().values().filter_map(|p| p.cwd()).flat_map(names).collect();
         Env {
             home: dirs::home_dir().unwrap_or_default(),
@@ -171,9 +194,53 @@ impl Env {
             live_ids,
             space_limit: None,
             space_cache: None,
+            procs: Box::new(processes),
+            build_quiet: BUILD_QUIET,
             run: Box::new(run_with_timeout),
         }
     }
+}
+
+/// A process's name, lowercased, without `.exe`.
+fn process_name(p: &sysinfo::Process) -> String {
+    p.name().to_string_lossy().to_lowercase().trim_end_matches(".exe").to_string()
+}
+
+/// A running process, for the build check.
+#[derive(Clone, Debug, Default)]
+pub struct Proc {
+    /// Lowercased, without `.exe`.
+    pub name: String,
+    pub cwd: PathBuf,
+    pub args: Vec<String>,
+}
+
+/// The running processes with a working folder, read now.
+fn processes() -> Vec<Proc> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_cwd(UpdateKind::Always).with_cmd(UpdateKind::Always));
+    sys.processes()
+        .values()
+        .filter_map(|p| {
+            let args = p.cmd().iter().take(4).map(|a| a.to_string_lossy().into_owned()).collect();
+            Some(Proc { name: process_name(p), cwd: p.cwd()?.to_path_buf(), args })
+        })
+        .collect()
+}
+
+/// Which of `tools` a process is: by its name, or for an interpreter, by the script it runs
+/// (`node .../node_modules/.bin/next build`). An interpreter alone doesn't count.
+fn build_tool(p: &Proc, tools: &[&'static str]) -> Option<&'static str> {
+    if let Some(t) = tools.iter().find(|t| **t == p.name) {
+        return Some(t);
+    }
+    if !INTERPRETERS.contains(&p.name.as_str()) {
+        return None;
+    }
+    let script = |a: &String| Path::new(a).file_stem().and_then(|s| s.to_str()).map(str::to_lowercase);
+    // `python -m pytest` names the module after the flag.
+    p.args.iter().skip(1).filter_map(script).find_map(|s| tools.iter().find(|t| **t == s).copied())
 }
 
 /// Runs `program` with no shell and no stdin, killing it after `limit`.
@@ -351,14 +418,100 @@ fn project_dir_kind(path: &Path) -> Option<(&'static str, Tier)> {
         ".turbo" if has("package.json") => Some(("Turborepo cache", Tier::A)),
         ".parcel-cache" if has("package.json") => Some(("Parcel cache", Tier::A)),
         // Cargo marks its own target folder; a folder that happens to be called target isn't one.
-        "target" if path.join("CACHEDIR.TAG").exists() => Some(("Rust build output", Tier::A)),
+        "target" if path.join("CACHEDIR.TAG").exists() => Some((RUST_BUILD, Tier::A)),
         "node_modules" if has("package.json") => Some(("node_modules", Tier::B)),
         ".venv" | "venv" if path.join("pyvenv.cfg").exists() => Some(("Python virtual environment", Tier::B)),
         // A shared Cargo target folder (CARGO_TARGET_DIR) or a test tool's cache, by its tag.
-        _ if is_tagged_cache(path) && path.join(".rustc_info.json").exists() => Some(("Rust build output", Tier::A)),
+        _ if is_tagged_cache(path) && path.join(".rustc_info.json").exists() => Some((RUST_BUILD, Tier::A)),
         _ if is_tagged_cache(path) => Some(("build cache", Tier::A)),
         _ => None,
     }
+}
+
+/// The `incremental` folders of a Rust build folder: `<profile>/incremental`, and one level deeper
+/// under a target triple (`aarch64-apple-darwin/debug/incremental`).
+fn incremental_dirs(target: &Path) -> Vec<PathBuf> {
+    let subdirs = |dir: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink())).map(|e| e.path()).collect()
+    };
+    let is_inc = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    let mut out = Vec::new();
+    for dir in subdirs(target) {
+        if is_inc(&dir.join("incremental")) {
+            out.push(dir.join("incremental"));
+        } else {
+            out.extend(subdirs(&dir).into_iter().map(|d| d.join("incremental")).filter(|p| is_inc(p)));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The Rust build folder that `path` is an `incremental` folder of, when it is one.
+fn incremental_of(path: &Path) -> Option<PathBuf> {
+    if path.file_name()? != "incremental" {
+        return None;
+    }
+    let target = path.ancestors().skip(2).take(2).find(|t| project_dir_kind(t).is_some_and(|(what, _)| what == RUST_BUILD))?;
+    incremental_dirs(target).iter().any(|p| p == path).then(|| target.to_path_buf())
+}
+
+/// The processes that write to the build folder `path`.
+fn build_tools(path: &Path) -> &'static [&'static str] {
+    match project_dir_kind(path) {
+        Some((RUST_BUILD, _)) => RUST_TOOLS,
+        Some(("Next.js build output" | "Turborepo cache" | "Parcel cache", _)) => NODE_TOOLS,
+        _ => BUILD_TOOLS,
+    }
+}
+
+/// How long ago something changed in `path` or the folders under it, down to `depth` levels. A build
+/// adds and replaces files in these folders, which changes their times. Files aren't read one by one.
+fn quiet_for(path: &Path, depth: usize) -> Duration {
+    let since = |m: std::fs::Metadata| m.modified().ok().map_or(Duration::MAX, |t| t.elapsed().unwrap_or_default());
+    let mut age = std::fs::symlink_metadata(path).map_or(Duration::MAX, since);
+    if depth > 0 {
+        for e in std::fs::read_dir(path).into_iter().flatten().flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()) {
+                age = age.min(quiet_for(&e.path(), depth - 1));
+            }
+        }
+    }
+    age
+}
+
+/// Why a build is using the build folder `path` of the project at `root`, if one is: a build tool
+/// works in the project or in the folder, or something wrote to the folder in the last
+/// `env.build_quiet`. A build in a folder that holds the project counts too (a monorepo), except
+/// the home folder and for a worktree, which has its own build output. A session alone doesn't
+/// count. Both names of each folder are compared, as in `in_use`.
+fn build_use(path: &Path, root: &Path, procs: &[Proc], env: &Env) -> Option<String> {
+    let tools = build_tools(path);
+    let places: Vec<PathBuf> = names(root).into_iter().chain(names(path)).collect();
+    let home = names(&env.home);
+    let worktree = root.parent().is_some_and(|p| p.ends_with(".claude/worktrees"));
+    let above = |c: &PathBuf| !worktree && places.iter().any(|p| p.starts_with(c)) && !home.iter().any(|h| h.starts_with(c));
+    for pr in procs {
+        let Some(tool) = build_tool(pr, tools) else { continue };
+        if names(&pr.cwd).iter().any(|c| places.iter().any(|p| c.starts_with(p)) || above(c)) {
+            return Some(format!("{tool} runs in this project"));
+        }
+    }
+    let quiet = quiet_for(path, 3);
+    (quiet < env.build_quiet).then(|| match quiet.as_secs() / 60 {
+        0 => "a build wrote to it in the last minute".to_string(),
+        1 => "a build wrote to it 1 minute ago".to_string(),
+        m => format!("a build wrote to it {m} minutes ago"),
+    })
+}
+
+/// The `Cargo.toml` that builds into the Rust build folder `path`: the nearest one from the folder
+/// that holds `path` up to the project root. `.claude/team-target` gets the project's own.
+fn cargo_manifest(path: &Path, root: &Path) -> Option<PathBuf> {
+    if project_dir_kind(path).is_none_or(|(what, _)| what != RUST_BUILD) {
+        return None;
+    }
+    path.parent()?.ancestors().take_while(|d| d.starts_with(root)).map(|d| d.join("Cargo.toml")).find(|m| m.is_file())
 }
 
 /// Folders under `root` (three levels deep, for monorepos) that `project_dir_kind` recognises.
@@ -531,7 +684,7 @@ fn backup_items(roots: &[(PathBuf, f64)], env: &Env) -> Vec<Item> {
 
 /// Claude Code worktrees under each project's `.claude/worktrees`: merged and clean ones can go
 /// (tier B); ones with changes or unmerged commits are reported so they aren't forgotten.
-fn worktree_items(roots: &[(PathBuf, f64)], env: &Env) -> Vec<Item> {
+fn worktree_items(roots: &[(PathBuf, f64)], procs: &[Proc], env: &Env) -> Vec<Item> {
     let git = |dir: &Path, args: &[&str]| {
         let d = dir.to_string_lossy();
         let mut a = vec!["-C", d.as_ref()];
@@ -575,7 +728,7 @@ fn worktree_items(roots: &[(PathBuf, f64)], env: &Env) -> Vec<Item> {
             }
             let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             // Build output inside goes on its own, even when the worktree itself is kept.
-            let build = project_items(&path, env.now - last, &format!("a worktree of {name}"), env);
+            let build = project_items(&path, Some(env.now - last), &format!("a worktree of {name}"), procs, env);
             let bytes = bytes.saturating_sub(build.iter().map(|i| i.bytes).sum());
             let apart = if build.is_empty() { "" } else { "; its build output is listed apart" };
             out.extend(build);
@@ -1138,17 +1291,16 @@ pub fn summary_line(used: u64, items: &[Item]) -> String {
     line
 }
 
-/// Build output and dependencies in a project (or a worktree) with no session for `idle` seconds.
-/// What hasn't been idle long enough is reported as kept, so the summary can account for it.
-fn project_items(root: &Path, idle: f64, name: &str, env: &Env) -> Vec<Item> {
+/// Build output and dependencies in a project (or a worktree). `idle` is how long the project has
+/// had no session, None while one runs. Build output a build uses is reported as kept; otherwise it
+/// is tier A in a project idle for a day, and tier B in a project in use, with Rust's incremental
+/// cache apart in tier A. Dependencies wait until the project is idle for days. What is kept is
+/// reported, so the summary can account for it.
+fn project_items(root: &Path, idle: Option<f64>, name: &str, procs: &[Proc], env: &Env) -> Vec<Item> {
     let mut out = Vec::new();
+    let remove = |path: &Path| Action::RemoveDir { path: path.to_path_buf(), kind: DirKind::Project { root: root.to_path_buf() } };
     for path in find_project_dirs(root) {
-        let Some((what, tier)) = project_dir_kind(&path) else { continue };
-        let enough = match tier {
-            Tier::A => BUILD_IDLE_SECS,
-            _ if what == "node_modules" && has_lockfile(&path) => DEPS_LOCKED_IDLE_SECS,
-            _ => DEPS_IDLE_SECS,
-        };
+        let Some((kind, tier)) = project_dir_kind(&path) else { continue };
         // What runs on its own must be provably uncommitted; tier B waits for a confirmation.
         if tier == Tier::A && !(path.join("CACHEDIR.TAG").exists() || git_ignored(&path, env)) {
             continue;
@@ -1157,21 +1309,42 @@ fn project_items(root: &Path, idle: f64, name: &str, env: &Env) -> Vec<Item> {
         if bytes < MIN_BYTES {
             continue;
         }
-        let what = format!("{what} in {name}");
-        if idle < enough {
-            let days = (enough / 86_400.0).round() as u64;
-            let note = if days == 1 { "kept until the project has no session for a day".to_string() } else { format!("kept until the project has no session for {days} days") };
-            out.push(Item { id: format!("kept:{}", path.display()), tier: Tier::Info, what, bytes, action: Action::None, note });
+        let what = format!("{kind} in {name}");
+        let kept = |note: String| Item { id: format!("kept:{}", path.display()), tier: Tier::Info, what: what.clone(), bytes, action: Action::None, note };
+        if tier != Tier::A {
+            let enough = if kind == "node_modules" && has_lockfile(&path) { DEPS_LOCKED_IDLE_SECS } else { DEPS_IDLE_SECS };
+            match idle {
+                None => out.push(kept("kept while a session runs in this project".into())),
+                Some(idle) if idle < enough => out.push(kept(format!("kept until the project has no session for {} days", (enough / 86_400.0).round()))),
+                Some(idle) => out.push(Item { id: path.display().to_string(), tier, what, bytes, action: remove(&path), note: format!("no session for {} days", (idle / 86_400.0).floor()) }),
+            }
             continue;
         }
-        out.push(Item {
-            id: path.display().to_string(),
-            tier,
-            what,
-            bytes,
-            action: Action::RemoveDir { path, kind: DirKind::Project { root: root.to_path_buf() } },
-            note: format!("no session for {} days", (idle / 86_400.0).floor()),
-        });
+        if let Some(why) = build_use(&path, root, procs, env) {
+            out.push(kept(format!("kept: {why}")));
+            continue;
+        }
+        if let Some(idle) = idle.filter(|i| *i >= BUILD_IDLE_SECS) {
+            out.push(Item { id: path.display().to_string(), tier, what, bytes, action: remove(&path), note: format!("no session for {} days", (idle / 86_400.0).floor()) });
+            continue;
+        }
+        // The project is in use but no build is: the build output is slow to get back (tier B).
+        // Rust's incremental cache only makes the next build slower, so it goes first (tier A).
+        let mut rest = bytes;
+        if kind == RUST_BUILD {
+            for inc in incremental_dirs(&path) {
+                let size = dir_size(&inc);
+                if size >= MIN_BYTES {
+                    rest = rest.saturating_sub(size);
+                    let note = "no build uses it; the next build takes longer".to_string();
+                    out.push(Item { id: inc.display().to_string(), tier: Tier::A, what: format!("Rust incremental cache in {name}"), bytes: size, action: remove(&inc), note });
+                }
+            }
+        }
+        if rest >= MIN_BYTES {
+            let note = if kind == RUST_BUILD { "no build uses it; cargo clean frees it" } else { "no build uses it" };
+            out.push(Item { id: path.display().to_string(), tier: Tier::B, what, bytes: rest, action: remove(&path), note: note.into() });
+        }
     }
     out
 }
@@ -1214,27 +1387,23 @@ pub fn plan(env: &Env) -> Vec<Item> {
             None => roots.push((dir, at)),
         }
     }
+    let procs = (env.procs)();
     for (root, last) in &roots {
         let live = is_live(root, env);
-        let idle = env.now - last;
         let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        if live {
-            // Build output in a busy project is reported, so the summary can account for it.
-            for path in find_project_dirs(root) {
-                let Some((what, _)) = project_dir_kind(&path) else { continue };
-                let bytes = dir_size(&path);
-                if bytes >= MIN_BYTES {
-                    let note = "kept while a session runs in this project".to_string();
-                    items.push(Item { id: format!("kept:{}", path.display()), tier: Tier::Info, what: format!("{what} in {name}"), bytes, action: Action::None, note });
-                }
-            }
-        } else {
-            items.extend(project_items(root, idle, &name, env));
-        }
+        items.extend(project_items(root, (!live).then(|| env.now - last), &name, &procs, env));
         // Worktrees of a busy project are left alone (`worktree_items` skips them) but counted.
+        // Only build output no build uses comes out of them, as in the project itself.
         let worktrees = root.join(".claude/worktrees");
         if live && worktrees.is_dir() {
-            let bytes = dir_size(&worktrees);
+            let mut build = Vec::new();
+            for e in std::fs::read_dir(&worktrees).into_iter().flatten().flatten() {
+                if e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()) {
+                    build.extend(project_items(&e.path(), None, &format!("a worktree of {name}"), &procs, env).into_iter().filter(|i| i.action != Action::None));
+                }
+            }
+            let bytes = dir_size(&worktrees).saturating_sub(build.iter().map(|i| i.bytes).sum());
+            items.extend(build);
             if bytes >= MIN_BYTES {
                 let what = format!("Claude Code worktrees in {name}");
                 items.push(Item { id: format!("kept:{}", worktrees.display()), tier: Tier::Info, what, bytes, action: Action::None, note: "kept while a session runs in this project".into() });
@@ -1242,7 +1411,7 @@ pub fn plan(env: &Env) -> Vec<Item> {
         }
     }
 
-    items.extend(worktree_items(&roots, env));
+    items.extend(worktree_items(&roots, &procs, env));
     items.extend(claude_version_items(env));
     items.extend(scratch_items(env));
     items.extend(report_items(env));
@@ -1277,7 +1446,7 @@ pub fn check_remove(path: &Path, kind: &DirKind, env: &Env) -> Result<(), String
         DirKind::DeviceSupport => is_old_device_support(path, &env.home),
         DirKind::Models { .. } => is_hf_entry(path, &env.home),
         DirKind::Cache { .. } => REMOVABLE_NAMES.contains(&name) && is_cache_path(path, &env.home),
-        DirKind::Project { .. } => REMOVABLE_NAMES.contains(&name) || is_tagged_cache(path),
+        DirKind::Project { .. } => REMOVABLE_NAMES.contains(&name) || is_tagged_cache(path) || incremental_of(path).is_some(),
     };
     if !named_right {
         return Err(format!("jazari never removes a folder named {name:?}"));
@@ -1307,15 +1476,23 @@ pub fn check_remove(path: &Path, kind: &DirKind, env: &Env) -> Result<(), String
             if !path.starts_with(root) {
                 return Err("it is not inside its project".into());
             }
-            if is_live(root, env) {
-                return Err("a session is running in this project".into());
+            // Build output (a Rust incremental cache counts as its build folder) stays only while a
+            // build uses it, read again now, since a build may have started after the plan.
+            // Dependencies stay while a session runs in the project.
+            let build = incremental_of(path).or_else(|| project_dir_kind(path).filter(|(_, t)| *t == Tier::A).map(|_| path.to_path_buf()));
+            match &build {
+                Some(folder) => {
+                    if let Some(why) = build_use(folder, root, &(env.procs)(), env) {
+                        return Err(why);
+                    }
+                }
+                None if project_dir_kind(path).is_none() => return Err("it no longer looks like build output".into()),
+                None if is_live(root, env) => return Err("a session is running in this project".into()),
+                None => {}
             }
-            if project_dir_kind(path).is_none() {
-                return Err("it no longer looks like build output".into());
-            }
-            // In a worktree, a subagent working anywhere in it keeps its build output.
+            // In a worktree, a subagent working anywhere in it keeps its dependencies.
             let worktree = root.parent().is_some_and(|p| p.ends_with(".claude/worktrees"));
-            if in_use(if worktree { root } else { path }, env) {
+            if in_use(if worktree && build.is_none() { root } else { path }, env) {
                 return Err("a process is working in it".into());
             }
         }
@@ -1369,7 +1546,21 @@ pub fn run_item(item: &Item, env: &Env, measure: &dyn Fn() -> Option<u64>) -> Ou
         Action::None => return Outcome::Kept("report only".into()),
         Action::RemoveDir { path, kind } => match check_remove(path, kind, env) {
             Err(why) => return Outcome::Kept(why),
-            Ok(()) => std::fs::remove_dir_all(path).map_err(|e| e.to_string()),
+            Ok(()) => {
+                // Cargo removes its own build folder. `--target-dir` names the folder, so a shared
+                // one such as `.claude/team-target` (or a CARGO_TARGET_DIR jazari inherited) can't
+                // send it elsewhere. Without cargo, or when it fails, the folder is deleted here.
+                let root = match kind {
+                    DirKind::Project { root } => Some(root),
+                    _ => None,
+                };
+                let manifest = root.and_then(|r| cargo_manifest(path, r));
+                let cleaned = manifest.is_some_and(|m| {
+                    let (m, t) = (m.to_string_lossy(), path.to_string_lossy());
+                    (env.run)("cargo", &["clean", "--manifest-path", &m, "--target-dir", &t], Duration::from_secs(600)).is_some()
+                });
+                if cleaned { Ok(()) } else { std::fs::remove_dir_all(path).map_err(|e| e.to_string()) }
+            }
         },
         Action::Docker(args) => (env.run)("docker", args, Duration::from_secs(600)).map(|_| ()).ok_or_else(|| "docker failed".to_string()),
         Action::DockerVolumeRm(name) => {
@@ -2317,6 +2508,9 @@ mod tests {
             live_ids: HashSet::new(),
             space_limit: None,
             space_cache: None,
+            procs: Box::new(Vec::new),
+            // Test folders are all new; a test that checks recent writes sets the real window.
+            build_quiet: Duration::ZERO,
             run: Box::new(move |prog, args, _| match prog {
                 "git" if !tracked.iter().any(|t| args.contains(t)) => Some(String::new()),
                 _ => None,
@@ -2433,7 +2627,7 @@ mod tests {
         file(&web.join(".next/cache/a"), 60_000_000);
         file(&web.join("node_modules/x/index.js"), 60_000_000);
         file(&web.join(".turbo/log"), 60_000_000);
-        // A Rust project with a live session: nothing in it is offered.
+        // A Rust project with a live session but no build: its build output is tier B.
         let api = home.join("Projects/api");
         file(&api.join("target/CACHEDIR.TAG"), 10);
         file(&api.join("target/debug/big"), 60_000_000);
@@ -2477,26 +2671,159 @@ mod tests {
             (Tier::A, "npm-cache".into()),
             (Tier::A, "~/Projects/web/.next".into()),
             (Tier::B, "docker-unused-images".into()),
+            (Tier::B, "~/Projects/api/target".into()),
             (Tier::B, "~/Projects/web/node_modules".into()),
             (Tier::C, "docker-volume:web_pgdata".into()),
-            (Tier::Info, "kept:~/Projects/api/target".into()),
         ]);
         assert_eq!(items[0].action, Action::Docker(&["builder", "prune", "-a", "-f"]));
-        assert_eq!(items[5].what, "Docker volume pgdata of web");
-        assert_eq!(items[5].action, Action::DockerVolumeRm("web_pgdata".into()), "one named volume, never a flag");
+        assert_eq!(items[6].what, "Docker volume pgdata of web");
+        assert_eq!(items[6].action, Action::DockerVolumeRm("web_pgdata".into()), "one named volume, never a flag");
     }
 
     #[test]
-    fn a_recently_active_project_keeps_its_build_output() {
+    fn build_output_stays_only_while_a_build_uses_it() {
         let t = tree("recent");
         let web = t.0.join("web");
         file(&web.join("package.json"), 2);
         file(&web.join(".next/a"), 60_000_000);
-        let mut e = env(&t.0, 1000.0 * 86_400.0, &[]);
-        e.projects = vec![(web, 1000.0 * 86_400.0 - 3600.0)];
+        file(&web.join("node_modules/x/index.js"), 60_000_000);
+        let api = t.0.join("api");
+        file(&api.join("Cargo.toml"), 2);
+        file(&api.join("target/CACHEDIR.TAG"), 10);
+        file(&api.join("target/debug/deps/big"), 70_000_000);
+        file(&api.join("target/debug/incremental/api-1/s-1/a"), 60_000_000);
+        let now = 1000.0 * 86_400.0;
+        let mut e = env(&t.0, now, &[]);
+        e.projects = vec![(web.clone(), now - 3600.0), (api.clone(), now - 30.0 * 86_400.0)];
+        // A session in both projects keeps node_modules, but not build output: no build runs.
+        e.live = vec![web.clone(), api.join("src")];
+        let tiers = |items: &[Item]| -> Vec<(Tier, String, String)> {
+            let mut v: Vec<_> = items.iter().map(|i| (i.tier, i.id.replace(&t.0.display().to_string(), "~"), i.note.clone())).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(tiers(&plan(&e)), [
+            (Tier::A, "~/api/target/debug/incremental".to_string(), "no build uses it; the next build takes longer".to_string()),
+            (Tier::B, "~/api/target".into(), "no build uses it; cargo clean frees it".into()),
+            (Tier::B, "~/web/.next".into(), "no build uses it".into()),
+            (Tier::Info, "kept:~/web/node_modules".into(), "kept while a session runs in this project".into()),
+        ]);
         let items = plan(&e);
-        assert_eq!(items.len(), 1);
-        assert!(items[0].tier == Tier::Info && items[0].action == Action::None && items[0].note.contains("for a day"), "{items:?}");
+        let target = items.iter().find(|i| i.id.ends_with("api/target")).unwrap();
+        assert!(target.bytes < 75_000_000, "the incremental cache isn't counted twice: {}", target.bytes);
+        assert_eq!(target.action, Action::RemoveDir { path: api.join("target"), kind: DirKind::Project { root: api.clone() } });
+
+        // A build tool working in the project keeps its build output, and only that kind's tools count.
+        e.procs = Box::new({
+            let (api, web) = (api.clone(), web.clone());
+            // An MCP server runs as plain node; it is no build.
+            move || vec![proc("cargo", api.join("crates/x"), &[]), proc("claude", web.clone(), &[]), proc("node", web.clone(), &["node", "/w/node_modules/.bin/playwright", "mcp"])]
+        });
+        assert_eq!(tiers(&plan(&e)), [
+            (Tier::B, "~/web/.next".to_string(), "no build uses it".to_string()),
+            (Tier::Info, "kept:~/api/target".into(), "kept: cargo runs in this project".into()),
+            (Tier::Info, "kept:~/web/node_modules".into(), "kept while a session runs in this project".into()),
+        ]);
+        // Without a session, a project idle for a day has its build output in tier A, and a build
+        // still keeps it.
+        e.live.clear();
+        let items = plan(&e);
+        assert!(items.iter().any(|i| i.id == "kept:".to_string() + &api.join("target").display().to_string()), "{items:?}");
+        e.procs = Box::new(Vec::new);
+        let items = plan(&e);
+        let target = items.iter().find(|i| i.id.ends_with("api/target")).unwrap();
+        assert_eq!((target.tier, target.note.as_str()), (Tier::A, "no session for 30 days"));
+        assert!(!items.iter().any(|i| i.id.ends_with("incremental")), "the whole folder goes at once");
+
+        // Something wrote to the folder a moment ago: a build may be running.
+        e.build_quiet = BUILD_QUIET;
+        e.live = vec![web.clone()];
+        let notes: Vec<String> = plan(&e).iter().filter(|i| i.tier == Tier::Info).map(|i| i.note.clone()).collect();
+        assert_eq!(notes, ["kept: a build wrote to it in the last minute", "kept: a build wrote to it in the last minute", "kept while a session runs in this project"]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn writes_older_than_the_window_dont_keep_build_output() {
+        let t = tree("quiet");
+        let target = t.0.join("api/target");
+        file(&target.join("CACHEDIR.TAG"), 10);
+        file(&target.join("debug/deps/a"), 10);
+        file(&target.join("debug/incremental/api-1/s-1/a"), 10);
+        let mut e = env(&t.0, 0.0, &[]);
+        e.build_quiet = BUILD_QUIET;
+        let at = |secs: u64| std::time::SystemTime::now() - Duration::from_secs(secs);
+        for d in ["", "debug", "debug/deps", "debug/incremental", "debug/incremental/api-1", "debug/incremental/api-1/s-1"] {
+            std::fs::File::open(target.join(d)).unwrap().set_modified(at(3600)).unwrap();
+        }
+        assert_eq!(build_use(&target, &t.0.join("api"), &[], &e), None);
+        // Cargo starts a new incremental session three levels down.
+        std::fs::File::open(target.join("debug/incremental/api-1")).unwrap().set_modified(at(240)).unwrap();
+        assert_eq!(build_use(&target, &t.0.join("api"), &[], &e).as_deref(), Some("a build wrote to it 4 minutes ago"));
+    }
+
+    #[test]
+    fn a_build_that_starts_after_the_plan_stops_the_removal() {
+        let t = tree("late-build");
+        let root = t.0.join("Projects/app");
+        file(&root.join("Cargo.toml"), 2);
+        std::fs::create_dir_all(root.join(".claude/team-target")).unwrap();
+        std::fs::write(root.join(".claude/team-target/CACHEDIR.TAG"), TAG).unwrap();
+        file(&root.join(".claude/team-target/.rustc_info.json"), 2);
+        file(&root.join(".claude/team-target/debug/deps/big"), 70_000_000);
+        file(&root.join(".claude/team-target/aarch64-apple-darwin/debug/incremental/app-1/a"), 60_000_000);
+        let now = 1000.0 * 86_400.0;
+        let mut e = env(&t.0, now, &[]);
+        e.projects = vec![(root.clone(), now)];
+        e.live = vec![root.clone()];
+        let procs = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Proc>::new()));
+        e.procs = Box::new({
+            let p = procs.clone();
+            move || p.borrow().clone()
+        });
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        e.run = Box::new({
+            let c = calls.clone();
+            move |prog, args, _| {
+                c.borrow_mut().push(format!("{prog} {}", args.join(" ")));
+                // cargo clean removes the folder it is given.
+                (prog == "cargo").then(|| std::fs::remove_dir_all(args.last().unwrap()).ok()).flatten().map(|_| String::new())
+            }
+        });
+        let items = plan(&e);
+        let team = root.join(".claude/team-target");
+        let inc = team.join("aarch64-apple-darwin/debug/incremental");
+        let got: Vec<(Tier, &str)> = items.iter().map(|i| (i.tier, i.id.as_str())).collect();
+        assert_eq!(got, [(Tier::A, inc.to_str().unwrap()), (Tier::B, team.to_str().unwrap())], "a shared target folder outside target/ is found");
+        let measure = || None;
+        calls.borrow_mut().clear();
+
+        // A build starts in a worktree between the plan and the removal: nothing is removed.
+        procs.borrow_mut().push(proc("rustc", root.join(".claude/worktrees/x"), &[]));
+        for item in &items {
+            assert_eq!(run_item(item, &e, &measure), Outcome::Kept("rustc runs in this project".into()));
+        }
+        assert!(inc.exists() && team.exists() && calls.borrow().is_empty());
+
+        // Once it ends, the incremental cache goes on its own, and cargo cleans the whole folder.
+        procs.borrow_mut().clear();
+        assert_eq!(run_item(&items[0], &e, &measure), Outcome::Done { freed: 0 });
+        assert!(!inc.exists() && team.join("debug/deps/big").exists() && calls.borrow().is_empty(), "only the incremental folder");
+        assert_eq!(run_item(&items[1], &e, &measure), Outcome::Done { freed: 0 });
+        let manifest = root.join("Cargo.toml");
+        assert_eq!(*calls.borrow(), [format!("cargo clean --manifest-path {} --target-dir {}", manifest.display(), team.display())]);
+        assert!(!team.exists());
+
+        // Without cargo the folder is deleted all the same, and an incremental path that isn't
+        // one is refused.
+        file(&root.join("target/CACHEDIR.TAG"), 10);
+        file(&root.join("target/debug/a"), 10);
+        e.run = Box::new(|_, _, _| None);
+        let item = Item { id: "t".into(), tier: Tier::B, what: "t".into(), bytes: 1, action: Action::RemoveDir { path: root.join("target"), kind: DirKind::Project { root: root.clone() } }, note: String::new() };
+        assert_eq!(run_item(&item, &e, &measure), Outcome::Done { freed: 0 });
+        assert!(!root.join("target").exists());
+        file(&root.join("src/incremental/x"), 10);
+        assert!(check_remove(&root.join("src/incremental"), &DirKind::Project { root: root.clone() }, &e).unwrap_err().contains("never removes"));
     }
 
     #[test]
@@ -2539,14 +2866,28 @@ mod tests {
             assert!(real.join("thesis.tex").exists());
         }
 
-        // A project folder: refused once a session starts there.
+        // A project folder: build output is refused while a build runs there; a session alone
+        // keeps only dependencies.
         let web = home.join("web");
         file(&web.join("package.json"), 2);
         file(&web.join(".next/a"), 1);
+        file(&web.join("node_modules/a"), 1);
         let kind = DirKind::Project { root: web.clone() };
         assert_eq!(check_remove(&web.join(".next"), &kind, &e), Ok(()));
         e.live = vec![web.clone()];
-        assert!(check_remove(&web.join(".next"), &kind, &e).unwrap_err().contains("session"));
+        assert_eq!(check_remove(&web.join(".next"), &kind, &e), Ok(()));
+        assert!(check_remove(&web.join("node_modules"), &kind, &e).unwrap_err().contains("session"));
+        e.procs = Box::new({
+            let web = web.clone();
+            move || vec![proc("node", web.clone(), &["node", "--inspect"])]
+        });
+        assert_eq!(check_remove(&web.join(".next"), &kind, &e), Ok(()), "node alone may be a language or MCP server");
+        e.procs = Box::new({
+            let web = web.clone();
+            move || vec![proc("node", web.join("src"), &["node", "/w/node_modules/.bin/next", "build"])]
+        });
+        assert_eq!(check_remove(&web.join(".next"), &kind, &e), Err("next runs in this project".into()));
+        e.procs = Box::new(Vec::new);
         // Without a home folder nothing is planned or removed.
         let mut lost = env(Path::new(""), 0.0, &[]);
         lost.temp = PathBuf::new();
@@ -2646,7 +2987,7 @@ mod tests {
                 _ => None,
             }
         });
-        let mut items = worktree_items(&[(repo.clone(), 0.0)], &e);
+        let mut items = worktree_items(&[(repo.clone(), 0.0)], &[], &e);
         // The busy ones are only reported, so the summary counts them.
         let kept: Vec<Item> = items.iter().filter(|i| i.id.starts_with("kept:")).cloned().collect();
         assert_eq!(kept.len(), 2, "fresh and live");
@@ -2660,7 +3001,7 @@ mod tests {
         assert!(items[2].note.starts_with("branch done-branch is merged"), "{}", items[2].note);
         // A session in the repo may have subagents in any of its worktrees: none is offered.
         e.live = vec![repo.clone()];
-        assert!(worktree_items(&[(repo.clone(), 0.0)], &e).is_empty());
+        assert!(worktree_items(&[(repo.clone(), 0.0)], &[], &e).is_empty());
         let item = Item { id: "w".into(), tier: Tier::B, what: "w".into(), bytes: 1, action: Action::GitWorktreeRemove { repo: repo.clone(), path: repo.join(".claude/worktrees/done") }, note: String::new() };
         assert!(matches!(run_item(&item, &e, &|| None), Outcome::Kept(_)), "rechecked before removing");
     }
@@ -2738,6 +3079,33 @@ mod tests {
         assert_eq!(guide("npm-cache"), None);
     }
 
+    fn proc(name: &str, cwd: PathBuf, args: &[&str]) -> Proc {
+        Proc { name: name.into(), cwd, args: args.iter().map(|a| a.to_string()).collect() }
+    }
+
+    #[test]
+    fn a_build_counts_in_its_project_and_above_it_but_not_from_the_main_checkout_into_a_worktree() {
+        let t = tree("build-use");
+        let repo = t.0.join("Projects/mono");
+        let app = repo.join("apps/web");
+        let wt = repo.join(".claude/worktrees/x");
+        for p in [&app, &wt] {
+            file(&p.join("package.json"), 2);
+            file(&p.join(".next/a"), 1);
+        }
+        let e = env(&t.0, 0.0, &[]);
+        let turbo = |cwd: &Path| [proc("node", cwd.to_path_buf(), &["node", "/m/node_modules/turbo/bin/turbo.js", "build"])];
+        assert_eq!(build_use(&app.join(".next"), &app, &turbo(&repo), &e).as_deref(), Some("turbo runs in this project"), "a monorepo build");
+        assert_eq!(build_use(&wt.join(".next"), &wt, &turbo(&repo), &e), None, "the main checkout builds into its own folders");
+        assert_eq!(build_use(&wt.join(".next"), &wt, &turbo(&wt.join("src")), &e).as_deref(), Some("turbo runs in this project"));
+        assert_eq!(build_use(&app.join(".next"), &app, &turbo(&t.0), &e), None, "the home folder holds every project");
+        // A Rust tool doesn't use a Next.js folder; a pytest run is found by its module.
+        assert_eq!(build_use(&app.join(".next"), &app, &[proc("cargo", app.clone(), &[])], &e), None);
+        let py = proc("python3", app.clone(), &["python3", "-m", "pytest"]);
+        assert_eq!(build_tool(&py, BUILD_TOOLS), Some("pytest"));
+        assert_eq!(build_tool(&proc("python3", app.clone(), &["python3", "server.py"]), BUILD_TOOLS), None);
+    }
+
     #[cfg(unix)]
     fn set_age(path: &Path, days: u64) {
         let at = std::time::SystemTime::now() - Duration::from_secs(days * 86_400);
@@ -2763,7 +3131,7 @@ mod tests {
             ("git", ["rev-parse", ..]) => Some("ahead\n".into()),
             _ => None,
         });
-        let items = worktree_items(&[(repo.clone(), 0.0)], &e);
+        let items = worktree_items(&[(repo.clone(), 0.0)], &[], &e);
         let target = items.iter().find(|i| i.id.ends_with("ahead/target")).expect("the worktree's target folder");
         assert_eq!(target.tier, Tier::A);
         assert_eq!(check_remove(&wt.join("target"), &DirKind::Project { root: wt.clone() }, &e), Ok(()));
@@ -2773,10 +3141,16 @@ mod tests {
         assert!(kept.note.contains("listed apart"));
         // A process in the worktree keeps both, and the worktree is reported as kept.
         e.cwds = vec![wt.join("src")];
-        let items = worktree_items(&[(repo.clone(), 0.0)], &e);
+        let items = worktree_items(&[(repo.clone(), 0.0)], &[], &e);
         assert_eq!(items.len(), 1);
         assert!(items[0].id.starts_with("kept:") && items[0].action == Action::None);
-        assert!(check_remove(&wt.join("target"), &DirKind::Project { root: wt.clone() }, &e).unwrap_err().contains("process"));
+        // Only a build in the worktree keeps its build output when it is removed.
+        assert_eq!(check_remove(&wt.join("target"), &DirKind::Project { root: wt.clone() }, &e), Ok(()));
+        e.procs = Box::new({
+            let wt = wt.clone();
+            move || vec![proc("cargo", wt.join("src"), &[])]
+        });
+        assert_eq!(check_remove(&wt.join("target"), &DirKind::Project { root: wt.clone() }, &e), Err("cargo runs in this project".into()));
     }
 
     #[test]
