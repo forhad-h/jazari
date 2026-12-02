@@ -3321,6 +3321,29 @@ mod tests {
     }
 
     #[test]
+    fn a_run_cut_off_by_the_limit_mid_task_goes_back_without_a_failed_attempt_and_runs_after_the_reset() {
+        // The worker made calls, then Claude Code stopped it with its limit notice and no report.
+        let call = json!({"type": "assistant", "message": {"id": "m1", "content": [{"type": "tool_use", "id": "t1", "name": "Edit", "input": {}}],
+            "usage": {"input_tokens": 10, "cache_creation_input_tokens": 0, "output_tokens": 5, "cache_read_input_tokens": 0}}}).to_string();
+        let cut = json!({"type": "result", "subtype": "success", "is_error": false, "result": "You've hit your limit · resets 2:10pm"}).to_string();
+        let w = World::new(vec![vec![limit_line(0.97, "allowed_warning"), call, cut], done(json!({}))]);
+        w.runner.no_bundle.set(true);
+        let id = w.add("Build login");
+        assert_eq!(w.tick(), Tick::Ran { task: id, kind: Kind::Limited });
+        let t = w.store.task(id).unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.attempts), ("queued", 0), "not a failed attempt");
+        // It waits out the backoff, then the 97% window until its reset, and then runs on its own.
+        let Tick::Sleeping { until } = w.tick() else { panic!("should wait for the usage") };
+        assert_eq!(until, 1000.0 + BACKOFF_SECS);
+        w.now.set(until + 1.0);
+        let Tick::Sleeping { until } = w.tick() else { panic!("the window is still at 97%") };
+        assert!(until > 9e9, "until the reset");
+        w.now.set(until + 1.0);
+        assert_eq!(w.tick(), Tick::Ran { task: id, kind: Kind::Done });
+        assert_eq!(w.store.task(id).unwrap().unwrap().attempts, 0);
+    }
+
+    #[test]
     fn a_refusal_without_a_reset_time_backs_off() {
         let err = json!({"type": "result", "subtype": "success", "is_error": true, "result": "Claude usage limit reached"}).to_string();
         let w = World::new(vec![vec![err]]);

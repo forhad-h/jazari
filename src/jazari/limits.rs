@@ -383,15 +383,17 @@ impl Limits {
             return None;
         }
         let info = &v["rate_limit_info"];
+        // `allowed_warning` is a warning near the limit: the run went on.
+        let allowed = |s: &str| s.starts_with("allowed");
         let window = |key: &str| {
             let w = &info["unifiedWindows"][key];
             let mut out = Window {
                 used_pct: w["utilization"].as_f64()? * 100.0,
                 resets_at: w["resetsAt"].as_f64()?,
-                allowed: w["status"].as_str().is_none_or(|s| s == "allowed"),
+                allowed: w["status"].as_str().is_none_or(allowed),
             };
             // A refusal names the window it is about at the top level.
-            if info["rateLimitType"] == key && info["status"].as_str().is_some_and(|s| s != "allowed") {
+            if info["rateLimitType"] == key && info["status"].as_str().is_some_and(|s| !allowed(s)) {
                 out.allowed = false;
             }
             Some(out)
@@ -524,6 +526,10 @@ mod tests {
         assert!(!l.refused());
         let l = Limits::from_event(&event(1.0, 0.45, "rejected", "five_hour")).unwrap();
         assert!(l.refused() && !l.five_hour.unwrap().allowed && l.seven_day.unwrap().allowed);
+        // A warning near the limit is not a refusal: the run goes on.
+        let mut warned = event(0.92, 0.45, "allowed_warning", "five_hour");
+        warned["rate_limit_info"]["unifiedWindows"]["five_hour"]["status"] = json!("allowed_warning");
+        assert!(!Limits::from_event(&warned).unwrap().refused());
         assert_eq!(Limits::from_event(&json!({"type": "result"})), None);
     }
 
