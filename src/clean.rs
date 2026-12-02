@@ -32,19 +32,26 @@ const BUILD_IDLE_SECS: f64 = 86_400.0;
 const BUILD_QUIET: Duration = Duration::from_secs(10 * 60);
 const RUST_BUILD: &str = "Rust build output";
 /// Processes that write to a Rust build folder.
-const RUST_TOOLS: &[&str] = &["cargo", "rustc", "rust-analyzer", "cargo-clippy", "clippy-driver", "rustdoc"];
-/// Processes that write to `.next`, `.turbo` and `.parcel-cache`. Most run as `node`, so they are
-/// also found by the script `node` runs (see `build_tool`).
-const NODE_TOOLS: &[&str] =
-    &["npm", "npx", "pnpm", "yarn", "bun", "deno", "next", "vite", "tsc", "turbo", "parcel", "webpack", "esbuild", "rollup", "nuxt", "astro"];
+const RUST_TOOLS: &[&str] = &["cargo", "rustc", "rust-analyzer", "cargo-clippy", "clippy-driver", "rustdoc", "cargo-watch"];
+/// Processes that write to `.next`, `.turbo` and `.parcel-cache`, builds and dev servers alike. Most
+/// run as `node`, so they are also found by the script `node` runs (see `build_tool`).
+/// `next-server` is the name the Next.js dev server gives its own process.
+const NODE_TOOLS: &[&str] = &[
+    "npm", "npx", "pnpm", "yarn", "bun", "deno", "next", "next-server", "vite", "tsc", "turbo", "parcel", "webpack", "esbuild",
+    "rollup", "nuxt", "nuxi", "astro",
+];
 /// Any of these may write to a folder that only has the standard cache tag.
 const BUILD_TOOLS: &[&str] = &[
-    "cargo", "rustc", "rust-analyzer", "cargo-clippy", "clippy-driver", "rustdoc", "npm", "npx", "pnpm", "yarn", "bun", "deno",
-    "next", "vite", "tsc", "turbo", "parcel", "webpack", "esbuild", "rollup", "nuxt", "astro", "pytest", "mypy", "ruff",
+    "cargo", "rustc", "rust-analyzer", "cargo-clippy", "clippy-driver", "rustdoc", "cargo-watch", "npm", "npx", "pnpm", "yarn",
+    "bun", "deno", "next", "next-server", "vite", "tsc", "turbo", "parcel", "webpack", "esbuild", "rollup", "nuxt", "nuxi",
+    "astro", "pytest", "mypy", "ruff",
 ];
 /// Interpreters that also run language servers and MCP servers, so they count as a build only by
 /// the script they run.
 const INTERPRETERS: &[&str] = &["node", "python", "python3"];
+/// Scripts that only start another package (`npx next dev`, `npx -y some-mcp-server`). The package
+/// they start decides, so they don't count by themselves when `node` runs them.
+const LAUNCHERS: &[&str] = &["npm", "npx", "pnpm", "yarn", "npm-cli", "npx-cli"];
 /// `node_modules` is offered only for projects idle this long.
 const DEPS_IDLE_SECS: f64 = 14.0 * 86_400.0;
 /// A week is enough when a lockfile next to `node_modules` gets the same packages back.
@@ -223,14 +230,15 @@ fn processes() -> Vec<Proc> {
     sys.processes()
         .values()
         .filter_map(|p| {
-            let args = p.cmd().iter().take(4).map(|a| a.to_string_lossy().into_owned()).collect();
+            let args = p.cmd().iter().take(6).map(|a| a.to_string_lossy().into_owned()).collect();
             Some(Proc { name: process_name(p), cwd: p.cwd()?.to_path_buf(), args })
         })
         .collect()
 }
 
 /// Which of `tools` a process is: by its name, or for an interpreter, by the script it runs
-/// (`node .../node_modules/.bin/next build`). An interpreter alone doesn't count.
+/// (`node .../next/dist/bin/next dev`). An interpreter alone doesn't count. A process can rename
+/// itself (`next-server (v15.1.0)`), so for an argument without a `/` only its first word counts.
 fn build_tool(p: &Proc, tools: &[&'static str]) -> Option<&'static str> {
     if let Some(t) = tools.iter().find(|t| **t == p.name) {
         return Some(t);
@@ -238,9 +246,12 @@ fn build_tool(p: &Proc, tools: &[&'static str]) -> Option<&'static str> {
     if !INTERPRETERS.contains(&p.name.as_str()) {
         return None;
     }
-    let script = |a: &String| Path::new(a).file_stem().and_then(|s| s.to_str()).map(str::to_lowercase);
+    let script = |a: &String| {
+        let word = if a.contains(['/', '\\']) { a.as_str() } else { a.split_whitespace().next()? };
+        Path::new(word).file_stem().and_then(|s| s.to_str()).map(str::to_lowercase)
+    };
     // `python -m pytest` names the module after the flag.
-    p.args.iter().skip(1).filter_map(script).find_map(|s| tools.iter().find(|t| **t == s).copied())
+    p.args.iter().filter_map(script).filter(|s| !LAUNCHERS.contains(&s.as_str())).find_map(|s| tools.iter().find(|t| **t == s).copied())
 }
 
 /// Runs `program` with no shell and no stdin, killing it after `limit`.
@@ -3104,6 +3115,39 @@ mod tests {
         let py = proc("python3", app.clone(), &["python3", "-m", "pytest"]);
         assert_eq!(build_tool(&py, BUILD_TOOLS), Some("pytest"));
         assert_eq!(build_tool(&proc("python3", app.clone(), &["python3", "server.py"]), BUILD_TOOLS), None);
+    }
+
+    #[test]
+    fn a_dev_server_keeps_build_output_like_a_build() {
+        let t = tree("dev-server");
+        let web = t.0.join("web");
+        file(&web.join("package.json"), 2);
+        file(&web.join(".next/a"), 1);
+        let e = env(&t.0, 0.0, &[]);
+        let next = web.join(".next");
+        let keeps = |name: &str, args: &[&str]| build_use(&next, &web, &[proc(name, web.join("src"), args)], &e);
+        let bin = web.join("node_modules/next/dist/bin/next");
+        let bin = bin.to_str().unwrap();
+        assert_eq!(keeps("node", &["node", bin, "dev"]).as_deref(), Some("next runs in this project"));
+        assert_eq!(keeps("node", &["node", "/w/node_modules/vite/bin/vite.js"]).as_deref(), Some("vite runs in this project"));
+        assert_eq!(keeps("node", &["node", "/w/node_modules/.bin/nuxi", "dev"]).as_deref(), Some("nuxi runs in this project"));
+        assert_eq!(keeps("node", &["node", "/w/node_modules/.bin/webpack", "serve"]).as_deref(), Some("webpack runs in this project"));
+        assert_eq!(keeps("node", &["node", "/w/node_modules/typescript/bin/tsc", "--watch"]).as_deref(), Some("tsc runs in this project"));
+        assert_eq!(keeps("node", &["next-server (v15.1.0)"]).as_deref(), Some("next-server runs in this project"), "the server renames itself");
+        assert_eq!(keeps("node", &["node", "/opt/homebrew/bin/npx", "next", "dev"]).as_deref(), Some("next runs in this project"));
+        // npx starting an MCP server is no build.
+        assert_eq!(keeps("node", &["node", "/opt/homebrew/bin/npx", "-y", "@playwright/mcp"]), None);
+        assert_eq!(keeps("node", &["npm exec playwright run-test-mcp-server --headless"]), None);
+        // `cargo watch` runs as cargo-watch under cargo.
+        let rust = proc("cargo-watch", web.clone(), &["cargo-watch", "watch", "-x", "test"]);
+        assert_eq!(build_tool(&rust, RUST_TOOLS), Some("cargo-watch"));
+        // A running dev server stops the removal.
+        let mut e = e;
+        e.procs = Box::new({
+            let (web, bin) = (web.clone(), bin.to_string());
+            move || vec![proc("node", web.clone(), &["node", &bin, "dev"])]
+        });
+        assert_eq!(check_remove(&next, &DirKind::Project { root: web.clone() }, &e), Err("next runs in this project".into()));
     }
 
     #[cfg(unix)]

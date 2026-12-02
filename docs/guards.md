@@ -270,7 +270,9 @@ folder in these cases:
   `rust-analyzer`, Clippy and `rustdoc`. For `.next`, `.turbo` and `.parcel-cache` they are
   `npm`, `pnpm`, `yarn`, `bun`, `deno`, `next`, `vite`, `tsc`, `turbo`, `parcel` and other
   bundlers. `node` alone doesn't count, because MCP servers and language servers also run as
-  `node`. jazari counts `node` only when the script that it runs is one of these tools.
+  `node`. jazari counts `node` only when the script that it runs is one of these tools. With
+  `npx` or `npm`, the package that they start decides. Dev servers and watch modes count too:
+  `next dev`, `vite`, `nuxt dev`, `webpack serve`, `tsc --watch` and `cargo watch`.
 - Something wrote to the build folder in the last 10 minutes. A build writes to its folder
   all the time while it compiles. The 10 minutes cover a long link step, and the short time
   between two builds.
