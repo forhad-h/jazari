@@ -1,8 +1,7 @@
 //! The roles jazari's workers take, from `assets/jazari/personas.md`, or from
 //! `~/.jazari/build/personas.md` when the founder keeps their own (`rubrics.md` likewise). Each
-//! run gets the shared worker rules plus its role's mandate, and the role's tier picks the model.
-
-use super::limits::Profile;
+//! run gets the shared worker rules plus its role's mandate. The role's tier is one of the
+//! signals that pick the model ([`super::model_choice`]).
 
 pub const ROSTER: &str = include_str!("../../assets/jazari/personas.md");
 pub const RULES: &str = include_str!("../../assets/jazari/personas/worker.md");
@@ -50,14 +49,6 @@ pub struct Persona {
 }
 
 impl Persona {
-    pub fn model(&self, p: &Profile) -> &'static str {
-        match self.tier {
-            Tier::Lead => p.lead_model,
-            Tier::Build => p.build_model,
-            Tier::Triage => "claude-haiku-5-5",
-        }
-    }
-
     /// Planning roles may queue a whole milestone; the others a few follow-ups.
     pub fn max_follow_ups(&self) -> usize {
         if self.tier == Tier::Lead { 8 } else { 3 }
@@ -165,7 +156,6 @@ pub fn find(role: &str) -> Persona {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jazari::limits::Plan;
 
     #[test]
     fn the_roster_has_every_department_and_unique_keys() {
@@ -206,15 +196,14 @@ mod tests {
     }
 
     #[test]
-    fn roles_pick_their_model_and_prompt() {
-        let p = Plan::Max5.profile();
+    fn roles_get_their_tier_and_prompt() {
         let cos = find("Chief of Staff");
-        assert_eq!((cos.key.as_str(), cos.model(&p), cos.max_follow_ups()), ("chief-of-staff", "claude-opus-5-5", 8));
+        assert_eq!((cos.key.as_str(), cos.tier, cos.max_follow_ups()), ("chief-of-staff", Tier::Lead, 8));
         assert!(cos.system_prompt().contains("Roles you can give follow-up tasks to: chief-of-staff"));
         let be = find("backend_engineer");
-        assert_eq!((be.model(&p), be.max_follow_ups()), ("claude-sonnet-5-5", 3));
+        assert_eq!((be.tier, be.max_follow_ups()), (Tier::Build, 3));
         assert!(be.system_prompt().contains("# Your role: Backend Engineer") && !be.system_prompt().contains("Roles you can give"));
-        assert_eq!(find("support agent").model(&p), "claude-haiku-5-5");
+        assert_eq!(find("support agent").tier, Tier::Triage);
         assert_eq!(find("Game Designer").key, "engineer");
         assert_eq!((resolve("Developer"), resolve("devops"), resolve("QA"), resolve("Backend Engineer")), ("engineer".into(), "platform-engineer".into(), "qa-engineer".into(), "backend-engineer".into()));
     }

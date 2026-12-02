@@ -3,6 +3,30 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## 1.1.13 - 2026-12-02
+
+- Sessions that jazari starts choose each subagent's and teammate's model and effort from the job
+- An agent team's lead shuts each teammate down once its result is accepted, and again before the final report
+- An agent team's lead no longer merges on its own: the project's rules and you decide when work is pushed or merged
+- Teammates ask the lead for a file outside their list, and go on with other work while they wait
+- `c` keeps the last ticks for a project that has a saved set
+- The first `c` ticks every built-in prompt and skill
+- Each task gets its model and effort from its kind, size and risk, on the plan of its token
+- A failing evaluation, check or fix round moves the next run of a task to a stronger model
+- Near the usage caps, a task waits for its own model and never runs on a weaker one
+- Evaluation results move the model of each kind of task up or down; this replaces the per-role upgrade
+- The Build view and `jazari build tasks` show each task's model, effort and why
+- A session stays ACTIVE while its teammates, subagents or background shells still run
+- After an approval, a session shows ACTIVE when the approved command starts, not when it ends
+- Disk cleanup keeps build output only while a build uses it, not while a session works in the project
+- Build output of a project in use is tier B, and Rust's incremental cache is tier A
+- A Rust build folder is freed with `cargo clean`, also a shared one such as `.claude/team-target`
+- Dev servers such as `next dev` and `vite` keep their build output, like a build does
+- `y` in disk cleanup copies a path with a space in quotes, so it pastes as one path
+- A drag selects text in the dashboard by default. `M` in the list, or the Mouse setting, switches to wheel scrolling
+- The dashboard asks for a larger window when the terminal is under 100×24, instead of drawing a cut layout
+- The pinned window cannot be resized smaller than its text, and its text follows the window's width
+
 ## 1.1.12 - 2026-12-02
 
 - `S` in the Build view starts the supervisor after Touch ID, or stops it after the running task

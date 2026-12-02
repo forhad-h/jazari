@@ -119,7 +119,8 @@ folder:
 - When that project has a saved set, the picker ticks it at the start, in every mode. So `c`,
   `enter`, `3`, `enter` copies the path of the project's set for a running session.
 - `s` saves the ticked prompts and skills as the project's set. The teammates' set stays as it is.
-- A copy from a project's saved set does not change the defaults of other folders.
+- A copy for a project with a saved set also saves the ticks as that set. The next `c` there
+  starts with them. The copy does not change the defaults of other folders.
 
 The session details (`enter`) show a "started" line with the set that jazari started the session
 with. For a session that jazari did not start, that line shows the project's saved set. It is

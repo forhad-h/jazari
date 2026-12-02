@@ -176,7 +176,32 @@ fn context_spans(ctx: &ContextInfo, width: usize, long: bool) -> Vec<Span<'stati
     spans
 }
 
+/// The smallest terminal the dashboard draws in: 100 columns hold the session table beside the
+/// System panel's longest line, and 24 rows hold the table, the selected session's details at
+/// their tallest and the footer. Smaller than this, the dashboard asks for a larger window.
+pub const MIN_COLS: u16 = 100;
+pub const MIN_ROWS: u16 = 24;
+
+pub fn too_small(area: Rect) -> bool {
+    area.width < MIN_COLS || area.height < MIN_ROWS
+}
+
+/// The one thing drawn below the minimum size, centered and wrapped to the window.
+fn draw_too_small(f: &mut Frame, area: Rect) {
+    let lines = wrap_line(Line::from("Make the window larger".bold()), area.width as usize)
+        .into_iter()
+        .chain(wrap_line(Line::from(format!("jazari needs at least {MIN_COLS}×{MIN_ROWS} (now {}×{})", area.width, area.height)).fg(MUTED), area.width as usize))
+        .collect::<Vec<_>>();
+    let height = (lines.len() as u16).min(area.height);
+    let [_, middle, _] = Layout::vertical([Constraint::Fill(1), Constraint::Length(height), Constraint::Fill(1)]).areas(area);
+    f.render_widget(Paragraph::new(lines).alignment(Alignment::Center), middle);
+}
+
 pub fn draw(f: &mut Frame, app: &App) {
+    if too_small(f.area()) {
+        draw_too_small(f, f.area());
+        return;
+    }
     let listed = app.listed();
     let note_height = if app.copy_note.is_some() { 4 } else { 0 };
     let status = status_row(app);
@@ -3119,5 +3144,32 @@ mod tests {
     fn hint_keys_are_bold_and_their_text_muted() {
         let line = hint(&[("", "Edit the line · "), ("enter", " keeps it")]);
         assert_eq!(line.spans, vec![dim("Edit the line · "), "enter".bold(), dim(" keeps it")]);
+    }
+
+    #[test]
+    fn below_the_minimum_size_only_the_request_for_a_larger_window_is_drawn() {
+        let size = |w, h| Rect::new(0, 0, w, h);
+        assert!(!too_small(size(MIN_COLS, MIN_ROWS)), "the minimum itself draws the dashboard");
+        assert!(!too_small(size(182, 37)) && !too_small(size(110, 33)));
+        for (w, h) in [(80, 24), (MIN_COLS, MIN_ROWS - 1), (MIN_COLS - 1, MIN_ROWS), (30, 6), (10, 2), (1, 1), (0, 0)] {
+            assert!(too_small(size(w, h)), "{w}x{h}");
+            // Drawing the message never panics, at any size.
+            let rows = screen(w, h, |f| draw_too_small(f, f.area()));
+            let text = rows.join("\n");
+            if w >= 60 && h >= 2 {
+                assert!(text.contains("Make the window larger"), "{w}x{h}:\n{text}");
+                assert!(text.contains(&format!("jazari needs at least {MIN_COLS}×{MIN_ROWS} (now {w}×{h})")), "{w}x{h}:\n{text}");
+            }
+        }
+        // Centered both ways.
+        let rows = screen(80, 24, |f| draw_too_small(f, f.area()));
+        let row = rows.iter().position(|r| r.contains("Make the window larger")).unwrap();
+        assert!((10..=12).contains(&row), "row {row}");
+        let col = rows[row].find('M').unwrap();
+        assert!((20..=30).contains(&col), "column {col}");
+        assert!(rows.iter().filter(|r| !r.trim().is_empty()).count() == 2, "only the two message lines: {rows:?}");
+        // A narrow window wraps the message instead of cutting it.
+        let narrow = screen(30, 6, |f| draw_too_small(f, f.area())).join(" ");
+        assert!(narrow.contains("now") && narrow.contains("30×6"), "{narrow}");
     }
 }
