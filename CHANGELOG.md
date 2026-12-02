@@ -9,6 +9,8 @@ GitHub release. Keep each bullet to one short line.
 - An agent team's lead shuts each teammate down once its result is accepted, and again before the final report
 - An agent team's lead no longer merges on its own: the project's rules and you decide when work is pushed or merged
 - Teammates ask the lead for a file outside their list, and go on with other work while they wait
+- `c` keeps the last ticks for a project that has a saved set
+- The first `c` ticks every built-in prompt and skill
 
 ## 1.1.12 - 2026-12-02
 
