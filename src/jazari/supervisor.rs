@@ -990,7 +990,7 @@ fn diff_of(d: &Deps, t: &Task) -> Option<model_choice::Diff> {
 fn choice_on(d: &Deps, task: &Task, token: &schedule::Token, now: f64) -> Choice {
     let signals = model_choice::Signals::of(task, diff_of(d, task).as_ref());
     let step = model_choice::step(d.store, &signals.bucket(), &personas::resolve(&task.role));
-    let allowed = model_choice::allowed(d.store, token.profile.plan, &token.id);
+    let allowed = model_choice::allowed(d.store, token.profile.plan, &token.id, now);
     model_choice::choose(&signals, step, model_choice::failures(d.store, task), &allowed, model_choice::effort_ok(d.store, &token.id, now))
 }
 
@@ -1586,7 +1586,7 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
     if let Some(r) = rejected {
         let what = match r {
             worker::Rejected::Model => {
-                model_choice::reject(s, token, choice.model)?;
+                model_choice::reject(s, token, choice.model, now)?;
                 format!("this token can't use {}", model_choice::short(choice.model))
             }
             worker::Rejected::Effort => {

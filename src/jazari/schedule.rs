@@ -176,7 +176,7 @@ impl Candidate {
 pub fn candidates(store: &Store, tasks: &[Task], free: &dyn Fn(&Task) -> bool, on: &[OnToken], diff: &dyn Fn(&Task) -> Option<Diff>, now: f64) -> anyhow::Result<Vec<Candidate>> {
     let history = store.cost_history(HISTORY)?;
     let rooms: Vec<Option<(f64, f64)>> = on.iter().map(|o| limits::room_5h(store, &o.token.profile, &o.token.caps, &o.token.id, now)).collect();
-    let allowed: Vec<Vec<&'static str>> = on.iter().map(|o| model_choice::allowed(store, o.token.profile.plan, &o.token.id)).collect();
+    let allowed: Vec<Vec<&'static str>> = on.iter().map(|o| model_choice::allowed(store, o.token.profile.plan, &o.token.id, now)).collect();
     tasks
         .iter()
         .map(|t| {

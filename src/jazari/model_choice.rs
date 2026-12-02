@@ -361,29 +361,36 @@ fn rejected_key(token: &str) -> String {
     format!("model:rejected:{token}")
 }
 
-/// The models Claude Code rejected for a token.
-pub fn rejected(store: &Store, token: &str) -> Vec<String> {
-    store.get(&rejected_key(token)).ok().flatten().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+/// How long a token goes without a model, or without the effort flag, after Claude Code refused
+/// it. A refusal can be temporary, so the token tries again after this time.
+pub const REFUSAL_SECS: f64 = 86_400.0;
+pub const NO_EFFORT_SECS: f64 = REFUSAL_SECS;
+
+/// Each model Claude Code refused for a token, with the time until which the refusal holds. A
+/// list from an older version has no times, so its refusals count as expired.
+fn refusals(store: &Store, token: &str) -> serde_json::Map<String, serde_json::Value> {
+    store.get(&rejected_key(token)).ok().flatten().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|v| v.as_object().cloned()).unwrap_or_default()
 }
 
-/// Records that Claude Code rejected `model` for a token. The next run uses the strongest model
-/// that the token can still use.
-pub fn reject(store: &Store, token: &str, model: &str) -> anyhow::Result<()> {
-    let mut list = rejected(store, token);
-    if !list.iter().any(|m| m == model) {
-        list.push(model.to_string());
-    }
-    store.put(&rejected_key(token), &serde_json::to_string(&list)?)
+/// The models Claude Code refused for a token whose refusal still holds at `now`.
+pub fn rejected(store: &Store, token: &str, now: f64) -> Vec<String> {
+    refusals(store, token).into_iter().filter(|(_, until)| until.as_f64().is_some_and(|u| u > now)).map(|(m, _)| m).collect()
 }
 
-/// The models a token can use: its plan's, less the rejected ones.
-pub fn allowed(store: &Store, plan: Plan, token: &str) -> Vec<&'static str> {
-    let gone = rejected(store, token);
+/// Records that Claude Code refused `model` for a token. Until [`REFUSAL_SECS`] have passed,
+/// runs on the token use the strongest model that it can still use.
+pub fn reject(store: &Store, token: &str, model: &str, now: f64) -> anyhow::Result<()> {
+    let mut map = refusals(store, token);
+    map.retain(|_, until| until.as_f64().is_some_and(|u| u > now));
+    map.insert(model.to_string(), serde_json::Value::from(now + REFUSAL_SECS));
+    store.put(&rejected_key(token), &serde_json::Value::Object(map).to_string())
+}
+
+/// The models a token can use now: its plan's, less the refused ones.
+pub fn allowed(store: &Store, plan: Plan, token: &str, now: f64) -> Vec<&'static str> {
+    let gone = rejected(store, token, now);
     plan_models(plan).iter().copied().filter(|m| !gone.iter().any(|g| g == m)).collect()
 }
-
-/// How long a token runs without the effort flag after Claude Code rejected it.
-pub const NO_EFFORT_SECS: f64 = 86_400.0;
 
 fn no_effort_key(token: &str) -> String {
     format!("model:no_effort:{token}")
@@ -701,11 +708,16 @@ mod tests {
     #[test]
     fn rejected_models_and_effort_are_kept_per_token() {
         let s = Store::memory();
-        assert_eq!(allowed(&s, Plan::Max5, "a"), vec![HAIKU, SONNET, OPUS, FABLE]);
-        reject(&s, "a", FABLE).unwrap();
-        reject(&s, "a", FABLE).unwrap();
-        assert_eq!(allowed(&s, Plan::Max5, "a"), vec![HAIKU, SONNET, OPUS]);
-        assert_eq!(allowed(&s, Plan::Max5, "b").len(), 4);
+        assert_eq!(allowed(&s, Plan::Max5, "a", 100.0), vec![HAIKU, SONNET, OPUS, FABLE]);
+        reject(&s, "a", FABLE, 100.0).unwrap();
+        reject(&s, "a", FABLE, 100.0).unwrap();
+        assert_eq!(allowed(&s, Plan::Max5, "a", 200.0), vec![HAIKU, SONNET, OPUS]);
+        assert_eq!(allowed(&s, Plan::Max5, "b", 200.0).len(), 4);
+        // A refusal expires, so the token tries the model again.
+        assert_eq!(allowed(&s, Plan::Max5, "a", 100.0 + REFUSAL_SECS).len(), 4);
+        // A list from an older version counts as expired.
+        s.put(&rejected_key("c"), r#"["claude-opus-5-5"]"#).unwrap();
+        assert_eq!(allowed(&s, Plan::Max5, "c", 200.0).len(), 4);
         assert!(effort_ok(&s, "a", 100.0));
         reject_effort(&s, "a", 100.0).unwrap();
         assert!(!effort_ok(&s, "a", 200.0) && effort_ok(&s, "a", 100.0 + NO_EFFORT_SECS) && effort_ok(&s, "b", 200.0));

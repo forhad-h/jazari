@@ -244,9 +244,10 @@ The score picks a step on this ladder, from weak to strong:
   every model. jazari assumes that Pro can't use Opus or Fable, so on Pro the Opus steps run on Sonnet at
   `xhigh` or `max`. Claude Code can refuse a model for a token. Then jazari records the refusal and runs the task
   again on the strongest model that the token has left. The reason says so, for example
-  `Sonnet · max: this token can't use Opus`. When
-  Claude Code refuses the effort flag, the token runs without it for a day. A refusal does not count as a failed
-  try.
+  `Sonnet · max: this token can't use Opus`. After a day, the token tries the model again. Only
+  a status 404 or Claude Code's own words for a refused model count, so another error never takes
+  a model away. When Claude Code refuses the effort flag by name, the token runs without it for a
+  day. A refusal does not count as a failed try. Any other early stop of a run is a crash.
 - **Several tokens.** A task needs the strongest choice that any of the saved tokens can make. A token that can't
   reach that model does not run the task, so automatic switching never moves a task to a weaker model.
 - **Failures move a task up.** Each fix round moves the next run up one step. A fix round follows a failing
