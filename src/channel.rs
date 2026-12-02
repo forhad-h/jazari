@@ -431,36 +431,69 @@ mod wake {
         }
     }
 
+    /// What became of a wake-up.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Woke {
+        /// The session was idle, and its socket took the line.
+        Sent,
+        /// The session's live process is working or runs a shell: nothing was sent.
+        NotIdle,
+        /// No live idle session with a socket of the current user, or the send failed.
+        Unreachable,
+    }
+
     /// The socket of `session` when it is idle: only a path from Claude Code's own registry, for a
     /// live process, on a socket file that the current user owns.
-    fn socket(env: &Env, session: &str) -> Option<PathBuf> {
-        for entry in std::fs::read_dir(&env.registry).ok()?.flatten() {
+    fn socket(env: &Env, session: &str) -> Result<PathBuf, Woke> {
+        let mut found = Woke::Unreachable;
+        for entry in std::fs::read_dir(&env.registry).map_err(|_| Woke::Unreachable)?.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
             let Some(v) = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { continue };
-            if v["sessionId"].as_str() != Some(session) || v["status"].as_str() != Some("idle") {
+            if v["sessionId"].as_str() != Some(session) {
                 continue;
             }
             let (Some(pid), Some(sock)) = (v["pid"].as_i64(), v["messagingSocketPath"].as_str()) else { continue };
+            if !(env.alive)(pid) {
+                continue;
+            }
+            if v["status"].as_str() != Some("idle") {
+                found = Woke::NotIdle;
+                continue;
+            }
             let sock = PathBuf::from(sock);
-            if sock.is_absolute() && (env.alive)(pid) && (env.owned_socket)(&sock) {
-                return Some(sock);
+            if sock.is_absolute() && (env.owned_socket)(&sock) {
+                return Ok(sock);
             }
         }
-        None
+        Err(found)
     }
 
-    pub fn line() -> Vec<u8> {
-        let mut line = json!({ "type": "user", "message": { "role": "user", "content": TEXT } }).to_string().into_bytes();
+    pub fn line_with(text: &str) -> Vec<u8> {
+        let mut line = json!({ "type": "user", "message": { "role": "user", "content": text } }).to_string().into_bytes();
         line.push(b'\n');
         line
     }
 
+    #[cfg(test)]
+    pub fn line() -> Vec<u8> {
+        line_with(TEXT)
+    }
+
+    /// Sends `text` to the session when it is idle.
+    pub fn wake_with(env: &Env, session: &str, text: &str) -> Woke {
+        match socket(env, session) {
+            Ok(sock) if (env.send)(&sock, &line_with(text)).is_ok() => Woke::Sent,
+            Ok(_) => Woke::Unreachable,
+            Err(w) => w,
+        }
+    }
+
     /// Whether the session was idle and its socket took the wake-up line.
     pub fn wake(env: &Env, session: &str) -> bool {
-        socket(env, session).is_some_and(|sock| (env.send)(&sock, &line()).is_ok())
+        wake_with(env, session, TEXT) == Woke::Sent
     }
 
     #[cfg(unix)]
@@ -493,6 +526,14 @@ mod wake {
             _ => Err(std::io::Error::other("unexpected reply")),
         }
     }
+}
+
+pub use wake::Woke;
+
+/// Wakes an idle session with `text`. The text only asks for a tool call: what the session must
+/// know comes from the guard hook at that call.
+pub fn wake_with(session: &str, text: &str) -> Woke {
+    wake::wake_with(&wake::Env::real(), session, text)
 }
 
 pub fn request_stop(session: &str) -> anyhow::Result<()> {
@@ -1014,6 +1055,28 @@ mod tests {
         let failing = wake::Env { send: |_, _| Err(std::io::ErrorKind::TimedOut.into()), ..env(dir) };
         assert!(!wake::wake(&failing, "idle-1"), "a failed send is not a wake-up");
         assert!(!wake::wake(&env("/nonexistent/registry".into()), "idle-1"));
+    }
+
+    #[test]
+    fn a_wake_up_tells_a_working_session_from_one_that_cant_be_reached() {
+        let dir = registry("woke", &[
+            (10, "idle-1", "idle", "/tmp/cc-socks/10.sock"),
+            (11, "busy-1", "busy", "/tmp/cc-socks/11.sock"),
+            (14, "shell-1", "shell", "/tmp/cc-socks/14.sock"),
+            (666, "dead-1", "busy", "/tmp/cc-socks/666.sock"),
+            (12, "foreign-1", "idle", "/tmp/cc-socks/foreign.sock"),
+        ]);
+        let e = env(dir.clone());
+        assert_eq!(wake::wake_with(&e, "idle-1", "go on"), wake::Woke::Sent);
+        assert_eq!(wake::wake_with(&e, "busy-1", "go on"), wake::Woke::NotIdle);
+        assert_eq!(wake::wake_with(&e, "shell-1", "go on"), wake::Woke::NotIdle);
+        for id in ["dead-1", "foreign-1", "unknown"] {
+            assert_eq!(wake::wake_with(&e, id, "go on"), wake::Woke::Unreachable, "{id}");
+        }
+        let failing = wake::Env { send: |_, _| Err(std::io::ErrorKind::TimedOut.into()), ..env(dir) };
+        assert_eq!(wake::wake_with(&failing, "idle-1", "go on"), wake::Woke::Unreachable);
+        let v: Value = serde_json::from_slice(&wake::line_with("go on")).unwrap();
+        assert_eq!(v["message"]["content"], "go on");
     }
 
     #[test]

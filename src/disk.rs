@@ -410,6 +410,10 @@ pub fn hook() -> Option<String> {
             return Some(Verdict::Halt { user, claude }.to_json(event).to_string());
         }
         verdict = with_note(verdict, crate::channel::note(&mail.notes));
+        // After the usage reset, jazari woke the session: its note says to go on.
+        if raw.get("agent_id").is_none_or(|a| a.is_null()) {
+            verdict = with_note(verdict, crate::usage_guard::take_note(id));
+        }
         let (note, no) = crate::pressure::hook(&raw, event, id);
         verdict = with_note(verdict, note);
         refuse = no;

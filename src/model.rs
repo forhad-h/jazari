@@ -568,6 +568,11 @@ pub struct Session {
     pub messages: Vec<Event>,
     /// A stop request from jazari waits for the session's next tool call.
     pub stop_requested: bool,
+    /// The usage window that stopped the session, until it is resumed, gets a new prompt, is
+    /// stopped from jazari or ends.
+    pub limit_stop: Option<crate::usage_guard::LimitStop>,
+    /// The stop that jazari woke the session from after the reset, until the next prompt.
+    pub limit_resumed: Option<crate::usage_guard::LimitStop>,
     pub subagents: BTreeMap<String, Subagent>,
     /// Names of the teammates that work now: separate sessions that this one started as their lead.
     pub teammates: Vec<String>,
@@ -609,6 +614,8 @@ impl Session {
             waiting: 0,
             messages: Vec::new(),
             stop_requested: false,
+            limit_stop: None,
+            limit_resumed: None,
             subagents: BTreeMap::new(),
             teammates: Vec::new(),
             held: false,
@@ -720,6 +727,19 @@ impl Session {
             (_, Some(start)) => (now - start).max(0.0),
         };
         self.stats.busy_secs + live
+    }
+
+    /// The stop at the usage limit that the session waits on: the turn that the stop came in ended
+    /// with a Stop hook, and no hook of the main agent came after it. A subagent's hook after the
+    /// Stop shows the session ACTIVE, but its main agent still waits. An interrupt (Esc) fires no
+    /// Stop, so a session that the user stopped never waits here.
+    pub fn waits_for_reset(&self) -> Option<&crate::usage_guard::LimitStop> {
+        let stop = self.limit_stop.as_ref()?;
+        let waits = self.stopped
+            && matches!(self.status, Status::Idle | Status::Active)
+            && self.idle_cause == IdleCause::Finished
+            && self.last_hook >= stop.at;
+        waits.then_some(stop)
     }
 
     /// The jazari worker behind the session, if a worker runs it.

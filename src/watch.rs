@@ -4,6 +4,10 @@
 //! and keeps an optional ballast file that it deletes to give a full disk room to recover.
 //! The first `SessionStart` hook starts it; it exits on its own once no session has run for
 //! ten minutes.
+//!
+//! It also wakes each session that stopped at the usage limit and still waits at its prompt, once
+//! the window has reset and the usage is low again (see [`Watcher::resume`]). A session that waits
+//! at its prompt is a live session, so the watcher runs as long as one waits.
 
 use crate::disk::{Level, Reading, Thresholds};
 use serde_json::{Value, json};
@@ -59,6 +63,9 @@ pub struct Live {
     pub pid: Option<u32>,
     /// When this run of the session started (Unix seconds); its process can't be younger.
     pub since: f64,
+    /// The stop at the usage limit that the session waits on at its prompt.
+    pub limit: Option<crate::usage_guard::LimitStop>,
+    pub transcript: Option<PathBuf>,
 }
 
 type Measure = Box<dyn Fn(&Path) -> Option<Reading>>;
@@ -66,6 +73,8 @@ type Alert = Box<dyn FnMut(&str, &str)>;
 type Curl = Box<dyn FnMut(&[String])>;
 type Halted = Box<dyn FnMut(&str, &Reading)>;
 type Interrupt = Box<dyn FnMut(u32, &str) -> bool>;
+type Resume = Box<dyn FnMut(&str, &crate::usage_guard::LimitStop) -> crate::channel::Woke>;
+type Resumed = Box<dyn FnMut(&str, &crate::usage_guard::LimitStop, &str)>;
 
 /// Everything the watcher reads from or does to the machine, so tests can replace it.
 pub struct Env {
@@ -97,6 +106,17 @@ pub struct Env {
     pub halted: Halted,
     /// The ballast file.
     pub ballast: PathBuf,
+    /// The usage below which a session that stopped at the limit may go on; None while the resume
+    /// is off or jazari is paused.
+    pub resume_level: Box<dyn FnMut() -> Option<u32>>,
+    /// The newest usage reading, of any age.
+    pub usage: Box<dyn FnMut() -> Option<crate::model::StatusSnapshot>>,
+    /// Whether the session is a teammate of an agent team: its lead goes on and tells it.
+    pub is_teammate: Box<dyn Fn(&Live) -> bool>,
+    /// Holds the note for the session and wakes it.
+    pub resume: Resume,
+    /// Records what became of a stop: `sent`, `teammate` or `unreachable`.
+    pub resumed: Resumed,
 }
 
 /// What the watcher remembers between checks.
@@ -108,6 +128,8 @@ pub struct Watcher {
     /// Pids interrupted during the current emergency crossing.
     interrupted: HashSet<u32>,
     idle_since: Option<f64>,
+    /// Stops already handled, by session and reset time, until the event log shows it.
+    resumed: HashSet<(String, i64)>,
 }
 
 impl Watcher {
@@ -168,12 +190,43 @@ impl Watcher {
                 (env.alert)(&format!("jazari · machine {}", level.key()), &body);
             }
         }
+        self.resume(env, &sessions, now);
         if sessions.is_empty() {
             let since = *self.idle_since.get_or_insert(now);
             now - since < IDLE_EXIT_SECS
         } else {
             self.idle_since = None;
             true
+        }
+    }
+
+    /// Wakes each session that stopped at the usage limit and still waits at its prompt, once its
+    /// window has reset and the usage is low again: one wake-up per stop. A teammate is left to its
+    /// lead. A session that works again is tried at the next check; one that can't be reached is
+    /// recorded and left for the user.
+    fn resume(&mut self, env: &mut Env, sessions: &[Live], now: f64) {
+        let waiting: Vec<(&Live, crate::usage_guard::LimitStop)> = sessions.iter().filter_map(|s| Some((s, s.limit?))).collect();
+        if waiting.is_empty() {
+            return;
+        }
+        let Some(level) = (env.resume_level)() else { return };
+        let usage = (env.usage)();
+        for (s, stop) in waiting {
+            let key = (s.id.clone(), stop.resets_at.round() as i64);
+            if self.resumed.contains(&key) || !crate::usage_guard::may_resume(&stop, usage.as_ref(), level, now) {
+                continue;
+            }
+            let outcome = if (env.is_teammate)(s) {
+                "teammate"
+            } else {
+                match (env.resume)(&s.id, &stop) {
+                    crate::channel::Woke::Sent => "sent",
+                    crate::channel::Woke::NotIdle => continue,
+                    crate::channel::Woke::Unreachable => "unreachable",
+                }
+            };
+            self.resumed.insert(key);
+            (env.resumed)(&s.id, &stop, outcome);
         }
     }
 
@@ -479,7 +532,17 @@ impl Env {
                 }
                 crate::app::mark_exited(&mut sessions, &mut sys);
                 sessions.retain(|_, s| s.status != crate::model::Status::Ended);
-                sessions.values().map(|s| Live { id: s.id.clone(), cwd: s.cwd.clone(), pid: s.pid, since: s.run_started.max(s.started) }).collect()
+                sessions
+                    .values()
+                    .map(|s| Live {
+                        id: s.id.clone(),
+                        cwd: s.cwd.clone(),
+                        pid: s.pid,
+                        since: s.run_started.max(s.started),
+                        limit: s.waits_for_reset().copied(),
+                        transcript: s.transcript_path.clone(),
+                    })
+                    .collect()
             }),
             measure: Box::new(crate::disk::measure),
             alert: Box::new(|title, body| {
@@ -509,8 +572,43 @@ impl Env {
             }),
             halted: Box::new(crate::disk::log_halt),
             ballast: ballast_path(),
+            resume_level: Box::new(|| if crate::act::paused() { None } else { crate::usage_guard::resume_level() }),
+            usage: Box::new(|| crate::usage_guard::newest_reading(&crate::statusline::status_dir())),
+            is_teammate: Box::new(|s| {
+                s.transcript.as_ref().is_some_and(|p| {
+                    let mut r = crate::transcript::TranscriptReader::new(p.clone());
+                    r.poll();
+                    r.stats().teammate.is_some()
+                })
+            }),
+            resume: Box::new(resume_session),
+            resumed: Box::new(crate::usage_guard::log_resumed),
         }
     }
+}
+
+/// Holds the note for the session, then wakes it; the note goes when the wake-up didn't reach
+/// it. The action log records each wake-up.
+fn resume_session(id: &str, stop: &crate::usage_guard::LimitStop) -> crate::channel::Woke {
+    use crate::channel::Woke;
+    let a = crate::act::Action::new(crate::act::Kind::Message, id).detail(format!("go on after the usage reset ({})", stop.describe())).on_its_own(true);
+    if crate::act::check(&a).is_err() {
+        return Woke::Unreachable;
+    }
+    if let Err(e) = crate::usage_guard::hold_note(id, stop) {
+        crate::act::record(&a, "failed", &format!("couldn't keep the note: {e}"));
+        return Woke::Unreachable;
+    }
+    let woke = crate::channel::wake_with(id, crate::usage_guard::WAKE_TEXT);
+    match woke {
+        Woke::Sent => crate::act::record(&a, "done", ""),
+        Woke::NotIdle => crate::usage_guard::drop_note(id),
+        Woke::Unreachable => {
+            crate::usage_guard::drop_note(id);
+            crate::act::record(&a, "failed", "no idle session with a socket to wake");
+        }
+    }
+    woke
 }
 
 /// `jazari guard`: runs the watcher until no session has run for ten minutes.
@@ -562,6 +660,10 @@ mod tests {
         halted: Vec<String>,
         /// Checks that may ask the founder to close apps.
         focus: usize,
+        /// Sessions woken after the usage reset.
+        woken: Vec<String>,
+        /// (session, outcome) of each stop handled after its reset.
+        resumed: Vec<(String, String)>,
     }
 
     struct Fake {
@@ -572,6 +674,11 @@ mod tests {
         seen: Rc<RefCell<Seen>>,
         /// Pressure readings still to come, last first.
         pressure: Rc<RefCell<Vec<(crate::pressure::Level, String)>>>,
+        /// The resume's level; None is off.
+        resume_level: Rc<Cell<Option<u32>>>,
+        usage: Rc<RefCell<Option<crate::model::StatusSnapshot>>>,
+        /// What a wake-up does.
+        woke: Rc<Cell<crate::channel::Woke>>,
     }
 
     fn fake(ballast: PathBuf) -> (Fake, Env) {
@@ -582,8 +689,12 @@ mod tests {
             settings: Rc::new(RefCell::new(Settings::default())),
             seen: Rc::new(RefCell::new(Seen::default())),
             pressure: Rc::new(RefCell::new(Vec::new())),
+            resume_level: Rc::new(Cell::new(Some(90))),
+            usage: Rc::new(RefCell::new(None)),
+            woke: Rc::new(Cell::new(crate::channel::Woke::Sent)),
         };
         let p = f.pressure.clone();
+        let (level, usage, woke, s7, s8) = (f.resume_level.clone(), f.usage.clone(), f.woke.clone(), f.seen.clone(), f.seen.clone());
         let names = |pid: u32| match pid {
             100 => Some("claude"),
             200 => Some("node"),
@@ -612,12 +723,119 @@ mod tests {
             }),
             halted: Box::new(move |id, _| s5.borrow_mut().halted.push(id.to_string())),
             ballast,
+            resume_level: Box::new(move || level.get()),
+            usage: Box::new(move || usage.borrow().clone()),
+            is_teammate: Box::new(|s| s.id.starts_with("mate")),
+            resume: Box::new(move |id, _| {
+                let w = woke.get();
+                if w == crate::channel::Woke::Sent {
+                    s7.borrow_mut().woken.push(id.to_string());
+                }
+                w
+            }),
+            resumed: Box::new(move |id, _, outcome| s8.borrow_mut().resumed.push((id.to_string(), outcome.to_string()))),
         };
         (f, env)
     }
 
     fn live(id: &str, pid: Option<u32>) -> Live {
-        Live { id: id.into(), cwd: format!("/p/{id}"), pid, since: 0.0 }
+        Live { id: id.into(), cwd: format!("/p/{id}"), pid, since: 0.0, limit: None, transcript: None }
+    }
+
+    /// A session that stopped at the 5-hour window resetting at `reset` and waits at its prompt.
+    fn stopped(id: &str, reset: f64) -> Live {
+        let limit = crate::usage_guard::LimitStop { kind: crate::usage_guard::Kind::FiveHour, resets_at: reset, at: reset - 3600.0 };
+        Live { limit: Some(limit), ..live(id, Some(100)) }
+    }
+
+    fn usage(five: (f64, f64), seven: (f64, f64)) -> Option<crate::model::StatusSnapshot> {
+        let w = |(p, r): (f64, f64)| crate::model::RateWindow { used_pct: p, resets_at: Some(r) };
+        Some(crate::model::StatusSnapshot { ts: 0.0, five_hour: Some(w(five)), seven_day: Some(w(seven)), ..Default::default() })
+    }
+
+    #[test]
+    fn a_session_stopped_at_the_limit_is_woken_once_after_the_reset() {
+        let (f, mut env) = fake(temp("resume-once").join("ballast"));
+        let reset = 10_000.0;
+        *f.usage.borrow_mut() = usage((99.0, reset), (50.0, 900_000.0));
+        f.sessions.borrow_mut().extend([stopped("lead", reset), live("other", Some(100))]);
+        let mut w = Watcher::default();
+        f.now.set(reset - 60.0);
+        w.tick(&mut env);
+        assert!(f.seen.borrow().woken.is_empty(), "before the reset");
+        for t in [reset + 120.0, reset + 140.0, reset + 160.0] {
+            f.now.set(t);
+            w.tick(&mut env);
+        }
+        let seen = f.seen.borrow();
+        assert_eq!(seen.woken, ["lead"], "one wake-up per stop, and none for a session that didn't stop");
+        assert_eq!(seen.resumed, [("lead".to_string(), "sent".to_string())]);
+    }
+
+    #[test]
+    fn no_wake_up_while_the_usage_is_still_high() {
+        let (f, mut env) = fake(temp("resume-high").join("ballast"));
+        let (reset, week) = (10_000.0, 50_000.0);
+        // The 7-day window is near its limit too.
+        *f.usage.borrow_mut() = usage((99.0, reset), (95.0, week));
+        f.sessions.borrow_mut().push(stopped("lead", reset));
+        let mut w = Watcher::default();
+        f.now.set(reset + 600.0);
+        w.tick(&mut env);
+        assert!(f.seen.borrow().woken.is_empty());
+        f.now.set(week + 120.0);
+        w.tick(&mut env);
+        assert_eq!(f.seen.borrow().woken, ["lead"], "after the 7-day reset too");
+    }
+
+    #[test]
+    fn a_teams_lead_is_woken_and_its_teammates_are_left_to_it() {
+        let (f, mut env) = fake(temp("resume-team").join("ballast"));
+        let reset = 10_000.0;
+        f.sessions.borrow_mut().extend([stopped("lead", reset), stopped("mate-1", reset), stopped("mate-2", reset)]);
+        let mut w = Watcher::default();
+        f.now.set(reset + 120.0);
+        w.tick(&mut env);
+        w.tick(&mut env);
+        let seen = f.seen.borrow();
+        assert_eq!(seen.woken, ["lead"]);
+        let mut outcomes: Vec<String> = seen.resumed.iter().map(|(id, o)| format!("{id} {o}")).collect();
+        outcomes.sort();
+        assert_eq!(outcomes, ["lead sent", "mate-1 teammate", "mate-2 teammate"]);
+    }
+
+    #[test]
+    fn the_setting_turns_the_wake_up_off() {
+        let (f, mut env) = fake(temp("resume-off").join("ballast"));
+        f.resume_level.set(None);
+        f.sessions.borrow_mut().push(stopped("lead", 10_000.0));
+        let mut w = Watcher::default();
+        f.now.set(20_000.0);
+        w.tick(&mut env);
+        assert!(f.seen.borrow().woken.is_empty() && f.seen.borrow().resumed.is_empty());
+    }
+
+    #[test]
+    fn a_working_session_is_tried_again_and_an_unreachable_one_is_given_up() {
+        let (f, mut env) = fake(temp("resume-busy").join("ballast"));
+        f.sessions.borrow_mut().push(stopped("lead", 10_000.0));
+        let mut w = Watcher::default();
+        f.now.set(20_000.0);
+        f.woke.set(crate::channel::Woke::NotIdle);
+        w.tick(&mut env);
+        assert!(f.seen.borrow().resumed.is_empty(), "not idle: tried at the next check");
+        f.woke.set(crate::channel::Woke::Sent);
+        w.tick(&mut env);
+        assert_eq!(f.seen.borrow().woken, ["lead"]);
+
+        let (f, mut env) = fake(temp("resume-gone").join("ballast"));
+        f.sessions.borrow_mut().push(stopped("lead", 10_000.0));
+        let mut w = Watcher::default();
+        f.now.set(20_000.0);
+        f.woke.set(crate::channel::Woke::Unreachable);
+        w.tick(&mut env);
+        w.tick(&mut env);
+        assert_eq!(f.seen.borrow().resumed, [("lead".to_string(), "unreachable".to_string())], "recorded once, never faked as sent");
     }
 
     fn temp(name: &str) -> PathBuf {
