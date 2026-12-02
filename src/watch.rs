@@ -532,17 +532,7 @@ impl Env {
                 }
                 crate::app::mark_exited(&mut sessions, &mut sys);
                 sessions.retain(|_, s| s.status != crate::model::Status::Ended);
-                sessions
-                    .values()
-                    .map(|s| Live {
-                        id: s.id.clone(),
-                        cwd: s.cwd.clone(),
-                        pid: s.pid,
-                        since: s.run_started.max(s.started),
-                        limit: s.waits_for_reset().copied(),
-                        transcript: s.transcript_path.clone(),
-                    })
-                    .collect()
+                live_sessions(&sessions)
             }),
             measure: Box::new(crate::disk::measure),
             alert: Box::new(|title, body| {
@@ -585,6 +575,24 @@ impl Env {
             resumed: Box::new(crate::usage_guard::log_resumed),
         }
     }
+}
+
+/// The sessions that have not ended, as the watcher sees them. The watcher builds them from the
+/// whole hook log when it starts, so a stop at the usage limit whose reset passed while no watcher
+/// ran is still found, and one that the log shows as resumed is not woken again.
+fn live_sessions(sessions: &std::collections::HashMap<String, crate::model::Session>) -> Vec<Live> {
+    sessions
+        .values()
+        .filter(|s| s.status != crate::model::Status::Ended)
+        .map(|s| Live {
+            id: s.id.clone(),
+            cwd: s.cwd.clone(),
+            pid: s.pid,
+            since: s.run_started.max(s.started),
+            limit: s.waits_for_reset().copied(),
+            transcript: s.transcript_path.clone(),
+        })
+        .collect()
 }
 
 /// Holds the note for the session, then wakes it; the note goes when the wake-up didn't reach
@@ -751,6 +759,37 @@ mod tests {
     fn usage(five: (f64, f64), seven: (f64, f64)) -> Option<crate::model::StatusSnapshot> {
         let w = |(p, r): (f64, f64)| crate::model::RateWindow { used_pct: p, resets_at: Some(r) };
         Some(crate::model::StatusSnapshot { ts: 0.0, five_hour: Some(w(five)), seven_day: Some(w(seven)), ..Default::default() })
+    }
+
+    #[test]
+    fn a_watcher_that_starts_after_the_reset_finds_the_stop_in_the_log_and_skips_ended_sessions() {
+        let stop = json!({"hook_event_name": crate::usage_guard::STOP_EVENT, "window": "five_hour", "resets_at": 10_000.0});
+        let log = |id: &str, tail: &[Value]| {
+            let mut evs = vec![json!({"hook_event_name": "SessionStart", "source": "startup", "pid": 100}), json!({"hook_event_name": "UserPromptSubmit"}), stop.clone(), json!({"hook_event_name": "Stop"})];
+            evs.extend(tail.iter().cloned());
+            evs.into_iter().enumerate().map(|(i, mut e)| {
+                e["session_id"] = json!(id);
+                e["ts"] = json!(1000.0 + i as f64 * 10.0);
+                e
+            }).collect::<Vec<Value>>()
+        };
+        let resumed = json!({"hook_event_name": crate::usage_guard::RESUMED_EVENT, "window": "five_hour", "resets_at": 10_000.0, "outcome": "sent"});
+        let mut map = std::collections::HashMap::new();
+        for ev in [log("waiting", &[]), log("ended", &[json!({"hook_event_name": "SessionEnd"})]), log("done", &[resumed])].concat() {
+            crate::events::apply(&mut map, &ev);
+        }
+        let live = live_sessions(&map);
+        let ids = |f: fn(&Live) -> bool| { let mut v: Vec<String> = live.iter().filter(|s| f(s)).map(|s| s.id.clone()).collect(); v.sort(); v };
+        assert_eq!(ids(|_| true), ["done", "waiting"], "an ended session is skipped");
+        assert_eq!(ids(|s| s.limit.is_some()), ["waiting"], "a stop already handled is not handled again");
+
+        // A fresh watcher, long after the reset, wakes it once.
+        let (f, mut env) = fake(temp("resume-restart").join("ballast"));
+        f.sessions.borrow_mut().extend(live);
+        f.now.set(50_000.0);
+        let mut w = Watcher::default();
+        w.tick(&mut env);
+        assert_eq!(f.seen.borrow().woken, ["waiting"]);
     }
 
     #[test]

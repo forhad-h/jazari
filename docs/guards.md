@@ -83,8 +83,11 @@ session as stopped at the limit in these cases:
 2. After that, the turn ended with a Stop, and the session waits at its prompt.
 
 The background watcher (`jazari guard`) checks these sessions every 20 seconds. The first
-`SessionStart` hook starts the watcher, and it runs while any session runs. A session that waits at
-its prompt is still running, so the watcher runs while the dashboard is closed too. The watcher
+`SessionStart` hook starts the watcher, and every Stop hook starts it again if it is not running.
+It runs while any session runs. A session that waits at its prompt is still running, so the watcher
+runs while the dashboard is closed too. When the watcher starts, it reads the whole hook log. So it
+also finds a stop whose reset passed while no watcher ran. It skips a session that has ended since
+then, and a stop that the log shows as already handled. The watcher
 tells a session to go on when all of these are true:
 
 - The window that stopped the session has reset, at least 1 minute ago.
