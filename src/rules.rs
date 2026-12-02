@@ -714,7 +714,11 @@ fn team_section(teammates: Option<&Path>, coordination: bool) -> String {
          send it back to the teammate with what to fix, and don't fix it yourself. Then merge the work and \
          report to the user.\n\
          7. The user talks to you. Ask the user only about decisions that the user must make, and pass the \
-         answers to the teammates.\n",
+         answers to the teammates.\n\
+         8. When you spawn a teammate, choose its model and effort with the guide in \"Choosing a model for \
+         subagents and teammates\". Before the spawn, say the choice in one line, for example \"sonnet at \
+         high: a change across four files\". Teammates use the same guide for their own subagents, because \
+         it is in the file that they read first.\n",
     );
     if let Some(path) = teammates {
         out.push_str(&format!(
@@ -1125,6 +1129,21 @@ mod tests {
         assert!(text.contains(&format!("read `{}`", mate.display())));
         let mate_text = std::fs::read_to_string(&mate).unwrap();
         assert!(mate_text.starts_with(JAZARI_HEADING) && mate_text.contains("# Output hygiene") && !mate_text.contains("# Agent team"), "teammates get only the prompts");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn the_lead_and_its_teammates_get_the_model_guide() {
+        const GUIDE: &str = "Choosing a model for subagents and teammates";
+        let data = temp_dir("team-models");
+        let lead = ensure_in(&data, &known(&builtins(), &["output-hygiene"]), Mode::Team).unwrap();
+        let text = std::fs::read_to_string(&lead).unwrap();
+        let team = &text[text.find("# Agent team").unwrap()..];
+        assert!(team.contains(&format!("the guide in \"{GUIDE}\"")), "the lead picks each teammate's model and effort by the guide");
+        let mate = names(&launch_dir(&data)).into_iter().map(|n| launch_dir(&data).join(n)).find(|p| *p != lead).unwrap();
+        for file in [text.as_str(), &std::fs::read_to_string(&mate).unwrap()] {
+            assert!(file.contains(&format!("## {GUIDE}")) && file.contains("`effort`") && file.contains("one step up"));
+        }
         let _ = std::fs::remove_dir_all(&data);
     }
 

@@ -277,8 +277,11 @@ session works. Every session that jazari starts gets the **Working with jazari**
 covers the `c` launch command, an agent team's lead and teammates, and a session started from a
 handoff. The prompt tells Claude to read jazari's notes and post its progress with
 `jazari watch say`. It also tells Claude to wait for resources with `jazari watch system --wait`,
-and to stop when asked. It is always first in the launch file. So you cannot untick it. The `c`
-list and the `jazari claude --pick` list show it as a locked row,
+and to stop when asked. It also tells Claude which model and effort to give each subagent and
+teammate that it spawns. The job decides: haiku for lookups, sonnet for ordinary changes, and opus
+for risky or hard work, one step higher after a failed attempt. It is always first in the launch
+file. So you cannot untick it. The `c` list and the `jazari claude --pick` list show it as a
+locked row,
 "Working with jazari · always on", above the prompts that you can tick.
 
 ## Session details
