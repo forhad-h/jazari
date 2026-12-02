@@ -650,7 +650,7 @@ fn team_files(data: &Path, chosen: &[&Rule], teammates: Option<&[&Rule]>) -> Vec
     };
     let shared: Vec<&Rule> = source.into_iter().filter(|r| r.key != COORDINATION).collect();
     let teammates = (!shared.is_empty()).then(|| {
-        let text = merge(&shared);
+        let text = format!("{}\n{TEAMMATE_SECTION}", merge(&shared));
         (named("teammate", &shared, &text), text)
     });
     let lead = format!("{merged}\n{}", team_section(teammates.as_ref().map(|(p, _)| p.as_path()), coordination));
@@ -687,6 +687,17 @@ fn merge(rules: &[&Rule]) -> String {
     parts.join("\n\n") + "\n"
 }
 
+/// What only a teammate reads, at the end of the teammates' file.
+const TEAMMATE_SECTION: &str = "# Working as a teammate\n\
+\n\
+You are a teammate in an agent team. The lead gave you a task and the files that you can edit. The user talks to the lead, not to you.\n\
+\n\
+- Edit only the files on your list. If you need another file, send the lead a message with the file name and the exact change. Edit it after the lead agrees.\n\
+- The lead reads your message only after its current turn ends. While you wait for an answer, go on with other parts of your task. Do not ask the same question again.\n\
+- Ask the lead, not the user, and do not use `jazari watch say --attention`.\n\
+- If jazari says that the usage limit is near, finish the step. Then put what is done, what is left and the file paths in your report to the lead. The lead writes one handoff for the team, so you do not write one.\n\
+- When the task is done, send a final report: what changed, which tests you ran, and what is left. If the lead then sends a shutdown request, approve it.\n";
+
 /// The lead's instructions: hand the teammates' file to each teammate it spawns, and with
 /// coordination, stand in for the whole team on the agent board.
 fn team_section(teammates: Option<&Path>, coordination: bool) -> String {
@@ -704,17 +715,35 @@ fn team_section(teammates: Option<&Path>, coordination: bool) -> String {
          line or two that would take less work than a brief.\n\
          2. Read only what you need to write a clear brief. Leave the deep reading and searching to the \
          teammate.\n\
-         3. Give each teammate a clear task: the goal, the files to read, what you already ruled out, what \
-         \"done\" means, and what to report back.\n\
+         3. Give each teammate a clear task. Name the goal, the files to read, the files it can edit, what you \
+         already ruled out, what \"done\" means, and what to report back.\n\
          4. Teammates that work at the same time must not edit the same files. Give each one its own files, \
          or its own git worktree.\n\
-         5. Keep the team as big as the work needs now. When new work comes up, spawn a teammate for it. When \
-         a teammate has finished and has no next task, send it a shutdown request. Do not keep idle teammates.\n\
+         5. Keep the team as big as the work needs now. When new work comes up, spawn a teammate for it. \
+         Shut a teammate down right after you accept its result. That is after you have reviewed it, \
+         and after its work is pushed or merged as the project's rules say. Do the same when its work is no \
+         longer needed. A teammate's idle notice after its final report is the cue to shut it down. Do not \
+         wait. Before every final report to the user, check for teammates that have no task and still run. \
+         Shut those down. To shut one down, call SendMessage with `message` as an object, \
+         `{\"type\": \"shutdown_request\", \"reason\": \"...\"}`. The tool refuses a JSON string. Then wait \
+         for the \"has shut down\" notice.\n\
          6. Check each result before you build on it: read the diff and run the tests. If something is wrong, \
-         send it back to the teammate with what to fix, and don't fix it yourself. Then merge the work and \
-         report to the user.\n\
+         send it back to the teammate with what to fix. Fix it yourself only when it is a line or two. The \
+         project's rules and the user decide when work is pushed or merged. Do not do either before they \
+         allow it. Then report to the user.\n\
          7. The user talks to you. Ask the user only about decisions that the user must make, and pass the \
-         answers to the teammates.\n",
+         answers to the teammates.\n\
+         8. When you spawn a teammate, choose its model and effort with the guide in \"Choosing a model for \
+         subagents and teammates\". Before the spawn, say the choice in one line, for example \"sonnet at \
+         high: a change across four files\". Teammates use the same guide for their own subagents, because \
+         it is in the file that they read first.\n\
+         9. A message to a busy teammate arrives only after its current turn ends. Do not send it again \
+         while the teammate works. Give an approval in one clear line, for example \"Approved: go on with \
+         the parser change\". Replies reach you by themselves, so do not poll or sleep to wait for one.\n\
+         10. A teammate can ask for a file that is not on its list. It names the file and the exact change. \
+         Answer at once: allow it, or say no and why.\n\
+         11. When jazari says that the usage limit is near, the handoff that you write covers the whole \
+         team. Teammates put their state in their reports to you instead of writing handoffs.\n",
     );
     if let Some(path) = teammates {
         out.push_str(&format!(
@@ -726,10 +755,11 @@ fn team_section(teammates: Option<&Path>, coordination: bool) -> String {
     }
     if coordination {
         out.push_str(
-            "\nThe coordination rules above are yours alone. Teammates don't use the agent board; they \
+            "\nThe coordination rules are yours alone. Teammates don't use the agent board. They \
              coordinate through the team's task list and messages. You represent the whole team on the \
-             board: before you assign a task, claim the paths that teammate will edit, name those paths \
-             in its spawn prompt or task, and release them when the task is done.\n",
+             board. Before you assign a task, claim the paths that teammate will edit. Name those paths \
+             in its spawn prompt or task, and release them when the task is done. Claim a path that you \
+             allow later in the same way. Do not put the board path or your agent name in a spawn prompt.\n",
         );
     }
     out
@@ -1119,12 +1149,55 @@ mod tests {
         let lead = ensure_in(&data, &known(&lib, &["output-hygiene"]), Mode::Team).unwrap();
         let text = std::fs::read_to_string(&lead).unwrap();
         assert!(text.starts_with(JAZARI_HEADING) && text.contains("# Output hygiene") && text.contains("# Agent team"));
-        assert!(text.contains("send it a shutdown request") && text.contains("spawn a teammate for each one") && text.contains("Do not write the code"), "the lead orchestrates the team");
+        assert!(text.contains("Shut a teammate down right after") && text.contains("spawn a teammate for each one") && text.contains("Do not write the code"), "the lead orchestrates the team");
         assert!(!text.contains("agent board"), "no coordination, no board duties");
         let mate = names(&launch_dir(&data)).into_iter().map(|n| launch_dir(&data).join(n)).find(|p| *p != lead).unwrap();
         assert!(text.contains(&format!("read `{}`", mate.display())));
         let mate_text = std::fs::read_to_string(&mate).unwrap();
         assert!(mate_text.starts_with(JAZARI_HEADING) && mate_text.contains("# Output hygiene") && !mate_text.contains("# Agent team"), "teammates get only the prompts");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn the_lead_shuts_idle_teammates_down_with_a_request_object() {
+        let data = temp_dir("team-shutdown");
+        let lead = ensure_in(&data, &known(&builtins(), &["output-hygiene"]), Mode::Team).unwrap();
+        let text = std::fs::read_to_string(&lead).unwrap();
+        let team = &text[text.find("# Agent team").unwrap()..];
+        assert!(team.contains("right after you accept its result") && team.contains("idle notice") && team.contains("Before every final report to the user"));
+        assert!(team.contains(r#"`{"type": "shutdown_request", "reason": "..."}`"#) && team.contains("refuses a JSON string") && team.contains("\"has shut down\" notice"));
+        assert!(!team.contains("Do not keep idle teammates") && !team.contains("Then merge the work"));
+        assert!(team.contains("decide when work is pushed or merged"), "the project's rules and the user decide on merging");
+        assert!(team.contains("Do not send it again while the teammate works") && team.contains("not on its list"));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn teammates_go_on_while_they_wait_and_ask_the_lead() {
+        let data = temp_dir("team-mates");
+        let lead = ensure_in(&data, &known(&builtins(), &["output-hygiene"]), Mode::Team).unwrap();
+        let mate = names(&launch_dir(&data)).into_iter().map(|n| launch_dir(&data).join(n)).find(|p| *p != lead).unwrap();
+        let text = std::fs::read_to_string(&mate).unwrap();
+        let section = &text[text.find("# Working as a teammate").unwrap()..];
+        assert!(section.contains("go on with other parts of your task") && section.contains("Do not ask the same question again"));
+        assert!(section.contains("the file name and the exact change") && section.contains("approve it"));
+        assert!(section.contains("do not write one") && section.contains("`jazari watch say --attention`"));
+        assert!(!std::fs::read_to_string(&lead).unwrap().contains("# Working as a teammate"), "only teammates read it");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn the_lead_and_its_teammates_get_the_model_guide() {
+        const GUIDE: &str = "Choosing a model for subagents and teammates";
+        let data = temp_dir("team-models");
+        let lead = ensure_in(&data, &known(&builtins(), &["output-hygiene"]), Mode::Team).unwrap();
+        let text = std::fs::read_to_string(&lead).unwrap();
+        let team = &text[text.find("# Agent team").unwrap()..];
+        assert!(team.contains(&format!("the guide in \"{GUIDE}\"")), "the lead picks each teammate's model and effort by the guide");
+        let mate = names(&launch_dir(&data)).into_iter().map(|n| launch_dir(&data).join(n)).find(|p| *p != lead).unwrap();
+        for file in [text.as_str(), &std::fs::read_to_string(&mate).unwrap()] {
+            assert!(file.contains(&format!("## {GUIDE}")) && file.contains("`effort`") && file.contains("one step up"));
+        }
         let _ = std::fs::remove_dir_all(&data);
     }
 
@@ -1222,6 +1295,7 @@ mod tests {
         let mate_text = std::fs::read_to_string(&mate_path).unwrap();
         assert!(lead_text.contains(&mate_path.display().to_string()), "the lead learns the teammates' file from its own");
         assert!(!lead_text.contains("# Output hygiene"), "the lead keeps its own set");
+        assert!(mate_text.contains("# Working as a teammate") && !lead_text.contains("# Working as a teammate"));
         for text in [&lead_text, &mate_text] {
             assert!(text.starts_with("# Working with jazari"), "jazari first in each file");
         }

@@ -39,3 +39,20 @@ If `ok` is false, tell the user the `concerns` and prefer smaller steps. If memo
 ## Other sessions
 
 `jazari watch status --format json` lists the other sessions on this machine: what each is doing and how much context it has left. Use it to avoid working on the same files at once, and to know when another session is busy with heavy work.
+
+## Choosing a model for subagents and teammates
+
+When you spawn a subagent or a teammate with the Agent tool, choose its model and effort to fit the job. Set `model` to haiku, sonnet, opus or fable, and `effort` to low, medium, high, xhigh or max. The Agent tool says to set `effort` only when instructions ask for it. This section is that instruction, so set both for each agent that you spawn.
+
+| Job | Model and effort |
+|---|---|
+| Lookups, file searches, reading or summarizing | haiku, or the Explore agent; no effort setting |
+| Ordinary code changes, tests, docs | sonnet at medium; high for a change across several files |
+| Risky or hard work: auth, security, migrations, data deletion, CI and release config, architecture and plans, reviews of risky diffs, hard debugging | opus at high |
+| After a failed attempt, or the hardest problems | one step up |
+
+The steps, from low to high, are: haiku, sonnet at medium, sonnet at high, opus at high, opus at xhigh, opus at max, and fable.
+
+Quality comes first. Never choose a weaker model to save usage. Near a usage limit, do not downgrade. Follow the usage limit rule in "What jazari tells you": finish the step, write a handoff, and wait for the reset.
+
+If an agent's result fails review or tests, give the next attempt one step up. After an infrastructure error, such as a rate limit or a timeout, try again at the same step.
