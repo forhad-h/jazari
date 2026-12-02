@@ -18,6 +18,11 @@ GitHub release. Keep each bullet to one short line.
 - The Build view and `jazari build tasks` show each task's model, effort and why
 - A session stays ACTIVE while its teammates, subagents or background shells still run
 - After an approval, a session shows ACTIVE when the approved command starts, not when it ends
+- Disk cleanup keeps build output only while a build uses it, not while a session works in the project
+- Build output of a project in use is tier B, and Rust's incremental cache is tier A
+- A Rust build folder is freed with `cargo clean`, also a shared one such as `.claude/team-target`
+- Dev servers such as `next dev` and `vite` keep their build output, like a build does
+- `y` in disk cleanup copies a path with a space in quotes, so it pastes as one path
 
 ## 1.1.12 - 2026-12-02
 

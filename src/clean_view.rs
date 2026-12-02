@@ -783,6 +783,8 @@ mod tests {
                 live_ids: Default::default(),
                 space_limit: None,
                 space_cache: Some(c.clone()),
+                procs: Box::new(Vec::new),
+                build_quiet: std::time::Duration::ZERO,
                 run: Box::new(|_, _, _| None),
             };
             assert!(!remap);
