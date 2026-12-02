@@ -277,8 +277,11 @@ session works. Every session that jazari starts gets the **Working with jazari**
 covers the `c` launch command, an agent team's lead and teammates, and a session started from a
 handoff. The prompt tells Claude to read jazari's notes and post its progress with
 `jazari watch say`. It also tells Claude to wait for resources with `jazari watch system --wait`,
-and to stop when asked. It is always first in the launch file. So you cannot untick it. The `c`
-list and the `jazari claude --pick` list show it as a locked row,
+and to stop when asked. It also tells Claude which model and effort to give each subagent and
+teammate that it spawns. The job decides: haiku for lookups, sonnet for ordinary changes, and opus
+for risky or hard work, one step higher after a failed attempt. It is always first in the launch
+file. So you cannot untick it. The `c` list and the `jazari claude --pick` list show it as a
+locked row,
 "Working with jazari · always on", above the prompts that you can tick.
 
 ## Session details
@@ -337,10 +340,12 @@ When several Claude Code sessions work in one repo, jazari's coordination rules 
   - The lead manages and teammates do the work, so the lead's tokens go to planning and checking.
   - Split the work and spawn a teammate for each task. The lead does a task itself only when it is a lookup or a change of a line or two.
   - Give each teammate its own files or worktree.
-  - Shut a teammate down when it has no next task.
-  - Check each result before merging it, and send a wrong result back to its teammate to fix.
+  - Shut a teammate down right after its result is accepted, or when its work is no longer needed. Its idle notice after the final report is the cue. Before the final report to you, no teammate without a task is left. The lead sends the shutdown request as an object, `{"type": "shutdown_request", "reason": "..."}`.
+  - Check each result before building on it, and send a wrong result back to its teammate to fix. The project's rules and you decide when work is pushed or merged.
+  - A message to a busy teammate arrives after its turn ends, so the lead does not send it again.
+  - A teammate that needs a file outside its list asks the lead with the file name and the exact change. The lead answers at once.
 
-  Coordination stays with the lead. Teammates coordinate through the team's task list and messages. The lead claims files on the board for them.
+  Coordination stays with the lead. Teammates coordinate through the team's task list and messages. The lead claims files on the board for them. The teammates' file also tells each teammate to edit only its own files, to go on with other parts of its task while it waits for an answer, and to leave the usage-limit handoff to the lead.
 
 Press `enter` to copy the command. Your choice is remembered, so next time `c`, `enter`, `enter` is enough.
 
