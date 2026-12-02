@@ -6,6 +6,7 @@ GitHub release. Keep each bullet to one short line.
 ## Unreleased
 
 - While Claude writes a prompt or skill, `m` hides the writer; `n` on the session list opens it again
+- While Claude drafts a share line, `m` hides the share view; `p` on the session list opens it again
 
 ## 1.1.13 - 2026-12-02
 

@@ -466,12 +466,14 @@ fn status_row(app: &App) -> Option<impl Fn(bool) -> Line<'static>> {
     let ctx = app.selected_session().and_then(|s| s.context(app.compact_window));
     let limits = app.rate_limits();
     let prompt = hidden_prompt_status(app);
-    if ctx.is_none() && limits.is_none() && prompt.is_none() {
+    let share = hidden_share_status(app);
+    if ctx.is_none() && limits.is_none() && prompt.is_none() && share.is_none() {
         return None;
     }
     Some(move |resets: bool| {
         let mut parts: Vec<Vec<Span<'static>>> = Vec::new();
         parts.extend(prompt.clone());
+        parts.extend(share.clone());
         if let Some(ctx) = &ctx {
             let r = ctx.used_ratio();
             let approx = if ctx.estimated { "≈" } else { "" };
@@ -501,7 +503,7 @@ fn status_row(app: &App) -> Option<impl Fn(bool) -> Line<'static>> {
 }
 
 /// The status of the prompt writer hidden with `m`: still writing, ready, or failed. On the session
-/// list, where `n` opens it, it names the key.
+/// list, where `n` opens it, it can name the key.
 fn hidden_prompt_status(app: &App) -> Option<Vec<Span<'static>>> {
     use crate::prompt_view::Background;
     let view = app.prompt_hidden.as_ref()?;
@@ -514,10 +516,36 @@ fn hidden_prompt_status(app: &App) -> Option<Vec<Span<'static>>> {
         Background::Ready => vec![Span::styled(format!("✓ {noun} ready"), Style::new().fg(Color::Green).bold())],
         Background::Failed => vec![Span::styled(format!("✗ {noun} failed"), Style::new().fg(Color::Red).bold())],
     };
-    if app.view == View::List {
+    if names_open_keys(app) {
         spans.push(dim(" · n opens"));
     }
     Some(spans)
+}
+
+/// The status of the share view hidden with `m`: still drafting, ready, or failed. On the session
+/// list, where `p` opens it, it can name the key.
+fn hidden_share_status(app: &App) -> Option<Vec<Span<'static>>> {
+    use crate::share_view::Background;
+    let view = app.share_hidden.as_ref()?;
+    let mut spans = match view.background() {
+        Background::Running { secs, again } => vec![
+            Span::styled(format!("{} share", SPINNER[(app.tick / 2 % 4) as usize]), Style::new().fg(ACCENT).bold()),
+            dim(format!(": {} {}:{:02}", if again { "redrafting" } else { "drafting" }, secs / 60, secs % 60)),
+        ],
+        Background::Ready => vec![Span::styled("✓ share ready", Style::new().fg(Color::Green).bold())],
+        Background::Failed => vec![Span::styled("✗ share failed", Style::new().fg(Color::Red).bold())],
+    };
+    if names_open_keys(app) {
+        spans.push(dim(" · p opens"));
+    }
+    Some(spans)
+}
+
+/// Whether the hidden writer's and share's status names the key that opens it: only on the session
+/// list with nothing open over it, and not with both hidden, when the footer names `n` and `p` and
+/// the row needs the room.
+fn names_open_keys(app: &App) -> bool {
+    app.view == View::List && app.share.is_none() && app.prompt_view.is_none() && (app.prompt_hidden.is_none() || app.share_hidden.is_none())
 }
 
 /// CPU, memory, swap and disk meters, one per line, each colored by how close it is to trouble.
@@ -1522,9 +1550,12 @@ fn draw_share(f: &mut Frame, area: Rect, share: &ShareView, fallback: Option<&Ba
     f.render_widget(block, rect);
     match share.screen() {
         Screen::Busy(what) => {
-            let [_, mid, _] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1), Constraint::Fill(1)]).areas(inner);
-            let line = Line::from(vec![Span::styled(format!("{} ", SPINNER[(tick / 2 % 4) as usize]), Style::new().fg(ACCENT)), Span::raw(format!("{what}…"))]);
-            f.render_widget(Paragraph::new(line).alignment(Alignment::Center), mid);
+            let mut lines = vec![Line::from(vec![Span::styled(format!("{} ", SPINNER[(tick / 2 % 4) as usize]), Style::new().fg(ACCENT)), Span::raw(format!("{what}…"))])];
+            if share.drafting() {
+                lines.extend([Line::from(""), Line::from(dim("m hides this, and Claude keeps working."))]);
+            }
+            let [_, mid, _] = Layout::vertical([Constraint::Fill(1), Constraint::Length(lines.len() as u16), Constraint::Fill(1)]).areas(inner);
+            f.render_widget(Paragraph::new(lines).alignment(Alignment::Center).wrap(Wrap { trim: true }), mid);
         }
         Screen::Failed(why) => {
             let lines = vec![Line::from("Couldn't prepare the share.".red().bold()), Line::from(""), Line::from(why.to_string())];

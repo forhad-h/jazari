@@ -73,6 +73,8 @@ pub struct ListState {
     pub sort: String,
     /// The prompt writer hidden while Claude works: its noun, and whether its draft is ready.
     pub hidden_writer: Option<(&'static str, bool)>,
+    /// The share view hidden while Claude drafts: whether its line is ready.
+    pub hidden_share: Option<bool>,
 }
 
 impl ListState {
@@ -91,6 +93,7 @@ impl ListState {
             mouse_wheel: app.mouse_wheel,
             sort: app.sort.label().to_string(),
             hidden_writer: app.prompt_hidden.as_ref().map(|v| (v.kind().noun(), v.background() == crate::prompt_view::Background::Ready)),
+            hidden_share: app.share_hidden.as_ref().map(|v| v.background() == crate::share_view::Background::Ready),
         }
     }
 }
@@ -118,7 +121,12 @@ pub fn list(st: &ListState) -> Vec<Key> {
         Key::new("D", "disk cleanup", 16),
         Key::new("B", build, if st.build > 0 { 1 } else { 21 }),
         Key::new(",", "settings", 22),
-        Key::new("p", "share", 23),
+        // While a share is hidden, `p` opens it again; a ready line comes first.
+        match st.hidden_share {
+            Some(true) => Key::new("p", "share ready", 0),
+            Some(false) => Key::new("p", "open share", 5),
+            None => Key::new("p", "share", 23),
+        },
         Key::new("P", if st.pinned { "unpin" } else { "pin on top" }, 24),
         Key::new("b", "board", 25),
         Key::new("c", "launch cmd", 26),
@@ -233,6 +241,14 @@ mod tests {
         assert_eq!(n(None), ("new prompt".to_string(), 27));
         assert_eq!(n(Some(("prompt", false))), ("open prompt".to_string(), 4), "a hidden writer opens again");
         assert_eq!(n(Some(("skill", true))), ("skill ready".to_string(), 0), "a ready draft comes first");
+    }
+
+    #[test]
+    fn p_names_a_hidden_share() {
+        let p = |hidden| list(&ListState { hidden_share: hidden, ..Default::default() }).into_iter().find(|k| k.keys == "p").map(|k| (k.label, k.rank)).unwrap();
+        assert_eq!(p(None), ("share".to_string(), 23));
+        assert_eq!(p(Some(false)), ("open share".to_string(), 5), "a hidden share opens again");
+        assert_eq!(p(Some(true)), ("share ready".to_string(), 0), "a ready line comes first");
     }
 
     #[test]
