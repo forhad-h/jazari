@@ -384,6 +384,8 @@ Press `enter` to copy the command. Your choice is remembered, so next time `c`, 
 - `ctrl+e` opens the idea in `$EDITOR`.
 - `esc` cancels.
 
+Claude can take a minute or two to write or revise the draft. In that time, `m` hides the writer, and Claude keeps working. You can use the dashboard as usual. The status row under the header shows how the writer is doing: `◐ prompt: writing 1:05`, then `✓ prompt ready` or `✗ prompt failed`. The footer also says when the draft is ready. On the session list, `n` opens the writer again in the state it is in. While a writer is hidden, `n` and `e` never start a new one. They open the hidden writer instead, so a hidden draft is never lost. If you quit while Claude still works, jazari stops that run, like `esc`. If a hidden draft is ready but not saved, `q` asks first, and a second `q` quits.
+
 Claude turns the idea into a prompt file. It has explicit, checkable rules with their reasons, and it is short enough to follow. The review shows the draft, what Claude assumed, and the questions the idea left open. Keys in the review:
 
 - `enter` saves it to your prompts and ticks it.

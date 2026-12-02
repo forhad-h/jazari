@@ -64,6 +64,19 @@ pub enum Outcome {
     Saved { key: String, replaced: Option<String> },
     /// Suspend the dashboard and open this text in the user's editor.
     Edit(String),
+    /// Hide the writer while Claude works; the run goes on, and the dashboard reopens it later.
+    Hide,
+}
+
+/// How a hidden writer is doing, for the dashboard's status row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Background {
+    /// Claude is still writing (or revising) since `secs` seconds.
+    Running { secs: u64, revising: bool },
+    /// A draft waits for review.
+    Ready,
+    /// The run failed; the writer shows why.
+    Failed,
 }
 
 /// A text field: the characters and the cursor's position among them.
@@ -305,7 +318,7 @@ impl PromptView {
     pub fn keys(&self) -> Vec<(&'static str, &'static str)> {
         match &self.phase {
             Phase::Idea => vec![("enter", "write it"), ("alt+enter", "new line"), ("tab", "next field"), ("ctrl+e", "editor"), ("esc", "cancel")],
-            Phase::Generating { .. } => vec![("esc", "cancel")],
+            Phase::Generating { .. } => vec![("m", "hide"), ("esc", "cancel")],
             Phase::Review => {
                 let mut keys = vec![("enter", "save"), ("e", "edit"), ("r", "ask Claude"), ("n", "rename"), ("↑↓", "scroll")];
                 if self.draft.as_ref().is_some_and(|d| !d.questions.is_empty()) {
@@ -317,6 +330,29 @@ impl PromptView {
             Phase::Line(LineFor::Key, _) => vec![("enter", "rename"), ("esc", "back")],
             Phase::Line(..) => vec![("enter", "revise with Claude"), ("alt+enter", "new line"), ("ctrl+e", "editor"), ("esc", "back to the draft")],
         }
+    }
+
+    /// Whether Claude is writing or revising now.
+    pub fn generating(&self) -> bool {
+        matches!(self.phase, Phase::Generating { .. })
+    }
+
+    /// How the writer is doing while it is hidden.
+    pub fn background(&self) -> Background {
+        match &self.phase {
+            Phase::Generating { since, .. } => Background::Running { secs: since.elapsed().as_secs(), revising: self.draft.is_some() },
+            _ if self.warning.is_some() => Background::Failed,
+            _ => Background::Ready,
+        }
+    }
+
+    /// Stops a run, as `esc` does, and waits up to `wait` for its thread to end, so the `claude`
+    /// process is gone before the dashboard exits.
+    pub fn stop(&mut self, wait: std::time::Duration) {
+        let Phase::Generating { rx, cancel, .. } = &self.phase else { return };
+        cancel.store(true, Ordering::SeqCst);
+        let _ = rx.recv_timeout(wait);
+        self.back();
     }
 
     /// Takes a finished generation.
@@ -485,6 +521,9 @@ impl PromptView {
                 }
             },
             Phase::Generating { cancel, .. } => {
+                if code == KeyCode::Char('m') {
+                    return Outcome::Hide;
+                }
                 if matches!(code, KeyCode::Esc | KeyCode::Char('q')) {
                     cancel.store(true, Ordering::SeqCst);
                     self.back();
@@ -737,7 +776,7 @@ mod tests {
         let mut v = PromptView::new(slow);
         typed(&mut v, "idea");
         v.on_key(key(KeyCode::Enter));
-        assert_eq!(v.keys(), [("esc", "cancel")]);
+        assert_eq!(v.keys(), [("m", "hide"), ("esc", "cancel")]);
         v.on_key(key(KeyCode::Esc));
         assert!(matches!(v.screen(), Screen::Idea { .. }));
         let start = Instant::now();
@@ -917,6 +956,74 @@ mod tests {
         v.on_key(key(KeyCode::Char('n')));
         v.on_paste("a\nb");
         assert!(matches!(v.screen(), Screen::Review { line: Some((LineFor::Key, t)), .. } if t.text() == "tonea b"));
+    }
+
+    /// A generator that waits until `release` is set (or the run is cancelled), then answers.
+    fn gated(answer: Draft) -> (Env, Arc<AtomicBool>, Arc<AtomicBool>) {
+        let (release, stopped) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (r, st) = (release.clone(), stopped.clone());
+        let env = Env {
+            generate: Arc::new(move |_, cancel: &AtomicBool| {
+                while !r.load(Ordering::SeqCst) {
+                    if cancel.load(Ordering::SeqCst) {
+                        st.store(true, Ordering::SeqCst);
+                        return Err("cancelled".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Ok(answer.clone())
+            }),
+            ..fake(Vec::new(), Vec::new()).0
+        };
+        (env, release, stopped)
+    }
+
+    #[test]
+    fn m_hides_a_run_that_goes_on_and_esc_still_cancels_it() {
+        let (env, release, _) = gated(draft("Short pull requests", &[]));
+        let mut v = PromptView::new(env);
+        assert!(!v.generating());
+        typed(&mut v, "idea");
+        v.on_key(key(KeyCode::Enter));
+        assert_eq!(v.on_key(key(KeyCode::Char('m'))), Outcome::Hide);
+        assert!(v.generating(), "hiding doesn't stop the run");
+        assert!(matches!(v.background(), Background::Running { revising: false, .. }));
+        release.store(true, Ordering::SeqCst);
+        wait(&mut v);
+        assert_eq!(v.background(), Background::Ready);
+        assert!(matches!(v.screen(), Screen::Review { .. }), "the draft waits for review");
+
+        let (env, _, stopped) = gated(draft("Short pull requests", &[]));
+        let mut v = PromptView::new(env);
+        typed(&mut v, "idea");
+        v.on_key(key(KeyCode::Enter));
+        assert_eq!(v.on_key(key(KeyCode::Char('m'))), Outcome::Hide);
+        assert_eq!(v.on_key(key(KeyCode::Esc)), Outcome::Stay, "opened again, esc cancels as before");
+        assert!(!v.generating());
+        assert_eq!(v.notice.as_deref(), Some("Cancelled."));
+        let start = Instant::now();
+        while !stopped.load(Ordering::SeqCst) {
+            assert!(start.elapsed() < Duration::from_secs(5), "the run was never told to stop");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn stop_cancels_a_run_and_waits_for_it() {
+        let (env, _, stopped) = gated(draft("Short pull requests", &[]));
+        let mut v = PromptView::new(env);
+        typed(&mut v, "idea");
+        v.on_key(key(KeyCode::Enter));
+        v.stop(Duration::from_secs(5));
+        assert!(stopped.load(Ordering::SeqCst), "the run ended before stop returned");
+        assert!(!v.generating());
+
+        let (env, ..) = fake(vec![Err("quota".into())], Vec::new());
+        let mut v = PromptView::new(env);
+        typed(&mut v, "idea");
+        v.on_key(key(KeyCode::Enter));
+        wait(&mut v);
+        assert_eq!(v.background(), Background::Failed, "a failed run shows as failed");
     }
 
     use std::path::Path;
