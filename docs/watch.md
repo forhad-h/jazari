@@ -54,13 +54,17 @@ Keys in the session list:
 - `a` shows or hides ended sessions.
 - `w` shows or hides jazari's team rows.
 - `m` turns alerts on or off.
+- `M` switches the mouse between selecting text with a drag (the default) and scrolling with the wheel.
 - `s` cycles the sort column: status, project, context, time, tokens.
 - `S` reverses the sort.
 - `?` shows all keys of the current view.
 - `q` quits.
 
 When the window is too narrow for every key hint, the footer ends with `? more`. `?` opens a box with every key of the current view and what each key does. `esc` or `?` closes the box. In a text box, `?` is text, the same as any other letter.
-The mouse wheel works like `↑↓` in every list and pane. To select text with the mouse, hold `Shift` while you drag. In macOS Terminal and iTerm2, hold `Option` instead.
+Select and copy text: by default the dashboard does not capture the mouse. A drag selects text as in any terminal app, and `Cmd+C` copies it (`Ctrl+Shift+C` in most Linux terminals). `y` copies in the views that have it: the session name and id in the list and the details, a command or path in the disk view, and the reply in the reply view.
+The wheel scrolls through the terminal's own "alternate screen" setting, which turns it into `↑↓` keys. macOS Terminal does this by default. In iTerm2, turn on "Scroll wheel sends arrow keys when in alternate screen mode" in Settings > Profiles > Terminal. Or press `M`.
+In this default mode the wheel is a real key press. Over a text box it arrives as an arrow key. Over a `y/n` confirmation it ends the question and keeps your data.
+`M` (or the "Mouse" row in the settings view) switches to wheel scrolling. Then jazari captures the mouse. The wheel scrolls every list and pane, and it never types into a text box or answers a question. A drag no longer selects text. The choice is saved as `mouse_wheel` in `settings.json`, and the status line says which mode is on.
 After `kill -9`, the dashboard cannot restore the terminal. Then mouse moves appear in the shell as text such as `35;32;21M`. Run `reset` to fix the terminal.
 In session details: `↑↓` scroll · `g`/`G` top/bottom · `esc` back.
 In session details also: `f` filter by event kind · `J`/`K` scroll the selected event's details. For a jazari team, `J`/`K` scroll the Roles box when the team has no run. When it has a run, `tab` moves `J`/`K` between the Roles box and the event's details.
