@@ -355,6 +355,7 @@ mod tests {
             kind: "work".into(),
             round: 0,
             attempts: 0,
+            model_why: None,
         }
     }
 
