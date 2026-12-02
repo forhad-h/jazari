@@ -1765,10 +1765,15 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
         }
         Kind::Limited => {
             s.set_status(task.id, "queued", None, None, now)?;
-            // With a refused window on record, the next tick sleeps until its reset; without one,
-            // wait a while and try again.
+            // With a refused window on record, the next tick sleeps until its reset. A run that the
+            // limit cut off without a refusal marks its fullest window, so the task waits for that
+            // reset too and never runs into the limit again at once. With no reading at all, wait a
+            // while and try again.
             if !o.limits.is_some_and(|l| l.refused()) {
-                limits::set_backoff(s, token, now + BACKOFF_SECS)?;
+                match o.limits.and_then(|l| l.with_fullest_refused(now)) {
+                    Some(l) => limits::save_reading(s, token, &l)?,
+                    None => limits::set_backoff(s, token, now + BACKOFF_SECS)?,
+                }
             }
         }
     }
@@ -3332,13 +3337,29 @@ mod tests {
         assert_eq!(w.tick(), Tick::Ran { task: id, kind: Kind::Limited });
         let t = w.store.task(id).unwrap().unwrap();
         assert_eq!((t.status.as_str(), t.attempts), ("queued", 0), "not a failed attempt");
-        // It waits out the backoff, then the 97% window until its reset, and then runs on its own.
+        // It waits for the window's reset, and then runs on its own.
         let Tick::Sleeping { until } = w.tick() else { panic!("should wait for the usage") };
-        assert_eq!(until, 1000.0 + BACKOFF_SECS);
-        w.now.set(until + 1.0);
-        let Tick::Sleeping { until } = w.tick() else { panic!("the window is still at 97%") };
         assert!(until > 9e9, "until the reset");
         w.now.set(until + 1.0);
+        assert_eq!(w.tick(), Tick::Ran { task: id, kind: Kind::Done });
+        assert_eq!(w.store.task(id).unwrap().unwrap().attempts, 0);
+    }
+
+    #[test]
+    fn a_run_cut_off_again_after_the_reset_waits_for_the_next_reset() {
+        let cut = json!({"type": "result", "subtype": "success", "is_error": false, "result": "5-hour limit reached ∙ resets 7pm"}).to_string();
+        let reading = |used: f64, reset: f64| json!({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "rateLimitType": "five_hour",
+            "unifiedWindows": {"five_hour": {"utilization": used, "resetsAt": reset, "status": "allowed"}}}}).to_string();
+        let (first, second) = (5000.0, 25_000.0);
+        let w = World::new(vec![vec![reading(0.5, first), cut.clone()], vec![reading(0.5, second), cut], done(json!({}))]);
+        w.runner.no_bundle.set(true);
+        let id = w.add("Build login");
+        assert_eq!(w.tick(), Tick::Ran { task: id, kind: Kind::Limited });
+        assert!(matches!(w.tick(), Tick::Sleeping { until } if until > first));
+        w.now.set(first + 600.0);
+        assert_eq!(w.tick(), Tick::Ran { task: id, kind: Kind::Limited }, "cut off again right after the reset");
+        assert!(matches!(w.tick(), Tick::Sleeping { until } if until > second), "no retry at once: it waits for the next reset");
+        w.now.set(second + 600.0);
         assert_eq!(w.tick(), Tick::Ran { task: id, kind: Kind::Done });
         assert_eq!(w.store.task(id).unwrap().unwrap().attempts, 0);
     }

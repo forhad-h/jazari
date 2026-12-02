@@ -470,8 +470,10 @@ and jazari says so when it builds that image.
 - A task refused for usage goes back in the queue without counting as a failure. The same is true for a run
   that the limit cuts off in the middle of its work. Claude Code can end such a run without the worker's
   report. Then the run ends with Claude Code's own notice, for example `You've hit your limit · resets 2:10pm`
-  or `5-hour limit reached`, or with an API error 429. After the reset, the supervisor starts the task again
-  by itself.
+  or `5-hour limit reached`, or with an API error 429. jazari then marks the fullest window of that run's
+  reading as refused. So the task waits for the reset of that window, and it does not retry at once. If the
+  limit cuts the run off again right after the reset, the task waits for the next reset. Without any reading,
+  the task waits 15 minutes and tries again.
 - A window with the status `allowed_warning` only warns that the limit is near. The run continues, and its
   result counts as usual.
 - Near the point where work stops, a task waits unless the 5-hour window has room for a run of its own model.

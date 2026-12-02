@@ -405,6 +405,19 @@ impl Limits {
     pub fn refused(&self) -> bool {
         [self.five_hour, self.seven_day].iter().flatten().any(|w| !w.allowed)
     }
+
+    /// The reading with its fullest window that has not reset marked as refused, for a run that
+    /// the limit stopped without a refusal in its events. Then the next run waits for that
+    /// window's reset. None when no window is left to mark.
+    pub fn with_fullest_refused(&self, now: f64) -> Option<Limits> {
+        let mut out = *self;
+        let fullest = [&mut out.five_hour, &mut out.seven_day]
+            .into_iter()
+            .filter_map(|w| w.as_mut().filter(|w| w.resets_at > now))
+            .max_by(|a, b| a.used_pct.total_cmp(&b.used_pct))?;
+        fullest.allowed = false;
+        Some(out)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -530,6 +543,10 @@ mod tests {
         let mut warned = event(0.92, 0.45, "allowed_warning", "five_hour");
         warned["rate_limit_info"]["unifiedWindows"]["five_hour"]["status"] = json!("allowed_warning");
         assert!(!Limits::from_event(&warned).unwrap().refused());
+        // A run that the limit stopped without a refusal marks its fullest window.
+        let marked = Limits::from_event(&warned).unwrap().with_fullest_refused(0.0).unwrap();
+        assert!(!marked.five_hour.unwrap().allowed && marked.seven_day.unwrap().allowed);
+        assert_eq!(Limits::from_event(&warned).unwrap().with_fullest_refused(1e12), None, "every window has reset");
         assert_eq!(Limits::from_event(&json!({"type": "result"})), None);
     }
 
