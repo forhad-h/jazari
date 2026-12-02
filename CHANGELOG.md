@@ -23,6 +23,7 @@ GitHub release. Keep each bullet to one short line.
 - A Rust build folder is freed with `cargo clean`, also a shared one such as `.claude/team-target`
 - Dev servers such as `next dev` and `vite` keep their build output, like a build does
 - `y` in disk cleanup copies a path with a space in quotes, so it pastes as one path
+- A drag selects text in the dashboard by default. `M` in the list, or the Mouse setting, switches to wheel scrolling
 
 ## 1.1.12 - 2026-12-02
 
