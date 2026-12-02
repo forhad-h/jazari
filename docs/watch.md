@@ -50,7 +50,7 @@ Keys in the session list:
 - `P` pins a status window on top of other apps (macOS).
 - `b` opens the agent board.
 - `c` copies a launch command with your choice of prompts and skills. It works for a session or an agent team. It can also copy only the prompts' file path, to paste into a running session. The selected session's project set is ticked, and `s` saves the ticks as that project's set. You can write your own: `n` new prompt or skill, `e` edit, `d` delete, `v` versions, `u` undo a delete.
-- `n` writes a new prompt from a rough idea.
+- `n` writes a new prompt from a rough idea. While a prompt writer is hidden, `n` opens it again. The footer then shows `n open prompt`, or `n prompt ready` when the draft is ready.
 - `a` shows or hides ended sessions.
 - `w` shows or hides jazari's team rows.
 - `m` turns alerts on or off.
