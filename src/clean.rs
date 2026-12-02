@@ -2743,7 +2743,8 @@ mod tests {
         // A session in both projects keeps node_modules, but not build output: no build runs.
         e.live = vec![web.clone(), api.join("src")];
         let tiers = |items: &[Item]| -> Vec<(Tier, String, String)> {
-            let mut v: Vec<_> = items.iter().map(|i| (i.tier, i.id.replace(&t.0.display().to_string(), "~"), i.note.clone())).collect();
+            // Ids hold platform paths; compare them with `/` so one expected list serves every platform.
+            let mut v: Vec<_> = items.iter().map(|i| (i.tier, i.id.replace(&t.0.display().to_string(), "~").replace('\\', "/"), i.note.clone())).collect();
             v.sort();
             v
         };
@@ -2754,7 +2755,7 @@ mod tests {
             (Tier::Info, "kept:~/web/node_modules".into(), "kept while a session runs in this project".into()),
         ]);
         let items = plan(&e);
-        let target = items.iter().find(|i| i.id.ends_with("api/target")).unwrap();
+        let target = items.iter().find(|i| i.id.replace('\\', "/").ends_with("api/target")).unwrap();
         assert!(target.bytes < 75_000_000, "the incremental cache isn't counted twice: {}", target.bytes);
         assert_eq!(target.action, Action::RemoveDir { path: api.join("target"), kind: DirKind::Project { root: api.clone() } });
 
@@ -2776,7 +2777,7 @@ mod tests {
         assert!(items.iter().any(|i| i.id == "kept:".to_string() + &api.join("target").display().to_string()), "{items:?}");
         e.procs = Box::new(Vec::new);
         let items = plan(&e);
-        let target = items.iter().find(|i| i.id.ends_with("api/target")).unwrap();
+        let target = items.iter().find(|i| i.id.replace('\\', "/").ends_with("api/target")).unwrap();
         assert_eq!((target.tier, target.note.as_str()), (Tier::A, "no session for 30 days"));
         assert!(!items.iter().any(|i| i.id.ends_with("incremental")), "the whole folder goes at once");
 
@@ -3114,7 +3115,8 @@ mod tests {
         for id in ids {
             let item = Item { id: id.into(), tier: Tier::Info, what: String::new(), bytes: 1, action: Action::None, note: String::new() };
             let (Some(g), Some(path)) = (guide(id), item_path(&item, home)) else { continue };
-            let rest = path.strip_prefix(home).unwrap().to_str().unwrap();
+            // The guides write macOS folders with `/`; a joined path on Windows mixes in `\`.
+            let rest = &path.strip_prefix(home).unwrap().to_str().unwrap().replace('\\', "/");
             if !rest.contains(' ') {
                 continue;
             }
