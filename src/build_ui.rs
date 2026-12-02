@@ -1,7 +1,7 @@
 //! Draws the Build view: Needs you, the products, the selected product's tasks or a task's
 //! details, the reply box, the input box or the command line, and the status lines. The footer keys come from `BuildView::keys()`.
 
-use crate::build_view::{BuildView, Pane};
+use crate::build_view::{BuildView, Pane, SupervisorState};
 use crate::jazari::dashboard::TaskRow;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -43,7 +43,12 @@ pub fn draw(f: &mut Frame, area: Rect, v: &BuildView) {
         crate::chat_ui::draw(f, area, chat);
         return;
     }
-    let state = if v.snap.supervisor { Span::styled(" supervisor running ", Style::new().fg(Color::Green)) } else { dim(" supervisor stopped ") };
+    let state = match v.supervisor() {
+        SupervisorState::Running => Span::styled(" supervisor running ", Style::new().fg(Color::Green)),
+        SupervisorState::Stopped => dim(" supervisor stopped "),
+        SupervisorState::Starting => Span::styled(" starting the supervisor… ", Style::new().fg(Color::Yellow)),
+        SupervisorState::Stopping { .. } => Span::styled(" supervisor stopping… ", Style::new().fg(Color::Yellow)),
+    };
     let outer = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(FRAME)
@@ -102,8 +107,9 @@ pub fn draw(f: &mut Frame, area: Rect, v: &BuildView) {
 
 /// One line: what the supervisor does now.
 fn draw_now(f: &mut Frame, area: Rect, v: &BuildView) {
-    let text = crate::build_view::now_line(&v.snap, crate::now());
-    let style = if v.snap.supervisor { Style::new() } else { Style::new().fg(Color::Yellow) };
+    let state = v.supervisor();
+    let text = crate::build_view::now_line(&v.snap, &state, v.checks, crate::now());
+    let style = if state == SupervisorState::Running { Style::new() } else { Style::new().fg(Color::Yellow) };
     let line = Line::from(vec![Span::styled(" Now ", Style::new().fg(ACCENT).bold()), Span::styled(cut(&text, (area.width as usize).saturating_sub(6)), style)]);
     f.render_widget(Paragraph::new(line), area);
 }

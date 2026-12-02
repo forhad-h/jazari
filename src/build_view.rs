@@ -58,11 +58,70 @@ pub struct Input {
     pub text: TextBox,
 }
 
+/// What `y` confirms.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Confirm {
+    Write(Action),
+    /// Stops the supervisor after the tasks that run now.
+    StopSupervisor { tasks: Vec<i64> },
+}
+
 /// A write that waits for `y`. The prompt says what `y` does; any other key cancels it.
 pub struct Pending {
-    pub action: Action,
+    pub what: Confirm,
     pub prompt: String,
 }
+
+/// Starting or stopping the supervisor with `S`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SupervisorJob {
+    /// Waiting for Touch ID or the Mac password.
+    Confirming,
+    /// Started, and waiting for the first heartbeat.
+    Starting,
+    /// Asked to stop. The heartbeat goes on until the tasks that ran finish.
+    Stopping { tasks: Vec<i64> },
+}
+
+/// What the Build view's title and Now line say about the supervisor.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SupervisorState {
+    Running,
+    Stopped,
+    Starting,
+    Stopping { tasks: Vec<i64> },
+}
+
+/// What the thread that starts or stops the supervisor reports.
+pub enum SupervisorMsg {
+    /// The presence check passed, and the start began.
+    Confirmed,
+    Done(Result<String, String>),
+}
+
+/// Starts and stops the supervisor. The real functions start processes, launchd and Touch ID, so
+/// tests pass fakes.
+#[derive(Clone)]
+pub struct SupervisorControl {
+    pub presence: Arc<dyn Fn(&str) -> Presence + Send + Sync>,
+    /// Starts it in the background and waits for its first heartbeat.
+    pub start: Arc<dyn Fn() -> Result<String, String> + Send + Sync>,
+    pub stop: Arc<dyn Fn() -> Result<String, String> + Send + Sync>,
+}
+
+impl SupervisorControl {
+    fn real() -> Self {
+        SupervisorControl {
+            presence: Arc::new(crate::jazari::dashboard::presence),
+            start: Arc::new(crate::jazari::start_supervisor_in_background),
+            stop: Arc::new(crate::jazari::stop_supervisor),
+        }
+    }
+}
+
+/// A start or stop that was still in progress when the Build view closed, and its channel.
+type ParkedJob = (SupervisorJob, Option<Receiver<SupervisorMsg>>);
+static PARKED_JOB: Mutex<Option<ParkedJob>> = Mutex::new(None);
 
 /// A command's reply that doesn't fit the status line. Its buttons are numbered choices.
 pub struct ReplyBox {
@@ -153,6 +212,11 @@ pub struct BuildView {
     pub running: Option<String>,
     sent: Option<Sent>,
     pub reply: Option<ReplyBox>,
+    /// A start or stop of the supervisor in progress, and where its thread reports.
+    pub job: Option<SupervisorJob>,
+    job_rx: Option<Receiver<SupervisorMsg>>,
+    control: SupervisorControl,
+    parked_job: &'static Mutex<Option<ParkedJob>>,
     // chat view: the open discussion, over the whole view, and where it reads and writes.
     pub chat: Option<crate::chat_view::ChatView>,
     pub(crate) talk: Arc<dyn crate::chat_view::Talk>,
@@ -176,6 +240,7 @@ impl BuildView {
             shell::run_typed(line, &commands::Machine { current: current.map(String::from) }, &crate::jazari::dashboard::presence, NO_CHECK)
         });
         let mut v = Self::with(atx, mrx, reply_tx, run, crate::jazari::dashboard::presence_available());
+        v.control = SupervisorControl::real();
         v.unpark();
         v
     }
@@ -204,6 +269,14 @@ impl BuildView {
             running: None,
             sent: None,
             reply: None,
+            job: None,
+            job_rx: None,
+            control: SupervisorControl {
+                presence: Arc::new(|_| Presence::Unavailable),
+                start: Arc::new(|| Err("no supervisor here".into())),
+                stop: Arc::new(|| Err("no supervisor here".into())),
+            },
+            parked_job: &PARKED_JOB,
             chat: None,
             talk: Arc::new(crate::chat_view::Live),
             run,
@@ -218,6 +291,9 @@ impl BuildView {
     /// Leaves a running command line for the next Build view: its reply channel, what was typed,
     /// and the status line.
     fn park(&mut self) {
+        if let Some(job) = self.job.take() {
+            *self.parked_job.lock().unwrap_or_else(|e| e.into_inner()) = Some((job, self.job_rx.take()));
+        }
         let Some(running) = self.running.take() else { return };
         let rx = self.late.take().unwrap_or_else(|| std::mem::replace(&mut self.rx, channel().1));
         let parked = Parked { rx, sent: self.sent.take(), running };
@@ -227,6 +303,9 @@ impl BuildView {
     /// Takes the command line that an earlier Build view left running. It runs on here, and its
     /// reply shows when it arrives.
     fn unpark(&mut self) {
+        if let Some((job, rx)) = self.parked_job.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            (self.job, self.job_rx) = (Some(job), rx);
+        }
         let Some(p) = self.parked.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
         (self.late, self.sent, self.running) = (Some(p.rx), p.sent, Some(p.running));
     }
@@ -265,6 +344,10 @@ impl BuildView {
                         self.sel_task = i;
                     }
                     self.clamp();
+                    // A stop is done when the heartbeat ends.
+                    if !self.snap.supervisor && matches!(self.job, Some(SupervisorJob::Stopping { .. })) && self.job_rx.is_none() {
+                        self.job = None;
+                    }
                 }
                 Msg::Snapshot(Err(e)) => {
                     self.error = Some(e);
@@ -294,6 +377,7 @@ impl BuildView {
                 }
             }
         }
+        self.tick_job();
         // chat view: its replies, and the task's state from the lists.
         if let Some(chat) = self.chat.as_mut() {
             chat.tick(&self.snap);
@@ -376,7 +460,94 @@ impl BuildView {
             self.note = Some(Err(NO_CHECK.into()));
             return;
         }
-        self.pending = Some(Pending { action, prompt });
+        self.pending = Some(Pending { what: Confirm::Write(action), prompt });
+    }
+
+    /// What the supervisor does: the heartbeat, or a start or stop in progress.
+    pub fn supervisor(&self) -> SupervisorState {
+        match &self.job {
+            Some(SupervisorJob::Starting) => SupervisorState::Starting,
+            Some(SupervisorJob::Stopping { tasks }) if self.snap.supervisor => SupervisorState::Stopping { tasks: tasks.clone() },
+            _ if self.snap.supervisor => SupervisorState::Running,
+            _ => SupervisorState::Stopped,
+        }
+    }
+
+    /// `S`: starts the stopped supervisor, or asks before it stops the running one.
+    fn on_supervisor_key(&mut self) {
+        if self.job.is_some() {
+            return;
+        }
+        match self.supervisor() {
+            SupervisorState::Stopped => self.start_supervisor(),
+            SupervisorState::Running => {
+                let tasks: Vec<i64> = self.snap.tasks.iter().filter(|t| t.status == "running").map(|t| t.id).collect();
+                let prompt = stop_prompt(&tasks);
+                self.pending = Some(Pending { what: Confirm::StopSupervisor { tasks }, prompt });
+            }
+            SupervisorState::Starting | SupervisorState::Stopping { .. } => {}
+        }
+    }
+
+    /// Asks for Touch ID or the Mac password, then starts the supervisor, on a thread. Without the
+    /// check, it starts nothing and gives the command to run instead.
+    fn start_supervisor(&mut self) {
+        if !self.checks {
+            self.note = Some(Err(NO_START.into()));
+            return;
+        }
+        let (tx, rx) = channel();
+        (self.job, self.job_rx, self.note) = (Some(SupervisorJob::Confirming), Some(rx), None);
+        let control = self.control.clone();
+        std::thread::spawn(move || {
+            let done = match (control.presence)("start the supervisor") {
+                Presence::Confirmed => {
+                    let _ = tx.send(SupervisorMsg::Confirmed);
+                    (control.start)()
+                }
+                Presence::Failed => Err(NOT_STARTED.into()),
+                Presence::Unavailable => Err(NO_START.into()),
+            };
+            let _ = tx.send(SupervisorMsg::Done(done));
+        });
+    }
+
+    /// Sends the stop on a thread. The view shows "stopping" until the heartbeat ends.
+    fn stop_supervisor(&mut self, tasks: Vec<i64>) {
+        let (tx, rx) = channel();
+        (self.job, self.job_rx, self.note) = (Some(SupervisorJob::Stopping { tasks }), Some(rx), None);
+        let stop = self.control.stop.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(SupervisorMsg::Done(stop()));
+        });
+    }
+
+    /// Reads what the start or stop thread reported.
+    fn tick_job(&mut self) {
+        while let Some(rx) = &self.job_rx {
+            let msg = match rx.try_recv() {
+                Ok(msg) => msg,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                // The thread ended without a result.
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    (self.job, self.job_rx) = (None, None);
+                    return;
+                }
+            };
+            match msg {
+                SupervisorMsg::Confirmed => self.job = Some(SupervisorJob::Starting),
+                SupervisorMsg::Done(result) => {
+                    self.job_rx = None;
+                    match (&self.job, &result) {
+                        // The heartbeat is there: no wait for the next store reading.
+                        (Some(SupervisorJob::Starting), Ok(_)) => (self.job, self.snap.supervisor) = (None, true),
+                        (Some(SupervisorJob::Stopping { .. }), Ok(_)) if self.snap.supervisor => {}
+                        _ => self.job = None,
+                    }
+                    self.note = Some(result);
+                }
+            }
+        }
     }
 
     /// Opens the details of the selected task, at the top.
@@ -606,7 +777,10 @@ impl BuildView {
         let KeyEvent { code, .. } = key;
         if let Some(p) = self.pending.take() {
             if code == KeyCode::Char('y') && self.busy.is_none() && self.running.is_none() {
-                self.send(p.action);
+                match p.what {
+                    Confirm::Write(action) => self.send(action),
+                    Confirm::StopSupervisor { tasks } => self.stop_supervisor(tasks),
+                }
             }
             return true;
         }
@@ -662,6 +836,7 @@ impl BuildView {
                 None => self.note = Some(Err("Select a product first.".into())),
             },
             _ if self.busy.is_some() || self.running.is_some() => {}
+            KeyCode::Char('S') => self.on_supervisor_key(),
             KeyCode::Char('a') => {
                 if let Some(t) = self.task().filter(|t| t.waits() && t.question.is_some()) {
                     let task = t.id;
@@ -718,13 +893,19 @@ impl BuildView {
     /// progress, or the last result. The bool is true for an error.
     pub fn status(&self) -> Option<(String, bool)> {
         if let Some(p) = &self.pending {
-            return Some((format!("{}, any other key cancels", p.prompt), false));
+            return Some(match p.what {
+                Confirm::Write(_) => (format!("{}, any other key cancels", p.prompt), false),
+                Confirm::StopSupervisor { .. } => (p.prompt.clone(), false),
+            });
         }
         if let Some(Err(e)) = &self.note {
             return Some((e.clone(), true));
         }
         if let Some(b) = self.running.as_ref().or(self.busy.as_ref()) {
             return Some((b.clone(), false));
+        }
+        if self.job == Some(SupervisorJob::Confirming) {
+            return Some((PRESENCE.into(), false));
         }
         match &self.note {
             Some(Ok(t)) => Some((t.clone(), false)),
@@ -744,8 +925,11 @@ impl BuildView {
         if self.input.is_some() {
             return vec![("enter", "send"), ("esc", "cancel")];
         }
-        if self.pending.is_some() {
-            return vec![("y", "confirm"), ("any key", "cancel")];
+        if let Some(p) = &self.pending {
+            return match p.what {
+                Confirm::Write(_) => vec![("y", "confirm"), ("any key", "cancel")],
+                Confirm::StopSupervisor { .. } => vec![("y", "stop supervisor"), ("any key", "keep it running")],
+            };
         }
         if let Some(r) = &self.reply {
             let mut keys = vec![("↑↓ pgup pgdn", "scroll")];
@@ -755,8 +939,13 @@ impl BuildView {
             keys.extend([("/", "command"), ("q/esc", "close")]);
             return keys;
         }
-        // The keys that act on a waiting task come first, so a narrow footer still shows them.
+        // `S` comes first while the supervisor is stopped, because no task starts without it. Then
+        // the keys that act on a waiting task, so a narrow footer still shows them.
         let mut keys = Vec::new();
+        let state = self.supervisor();
+        if self.job.is_none() && state == SupervisorState::Stopped {
+            keys.push(("S", "start supervisor"));
+        }
         if let Some(t) = self.task().filter(|t| t.waits()) {
             if t.question.is_some() {
                 keys.extend([("1-4", "pick"), ("a", "answer")]);
@@ -770,14 +959,18 @@ impl BuildView {
         }
         keys.push(("c/C", "discuss")); // chat view
         if self.details {
-            keys.extend([("↑↓", "select"), ("J/K", "scroll details"), ("g/G", "top/bottom"), ("/", "command"), ("q/esc", "back to the list")]);
+            keys.extend([("↑↓", "select"), ("J/K", "scroll details"), ("g/G", "top/bottom"), ("/", "command")]);
         } else {
             keys.extend([("↑↓", "select"), ("tab", "pane")]);
             if self.task().is_some() {
                 keys.push(("enter", "details"));
             }
-            keys.extend([("/", "command"), ("q/esc", "back")]);
+            keys.push(("/", "command"));
         }
+        if self.job.is_none() && state == SupervisorState::Running {
+            keys.push(("S", "stop supervisor"));
+        }
+        keys.push(if self.details { ("q/esc", "back to the list") } else { ("q/esc", "back") });
         keys
     }
 
@@ -799,10 +992,33 @@ impl BuildView {
     }
 }
 
-/// What the supervisor does now, for the "Now" line at the top of the Build view.
-pub fn now_line(snap: &Snapshot, now: f64) -> String {
-    if !snap.supervisor {
-        return "The supervisor is stopped, so no task starts. Run `jazari build supervisor` to start it.".into();
+/// The question before `S` stops the supervisor, naming the tasks that finish first.
+pub fn stop_prompt(tasks: &[i64]) -> String {
+    let ids: Vec<String> = tasks.iter().map(|id| format!("#{id}")).collect();
+    let first = match ids.as_slice() {
+        [] => "No task is running, and no new task starts.".to_string(),
+        [one] => format!("Task {one} finishes first, and no new task starts."),
+        many => format!("Tasks {} finish first, and no new task starts.", many.join(", ")),
+    };
+    format!("Stop the supervisor? {first} y stops it, any other key keeps it")
+}
+
+/// What the supervisor does now, for the "Now" line at the top of the Build view. `checks` says
+/// whether `S` can start a stopped supervisor here.
+pub fn now_line(snap: &Snapshot, state: &SupervisorState, checks: bool, now: f64) -> String {
+    match state {
+        SupervisorState::Stopped if checks => return "The supervisor is stopped, so no task starts. Press S to start it.".into(),
+        SupervisorState::Stopped => return "The supervisor is stopped, so no task starts. Run `jazari build supervisor` to start it.".into(),
+        SupervisorState::Starting => return "Starting the supervisor: it checks the roles and the judges first. This can take a few minutes.".into(),
+        SupervisorState::Stopping { tasks } => {
+            let ids: Vec<String> = tasks.iter().map(|id| format!("#{id}")).collect();
+            return match ids.as_slice() {
+                [] => "Stopping the supervisor: no new task starts.".into(),
+                [one] => format!("Stopping the supervisor: {one} finishes first, and no new task starts."),
+                many => format!("Stopping the supervisor: {} finish first, and no new task starts.", many.join(", ")),
+            };
+        }
+        SupervisorState::Running => {}
     }
     let running: Vec<&TaskRow> = snap.tasks.iter().filter(|t| t.status == "running").collect();
     match running.as_slice() {
@@ -865,6 +1081,11 @@ pub fn task_step(t: &TaskRow, now: f64) -> String {
 const STILL_RUNNING: &str = "A command is still running. Wait for its reply.";
 /// The status line while a write or a command waits for the presence check.
 const PRESENCE: &str = "Waiting for Touch ID or the Mac password…";
+/// The status line when `S` can't start the supervisor, because this computer can't ask for the
+/// presence check.
+const NO_START: &str = "Not started: this needs Touch ID or the Mac password. Run `jazari build supervisor` in a terminal that stays open instead.";
+/// The status line when the presence check before a start failed or was cancelled.
+const NOT_STARTED: &str = "Not started: the presence check failed or was cancelled.";
 /// The reply to `/quit` in the Build view.
 const QUIT: &str = "/quit leaves the build shell. Esc, q or B leaves the Build view.";
 
@@ -1005,6 +1226,7 @@ mod tests {
 
     #[test]
     fn the_now_line_says_what_the_supervisor_does() {
+        let now_line = |s: &Snapshot, now: f64| now_line(s, &if s.supervisor { SupervisorState::Running } else { SupervisorState::Stopped }, true, now);
         let mut s = snap();
         s.limits = "5-hour 10% used · jazari would wait: the 5-hour limit is used up".into();
         assert_eq!(now_line(&s, 0.0), "Waiting before the next of 1 queued task: the 5-hour limit is used up");
@@ -1675,5 +1897,166 @@ mod tests {
         assert_eq!(talk.log.lock().unwrap()[..3], ["start Task(7) Some(\"shop\")", "start Product(\"shop\") Some(\"shop\")", "start Task(9) Some(\"shop\")"]);
     }
 
-}
+    /// Fakes for `S`: what the presence check answers, and a start that waits for `go`.
+    struct FakeSupervisor {
+        asked: Arc<Mutex<Vec<String>>>,
+        started: Arc<Mutex<usize>>,
+        stopped: Arc<Mutex<usize>>,
+        go: Sender<Result<String, String>>,
+    }
 
+    fn fake_supervisor(v: &mut BuildView, presence: Presence) -> FakeSupervisor {
+        let (asked, started, stopped) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0)));
+        let (go, wait) = channel::<Result<String, String>>();
+        let wait = Mutex::new(wait);
+        let (a, st, sp) = (asked.clone(), started.clone(), stopped.clone());
+        v.control = SupervisorControl {
+            presence: Arc::new(move |reason: &str| {
+                a.lock().unwrap().push(reason.to_string());
+                presence
+            }),
+            start: Arc::new(move || {
+                *st.lock().unwrap() += 1;
+                wait.lock().unwrap().recv().unwrap_or(Err("the test ended".into()))
+            }),
+            stop: Arc::new(move || {
+                *sp.lock().unwrap() += 1;
+                Ok("The supervisor is stopping.".into())
+            }),
+        };
+        v.parked_job = Box::leak(Box::new(Mutex::new(None)));
+        FakeSupervisor { asked, started, stopped, go }
+    }
+
+    fn settle(v: &mut BuildView, done: impl Fn(&BuildView) -> bool) {
+        let start = std::time::Instant::now();
+        while !done(v) {
+            assert!(start.elapsed() < Duration::from_secs(10), "the supervisor's thread never reported");
+            v.tick();
+            std::thread::yield_now();
+        }
+    }
+
+    fn screen(v: &BuildView, w: u16, h: u16) -> String {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        term.draw(|f| crate::build_ui::draw(f, f.area(), v)).unwrap();
+        let buf = term.backend().buffer().clone();
+        buf.content().chunks(w as usize).map(|row| row.iter().map(|c| c.symbol()).collect::<String>()).collect::<Vec<_>>().join("\n")
+    }
+
+    fn stopped() -> Snapshot {
+        Snapshot { supervisor: false, ..snap() }
+    }
+
+    #[test]
+    fn s_starts_a_stopped_supervisor_after_the_presence_check() {
+        let (mut v, _, mtx) = BuildView::for_tests(stopped(), true);
+        let f = fake_supervisor(&mut v, Presence::Confirmed);
+        assert!(screen(&v, 110, 33).contains("supervisor stopped"));
+        assert!(screen(&v, 110, 33).contains("The supervisor is stopped, so no task starts. Press S to start it."));
+        v.on_key(key('S'));
+        assert_eq!(v.status(), Some((PRESENCE.into(), false)));
+        settle(&mut v, |v| v.supervisor() == SupervisorState::Starting);
+        assert_eq!(*f.asked.lock().unwrap(), ["start the supervisor"]);
+        let text = screen(&v, 182, 37);
+        assert!(text.contains("starting the supervisor…") && !text.contains("supervisor stopped"), "{text}");
+        assert!(text.contains("Starting the supervisor: it checks the roles and the judges first."), "{text}");
+        assert!(!v.keys().iter().any(|(k, _)| *k == "S"), "no S while it starts");
+        // A store reading without the heartbeat yet keeps "starting".
+        mtx.send(Msg::Snapshot(Ok(stopped()))).unwrap();
+        v.tick();
+        assert_eq!(v.supervisor(), SupervisorState::Starting);
+        v.on_key(key('S'));
+        f.go.send(Ok("The supervisor runs. Log: /x/logs/supervisor.log".into())).unwrap();
+        settle(&mut v, |v| v.job.is_none());
+        assert_eq!(*f.started.lock().unwrap(), 1, "a second S while it starts does nothing");
+        assert_eq!(v.supervisor(), SupervisorState::Running);
+        assert!(screen(&v, 110, 33).contains("supervisor running"));
+        assert_eq!(v.status(), Some(("The supervisor runs. Log: /x/logs/supervisor.log".into(), false)));
+    }
+
+    #[test]
+    fn a_failed_start_shows_the_reason_and_the_log() {
+        let (mut v, _, _) = BuildView::for_tests(stopped(), true);
+        let f = fake_supervisor(&mut v, Presence::Confirmed);
+        v.on_key(key('S'));
+        f.go.send(Err("The supervisor didn't start: no Claude login token. Log: /x/logs/supervisor.log".into())).unwrap();
+        settle(&mut v, |v| v.job.is_none());
+        assert_eq!(v.supervisor(), SupervisorState::Stopped);
+        let (text, error) = v.status().unwrap();
+        assert!(error && text.ends_with("Log: /x/logs/supervisor.log"), "{text}");
+    }
+
+    #[test]
+    fn a_refused_presence_check_starts_nothing() {
+        let (mut v, _, _) = BuildView::for_tests(stopped(), true);
+        let f = fake_supervisor(&mut v, Presence::Failed);
+        v.on_key(key('S'));
+        settle(&mut v, |v| v.job.is_none());
+        assert_eq!(*f.started.lock().unwrap(), 0);
+        assert_eq!(v.status(), Some((NOT_STARTED.into(), true)));
+        assert_eq!(v.supervisor(), SupervisorState::Stopped);
+    }
+
+    #[test]
+    fn without_the_presence_check_s_gives_the_command_instead() {
+        let (mut v, _, _) = BuildView::for_tests(stopped(), false);
+        let f = fake_supervisor(&mut v, Presence::Unavailable);
+        v.on_key(key('S'));
+        assert!(v.job.is_none() && f.asked.lock().unwrap().is_empty());
+        assert_eq!(*f.started.lock().unwrap(), 0);
+        let (text, error) = v.status().unwrap();
+        assert!(error && text.contains("`jazari build supervisor`"), "{text}");
+        assert!(screen(&v, 110, 33).contains("Run `jazari build supervisor` to start it."));
+    }
+
+    #[test]
+    fn s_stops_a_running_supervisor_after_y_and_names_the_running_task() {
+        let mut sn = snap();
+        sn.tasks.push(row(42, "running", None, None));
+        let (mut v, _, mtx) = BuildView::for_tests(sn.clone(), true);
+        let f = fake_supervisor(&mut v, Presence::Confirmed);
+        // Any other key keeps it running.
+        v.on_key(key('S'));
+        assert_eq!(v.status(), Some(("Stop the supervisor? Task #42 finishes first, and no new task starts. y stops it, any other key keeps it".into(), false)));
+        assert_eq!(v.keys(), [("y", "stop supervisor"), ("any key", "keep it running")]);
+        v.on_key(key('n'));
+        assert!(v.pending.is_none() && v.job.is_none());
+        v.on_key(key('S'));
+        v.on_key(key('y'));
+        settle(&mut v, |v| v.job_rx.is_none());
+        assert_eq!(*f.stopped.lock().unwrap(), 1);
+        assert!(f.asked.lock().unwrap().is_empty(), "a stop needs no presence check");
+        // The heartbeat goes on while #42 finishes.
+        assert_eq!(v.supervisor(), SupervisorState::Stopping { tasks: vec![42] });
+        let text = screen(&v, 182, 37);
+        assert!(text.contains("supervisor stopping…") && text.contains("Stopping the supervisor: #42 finishes first, and no new task starts."), "{text}");
+        mtx.send(Msg::Snapshot(Ok(sn.clone()))).unwrap();
+        v.tick();
+        assert_eq!(v.supervisor(), SupervisorState::Stopping { tasks: vec![42] });
+        mtx.send(Msg::Snapshot(Ok(Snapshot { supervisor: false, ..sn }))).unwrap();
+        v.tick();
+        assert_eq!(v.supervisor(), SupervisorState::Stopped);
+        assert!(v.job.is_none());
+        assert_eq!(stop_prompt(&[]), "Stop the supervisor? No task is running, and no new task starts. y stops it, any other key keeps it");
+        assert!(stop_prompt(&[4, 5]).contains("Tasks #4, #5 finish first"));
+    }
+
+    #[test]
+    fn s_is_in_the_key_table_first_when_stopped_and_later_when_running() {
+        use crate::keys::{footer, ranked};
+        let footer_keys = |v: &BuildView| footer(&ranked(v.keys())).0.iter().map(|k| (k.keys.clone(), k.label.clone())).collect::<Vec<_>>();
+        let (v, _, _) = BuildView::for_tests(stopped(), true);
+        assert_eq!(v.keys()[0], ("S", "start supervisor"));
+        assert_eq!(footer_keys(&v)[0], ("S".to_string(), "start supervisor".to_string()));
+        let (v, _, _) = BuildView::for_tests(snap(), true);
+        let keys = v.keys();
+        let s = keys.iter().position(|k| *k == ("S", "stop supervisor")).expect("S stops a running supervisor");
+        assert_eq!(keys[s - 1].0, "/", "after the command line");
+        assert_eq!(footer_keys(&v).last().map(|k| k.0.clone()), Some("q/esc".to_string()));
+        // With no waiting task selected, the footer has room for it.
+        let (mut v, _, _) = BuildView::for_tests(snap(), true);
+        v.on_key(code(KeyCode::Tab));
+        assert!(footer_keys(&v).contains(&("S".to_string(), "stop supervisor".to_string())), "{:?}", footer_keys(&v));
+    }
+}
