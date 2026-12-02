@@ -1927,17 +1927,23 @@ fn mouse_switched(wheel: bool, save: impl FnOnce(bool) -> anyhow::Result<()>) ->
     (wheel, save(wheel).map(|()| note).map_err(|e| format!("couldn't save mouse setting: {e}")))
 }
 
-/// Brings the terminal's mouse capture in line with `want`, sending a code only on a change.
-/// `on` is what the terminal has now. A failed write leaves `on` as it was, so the next call tries
+/// Brings the terminal's mouse capture in line with `want`, calling `switch` only on a change.
+/// `on` is what the terminal has now. A failed switch leaves `on` as it was, so the next call tries
 /// again.
-fn sync_mouse(on: &mut bool, want: bool, out: &mut impl std::io::Write) {
+fn sync_mouse(on: &mut bool, want: bool, switch: impl FnOnce(bool) -> std::io::Result<()>) {
     if *on == want {
         return;
     }
-    let sent = if want { execute!(out, EnableMouseCapture) } else { execute!(out, DisableMouseCapture) };
-    if sent.is_ok() {
+    if switch(want).is_ok() {
         *on = want;
     }
+}
+
+/// Turns the terminal's mouse capture on or off. crossterm writes escape codes, or on an old
+/// Windows console calls the console API.
+fn set_mouse_capture(want: bool) -> std::io::Result<()> {
+    let mut out = std::io::stdout();
+    if want { execute!(out, EnableMouseCapture) } else { execute!(out, DisableMouseCapture) }
 }
 
 /// Undoes `init_terminal`.
@@ -2035,7 +2041,7 @@ pub fn run() -> anyhow::Result<()> {
     let _ = execute!(std::io::stdout(), EnableBracketedPaste);
     let result = (|| -> anyhow::Result<()> {
         loop {
-            sync_mouse(&mut mouse_on, app.mouse_wheel, &mut std::io::stdout());
+            sync_mouse(&mut mouse_on, app.mouse_wheel, set_mouse_capture);
             terminal.draw(|f| crate::ui::draw(f, &app))?;
             app.after_draw();
             if event::poll(Duration::from_millis(250))? {
@@ -2187,34 +2193,27 @@ mod tests {
     }
 
     #[test]
-    fn the_terminal_follows_the_mouse_mode_and_sends_a_code_only_on_a_change() {
-        let mut out = Vec::new();
+    fn the_terminal_follows_the_mouse_mode_and_switches_only_on_a_change() {
+        let mut calls = Vec::new();
         let mut on = false;
-        sync_mouse(&mut on, false, &mut out);
-        assert!(out.is_empty() && !on, "select text is already what the terminal has");
-        sync_mouse(&mut on, true, &mut out);
-        let sent = String::from_utf8(std::mem::take(&mut out)).unwrap();
-        assert!(on && sent.contains("?1000h") && sent.contains("?1006h"), "{sent:?}");
-        sync_mouse(&mut on, true, &mut out);
-        assert!(out.is_empty());
-        sync_mouse(&mut on, false, &mut out);
-        let sent = String::from_utf8(std::mem::take(&mut out)).unwrap();
-        assert!(!on && sent.contains("?1000l") && sent.contains("?1006l"), "{sent:?}");
+        let mut step = |on: &mut bool, want: bool| sync_mouse(on, want, |w| {
+            calls.push(w);
+            Ok(())
+        });
+        step(&mut on, false);
+        assert!(!on, "select text is already what the terminal has");
+        step(&mut on, true);
+        assert!(on);
+        step(&mut on, true);
+        step(&mut on, false);
+        assert!(!on);
+        assert_eq!(calls, [true, false]);
     }
 
     #[test]
-    fn a_failed_write_leaves_the_mouse_mode_to_be_tried_again() {
-        struct Broken;
-        impl std::io::Write for Broken {
-            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::other("closed"))
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Err(std::io::Error::other("closed"))
-            }
-        }
+    fn a_failed_switch_leaves_the_mouse_mode_to_be_tried_again() {
         let mut on = false;
-        sync_mouse(&mut on, true, &mut Broken);
+        sync_mouse(&mut on, true, |_| Err(std::io::Error::other("closed")));
         assert!(!on);
     }
 
