@@ -3,7 +3,7 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## Unreleased
+## 1.1.13 - 2026-12-02
 
 - Sessions that jazari starts choose each subagent's and teammate's model and effort from the job
 - An agent team's lead shuts each teammate down once its result is accepted, and again before the final report
