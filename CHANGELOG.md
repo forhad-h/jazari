@@ -3,6 +3,11 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## 1.1.12 - 2026-12-02
+
+- `S` in the Build view starts the supervisor after Touch ID, or stops it after the running task
+- The pinned window labels the machine's line `system`, like the `jazari` line under it
+
 ## 1.1.11 - 2026-12-01
 
 - `F` in disk cleanup frees all of tier A and tier B at once
