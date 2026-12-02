@@ -61,6 +61,9 @@ Keys in the session list:
 - `q` quits.
 
 When the window is too narrow for every key hint, the footer ends with `? more`. `?` opens a box with every key of the current view and what each key does. `esc` or `?` closes the box. In a text box, `?` is text, the same as any other letter.
+
+The dashboard needs a terminal of at least 100 columns by 24 rows. In a smaller window it draws only the message "Make the window larger". The message shows the size that jazari needs and the size that the window has. A smaller window would cut the session table, the details and the System panel. Keys still work. You cannot make the window that `P` pins smaller than one full session row and the machine lines. So its text is never cut.
+
 Select and copy text: by default the dashboard does not capture the mouse. A drag selects text as in any terminal app, and `Cmd+C` copies it (`Ctrl+Shift+C` in most Linux terminals). `y` copies in the views that have it: the session name and id in the list and the details, a command or path in the disk view, and the reply in the reply view.
 The wheel scrolls through the terminal's own "alternate screen" setting, which turns it into `↑↓` keys. macOS Terminal does this by default. In iTerm2, turn on "Scroll wheel sends arrow keys when in alternate screen mode" in Settings > Profiles > Terminal. Or press `M`.
 In this default mode the wheel is a real key press. Over a text box it arrives as an arrow key. Over a `y/n` confirmation it ends the question and keeps your data.

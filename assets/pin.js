@@ -6,21 +6,32 @@ function run(argv) {
   const app = $.NSApplication.sharedApplication;
   app.setActivationPolicy(1);
   app.finishLaunching;
-  const W = 420, H = 120;
+  // The window never gets smaller than the widest line and the most common set of lines in this
+  // font (pin.rs sets the same two numbers: its longest line is under 60 characters, and one session with
+  // the machine, jazari and context lines is 6 lines). Measured from the font, so it holds at any size.
+  const MIN_COLS = 60, MIN_ROWS = 6;
+  const font = $.NSFont.monospacedSystemFontOfSizeWeight(11, 0);
+  const bold = $.NSFont.monospacedSystemFontOfSizeWeight(11, 0.4);
+  const sample = $.NSMutableAttributedString.new;
+  sample.mutableString.setString(Array(MIN_ROWS).fill('x'.repeat(MIN_COLS)).join('\n'));
+  sample.addAttributeValueRange($.NSFontAttributeName, font, $.NSMakeRange(0, sample.length));
+  // The label sits 10 points in from each side and 6 from the top and bottom, and its cell adds a
+  // few points of its own, so the wider and taller margins below leave the text room.
+  const minW = Math.ceil(sample.size.width) + 32, minH = Math.ceil(sample.size.height) + 16;
+  const W = Math.max(420, minW), H = Math.max(120, minH);
   const vis = $.NSScreen.mainScreen.visibleFrame;
   const rect = $.NSMakeRect(vis.origin.x + vis.size.width - W - 16, vis.origin.y + vis.size.height - H - 16, W, H);
   // Titled, closable, resizable, utility and non-activating, so clicking it leaves focus where it was.
   const style = 1 | 2 | 8 | 16 | 128;
   const win = $.NSPanel.alloc.initWithContentRectStyleMaskBackingDefer(rect, style, 2, false);
   win.title = 'jazari';
+  win.contentMinSize = $.NSMakeSize(minW, minH);
   win.level = 3;
   win.collectionBehavior = 1 | 256;
   win.hidesOnDeactivate = false;
   win.releasedWhenClosed = false;
   const label = $.NSTextField.alloc.initWithFrame($.NSMakeRect(10, 6, W - 20, H - 12));
   label.editable = false; label.selectable = false; label.bordered = false; label.drawsBackground = false;
-  const font = $.NSFont.monospacedSystemFontOfSizeWeight(11, 0);
-  const bold = $.NSFont.monospacedSystemFontOfSizeWeight(11, 0.4);
   label.font = font;
   // Each session row ends with its status, colored as on the dashboard.
   const colors = {
@@ -73,7 +84,8 @@ function run(argv) {
     }
     return out;
   };
-  label.autoresizingMask = 2 | 16;
+  // The label keeps its distance from the top and follows the window's width.
+  label.autoresizingMask = 2 | 8;
   label.lineBreakMode = 4;
   win.contentView.addSubview(label);
   win.orderFrontRegardless;
@@ -89,10 +101,16 @@ function run(argv) {
       last = text;
       const lines = text.replace(/\n+$/, '').split('\n');
       win.title = lines[0] || 'jazari';
-      label.attributedStringValue = styled(lines.slice(1).join('\n'));
+      const body = styled(lines.slice(1).join('\n'));
+      label.attributedStringValue = body;
+      // The window is as tall as its text needs, never under its minimum, and grows with more
+      // rows (pin.rs lists at most 12) until the screen is full. Its width is the user's.
+      const textH = Math.ceil(body.size.height) + 4;
       const f = win.frame;
-      const h = Math.max(60, (lines.length - 1) * 15 + 40);
+      const room = vis.size.height - 32;
+      const h = Math.min(win.frameRectForContentRect($.NSMakeRect(0, 0, f.size.width, Math.max(minH, textH + 12))).size.height, room);
       win.setFrameDisplay($.NSMakeRect(f.origin.x, f.origin.y + f.size.height - h, f.size.width, h), true);
+      label.frame = $.NSMakeRect(10, win.contentView.frame.size.height - 6 - textH, win.contentView.frame.size.width - 20, textH);
     }
     const until = $.NSDate.dateWithTimeIntervalSinceNow(1.0);
     while (true) {
