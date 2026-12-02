@@ -54,6 +54,9 @@ pub enum IdleCause {
 /// How long a turn end with no later hook waits for a late Stop before it counts as an interrupt.
 const INTERRUPT_GRACE_SECS: f64 = 2.0;
 
+/// The start of the `now` line while the main agent waits and other work still runs.
+pub const WAITING: &str = "waiting for your prompt";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TokenUsage {
     pub input: u64,
@@ -192,6 +195,33 @@ pub struct TranscriptStats {
     pub turn_ended_at: Option<f64>,
     /// Background shells still running, oldest first, as (unix launch time, command).
     pub background: Vec<(f64, String)>,
+    /// Unix time of the latest entry that starts work without a prompt hook: a background task's
+    /// notification, or a message from another agent.
+    pub woke_at: Option<f64>,
+    /// The agent team this session works in as a teammate, if it is one.
+    pub teammate: Option<Teammate>,
+}
+
+/// A teammate of an agent team: its own Claude Code process, which its lead started.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Teammate {
+    /// The team's name, such as `session-bbe637fb`.
+    pub team: String,
+    /// The teammate's name in the team.
+    pub name: String,
+    /// The lead's session id, from the team's config file.
+    pub lead: Option<String>,
+}
+
+impl Teammate {
+    /// Whether `session` is this teammate's lead. Without the team's config file, a team that the
+    /// lead made on its own spawn is named `session-` and the start of the lead's session id.
+    pub fn led_by(&self, session: &str) -> bool {
+        match &self.lead {
+            Some(lead) => lead == session,
+            None => self.team.strip_prefix("session-").is_some_and(|p| p.len() >= 8 && session.starts_with(p)),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -367,6 +397,8 @@ pub struct Subagent {
     /// Whether its `.meta.json` has been read; it can appear after the transcript does.
     pub meta_loaded: bool,
     pub running: bool,
+    /// Unix time of its latest hook.
+    pub last_seen: f64,
     pub stats: TranscriptStats,
 }
 
@@ -533,6 +565,13 @@ pub struct Session {
     /// A stop request from jazari waits for the session's next tool call.
     pub stop_requested: bool,
     pub subagents: BTreeMap<String, Subagent>,
+    /// Names of the teammates that work now: separate sessions that this one started as their lead.
+    pub teammates: Vec<String>,
+    /// True while the session shows ACTIVE only because work it started still runs (or a follow-up
+    /// turn without a hook does), although its main agent waits for a prompt.
+    pub held: bool,
+    /// When that work was last seen running.
+    work_seen: f64,
     pub stats: TranscriptStats,
     pub snapshot: Option<StatusSnapshot>,
 }
@@ -565,6 +604,9 @@ impl Session {
             messages: Vec::new(),
             stop_requested: false,
             subagents: BTreeMap::new(),
+            teammates: Vec::new(),
+            held: false,
+            work_seen: 0.0,
             stats: TranscriptStats::default(),
             snapshot: None,
         }
@@ -583,40 +625,79 @@ impl Session {
     }
 
     /// Corrects the hook-driven status with what only the transcript knows: a turn that ended
-    /// without a Stop was interrupted, and a background shell still running keeps the session active.
+    /// without a Stop was interrupted. While the main agent waits for a prompt, work it started
+    /// keeps the session ACTIVE: teammates, subagents and background shells. Call it through
+    /// [`reconcile_all`], which tells each lead which of its teammates work.
     pub fn reconcile(&mut self, now: f64) {
         // A worker sends no hooks: its status comes from jazari's task store.
         if self.status == Status::Ended || self.worker().is_some() {
             return;
         }
-        let running = self.shells().next().is_some();
         // Only a status entered before the turn ended can be its interruption: the transcript's turn
         // end lands just after Stop, so later background-agent work or approvals are not undone.
         let interrupted = !self.stopped && self.stats.turn_ended_at.is_some_and(|t| {
             t > self.last_hook && self.status_since <= t && now - t >= INTERRUPT_GRACE_SECS
         });
-        // A session kept active by a background shell has no hook newer than its last turn end.
-        let waiting = self.status.needs_user() || (self.status == Status::Active && !running);
+        // A session kept active by background work has no hook newer than its last turn end.
+        let waiting = self.status.needs_user() || (self.status == Status::Active && !self.held);
         if interrupted && waiting {
             self.set_idle(IdleCause::Interrupted, now);
             self.detail.clear();
+            // Esc stops the subagents of the turn, which may send no SubagentStop. A background
+            // agent that goes on sends hooks after the turn's end, and its next hook marks it running.
+            let end = self.stats.turn_ended_at.unwrap_or(now);
+            for a in self.subagents.values_mut().filter(|a| a.last_seen <= end) {
+                a.running = false;
+            }
         }
-        // Background agents that outlive the main agent's Stop keep the session active through their
-        // own hooks; once the last one stops and the hooks settle, the work is done.
-        // Only subagent hooks came after the Stop; a finished background shell instead waits for the
-        // follow-up turn Claude runs on its result.
-        let agents = self.subagents.values().any(|a| a.running);
-        let after_stop = self.last_event > self.last_hook;
-        if self.stopped && after_stop && self.status == Status::Active && !agents && !running && now - self.last_event >= INTERRUPT_GRACE_SECS {
+        let work = self.work();
+        if work.is_some() {
+            self.work_seen = now;
+        }
+        // Subagent hooks after the main agent's Stop make the session active, but the main agent
+        // still waits.
+        let agents_after_stop = self.stopped && self.last_event > self.last_hook && self.status == Status::Active;
+        if !(self.status == Status::Idle || self.held || agents_after_stop) || !matches!(self.status, Status::Idle | Status::Active) {
+            return;
+        }
+        // A task notification or a message from another agent starts a turn that sends no
+        // UserPromptSubmit; its Stop comes later.
+        let woke = self.stats.woke_at.is_some_and(|t| t > self.last_hook && self.stats.turn_ended_at.is_none_or(|end| t > end));
+        if work.is_some() || woke {
+            self.held = true;
+            self.set_status(Status::Active, now);
+            self.detail = match (work, woke) {
+                (Some(w), true) => format!("working · {w}"),
+                (Some(w), false) => format!("{WAITING} · {w}"),
+                (None, _) => String::new(),
+            };
+        } else if self.status == Status::Active && now - self.work_seen >= INTERRUPT_GRACE_SECS && now - self.last_event >= INTERRUPT_GRACE_SECS {
+            // The last work ended and the hooks settled: the session is done.
+            self.held = false;
             self.set_idle(IdleCause::Finished, now);
             self.detail.clear();
         }
-        if self.status == Status::Idle && running {
-            let shells: Vec<&str> = self.shells().collect();
-            let more = if shells.len() > 1 { format!(" +{}", shells.len() - 1) } else { String::new() };
-            self.detail = format!("background: {}{more}", shells[0]);
-            self.set_status(Status::Active, now);
+    }
+
+    /// What still runs that this session started, for its `now` line: teammates and subagents
+    /// that work, then background shells. None when nothing runs.
+    pub fn work(&self) -> Option<String> {
+        let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+        let agents = self.subagents.values().filter(|a| a.running).count();
+        let mut parts = Vec::new();
+        match (self.teammates.len(), agents) {
+            (0, 0) => {}
+            (t, 0) => parts.push(format!("{} running", count(t, "teammate"))),
+            (0, a) => parts.push(format!("{} running", count(a, "subagent"))),
+            (t, a) => parts.push(format!("{} and {} running", count(t, "teammate"), count(a, "subagent"))),
         }
+        let shells: Vec<&str> = self.shells().collect();
+        match shells.as_slice() {
+            [] => {}
+            [one] => parts.push(format!("background shell: {one}")),
+            [first, rest @ ..] => parts.push(format!("background shells: {first} +{}", rest.len())),
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
     }
 
     /// Background shells this process launched that are still running, oldest first.
@@ -785,6 +866,31 @@ impl Session {
             }
         }
         out
+    }
+}
+
+/// Reconciles every session's status. An agent team's teammate is its own Claude Code session, and
+/// its lead counts it as running work while it works. So teammates go first, then their leads.
+pub fn reconcile_all(sessions: &mut HashMap<String, Session>, now: f64) {
+    for s in sessions.values_mut().filter(|s| s.stats.teammate.is_some()) {
+        s.reconcile(now);
+    }
+    let working: Vec<&Teammate> = sessions
+        .values()
+        .filter(|s| s.status.group() == 0)
+        .filter_map(|s| s.stats.teammate.as_ref())
+        .collect();
+    let mut teammates: HashMap<String, Vec<String>> = HashMap::new();
+    for id in sessions.keys() {
+        let mut names: Vec<String> = working.iter().filter(|t| t.led_by(id)).map(|t| t.name.clone()).collect();
+        if !names.is_empty() {
+            names.sort();
+            teammates.insert(id.clone(), names);
+        }
+    }
+    for s in sessions.values_mut().filter(|s| s.stats.teammate.is_none()) {
+        s.teammates = teammates.remove(&s.id).unwrap_or_default();
+        s.reconcile(now);
     }
 }
 
@@ -1005,7 +1111,7 @@ mod tests {
         let mut s = reconciling(Status::Idle, 10.0, Some(10.0), &["cargo build", "npm test"]);
         s.idle_cause = IdleCause::Finished;
         s.reconcile(11.0);
-        assert_eq!((s.status, s.detail.as_str()), (Status::Active, "background: cargo build +1"));
+        assert_eq!((s.status, s.detail.as_str()), (Status::Active, "waiting for your prompt · background shells: cargo build +1"));
         // It stays active while they run, even though the turn ended without a later hook.
         s.reconcile(30.0);
         assert_eq!(s.status, Status::Active);

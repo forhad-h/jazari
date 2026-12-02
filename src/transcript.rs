@@ -8,10 +8,10 @@
 //! and their reports, questions and answers, and the reply that ended each turn.
 
 use crate::jsonl::JsonlTail;
-use crate::model::{Event, EventKind, SkillRun, SkillStat, TokenUsage, TranscriptStats, Via};
+use crate::model::{Event, EventKind, SkillRun, SkillStat, Teammate, TokenUsage, TranscriptStats, Via};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Built-in slash commands that are not skills.
 const BUILTIN_COMMANDS: &[&str] = &[
@@ -77,6 +77,12 @@ pub struct TranscriptReader {
     stops: HashMap<String, String>,
     /// (task id, unix launch time, command) of background shells not yet reported finished.
     background: Vec<(String, f64, String)>,
+    /// Unix time of the latest prompt, task notification or message from another agent.
+    woke_at: Option<f64>,
+    /// The team this session works in as a teammate.
+    teammate: Option<Teammate>,
+    /// Where agent teams keep their config files, `~/.claude/teams`.
+    teams_dir: PathBuf,
 }
 
 /// Tokens and assistant turns for one local calendar day.
@@ -126,6 +132,9 @@ impl TranscriptReader {
             bash: HashMap::new(),
             stops: HashMap::new(),
             background: Vec::new(),
+            woke_at: None,
+            teammate: None,
+            teams_dir: crate::claude_dir().join("teams"),
         }
     }
 
@@ -140,6 +149,9 @@ impl TranscriptReader {
         for e in &entries {
             self.ingest(e);
         }
+        if !entries.is_empty() && let Some(t) = self.teammate.as_mut().filter(|t| t.lead.is_none()) {
+            t.lead = team_lead(&self.teams_dir, &t.team);
+        }
         !entries.is_empty()
     }
 
@@ -153,6 +165,11 @@ impl TranscriptReader {
         if self.cwd.is_none() {
             self.cwd = e["cwd"].as_str().map(str::to_string);
         }
+        // A teammate's entries name its team and its own name; its lead's entries name no team.
+        if self.teammate.is_none() && !self.sidechain
+            && let (Some(team), Some(name)) = (e["teamName"].as_str(), e["agentName"].as_str()) {
+                self.teammate = Some(Teammate { team: team.to_string(), name: name.to_string(), lead: None });
+            }
         match e["type"].as_str() {
             Some("assistant") => self.assistant(e),
             Some("user") => self.user(e),
@@ -363,6 +380,7 @@ impl TranscriptReader {
     fn user(&mut self, e: &Value) {
         // A message another agent sent this one, such as a subagent's report: not a prompt.
         if e["origin"]["kind"] == "peer" {
+            self.woke_at = unix_ts(e);
             self.hand_back(e);
             return;
         }
@@ -395,6 +413,7 @@ impl TranscriptReader {
         };
         // A background agent finishing is reported as a user entry, but the skill keeps running.
         if e["origin"]["kind"] == "task-notification" || text.starts_with("<task-notification>") {
+            self.woke_at = unix_ts(e);
             self.task_notification(text);
             return;
         }
@@ -416,6 +435,7 @@ impl TranscriptReader {
             self.estimated_secs = 0.0;
         }
         self.open_turn = unix_ts(e).map(|t| (t, t));
+        self.woke_at = unix_ts(e);
         if let Some(cmd) = slash_command(text)
             && !BUILTIN_COMMANDS.contains(&cmd) {
                 self.open_skill(cmd, e, Via::Command);
@@ -483,6 +503,8 @@ impl TranscriptReader {
             turn_started: self.open_turn.map(|(start, _)| start),
             turn_ended_at: self.turn_ended_at,
             background: self.background.iter().map(|(_, at, label)| (*at, label.clone())).collect(),
+            woke_at: self.woke_at,
+            teammate: self.teammate.clone(),
         }
     }
 
@@ -541,6 +563,18 @@ fn prompt_text(text: &str) -> Option<String> {
         return None;
     }
     Some(text.to_string())
+}
+
+/// The lead's session id of the agent team `team`, from its config file in `teams_dir`.
+fn team_lead(teams_dir: &Path, team: &str) -> Option<String> {
+    // The name comes from a transcript: it must name a folder inside `teams_dir`, nothing else.
+    let mut parts = Path::new(team).components();
+    if !matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(_)), None)) {
+        return None;
+    }
+    let text = std::fs::read_to_string(teams_dir.join(team).join("config.json")).ok()?;
+    let config: Value = serde_json::from_str(&text).ok()?;
+    config["leadSessionId"].as_str().filter(|id| !id.is_empty()).map(str::to_string)
 }
 
 /// Trimmed contents of the first `<name>…</name>` in `text`.
@@ -729,6 +763,42 @@ mod tests {
         // Stopping another task leaves this one running.
         let other = stop.replace(r#""task_id":"b1""#, r#""task_id":"zz""#);
         assert_eq!(session(&[&fg, &moved, &other, stopped, ended]).status, Status::Active);
+    }
+
+    #[test]
+    fn a_teammate_finds_its_lead_in_the_team_config() {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("jazari-team-{}-{n}", std::process::id()));
+        let teams = dir.join("teams");
+        std::fs::create_dir_all(teams.join("session-bbe637fb")).unwrap();
+        std::fs::write(teams.join("session-bbe637fb/config.json"), r#"{"name":"session-bbe637fb","leadSessionId":"bbe637fb-48b9"}"#).unwrap();
+        let read = |lines: &[&str]| {
+            let path = dir.join("t.jsonl");
+            std::fs::write(&path, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+            let mut r = TranscriptReader { teams_dir: teams.clone(), ..TranscriptReader::new(path) };
+            r.poll();
+            r.stats().teammate
+        };
+        let entry = |team: &str| format!(r#"{{"type":"user","timestamp":"2026-12-02T04:15:46Z","teamName":"{team}","agentName":"stage-b-r5","message":{{"content":"go"}}}}"#);
+        let found = read(&[&entry("session-bbe637fb")]).unwrap();
+        assert_eq!((found.name.as_str(), found.lead.as_deref()), ("stage-b-r5", Some("bbe637fb-48b9")));
+        // Without a config file, the teammate is still known; its team name may still name the lead.
+        let lone = read(&[&entry("session-0a1b2c3d")]).unwrap();
+        assert_eq!((lone.team.as_str(), lone.lead), ("session-0a1b2c3d", None));
+        // A team name is never a path out of the teams folder.
+        assert_eq!(read(&[&entry("../session-bbe637fb")]).unwrap().lead, None);
+        // The lead's own entries carry its name but no team.
+        assert_eq!(read(&[r#"{"type":"user","agentName":"lead","message":{"content":"go"}}"#]), None);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_task_notification_marks_a_follow_up_turn() {
+        let done = serde_json::json!({"type": "user", "timestamp": "2026-10-11T10:05:00Z", "origin": {"kind": "task-notification"}, "message": {"content": notification("completed")}}).to_string();
+        let at = unix_ts(&serde_json::json!({"timestamp": "2026-10-11T10:05:00Z"}));
+        assert_eq!(reader_for(&[BASH, LAUNCHED, &done]).stats().woke_at, at);
+        assert_eq!(reader_for(&[BASH, LAUNCHED]).stats().woke_at, None);
     }
 
     #[test]

@@ -26,13 +26,21 @@ pub fn apply(sessions: &mut HashMap<String, Session>, ev: &Value) {
         return;
     }
     session.last_event = session.last_event.max(ts);
+    // Claude Code's idle reminder comes while background work may still run: the main agent was
+    // already waiting, so it changes neither of these.
+    let idle_note = event == "Notification" && s("notification_type") == Some("idle_prompt");
     if ev.get("agent_id").is_none() {
         session.last_hook = session.last_hook.max(ts);
-        session.stopped = matches!(event, "Stop" | "SessionStart");
+        if !idle_note {
+            session.stopped = matches!(event, "Stop" | "SessionStart");
+            // The main agent's own hooks decide its status again.
+            session.held = false;
+        }
     } else if let Some(aid) = s("agent_id") {
         // A subagent whose start was missed (an older log) is still known to be working, until it stops.
         let a = session.subagents.entry(aid.to_string()).or_default();
         a.running = !matches!(event, "SubagentStop" | "StopFailure");
+        a.last_seen = a.last_seen.max(ts);
         if a.agent_type.is_empty() {
             a.agent_type = s("agent_type").filter(|t| !t.is_empty()).unwrap_or("agent").to_string();
         }
@@ -76,6 +84,11 @@ pub fn apply(sessions: &mut HashMap<String, Session>, ev: &Value) {
             // Compaction restarts the session inside the same process; startup and resume don't.
             if s("source") != Some("compact") {
                 session.run_started = ts;
+                // Subagents of the earlier process ended with it; a missed SubagentStop can't keep
+                // the resumed session active.
+                for a in session.subagents.values_mut() {
+                    a.running = false;
+                }
             }
             session.set_idle(IdleCause::Other, ts);
             session.detail.clear();
@@ -121,7 +134,7 @@ pub fn apply(sessions: &mut HashMap<String, Session>, ev: &Value) {
                 session.set_status(Status::Question, ts);
                 session.detail = s("message").unwrap_or("").to_string();
             }
-            "idle_prompt" if session.status != Status::Idle => session.set_idle(IdleCause::Other, ts),
+            "idle_prompt" if session.status != Status::Idle && !session.held => session.set_idle(IdleCause::Other, ts),
             _ => {}
         },
         "Elicitation" => {
@@ -365,8 +378,14 @@ mod tests {
         s.reconcile(10.0);
         assert_eq!(s.status, Status::Active);
         // A subagent's later tool call is not the main agent's hook.
+        // That subagent outlived the interrupt, so it still runs while the main agent waits.
         let mut s = run(&[turn[0].clone(), turn[1].clone(), json!({"hook_event_name": "PreToolUse", "tool_name": "Read", "agent_id": "a1"})]);
         s.stats.turn_ended_at = Some(1.5);
+        s.reconcile(10.0);
+        assert_eq!((s.status, s.idle_cause, s.detail.as_str()), (Status::Active, IdleCause::Interrupted, "waiting for your prompt · 1 subagent running"));
+        // A subagent last heard from before the interrupt stopped with the turn.
+        let mut s = run(&[turn[0].clone(), json!({"hook_event_name": "SubagentStart", "agent_id": "a1", "agent_type": "Explore"}), turn[1].clone()]);
+        s.stats.turn_ended_at = Some(2.5);
         s.reconcile(10.0);
         assert_eq!((s.status, s.idle_cause), (Status::Idle, IdleCause::Interrupted));
         // A background agent keeps working or asks approval after the main Stop, whose transcript
@@ -386,7 +405,7 @@ mod tests {
         s.stats.turn_ended_at = Some(2.4);
         s.stats.background = vec![(1.0, "cargo build".into())];
         s.reconcile(10.0);
-        assert_eq!((s.status, s.detail.as_str()), (Status::Active, "background: cargo build"));
+        assert_eq!((s.status, s.detail.as_str()), (Status::Active, "waiting for your prompt · background shell: cargo build"));
         s.stats.background.clear();
         s.reconcile(11.0);
         assert_eq!(s.status, Status::Active, "stays active until the follow-up turn's Stop");
@@ -467,7 +486,7 @@ mod tests {
         // A shell from the resumed process still counts.
         s.stats.background.push((5.0, "cargo build".into()));
         s.reconcile(11.0);
-        assert_eq!((s.status, s.detail.as_str()), (Status::Active, "background: cargo build"));
+        assert_eq!((s.status, s.detail.as_str()), (Status::Active, "waiting for your prompt · background shell: cargo build"));
         // Compaction keeps the same process, so its shells keep running.
         let mut s = run(&[json!({"hook_event_name": "Stop"}), start("compact")]);
         s.stats.background = vec![(0.5, "npm run dev".into())];
@@ -519,5 +538,162 @@ mod tests {
         apply(&mut sessions, &json!({"session_id": "n1", "ts": 2.0, "hook_event_name": "SessionStart", "source": "startup"}));
         assert_ne!(sessions["n1"].status, Status::Ended);
         assert_eq!(sessions["n1"].launch_set.len(), 2);
+    }
+
+    /// Applies `events` to the sessions at the given times, in order.
+    fn apply_all(sessions: &mut HashMap<String, Session>, events: &[(&str, f64, Value)]) {
+        for (id, ts, e) in events {
+            let mut e = e.clone();
+            e["session_id"] = json!(id);
+            e["ts"] = json!(ts);
+            apply(sessions, &e);
+        }
+    }
+
+    fn hook(event: &str) -> Value {
+        json!({"hook_event_name": event})
+    }
+
+    #[test]
+    fn a_running_subagent_keeps_a_waiting_session_active() {
+        let mut map = HashMap::new();
+        apply_all(&mut map, &[
+            ("s1", 0.0, hook("UserPromptSubmit")),
+            ("s1", 1.0, json!({"hook_event_name": "SubagentStart", "agent_id": "a1", "agent_type": "general-purpose"})),
+            ("s1", 2.0, hook("Stop")),
+        ]);
+        crate::model::reconcile_all(&mut map, 3.0);
+        let s = &map["s1"];
+        assert_eq!((s.status, s.detail.as_str()), (Status::Active, "waiting for your prompt · 1 subagent running"));
+        // Claude Code's idle reminder doesn't hide the running subagent.
+        apply_all(&mut map, &[("s1", 62.0, json!({"hook_event_name": "Notification", "notification_type": "idle_prompt"}))]);
+        crate::model::reconcile_all(&mut map, 62.5);
+        assert_eq!(map["s1"].status, Status::Active);
+        apply_all(&mut map, &[("s1", 100.0, json!({"hook_event_name": "SubagentStop", "agent_id": "a1"}))]);
+        crate::model::reconcile_all(&mut map, 101.0);
+        assert_eq!(map["s1"].status, Status::Active, "hooks may still be settling");
+        crate::model::reconcile_all(&mut map, 103.0);
+        let s = &map["s1"];
+        assert_eq!((s.status, s.idle_cause, s.detail.as_str()), (Status::Idle, IdleCause::Finished, ""));
+    }
+
+    #[test]
+    fn a_background_shell_keeps_a_waiting_session_active_until_it_ends() {
+        let mut map = HashMap::new();
+        apply_all(&mut map, &[("s1", 0.0, hook("UserPromptSubmit")), ("s1", 2.0, hook("Stop"))]);
+        map.get_mut("s1").unwrap().stats.background = vec![(1.0, "cargo build".into())];
+        crate::model::reconcile_all(&mut map, 3.0);
+        assert_eq!((map["s1"].status, map["s1"].detail.as_str()), (Status::Active, "waiting for your prompt · background shell: cargo build"));
+        map.get_mut("s1").unwrap().stats.background.clear();
+        crate::model::reconcile_all(&mut map, 10.0);
+        assert_eq!((map["s1"].status, map["s1"].idle_cause), (Status::Idle, IdleCause::Finished));
+    }
+
+    #[test]
+    fn a_follow_up_turn_without_a_prompt_hook_counts_as_work() {
+        // A task notification starts a turn: no UserPromptSubmit, only the transcript shows it.
+        let mut map = HashMap::new();
+        apply_all(&mut map, &[("s1", 0.0, hook("UserPromptSubmit")), ("s1", 2.0, hook("Stop"))]);
+        map.get_mut("s1").unwrap().stats.turn_ended_at = Some(2.4);
+        map.get_mut("s1").unwrap().stats.woke_at = Some(5.0);
+        crate::model::reconcile_all(&mut map, 6.0);
+        assert_eq!((map["s1"].status, map["s1"].detail.as_str()), (Status::Active, ""), "shown as working");
+        crate::model::reconcile_all(&mut map, 30.0);
+        assert_eq!(map["s1"].status, Status::Active, "until that turn ends");
+        apply_all(&mut map, &[("s1", 31.0, hook("Stop"))]);
+        map.get_mut("s1").unwrap().stats.turn_ended_at = Some(31.4);
+        crate::model::reconcile_all(&mut map, 40.0);
+        assert_eq!((map["s1"].status, map["s1"].idle_cause), (Status::Idle, IdleCause::Finished));
+    }
+
+    fn teammate(team: &str, name: &str, lead: Option<&str>) -> crate::model::Teammate {
+        crate::model::Teammate { team: team.into(), name: name.into(), lead: lead.map(str::to_string) }
+    }
+
+    /// An agent team's lead spawns teammates with the Agent tool. Each teammate is its own Claude
+    /// Code process with its own session id, so the lead gets no SubagentStart, only its own
+    /// PreToolUse and PostToolUse for the Agent call, then Stop and the idle reminder.
+    #[test]
+    fn a_working_teammate_keeps_its_waiting_lead_active() {
+        let lead = "bbe637fb-48b9-45b1-988b-8c0ab8c733e2";
+        let mut map = HashMap::new();
+        apply_all(&mut map, &[
+            (lead, 0.0, hook("UserPromptSubmit")),
+            (lead, 1.0, json!({"hook_event_name": "PreToolUse", "tool_name": "Agent"})),
+            (lead, 1.3, json!({"hook_event_name": "PostToolUse", "tool_name": "Agent"})),
+            ("r4", 1.5, json!({"hook_event_name": "SessionStart", "source": "startup"})),
+            ("r5", 1.5, json!({"hook_event_name": "SessionStart", "source": "startup"})),
+            (lead, 6.0, hook("Stop")),
+            ("r4", 7.0, json!({"hook_event_name": "PreToolUse", "tool_name": "Read"})),
+            ("r5", 7.0, json!({"hook_event_name": "PreToolUse", "tool_name": "Read"})),
+            (lead, 66.0, json!({"hook_event_name": "Notification", "notification_type": "idle_prompt"})),
+            ("other", 7.0, json!({"hook_event_name": "PreToolUse", "tool_name": "Read"})),
+        ]);
+        map.get_mut("r4").unwrap().stats.teammate = Some(teammate("session-bbe637fb", "stage-b-r4", Some(lead)));
+        // Without the team's config file, the default team name still names the lead.
+        map.get_mut("r5").unwrap().stats.teammate = Some(teammate("session-bbe637fb", "stage-b-r5", None));
+        // A teammate of another team doesn't count.
+        map.get_mut("other").unwrap().stats.teammate = Some(teammate("review", "x", Some("someone-else")));
+        crate::model::reconcile_all(&mut map, 70.0);
+        let s = &map[lead];
+        assert_eq!((s.status, s.detail.as_str()), (Status::Active, "waiting for your prompt · 2 teammates running"));
+        assert_eq!(s.teammates, ["stage-b-r4", "stage-b-r5"]);
+
+        apply_all(&mut map, &[("r4", 80.0, hook("Stop"))]);
+        crate::model::reconcile_all(&mut map, 80.5);
+        assert_eq!(map[lead].detail, "waiting for your prompt · 1 teammate running");
+        // The last teammate goes idle, but its process stays: the lead is done.
+        apply_all(&mut map, &[("r5", 90.0, hook("Stop"))]);
+        crate::model::reconcile_all(&mut map, 95.0);
+        let s = &map[lead];
+        assert_eq!((s.status, s.idle_cause, s.teammates.len()), (Status::Idle, IdleCause::Finished, 0));
+    }
+
+    #[test]
+    fn a_prompt_for_the_user_wins_over_running_work() {
+        let mut map = HashMap::new();
+        apply_all(&mut map, &[
+            ("s1", 0.0, hook("UserPromptSubmit")),
+            ("s1", 1.0, json!({"hook_event_name": "SubagentStart", "agent_id": "a1", "agent_type": "general-purpose"})),
+            ("s1", 2.0, json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash", "summary": "rm -rf target"})),
+        ]);
+        crate::model::reconcile_all(&mut map, 3.0);
+        assert_eq!((map["s1"].status, map["s1"].detail.as_str()), (Status::Approve, "Bash: rm -rf target"));
+        // A question asked while the main agent waits, through `jazari watch say --attention`.
+        apply_all(&mut map, &[("s1", 4.0, hook("Stop"))]);
+        crate::model::reconcile_all(&mut map, 5.0);
+        assert_eq!(map["s1"].status, Status::Active);
+        apply_all(&mut map, &[("s1", 6.0, json!({"hook_event_name": crate::channel::SAID_EVENT, "attention": true, "message": "need the key"}))]);
+        crate::model::reconcile_all(&mut map, 7.0);
+        assert_eq!((map["s1"].status, map["s1"].detail.as_str()), (Status::Question, "need the key"));
+    }
+
+    #[test]
+    fn no_done_alert_while_work_still_runs() {
+        let mut detector = crate::alerts::Detector::default();
+        let mut map = HashMap::new();
+        apply_all(&mut map, &[("s1", 0.0, hook("UserPromptSubmit"))]);
+        crate::model::reconcile_all(&mut map, 0.5);
+        detector.observe(map.values());
+        apply_all(&mut map, &[
+            ("s1", 1.0, json!({"hook_event_name": "SubagentStart", "agent_id": "a1", "agent_type": "general-purpose"})),
+            ("s1", 2.0, hook("Stop")),
+        ]);
+        crate::model::reconcile_all(&mut map, 2.5);
+        assert!(!detector.observe(map.values()).done, "the subagent still runs");
+        apply_all(&mut map, &[("s1", 50.0, json!({"hook_event_name": "SubagentStop", "agent_id": "a1"}))]);
+        crate::model::reconcile_all(&mut map, 53.0);
+        assert!(detector.observe(map.values()).done, "the last work ended");
+    }
+
+    #[test]
+    fn a_resume_drops_subagents_of_the_old_process() {
+        let mut map = HashMap::new();
+        apply_all(&mut map, &[
+            ("s1", 0.0, json!({"hook_event_name": "SubagentStart", "agent_id": "a1", "agent_type": "general-purpose"})),
+            ("s1", 1.0, json!({"hook_event_name": "SessionStart", "source": "resume"})),
+        ]);
+        crate::model::reconcile_all(&mut map, 5.0);
+        assert_eq!(map["s1"].status, Status::Idle);
     }
 }

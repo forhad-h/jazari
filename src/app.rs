@@ -1411,10 +1411,7 @@ impl App {
             }
         }
         // Every refresh, so a Stop that leaves a background shell never shows as idle.
-        let now = crate::now();
-        for s in self.sessions.values_mut() {
-            s.reconcile(now);
-        }
+        crate::model::reconcile_all(&mut self.sessions, crate::now());
         if let Some(found) = &self.workers_found {
             self.teams = workers::teams(&self.sessions, found);
         }
