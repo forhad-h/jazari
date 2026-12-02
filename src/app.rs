@@ -152,6 +152,9 @@ pub struct App {
     pub update: Option<crate::update::Notice>,
     /// Sounds and notifications for sessions that need the user or finish; `m` toggles.
     pub alerts_on: bool,
+    /// Whether the dashboard captures the mouse so the wheel scrolls it; `M` toggles. Off, the
+    /// terminal selects text with a drag.
+    pub mouse_wheel: bool,
     /// A failure to show in the footer, such as settings that couldn't be saved; the next key clears it.
     pub error: Option<String>,
     /// A success to show in the footer; the next key or `INFO_FOR` clears it.
@@ -732,6 +735,7 @@ impl App {
             usage: crate::usage::Usage::new(),
             update: None,
             alerts_on: crate::settings::alerts(),
+            mouse_wheel: crate::settings::mouse_wheel(),
             error: None,
             info: None,
             note_shown: None,
@@ -1379,6 +1383,7 @@ impl App {
         if let Some(settings) = self.settings.as_mut() {
             settings.tick();
             self.alerts_on = settings.snap.alerts;
+            self.mouse_wheel = settings.snap.mouse_wheel;
         }
         if let Some(watch) = self.build_watch.as_mut() {
             watch.poll();
@@ -1646,6 +1651,17 @@ impl App {
         }
     }
 
+    /// Switches between selecting text with a drag and scrolling with the wheel, saves the choice
+    /// with `save`, and says what happened. The run loop applies it to the terminal.
+    fn switch_mouse(&mut self, save: impl FnOnce(bool) -> anyhow::Result<()>) {
+        let (wheel, result) = mouse_switched(self.mouse_wheel, save);
+        self.mouse_wheel = wheel;
+        match result {
+            Ok(note) => self.info = Some(note.into()),
+            Err(e) => self.error = Some(e),
+        }
+    }
+
     /// Whether a text box or a waiting question has the keys, so `?` is typed or answers it instead
     /// of opening the key list.
     fn typing(&self) -> bool {
@@ -1804,6 +1820,7 @@ impl App {
                     self.error = Some(format!("couldn't save alerts setting: {e}"));
                 }
             }
+            (View::List, KeyCode::Char('M')) => self.switch_mouse(crate::settings::set_mouse_wheel),
             (View::List, KeyCode::Char('p')) => self.open_share(),
             (View::List, KeyCode::Char('P')) => self.toggle_pin(),
             (View::List | View::History, KeyCode::Char('y')) => self.copy_session_id(),
@@ -1867,9 +1884,10 @@ fn keys_list_key(open: bool, typing: bool, code: KeyCode) -> Option<bool> {
 type Tui = ratatui::Terminal<crate::term::Aligned<ratatui::backend::CrosstermBackend<std::io::Stdout>>>;
 
 /// ratatui's terminal setup (raw mode, alternate screen, panic hook), drawing through
-/// `term::Aligned` so complex-script text can't shift a row's columns. Mouse capture sends the wheel
-/// to jazari, so the terminal doesn't scroll its own history behind the dashboard.
-fn init_terminal() -> std::io::Result<Tui> {
+/// `term::Aligned` so complex-script text can't shift a row's columns. With `wheel`, mouse capture
+/// sends the wheel to jazari; without it, the terminal selects text with a drag and most terminals
+/// turn the wheel into ↑/↓ keys on the alternate screen.
+fn init_terminal(wheel: bool) -> std::io::Result<Tui> {
     drop(ratatui::init());
     static RELEASE_MOUSE_ON_PANIC: std::sync::Once = std::sync::Once::new();
     RELEASE_MOUSE_ON_PANIC.call_once(|| {
@@ -1879,7 +1897,9 @@ fn init_terminal() -> std::io::Result<Tui> {
             hook(info);
         }));
     });
-    let _ = execute!(std::io::stdout(), EnableMouseCapture);
+    if wheel {
+        let _ = execute!(std::io::stdout(), EnableMouseCapture);
+    }
     ratatui::Terminal::new(crate::term::Aligned::new(ratatui::backend::CrosstermBackend::new(std::io::stdout())))
 }
 
@@ -1897,6 +1917,27 @@ fn restore_codes() -> String {
     let _ = LeaveAlternateScreen.write_ansi(&mut codes);
     let _ = Show.write_ansi(&mut codes);
     codes
+}
+
+/// The mouse mode after `M` and the status line for it. The mode changes even when `save` fails,
+/// so the key always does what it says now.
+fn mouse_switched(wheel: bool, save: impl FnOnce(bool) -> anyhow::Result<()>) -> (bool, Result<&'static str, String>) {
+    let wheel = !wheel;
+    let note = if wheel { "mouse: the wheel scrolls, a drag no longer selects text (M to select text) " } else { "mouse: select text with a drag (M for wheel scrolling) " };
+    (wheel, save(wheel).map(|()| note).map_err(|e| format!("couldn't save mouse setting: {e}")))
+}
+
+/// Brings the terminal's mouse capture in line with `want`, sending a code only on a change.
+/// `on` is what the terminal has now. A failed write leaves `on` as it was, so the next call tries
+/// again.
+fn sync_mouse(on: &mut bool, want: bool, out: &mut impl std::io::Write) {
+    if *on == want {
+        return;
+    }
+    let sent = if want { execute!(out, EnableMouseCapture) } else { execute!(out, DisableMouseCapture) };
+    if sent.is_ok() {
+        *on = want;
+    }
 }
 
 /// Undoes `init_terminal`.
@@ -1971,10 +2012,10 @@ mod on_signal {
 
 /// Hands the terminal to the user's editor for `text`, then takes it back: a fresh terminal and what
 /// was saved.
-fn edit_suspended(text: &str, kind: &str, ext: &str) -> std::io::Result<(Tui, Result<String, String>)> {
+fn edit_suspended(text: &str, kind: &str, ext: &str, wheel: bool) -> std::io::Result<(Tui, Result<String, String>)> {
     restore_terminal();
     let edited = crate::share_view::edit_in_editor(text, kind, ext);
-    let terminal = init_terminal()?;
+    let terminal = init_terminal(wheel)?;
     let _ = execute!(std::io::stdout(), EnableBracketedPaste);
     Ok((terminal, edited))
 }
@@ -1986,12 +2027,15 @@ pub fn run() -> anyhow::Result<()> {
     app.workers = Some(workers::Watch::start());
     app.refresh();
     on_signal::install();
-    let mut terminal = init_terminal()?;
+    let mut terminal = init_terminal(app.mouse_wheel)?;
+    // What the terminal has now; `sync_mouse` follows `app.mouse_wheel` from it.
+    let mut mouse_on = app.mouse_wheel;
     app.cell_aspect = crate::ui::cell_aspect(terminal.backend_mut().window_size().ok());
     // Bracketed paste, so a pasted newline while editing the share line doesn't confirm it.
     let _ = execute!(std::io::stdout(), EnableBracketedPaste);
     let result = (|| -> anyhow::Result<()> {
         loop {
+            sync_mouse(&mut mouse_on, app.mouse_wheel, &mut std::io::stdout());
             terminal.draw(|f| crate::ui::draw(f, &app))?;
             app.after_draw();
             if event::poll(Duration::from_millis(250))? {
@@ -2013,14 +2057,16 @@ pub fn run() -> anyhow::Result<()> {
                         Action::Quit => return Ok(()),
                         Action::EditPost(text) => {
                             let edited;
-                            (terminal, edited) = edit_suspended(&text, "post", ".txt")?;
+                            (terminal, edited) = edit_suspended(&text, "post", ".txt", app.mouse_wheel)?;
+                            mouse_on = app.mouse_wheel;
                             if let Some(share) = app.share.as_mut() {
                                 share.edited_post(edited);
                             }
                         }
                         Action::EditPrompt(text) => {
                             let edited;
-                            (terminal, edited) = edit_suspended(&text, "prompt", ".md")?;
+                            (terminal, edited) = edit_suspended(&text, "prompt", ".md", app.mouse_wheel)?;
+                            mouse_on = app.mouse_wheel;
                             if let Some(view) = app.prompt_view.as_mut() {
                                 view.edited(edited);
                             }
@@ -2119,6 +2165,57 @@ mod tests {
         }
         let at = |code: &str| text.find(code).unwrap();
         assert!(at("?1000l") < at("?1049l") && at("?2004l") < at("?1049l"), "the alternate screen is left last");
+    }
+
+    #[test]
+    fn m_switches_the_mouse_mode_and_saves_it() {
+        let saved = std::cell::RefCell::new(Vec::new());
+        let save = |on: bool| {
+            saved.borrow_mut().push(on);
+            Ok(())
+        };
+        let (wheel, note) = mouse_switched(false, save);
+        assert!(wheel, "the default is to select text, so the first M turns the wheel on");
+        assert!(note.unwrap().contains("wheel scrolls"));
+        let (wheel, note) = mouse_switched(wheel, save);
+        assert!(!wheel);
+        assert!(note.unwrap().starts_with("mouse: select text with a drag (M for wheel scrolling)"));
+        assert_eq!(*saved.borrow(), [true, false]);
+        let (wheel, note) = mouse_switched(false, |_| anyhow::bail!("disk full"));
+        assert!(wheel, "a failed save still switches the mode");
+        assert!(note.unwrap_err().contains("disk full"));
+    }
+
+    #[test]
+    fn the_terminal_follows_the_mouse_mode_and_sends_a_code_only_on_a_change() {
+        let mut out = Vec::new();
+        let mut on = false;
+        sync_mouse(&mut on, false, &mut out);
+        assert!(out.is_empty() && !on, "select text is already what the terminal has");
+        sync_mouse(&mut on, true, &mut out);
+        let sent = String::from_utf8(std::mem::take(&mut out)).unwrap();
+        assert!(on && sent.contains("?1000h") && sent.contains("?1006h"), "{sent:?}");
+        sync_mouse(&mut on, true, &mut out);
+        assert!(out.is_empty());
+        sync_mouse(&mut on, false, &mut out);
+        let sent = String::from_utf8(std::mem::take(&mut out)).unwrap();
+        assert!(!on && sent.contains("?1000l") && sent.contains("?1006l"), "{sent:?}");
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_mouse_mode_to_be_tried_again() {
+        struct Broken;
+        impl std::io::Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("closed"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("closed"))
+            }
+        }
+        let mut on = false;
+        sync_mouse(&mut on, true, &mut Broken);
+        assert!(!on);
     }
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";

@@ -123,8 +123,22 @@ pub fn set_skill_check(on: bool) -> anyhow::Result<()> {
     save("skill_check", json!(on))
 }
 
+fn mouse_wheel_at(path: &Path) -> bool {
+    load_at(path).get("mouse_wheel").and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// Whether the dashboard captures the mouse so the wheel scrolls it (off unless turned on). Off,
+/// the terminal selects text with a drag, and most terminals turn the wheel into ↑/↓ keys.
+pub fn mouse_wheel() -> bool {
+    mouse_wheel_at(&path())
+}
+
+pub fn set_mouse_wheel(on: bool) -> anyhow::Result<()> {
+    save("mouse_wheel", json!(on))
+}
+
 /// Preferences an export carries; anything else in the file stays on this machine.
-const PORTABLE: &[&str] = &["retention_days", "alerts", "context_warning_pct", "context_block_pct", "usage_warning_pct", "usage_block_pct", "rules", "launch_mode", "generator_model", "skill_check"];
+const PORTABLE: &[&str] = &["retention_days", "alerts", "context_warning_pct", "context_block_pct", "usage_warning_pct", "usage_block_pct", "rules", "launch_mode", "generator_model", "skill_check", "mouse_wheel"];
 
 /// Where versions before 0.4 kept the retention.
 fn legacy_retention_path() -> PathBuf {
@@ -337,6 +351,17 @@ mod tests {
         assert!(!legacy.exists(), "old file removed");
         set_at(&file, "retention_days", json!(0)).unwrap();
         assert_eq!(retention_days_at(&file, &legacy), Some(0), "0 keeps forever");
+        std::fs::remove_dir_all(file.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn the_mouse_defaults_to_selecting_text() {
+        let (file, _) = temp("mouse-wheel");
+        assert!(!mouse_wheel_at(&file), "a missing file means: select text");
+        set_at(&file, "mouse_wheel", json!(true)).unwrap();
+        assert!(mouse_wheel_at(&file));
+        set_at(&file, "mouse_wheel", json!(false)).unwrap();
+        assert!(!mouse_wheel_at(&file));
         std::fs::remove_dir_all(file.parent().unwrap()).ok();
     }
 

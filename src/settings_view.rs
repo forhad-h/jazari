@@ -21,6 +21,8 @@ use std::sync::mpsc::{Receiver, channel};
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
     pub alerts: bool,
+    /// The mouse wheel scrolls the dashboard; off, a drag selects text.
+    pub mouse_wheel: bool,
     pub launch_mode: Choice,
     pub command_check: bool,
     pub osv: bool,
@@ -59,6 +61,7 @@ impl Snapshot {
         let risk = crate::risk::Config::load();
         Snapshot {
             alerts: crate::settings::alerts(),
+            mouse_wheel: crate::settings::mouse_wheel(),
             launch_mode: crate::settings::launch_mode(),
             command_check: risk.enabled,
             osv: risk.osv,
@@ -94,6 +97,7 @@ impl Snapshot {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Id {
     Alerts,
+    Mouse,
     LaunchMode,
     CommandCheck,
     Osv,
@@ -136,6 +140,7 @@ pub struct Row {
 /// The rows in the order shown. Rows of one area stay together.
 pub const ROWS: &[Row] = &[
     Row { id: Id::Alerts, area: "Dashboard", name: "Alerts", help: "Sounds and notifications when a session needs you or the machine is in trouble. The `m` key in the list does the same." },
+    Row { id: Id::Mouse, area: "Dashboard", name: "Mouse (M)", help: "Select text: a drag selects text and Cmd+C copies it; most terminals turn the wheel into ↑/↓. Wheel scrolling: jazari captures the mouse so the wheel scrolls it, and a drag no longer selects (hold Shift, or Option in macOS Terminal and iTerm2, in terminals that allow it). The `M` key in the list does the same." },
     Row { id: Id::LaunchMode, area: "Dashboard", name: "Launch command (c)", help: "What `c` copies: a command for one session, a command for an agent team, or only the path of the prompts file." },
     Row { id: Id::CommandCheck, area: "Safety", name: "Command check", help: "Checks each tool call before it runs and stops risky commands. Turning it off asks for Touch ID or your password." },
     Row { id: Id::Osv, area: "Safety", name: "OSV package lookups", help: "Looks up the names of packages that a session installs in the OSV database of known bad packages. Turning it off asks for Touch ID or your password." },
@@ -172,6 +177,7 @@ pub const ROWS: &[Row] = &[
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Write {
     Alerts(bool),
+    MouseWheel(bool),
     LaunchMode(Choice),
     CommandCheck(bool),
     Osv(bool),
@@ -211,6 +217,11 @@ fn next_pct(now: Option<u32>, steps: &[u32]) -> Option<u32> {
     }
 }
 
+/// The mouse setting as shown here and in the list's status line.
+pub fn mouse_label(wheel: bool) -> &'static str {
+    if wheel { "scroll with the wheel" } else { "select text" }
+}
+
 fn on_off(on: bool) -> &'static str {
     if on { "on" } else { "off" }
 }
@@ -223,6 +234,7 @@ fn pct_label(p: Option<u32>) -> String {
 pub fn value(id: Id, s: &Snapshot) -> String {
     match id {
         Id::Alerts => on_off(s.alerts).into(),
+        Id::Mouse => mouse_label(s.mouse_wheel).into(),
         Id::LaunchMode => s.launch_mode.title().into(),
         Id::CommandCheck => on_off(s.command_check).into(),
         Id::Osv => on_off(s.osv).into(),
@@ -264,6 +276,7 @@ pub fn value(id: Id, s: &Snapshot) -> String {
 pub fn next(id: Id, s: &Snapshot) -> Option<Write> {
     Some(match id {
         Id::Alerts => Write::Alerts(!s.alerts),
+        Id::Mouse => Write::MouseWheel(!s.mouse_wheel),
         Id::LaunchMode => Write::LaunchMode(s.launch_mode.step(1)),
         Id::CommandCheck => Write::CommandCheck(!s.command_check),
         Id::Osv => Write::Osv(!s.osv),
@@ -312,7 +325,7 @@ pub fn needs_presence(w: Write, s: &Snapshot) -> bool {
         Write::Block(p) => later(s.block, p),
         Write::UsageWarn(p) => later(s.usage_warn, p),
         Write::UsageBlock(p) => later(s.usage_block, p),
-        Write::Alerts(_) | Write::LaunchMode(_) | Write::Resume | Write::HandoffPick(_) | Write::FocusAuto(_) => false,
+        Write::Alerts(_) | Write::MouseWheel(_) | Write::LaunchMode(_) | Write::Resume | Write::HandoffPick(_) | Write::FocusAuto(_) => false,
     }
 }
 
@@ -338,6 +351,7 @@ pub fn write_command(w: Write) -> String {
         Write::FocusAuto(on) => format!("jazari watch focus --auto {}", on_off(on)),
         Write::AutoSwitch(on) => format!("jazari build claude auto-switch {}", on_off(on)),
         Write::Alerts(_) => "press m in the list".into(),
+        Write::MouseWheel(_) => "press M in the list".into(),
         Write::LaunchMode(_) => "choose it in the c picker".into(),
     }
 }
@@ -384,6 +398,7 @@ fn apply(w: Write) -> anyhow::Result<()> {
     use serde_json::json;
     match w {
         Write::Alerts(on) => crate::settings::set_alerts(on),
+        Write::MouseWheel(on) => crate::settings::set_mouse_wheel(on),
         Write::LaunchMode(c) => crate::settings::set_launch_mode(c),
         Write::CommandCheck(on) => crate::risk::set_field("enabled", json!(on)),
         Write::Osv(on) => crate::risk::set_field("osv", json!(on)),
@@ -507,6 +522,7 @@ fn after(id: Id, w: Write, s: &Snapshot) -> String {
     let mut s = s.clone();
     match w {
         Write::Alerts(v) => s.alerts = v,
+        Write::MouseWheel(v) => s.mouse_wheel = v,
         Write::LaunchMode(v) => s.launch_mode = v,
         Write::CommandCheck(v) => s.command_check = v,
         Write::Osv(v) => s.osv = v,
@@ -633,6 +649,7 @@ mod tests {
                 let mut snap = s.lock().unwrap();
                 match write {
                     Write::Alerts(v) => snap.alerts = v,
+                    Write::MouseWheel(v) => snap.mouse_wheel = v,
                     Write::CommandCheck(v) => snap.command_check = v,
                     Write::Warn(v) => snap.warn = v,
                     Write::Pause => snap.paused = true,
@@ -681,6 +698,19 @@ mod tests {
         assert!(f.asked.lock().unwrap().is_empty());
         assert!(!v.snap.alerts, "the view shows the value read after the write");
         assert_eq!(v.note.as_deref(), Some("Saved: Alerts: off"));
+    }
+
+    #[test]
+    fn the_mouse_row_starts_on_select_text_and_switches_without_touch_id() {
+        let (mut v, f) = fake(safe(), true, false);
+        select(&mut v, Id::Mouse);
+        assert_eq!(value(Id::Mouse, &v.snap), "select text");
+        assert!(v.on_key(KeyCode::Enter));
+        settle(&mut v);
+        assert_eq!(*f.writes.lock().unwrap(), vec![Write::MouseWheel(true)]);
+        assert!(f.asked.lock().unwrap().is_empty());
+        assert_eq!(value(Id::Mouse, &v.snap), "scroll with the wheel");
+        assert_eq!(v.note.as_deref(), Some("Saved: Mouse (M): scroll with the wheel"));
     }
 
     #[test]
