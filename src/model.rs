@@ -54,6 +54,10 @@ pub enum IdleCause {
 /// How long a turn end with no later hook waits for a late Stop before it counts as an interrupt.
 const INTERRUPT_GRACE_SECS: f64 = 2.0;
 
+/// A subagent or teammate that has sent no hook for this long no longer counts as running work:
+/// its stop may never have reached jazari.
+const SILENT_WORK_SECS: f64 = 15.0 * 60.0;
+
 /// The start of the `now` line while the main agent waits and other work still runs.
 pub const WAITING: &str = "waiting for your prompt";
 
@@ -650,7 +654,7 @@ impl Session {
                 a.running = false;
             }
         }
-        let work = self.work();
+        let work = self.work(now);
         if work.is_some() {
             self.work_seen = now;
         }
@@ -681,9 +685,9 @@ impl Session {
 
     /// What still runs that this session started, for its `now` line: teammates and subagents
     /// that work, then background shells. None when nothing runs.
-    pub fn work(&self) -> Option<String> {
+    pub fn work(&self, now: f64) -> Option<String> {
         let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
-        let agents = self.subagents.values().filter(|a| a.running).count();
+        let agents = self.subagents.values().filter(|a| a.running && now - a.last_seen < SILENT_WORK_SECS).count();
         let mut parts = Vec::new();
         match (self.teammates.len(), agents) {
             (0, 0) => {}
@@ -871,13 +875,15 @@ impl Session {
 
 /// Reconciles every session's status. An agent team's teammate is its own Claude Code session, and
 /// its lead counts it as running work while it works. So teammates go first, then their leads.
+/// A teammate whose process is gone has ended, and one that has sent no hook for a long time
+/// no longer counts.
 pub fn reconcile_all(sessions: &mut HashMap<String, Session>, now: f64) {
     for s in sessions.values_mut().filter(|s| s.stats.teammate.is_some()) {
         s.reconcile(now);
     }
     let working: Vec<&Teammate> = sessions
         .values()
-        .filter(|s| s.status.group() == 0)
+        .filter(|s| s.status.group() == 0 && now - s.last_event < SILENT_WORK_SECS)
         .filter_map(|s| s.stats.teammate.as_ref())
         .collect();
     let mut teammates: HashMap<String, Vec<String>> = HashMap::new();

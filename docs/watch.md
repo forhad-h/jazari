@@ -119,7 +119,8 @@ session stays ACTIVE if it started work that still runs:
 The `now` line then says what runs. Examples: `waiting for your prompt · 2 teammates and 1
 subagent running`, or `waiting for your prompt · background shell: cargo build`. After the last of
 them ends, the session goes back to IDLE. A teammate that waits for its next message counts as
-idle, even when its Claude Code pane stays open. A session that waits for your approval or your
+idle, even when its Claude Code pane stays open. A subagent or teammate that has sent no hook for
+15 minutes no longer counts, because its stop might not have reached jazari. A session that waits for your approval or your
 answer shows APPROVE or QUESTION instead. The pinned window and `jazari watch status` show the same
 status.
 

@@ -650,6 +650,34 @@ mod tests {
     }
 
     #[test]
+    fn silent_subagents_and_teammates_stop_counting_after_15_minutes() {
+        let lead = "bbe637fb-48b9";
+        let mut map = HashMap::new();
+        apply_all(&mut map, &[
+            (lead, 0.0, hook("UserPromptSubmit")),
+            (lead, 1.0, json!({"hook_event_name": "SubagentStart", "agent_id": "a1", "agent_type": "general-purpose"})),
+            (lead, 2.0, hook("Stop")),
+            ("t1", 1.5, json!({"hook_event_name": "PreToolUse", "tool_name": "Read"})),
+        ]);
+        map.get_mut("t1").unwrap().stats.teammate = Some(teammate("session-bbe637fb", "r4", Some(lead)));
+        crate::model::reconcile_all(&mut map, 14.0 * 60.0);
+        assert_eq!(map[lead].detail, "waiting for your prompt · 1 teammate and 1 subagent running");
+        // Neither has sent a hook for 15 minutes: their stops never reached jazari.
+        crate::model::reconcile_all(&mut map, 16.0 * 60.0);
+        let s = &map[lead];
+        assert_eq!((s.status, s.idle_cause), (Status::Idle, IdleCause::Finished));
+        // A hook from the subagent counts it again.
+        apply_all(&mut map, &[(lead, 1000.0, json!({"hook_event_name": "PreToolUse", "tool_name": "Read", "agent_id": "a1"}))]);
+        crate::model::reconcile_all(&mut map, 1001.0);
+        assert_eq!(map[lead].detail, "waiting for your prompt · 1 subagent running");
+        // A teammate whose process is gone has ended and doesn't count.
+        apply_all(&mut map, &[("t1", 1002.0, json!({"hook_event_name": "PreToolUse", "tool_name": "Read"}))]);
+        map.get_mut("t1").unwrap().set_status(Status::Ended, 1003.0);
+        crate::model::reconcile_all(&mut map, 1004.0);
+        assert_eq!(map[lead].teammates.len(), 0);
+    }
+
+    #[test]
     fn a_prompt_for_the_user_wins_over_running_work() {
         let mut map = HashMap::new();
         apply_all(&mut map, &[
