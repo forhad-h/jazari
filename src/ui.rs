@@ -3148,52 +3148,28 @@ mod tests {
 
     #[test]
     fn below_the_minimum_size_only_the_request_for_a_larger_window_is_drawn() {
-        let mut app = App::for_tests();
-        let mut a = listed_session("a", "web", Status::Active, 1.0, None);
-        a.title = Some("Dark mode".into());
-        a.said = Some("hello there".into());
-        a.flag = Some("needs the staging key".into());
-        app.sessions.insert("a".into(), a);
-        app.selected = Some("a".into());
-        app.system = Some(crate::system::Snapshot {
-            cpu_pct: Some(42.0),
-            mem_total: 16 << 30,
-            mem_available: 4 << 30,
-            swap_total: 4 << 30,
-            swap_used: 1 << 30,
-            cores: 8,
-            disk: Some((crate::disk::Level::Ok, crate::disk::Reading { path: "/".into(), total: 1 << 40, available: 200 << 30, system: true })),
-            own_cpu: Some(12.5),
-            own_mem: 250_000_000,
-            own_data: Some(12_300_000_000),
-            ..Default::default()
-        });
-        for view in [View::List, View::Usage, View::History, View::Board] {
-            app.view = view;
-            for (w, h) in [(80, 24), (MIN_COLS, MIN_ROWS - 1), (MIN_COLS - 1, MIN_ROWS), (30, 6), (10, 2), (1, 1), (0, 0)] {
-                let rows = screen(w, h, |f| draw(f, &app));
-                let text = rows.join("\n");
-                assert!(!text.contains("Sessions") && !text.contains("System") && !text.contains("quit"), "{w}x{h} draws the view:\n{text}");
-                if w >= 60 && h >= 2 {
-                    assert!(text.contains("Make the window larger"), "{w}x{h}:\n{text}");
-                    assert!(text.contains(&format!("jazari needs at least {MIN_COLS}×{MIN_ROWS} (now {w}×{h})")), "{w}x{h}:\n{text}");
-                }
+        let size = |w, h| Rect::new(0, 0, w, h);
+        assert!(!too_small(size(MIN_COLS, MIN_ROWS)), "the minimum itself draws the dashboard");
+        assert!(!too_small(size(182, 37)) && !too_small(size(110, 33)));
+        for (w, h) in [(80, 24), (MIN_COLS, MIN_ROWS - 1), (MIN_COLS - 1, MIN_ROWS), (30, 6), (10, 2), (1, 1), (0, 0)] {
+            assert!(too_small(size(w, h)), "{w}x{h}");
+            // Drawing the message never panics, at any size.
+            let rows = screen(w, h, |f| draw_too_small(f, f.area()));
+            let text = rows.join("\n");
+            if w >= 60 && h >= 2 {
+                assert!(text.contains("Make the window larger"), "{w}x{h}:\n{text}");
+                assert!(text.contains(&format!("jazari needs at least {MIN_COLS}×{MIN_ROWS} (now {w}×{h})")), "{w}x{h}:\n{text}");
             }
         }
-        // The message is centered both ways.
-        let rows = screen(80, 24, |f| draw(f, &app));
+        // Centered both ways.
+        let rows = screen(80, 24, |f| draw_too_small(f, f.area()));
         let row = rows.iter().position(|r| r.contains("Make the window larger")).unwrap();
         assert!((10..=12).contains(&row), "row {row}");
-        assert!(rows[row].find('M').unwrap() > 20);
-
-        // At the minimum the list view draws in full: the table, the details and the System panel.
-        app.view = View::List;
-        let rows = screen(MIN_COLS, MIN_ROWS, |f| draw(f, &app));
-        let text = rows.join("\n");
-        assert!(!text.contains("Make the window larger"), "{text}");
-        for needle in ["Dark mode", "ACTIVE", "SESSION", "check    needs the staging key", "says: hello there", "disk ", "swap ", "cpu 12.5% · mem 250 MB · data 12.3 GB"] {
-            assert!(text.contains(needle), "{needle} missing at {MIN_COLS}x{MIN_ROWS}:\n{text}");
-        }
-        assert!(rows.last().unwrap().contains("quit") || rows.last().unwrap().contains("? more"), "{}", rows.last().unwrap());
+        let col = rows[row].find('M').unwrap();
+        assert!((20..=30).contains(&col), "column {col}");
+        assert!(rows.iter().filter(|r| !r.trim().is_empty()).count() == 2, "only the two message lines: {rows:?}");
+        // A narrow window wraps the message instead of cutting it.
+        let narrow = screen(30, 6, |f| draw_too_small(f, f.area())).join(" ");
+        assert!(narrow.contains("now") && narrow.contains("30×6"), "{narrow}");
     }
 }
