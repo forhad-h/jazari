@@ -107,13 +107,33 @@ A session can type keys into the dashboard, so the view sorts changes by how saf
 
 Changes go through the same code as the matching command, so `jazari watch actions` lists them.
 
+## Idle and active
+
+A session is IDLE only when nothing in it runs. While its main agent waits for your prompt, the
+session stays ACTIVE if it started work that still runs:
+
+- a teammate of an agent team that works now, in its own Claude Code session
+- a subagent, also one that Claude started in the background
+- a background shell
+
+The `now` line then says what runs. Examples: `waiting for your prompt · 2 teammates and 1
+subagent running`, or `waiting for your prompt · background shell: cargo build`. After the last of
+them ends, the session goes back to IDLE. A teammate that waits for its next message counts as
+idle, even when its Claude Code pane stays open. A subagent or teammate that has sent no hook for
+15 minutes no longer counts, because its stop might not have reached jazari. A session that waits for your approval or your
+answer shows APPROVE or QUESTION instead. The pinned window and `jazari watch status` show the same
+status.
+
+After you approve a prompt from jazari, the session shows ACTIVE at once. After you approve a Bash
+command at the terminal, it shows ACTIVE within about a second, when the command starts.
+
 ## Alerts
 
 While the dashboard is open, it plays a sound when a session starts waiting on you. The states are
 QUESTION or APPROVE. It plays another sound when a session finishes its work. It also shows a
 desktop notification that names the project and what it is waiting on. If you press Esc or
-interrupt a turn, that doesn't count as finishing. A session that leaves a background shell
-running finishes only when that work is done. `m` turns alerts off and on. jazari keeps the choice
+interrupt a turn, that doesn't count as finishing. A session that still has work running
+finishes only when that work is done. `m` turns alerts off and on. jazari keeps the choice
 in `~/.jazari/settings.json`.
 
 macOS uses its Ping and Glass sounds. It shows notifications on the lock screen if Script Editor

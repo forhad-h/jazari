@@ -16,6 +16,8 @@ GitHub release. Keep each bullet to one short line.
 - Near the usage caps, a task waits for its own model and never runs on a weaker one
 - Evaluation results move the model of each kind of task up or down; this replaces the per-role upgrade
 - The Build view and `jazari build tasks` show each task's model, effort and why
+- A session stays ACTIVE while its teammates, subagents or background shells still run
+- After an approval, a session shows ACTIVE when the approved command starts, not when it ends
 
 ## 1.1.12 - 2026-12-02
 
