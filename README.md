@@ -90,6 +90,7 @@ jazari build status                                                  # products,
 | `c` / `C` | in the Build view: chat about the selected task / the product |
 | `S` | in the Build view: start or stop the supervisor |
 | `,` | settings |
+| `M` | mouse: select text with a drag, or scroll with the wheel |
 | `D` | disk cleanup |
 | `?` | every key of the current view |
 | `q` | quit |

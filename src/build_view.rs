@@ -1062,6 +1062,9 @@ pub fn task_step(t: &TaskRow, now: f64) -> String {
             if t.attempts > 0 {
                 parts.push(format!("try {}", t.attempts + 1));
             }
+            if let Some((label, _)) = t.model_why.as_deref().and_then(|w| w.split_once(": ")) {
+                parts.push(label.to_string());
+            }
             parts.push(format!("running for {}", crate::ui::fmt_duration(now - t.updated)));
             parts.join(", ")
         }
@@ -1073,6 +1076,8 @@ pub fn task_step(t: &TaskRow, now: f64) -> String {
         },
         "failed" if !t.summary.trim().is_empty() => first(&t.summary),
         "failed" => "failed, with no reason given".into(),
+        // The model the task will run with and why, or why it waits for its model.
+        "queued" => t.model_why.clone().unwrap_or_default(),
         _ => String::new(),
     }
 }
@@ -1206,6 +1211,7 @@ mod tests {
             kind: "work".into(),
             round: 0,
             attempts: 0,
+            model_why: None,
         }
     }
 
@@ -1253,6 +1259,11 @@ mod tests {
         assert_eq!(task_step(&row(5, "failed", None, None), 0.0), "failed, with no reason given");
         assert_eq!(task_step(&TaskRow { summary: "set aside until the founder says how to go on".into(), ..row(6, "blocked", None, None) }, 0.0), "set aside until the founder says how to go on");
         assert_eq!(task_step(&row(7, "queued", None, None), 0.0), "");
+        let auth = || Some("Opus · high: touches auth".to_string());
+        assert_eq!(task_step(&TaskRow { model_why: auth(), ..row(8, "queued", None, None) }, 0.0), "Opus · high: touches auth");
+        let paused = Some("paused: Opus needed, 5h window resets in 1h 20m".to_string());
+        assert_eq!(task_step(&TaskRow { model_why: paused, ..row(9, "queued", None, None) }, 0.0), "paused: Opus needed, 5h window resets in 1h 20m");
+        assert_eq!(task_step(&TaskRow { model_why: auth(), updated: 0.0, ..row(10, "running", None, None) }, 60.0), "building, Opus · high, running for 1m");
     }
 
     #[test]

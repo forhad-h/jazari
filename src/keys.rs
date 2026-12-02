@@ -69,6 +69,7 @@ pub struct ListState {
     pub pinned: bool,
     pub workers_folded: bool,
     pub alerts_on: bool,
+    pub mouse_wheel: bool,
     pub sort: String,
 }
 
@@ -85,6 +86,7 @@ impl ListState {
             pinned: app.pin.is_some(),
             workers_folded: app.workers_folded,
             alerts_on: app.alerts_on,
+            mouse_wheel: app.mouse_wheel,
             sort: app.sort.label().to_string(),
         }
     }
@@ -121,6 +123,7 @@ pub fn list(st: &ListState) -> Vec<Key> {
         Key::new("a", if st.show_ended { "hide ended" } else { "show ended" }, 28),
         Key::new("w", if st.workers_folded { "show jazari" } else { "hide jazari" }, 29),
         Key::new("m", format!("alerts: {}", if st.alerts_on { "on" } else { "off" }), 30),
+        Key::new("M", format!("mouse: {}", crate::settings_view::mouse_label(st.mouse_wheel)), 31),
         Key::new("s/S", format!("sort: {}", st.sort), 31),
         Key::new("g/G", "top/bottom", 32),
         Key::new("q", "quit", LEAVE),
@@ -214,6 +217,13 @@ mod tests {
         let (shown, more) = footer(&table);
         assert_eq!(shown.len(), FOOTER_MAX);
         assert!(more && shown.last().is_some_and(|k| k.keys == "q"));
+    }
+
+    #[test]
+    fn the_list_names_the_mouse_key_with_the_current_mode() {
+        let label = |wheel| list(&ListState { mouse_wheel: wheel, ..Default::default() }).into_iter().find(|k| k.keys == "M").map(|k| k.label);
+        assert_eq!(label(false).as_deref(), Some("mouse: select text"));
+        assert_eq!(label(true).as_deref(), Some("mouse: scroll with the wheel"));
     }
 
     /// The chars a table names: `s/S` names `s` and `S`, `1-4` names 1 to 4, and `↑↓` names `j`
