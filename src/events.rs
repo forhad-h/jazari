@@ -678,6 +678,23 @@ mod tests {
     }
 
     #[test]
+    fn a_teammate_whose_tools_keep_running_is_never_stale() {
+        let lead = "bbe637fb-48b9";
+        let mut map = HashMap::new();
+        apply_all(&mut map, &[
+            (lead, 0.0, hook("UserPromptSubmit")),
+            (lead, 2.0, hook("Stop")),
+            ("t1", 1.0, hook("UserPromptSubmit")),
+            ("t1", 600.0, json!({"hook_event_name": "PreToolUse", "tool_name": "Bash"})),
+            ("t1", 1500.0, json!({"hook_event_name": "PostToolUse", "tool_name": "Bash"})),
+        ]);
+        map.get_mut("t1").unwrap().stats.teammate = Some(teammate("session-bbe637fb", "r4", Some(lead)));
+        // Its turn started 25 minutes ago, but its last hook came 1 minute ago.
+        crate::model::reconcile_all(&mut map, 1560.0);
+        assert_eq!((map[lead].status, map[lead].detail.as_str()), (Status::Active, "waiting for your prompt · 1 teammate running"));
+    }
+
+    #[test]
     fn a_prompt_for_the_user_wins_over_running_work() {
         let mut map = HashMap::new();
         apply_all(&mut map, &[
