@@ -106,8 +106,9 @@ A session can type keys into the dashboard, so the view sorts changes by how saf
   - Turn auto-clean or auto-clean tier B on, because it then deletes files on its own.
   - Make auto-clean start at the earlier notice level, because it then deletes files sooner.
 
-  On a computer without Touch ID (Linux and Windows), the view shows the command to run in a
-  terminal instead.
+  On Linux, the check is the desktop's password dialog (polkit). It asks for the password of an
+  administrator, which is your own password when you are in the `sudo` group. Without a desktop
+  (for example over SSH), and on Windows, the view shows the command to run in a terminal instead.
 - Some settings are only shown, with the command that changes them. `jazari watch answering` can be
   changed only from a terminal outside Claude Code. A shorter history retention deletes history.
   Models, disk limits and Build settings are free text or belong to the Build view.
