@@ -10,8 +10,10 @@ until you set it up, and nothing is sent anywhere before that.
 1. Create a bot with [@BotFather](https://t.me/BotFather) (`/newbot`), and send it `/setjoingroups`
    → Disable so it can't be added to groups.
 2. Save the bot token where jazari reads it, without it passing through a command line or a chat.
-   - On macOS, use the Keychain: `security add-generic-password -a "$USER" -s jazari-telegram-token -w`.
-   - Elsewhere, set `JAZARI_TELEGRAM_TOKEN`.
+   - Run `jazari build telegram add default` and paste the token. jazari saves it in the macOS
+     Keychain, or on Linux in the Secret Service (GNOME Keyring or KWallet) through `secret-tool`.
+     On Debian and Ubuntu, `sudo apt install libsecret-tools` installs `secret-tool`.
+   - Without a secret store, set `JAZARI_TELEGRAM_TOKEN` in the environment that runs jazari.
 3. Pair your chat: `jazari build telegram pair` shows a one-time code of 10 letters and digits,
    such as `ABCDE-FGHJK`. Send that code to the bot in a private chat within 10 minutes. Case,
    spaces and the dash do not matter. Each chat gets one try. Messages that are not shaped like a
@@ -37,8 +39,10 @@ jazari build telegram remove old     # remove a bot that is not in use, with its
 ```
 
 - `add` reads the token with hidden typing, or as one line from a pipe. It asks Telegram for the
-  bot's name and saves the token in the Keychain as `jazari-telegram-token.<id>`. On other systems,
-  set `JAZARI_TELEGRAM_TOKEN_<ID>` instead.
+  bot's name and saves the token in the Keychain, or in the Secret Service on Linux, as
+  `jazari-telegram-token.<id>`. Without a secret store, set `JAZARI_TELEGRAM_TOKEN_<ID>`, then
+  run `add` and paste the same token: jazari saves the name and reads the token from the
+  environment.
 - `use` works only for a bot that is paired. It runs these steps:
   1. It saves the new bot as the bot in use.
   2. Through the old bot, it edits each card that still waits for you. The buttons go, and a new
