@@ -1,6 +1,6 @@
 //! Secrets jazari needs (the Telegram bot token, the paired chat, the Claude login token for
 //! workers). On macOS they live in the login Keychain. On Linux and the BSDs they live in the
-//! Secret Service (GNOME Keyring or KWallet) through `secret-tool`. An environment variable
+//! Secret Service (GNOME Keyring or KWallet), reached over D-Bus. An environment variable
 //! overrides the store, and is the only place on a system without one. They are never written to
 //! jazari's own files.
 
@@ -55,9 +55,7 @@ fn keychain_get(service: &str) -> Option<String> {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn keychain_get(service: &str) -> Option<String> {
-    let out = Command::new("secret-tool").args(secret_tool_args("lookup", service)).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
-    let v = String::from_utf8(out.stdout).ok()?.trim().to_string();
-    (out.status.success() && !v.is_empty()).then_some(v)
+    secret_service::get(service)
 }
 
 #[cfg(not(unix))]
@@ -65,33 +63,71 @@ fn keychain_get(_service: &str) -> Option<String> {
     None
 }
 
-/// The arguments of `secret-tool` for one entry. The attributes `application jazari` and
-/// `service <service>` find the entry again; `store` also gets a label that the keyring app shows.
-fn secret_tool_args(action: &str, service: &str) -> Vec<String> {
-    let mut args = vec![action.to_string()];
-    if action == "store" {
-        args.extend(["--label".to_string(), format!("jazari: {service}")]);
-    }
-    args.extend(["application", "jazari", "service", service].map(String::from));
-    args
+/// The attributes that find a jazari entry in the Secret Service: `application jazari` and
+/// `service <service>`. Entries saved with `secret-tool` and these attributes are found too.
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+fn attributes(service: &str) -> [(&str, &str); 2] {
+    [("application", "jazari"), ("service", service)]
 }
 
-/// Stores a value in the Secret Service through `secret-tool store`, with the value on stdin so
-/// that it never appears in the process list. Then it reads the value back.
+/// The Secret Service over D-Bus: GNOME Keyring or KWallet, on Linux and the BSDs. No other
+/// program is needed. Reads never ask to unlock the keyring, because the dashboard and the
+/// supervisor read secrets in the background; a locked keyring reads as no secret.
+#[cfg(all(unix, not(target_os = "macos")))]
+mod secret_service {
+    use ::secret_service::EncryptionType;
+    use ::secret_service::blocking::SecretService;
+    use std::collections::HashMap;
+
+    fn connect() -> anyhow::Result<SecretService<'static>> {
+        SecretService::connect(EncryptionType::Dh).map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    fn query(service: &str) -> HashMap<&str, &str> {
+        super::attributes(service).into_iter().collect()
+    }
+
+    /// Whether a Secret Service answers on the session bus.
+    pub fn available() -> bool {
+        connect().is_ok()
+    }
+
+    pub fn get(service: &str) -> Option<String> {
+        let ss = connect().ok()?;
+        let found = ss.search_items(query(service)).ok()?;
+        let item = found.unlocked.first()?;
+        let v = String::from_utf8(item.get_secret().ok()?).ok()?.trim().to_string();
+        (!v.is_empty()).then_some(v)
+    }
+
+    /// Saves the value in the default collection, and asks the keyring to unlock first when it is
+    /// locked. An entry with the same attributes is replaced.
+    pub fn set(service: &str, value: &str) -> anyhow::Result<()> {
+        let ss = connect()?;
+        let collection = ss.get_default_collection().map_err(|e| anyhow::anyhow!("{e}"))?;
+        collection.ensure_unlocked().map_err(|e| anyhow::anyhow!("the keyring is locked ({e})"))?;
+        collection.create_item(&format!("jazari: {service}"), query(service), value.as_bytes(), true, "text/plain").map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(())
+    }
+
+    /// Deletes every entry with the attributes. Returns whether there was one.
+    pub fn delete(service: &str) -> anyhow::Result<bool> {
+        let Ok(ss) = connect() else { return Ok(false) };
+        let found = ss.search_items(query(service)).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut removed = false;
+        for item in found.unlocked.iter().chain(found.locked.iter()) {
+            item.delete().map_err(|e| anyhow::anyhow!("{e}"))?;
+            removed = true;
+        }
+        Ok(removed)
+    }
+}
+
+/// Stores a value in the Secret Service, then reads it back.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn secret_service_set(service: &str, value: &str) -> anyhow::Result<()> {
-    let child = Command::new("secret-tool").args(secret_tool_args("store", service)).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn();
-    let mut child = match child {
-        Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => anyhow::bail!("{}", no_store(service)),
-        Err(e) => return Err(e.into()),
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        std::io::Write::write_all(&mut stdin, value.as_bytes())?;
-    }
-    let out = child.wait_with_output()?;
-    let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    anyhow::ensure!(out.status.success(), "couldn't save {service} in the Secret Service ({why}): unlock the keyring, or {}", env_hint(service));
+    anyhow::ensure!(secret_service::available(), "{}", no_store(service));
+    secret_service::set(service, value).map_err(|e| anyhow::anyhow!("couldn't save {service} in the Secret Service ({e}): unlock the keyring, or {}", env_hint(service)))?;
     anyhow::ensure!(keychain_get(service).as_deref() == Some(value), "couldn't read {service} back from the Secret Service: unlock the keyring, or {}", env_hint(service));
     Ok(())
 }
@@ -109,7 +145,7 @@ fn env_hint(service: &str) -> String {
 /// The error when this system has no secret store that jazari can use.
 fn no_store(service: &str) -> String {
     if cfg!(unix) {
-        format!("no secret store: install `secret-tool` (Debian and Ubuntu: `sudo apt install libsecret-tools`), or {}", env_hint(service))
+        format!("no secret store: start a desktop session with GNOME Keyring or KWallet, or {}", env_hint(service))
     } else {
         format!("no secret store on this system: {}", env_hint(service))
     }
@@ -158,11 +194,10 @@ pub fn set(service: &str, value: &str) -> anyhow::Result<()> {
 /// remove; a missing one, or a system without a store, is not an error.
 pub fn delete(service: &str) -> anyhow::Result<bool> {
     if !cfg!(target_os = "macos") {
-        if !cfg!(unix) || keychain_get(service).is_none() {
-            return Ok(false);
-        }
-        let cleared = Command::new("secret-tool").args(secret_tool_args("clear", service)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?.success();
-        return Ok(cleared);
+        #[cfg(all(unix, not(target_os = "macos")))]
+        return secret_service::delete(service);
+        #[cfg(not(unix))]
+        return Ok(false);
     }
     let removed = Command::new("security").args(["delete-generic-password", "-s", service]).stdout(Stdio::null()).stderr(Stdio::null()).status()?.success();
     Ok(removed)
@@ -173,7 +208,7 @@ pub fn how_to_add(service: &str) -> String {
     if cfg!(target_os = "macos") {
         format!("run `security add-generic-password -a \"$USER\" -s {service} -w` in a terminal and paste it when asked")
     } else if cfg!(unix) {
-        format!("run `secret-tool store --label 'jazari: {service}' application jazari service {service}` in a terminal and paste it when asked, or {}", env_hint(service))
+        format!("save it with the `add` command, which keeps it in GNOME Keyring or KWallet, or {}", env_hint(service))
     } else {
         env_hint(service)
     }
@@ -194,19 +229,14 @@ mod tests {
 
     #[test]
     fn the_secret_service_entry_is_found_by_application_and_service() {
-        assert_eq!(secret_tool_args("lookup", "jazari-claude-token.work"), ["lookup", "application", "jazari", "service", "jazari-claude-token.work"]);
-        assert_eq!(secret_tool_args("clear", TELEGRAM_CHAT), ["clear", "application", "jazari", "service", TELEGRAM_CHAT]);
-        assert_eq!(
-            secret_tool_args("store", TELEGRAM_TOKEN),
-            ["store", "--label", "jazari: jazari-telegram-token", "application", "jazari", "service", TELEGRAM_TOKEN]
-        );
+        assert_eq!(attributes("jazari-claude-token.work"), [("application", "jazari"), ("service", "jazari-claude-token.work")]);
     }
 
     #[test]
     fn each_service_has_an_environment_override() {
         assert_eq!(env_name(TELEGRAM_TOKEN), "JAZARI_TELEGRAM_TOKEN");
         assert_eq!(env_name(CLAUDE_TOKEN), "JAZARI_CLAUDE_TOKEN");
-        assert!(how_to_add(TELEGRAM_TOKEN).contains(if cfg!(unix) { TELEGRAM_TOKEN } else { "JAZARI_TELEGRAM_TOKEN" }));
+        assert!(how_to_add(TELEGRAM_TOKEN).contains(if cfg!(target_os = "macos") { TELEGRAM_TOKEN } else { "JAZARI_TELEGRAM_TOKEN" }));
         if cfg!(all(unix, not(target_os = "macos"))) {
             assert!(how_to_add(TELEGRAM_TOKEN).contains("JAZARI_TELEGRAM_TOKEN"));
         }

@@ -604,9 +604,8 @@ jazari build claude auto-switch on               # use the next token when the f
 ```
 
 - The secret goes to the Keychain as `jazari-claude-token.<id>`. On Linux it goes to the Secret
-  Service (GNOME Keyring or KWallet) through `secret-tool`, with the attributes
-  `application jazari` and `service jazari-claude-token.<id>`. On Debian and Ubuntu,
-  `sudo apt install libsecret-tools` installs `secret-tool`. Without a secret store, set
+  Service (GNOME Keyring or KWallet) over D-Bus, with the attributes `application jazari` and
+  `service jazari-claude-token.<id>`. No other program is needed. Without a secret store, set
   `JAZARI_CLAUDE_TOKEN_<ID>`, then run `add` and paste the same token: jazari saves the name and
   reads the token from the environment. `settings.json` keeps only the names, the order and the choices
   (`jazari.claude_tokens`, `jazari.claude_auto_switch`).

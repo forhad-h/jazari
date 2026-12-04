@@ -11,8 +11,8 @@ until you set it up, and nothing is sent anywhere before that.
    → Disable so it can't be added to groups.
 2. Save the bot token where jazari reads it, without it passing through a command line or a chat.
    - Run `jazari build telegram add default` and paste the token. jazari saves it in the macOS
-     Keychain, or on Linux in the Secret Service (GNOME Keyring or KWallet) through `secret-tool`.
-     On Debian and Ubuntu, `sudo apt install libsecret-tools` installs `secret-tool`.
+     Keychain, or on Linux in the Secret Service (GNOME Keyring or KWallet). jazari reaches it
+     over D-Bus, so no other program is needed.
    - Without a secret store, set `JAZARI_TELEGRAM_TOKEN` in the environment that runs jazari.
 3. Pair your chat: `jazari build telegram pair` shows a one-time code of 10 letters and digits,
    such as `ABCDE-FGHJK`. Send that code to the bot in a private chat within 10 minutes. Case,
