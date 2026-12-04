@@ -120,9 +120,14 @@ fn parse_releases(json: &Value) -> Vec<Release> {
 }
 
 fn curl(url: &str) -> anyhow::Result<Vec<u8>> {
+    curl_with(&["-L", "-H", "Accept: application/vnd.github+json"], url)
+}
+
+fn curl_with(extra: &[&str], url: &str) -> anyhow::Result<Vec<u8>> {
     let out = Command::new("curl")
-        .args(["--proto", "=https", "--tlsv1.2", "-fsSL", "--max-time", "15"])
-        .args(["-H", "Accept: application/vnd.github+json", url])
+        .args(["--proto", "=https", "--tlsv1.2", "-fsS", "--max-time", "15"])
+        .args(extra)
+        .arg(url)
         .stdin(Stdio::null())
         .output()
         .context("couldn't run curl (is it installed?)")?;
@@ -133,9 +138,70 @@ fn curl(url: &str) -> anyhow::Result<Vec<u8>> {
 }
 
 fn fetch_releases() -> anyhow::Result<Vec<Release>> {
-    let body = curl(&format!("https://api.github.com/repos/{REPO}/releases?per_page=20"))?;
-    let json: Value = serde_json::from_slice(&body).context("GitHub returned an unexpected response")?;
-    Ok(parse_releases(&json))
+    let api = (|| {
+        let body = curl(&format!("https://api.github.com/repos/{REPO}/releases?per_page=20"))?;
+        let json: Value = serde_json::from_slice(&body).context("GitHub returned an unexpected response")?;
+        anyhow::Ok(parse_releases(&json))
+    })();
+    // Without a token, the GitHub API allows 60 requests an hour for each IP address, and a
+    // shared network can use them all up (HTTP 403). The release pages are not under that limit.
+    match api {
+        Ok(releases) if !releases.is_empty() => Ok(releases),
+        Ok(_) => fetch_releases_from_pages(),
+        Err(api_err) => fetch_releases_from_pages().map_err(|e| {
+            anyhow::anyhow!(
+                "{api_err:#}\n(GitHub allows 60 API requests an hour for each IP address; try again later)\n\
+                 The release pages failed too: {e:#}"
+            )
+        }),
+    }
+}
+
+/// The latest release from its page's redirect (`/releases/latest` → `/releases/tag/vX.Y.Z`), and
+/// the notes from CHANGELOG.md at that tag.
+fn fetch_releases_from_pages() -> anyhow::Result<Vec<Release>> {
+    let target = curl_with(&["-w", "\\n%{redirect_url}"], &format!("https://github.com/{REPO}/releases/latest"))?;
+    let target = String::from_utf8_lossy(&target);
+    let Some(tag) = latest_tag(target.lines().last().unwrap_or_default()) else { bail!("GitHub returned no latest release") };
+    // Same check as the API path: only a release with jazari's installer counts.
+    curl_with(&["-I", "-L"], &format!("https://github.com/{REPO}/releases/download/{tag}/{INSTALLER_ASSET}"))
+        .with_context(|| format!("release {tag} has no {INSTALLER_ASSET}"))?;
+    let changelog = curl_with(&[], &format!("https://raw.githubusercontent.com/{REPO}/{tag}/CHANGELOG.md")).unwrap_or_default();
+    Ok(changelog_releases(&String::from_utf8_lossy(&changelog), tag.trim_start_matches('v')))
+}
+
+/// `vX.Y.Z` from a `…/releases/tag/vX.Y.Z` URL.
+fn latest_tag(url: &str) -> Option<&str> {
+    let tag = url.trim().rsplit_once("/releases/tag/")?.1;
+    parse_version(tag).map(|_| tag)
+}
+
+/// Releases up to `latest` from CHANGELOG.md's `## X.Y.Z - date` sections, newest first.
+/// `latest` is always first, with no notes if the changelog lacks it.
+fn changelog_releases(changelog: &str, latest: &str) -> Vec<Release> {
+    let mut releases: Vec<Release> = Vec::new();
+    for line in changelog.lines() {
+        if let Some(head) = line.strip_prefix("## ") {
+            let version = head.split_whitespace().next().unwrap_or_default().trim_start_matches('v');
+            if parse_version(version).is_some() && !is_newer(version, latest) {
+                releases.push(Release { version: version.to_string(), notes: Vec::new() });
+                continue;
+            }
+            // `## Unreleased` and unknown headings end the section before them.
+            releases.push(Release { version: String::new(), notes: Vec::new() });
+        } else if let Some(r) = releases.last_mut()
+            && !r.version.is_empty()
+            && !line.trim().is_empty()
+        {
+            r.notes.push(line.trim_end().to_string());
+        }
+    }
+    releases.retain(|r| !r.version.is_empty());
+    if !releases.iter().any(|r| r.version == latest) {
+        releases.push(Release { version: latest.to_string(), notes: Vec::new() });
+    }
+    releases.sort_by_key(|r| std::cmp::Reverse(parse_version(&r.version)));
+    releases
 }
 
 /// The newest release, after recording the check.
@@ -480,6 +546,24 @@ mod tests {
         assert!(!lines.iter().any(|l| l.contains("0.0.1")));
         // A single newer release has no version header.
         assert_eq!(whats_new(&[rel("99.0.0", 1)]), vec!["  - 99.0.0 0"]);
+    }
+
+    #[test]
+    fn release_pages_give_the_latest_tag_and_changelog_notes() {
+        assert_eq!(latest_tag("https://github.com/o/r/releases/tag/v1.2.3\n"), Some("v1.2.3"));
+        assert_eq!(latest_tag("https://github.com/o/r/releases"), None);
+        assert_eq!(latest_tag(""), None);
+        let changelog = "# Changelog\n\nIntro line\n\n## Unreleased\n\n- not out yet\n\n## 1.2.0 - 2026-01-02\n\n- b one\n- b two\n\n## 1.1.0 - 2026-01-01\n\n- a\n";
+        let releases = changelog_releases(changelog, "1.2.0");
+        assert_eq!(releases.iter().map(|r| r.version.as_str()).collect::<Vec<_>>(), vec!["1.2.0", "1.1.0"]);
+        assert_eq!(releases[0].notes, vec!["- b one", "- b two"]);
+        assert!(!releases.iter().any(|r| r.notes.iter().any(|n| n.contains("not out yet") || n.contains("Intro"))));
+        // A latest release missing from the changelog still comes first, without notes.
+        let releases = changelog_releases("", "2.0.0");
+        assert_eq!(releases.len(), 1);
+        assert_eq!(releases[0].version, "2.0.0");
+        // Versions newer than the latest release are not offered.
+        assert_eq!(changelog_releases(changelog, "1.1.0")[0].version, "1.1.0");
     }
 
     #[test]
