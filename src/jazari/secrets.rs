@@ -65,6 +65,7 @@ fn keychain_get(_service: &str) -> Option<String> {
 
 /// The attributes that find a jazari entry in the Secret Service: `application jazari` and
 /// `service <service>`. Entries saved with `secret-tool` and these attributes are found too.
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
 fn attributes(service: &str) -> [(&str, &str); 2] {
     [("application", "jazari"), ("service", service)]
 }
