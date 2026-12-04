@@ -169,7 +169,7 @@ pub fn pair<T: Transport>(bot: &Bot<T>, dir: &Path) -> anyhow::Result<()> {
         Pairing::Note(line) => println!("{line}"),
     };
     pair_with(bot, dir, &mut print, &|| false)?;
-    println!("Paired with that chat. `jazari build bridge` starts listening for commands.");
+    println!("Paired with that chat. Telegram works while the supervisor runs: S in the Build view, or `jazari build supervisor`.");
     Ok(())
 }
 
