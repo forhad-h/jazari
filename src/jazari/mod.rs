@@ -419,7 +419,7 @@ pub enum TelegramCmd {
     Unpair,
     /// The saved bots, the one in use, and whether each is paired.
     Bots,
-    /// Save another bot: its token is read with hidden input and stored in the Keychain.
+    /// Save another bot: its token is read with hidden input and stored in the Keychain or the Secret Service.
     Add {
         /// A name for the bot, such as `alerts`.
         name: String,
@@ -440,7 +440,7 @@ pub enum TelegramCmd {
 pub enum ClaudeCmd {
     /// The saved Claude tokens, in the order jazari uses them.
     Tokens,
-    /// Save a Claude token (from `claude setup-token`): it is read with hidden input and stored in the Keychain.
+    /// Save a Claude token (from `claude setup-token`): it is read with hidden input and stored in the Keychain or the Secret Service.
     Add {
         /// A name for the token, such as `work`.
         name: String,
@@ -508,7 +508,7 @@ pub fn dir() -> PathBuf {
     crate::data_dir().join("build")
 }
 
-/// The saved Telegram bot `id`, from its token in the Keychain.
+/// The saved Telegram bot `id`, from its token in the secret store.
 fn bot_of(id: &str) -> anyhow::Result<Bot<Curl>> {
     let service = secrets::telegram_token_service(id);
     let token = secrets::get(&service).ok_or_else(|| anyhow::anyhow!("no Telegram bot token: {}", secrets::how_to_add(&service)))?;
@@ -953,13 +953,13 @@ fn read_secret(prompt: &str) -> anyhow::Result<String> {
     Ok(typed)
 }
 
-/// A saved Claude token's secret, by its id: the Keychain, or the environment.
+/// A saved Claude token's secret, by its id: the secret store, or the environment.
 fn claude_secret(id: &str) -> Option<String> {
     secrets::get(&secrets::claude_token_service(id))
 }
 
 /// Runs one change to the saved Claude tokens or Telegram bots, and returns what to print.
-/// Settings keep only names and choices; each secret goes to the Keychain.
+/// Settings keep only names and choices; each secret goes to the secret store.
 pub(crate) fn run_account(cmd: &accounts::AccountCmd) -> anyhow::Result<String> {
     use accounts::AccountCmd as A;
     let mut j = accounts::settings();
