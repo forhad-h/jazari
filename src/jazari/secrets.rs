@@ -1,6 +1,8 @@
 //! Secrets jazari needs (the Telegram bot token, the paired chat, the Claude login token for
-//! workers). On macOS they live in the login Keychain; anywhere else, and to override the
-//! Keychain, in environment variables. They are never written to jazari's own files.
+//! workers). On macOS they live in the login Keychain. On Linux and the BSDs they live in the
+//! Secret Service (GNOME Keyring or KWallet) through `secret-tool`. An environment variable
+//! overrides the store, and is the only place on a system without one. They are never written to
+//! jazari's own files.
 
 use std::process::{Command, Stdio};
 
@@ -51,9 +53,71 @@ fn keychain_get(service: &str) -> Option<String> {
     (out.status.success() && !v.is_empty()).then_some(v)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn keychain_get(service: &str) -> Option<String> {
+    let out = Command::new("secret-tool").args(secret_tool_args("lookup", service)).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    let v = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    (out.status.success() && !v.is_empty()).then_some(v)
+}
+
+#[cfg(not(unix))]
 fn keychain_get(_service: &str) -> Option<String> {
     None
+}
+
+/// The arguments of `secret-tool` for one entry. The attributes `application jazari` and
+/// `service <service>` find the entry again; `store` also gets a label that the keyring app shows.
+fn secret_tool_args(action: &str, service: &str) -> Vec<String> {
+    let mut args = vec![action.to_string()];
+    if action == "store" {
+        args.extend(["--label".to_string(), format!("jazari: {service}")]);
+    }
+    args.extend(["application", "jazari", "service", service].map(String::from));
+    args
+}
+
+/// Stores a value in the Secret Service through `secret-tool store`, with the value on stdin so
+/// that it never appears in the process list. Then it reads the value back.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn secret_service_set(service: &str, value: &str) -> anyhow::Result<()> {
+    let child = Command::new("secret-tool").args(secret_tool_args("store", service)).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => anyhow::bail!("{}", no_store(service)),
+        Err(e) => return Err(e.into()),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        std::io::Write::write_all(&mut stdin, value.as_bytes())?;
+    }
+    let out = child.wait_with_output()?;
+    let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    anyhow::ensure!(out.status.success(), "couldn't save {service} in the Secret Service ({why}): unlock the keyring, or {}", env_hint(service));
+    anyhow::ensure!(keychain_get(service).as_deref() == Some(value), "couldn't read {service} back from the Secret Service: unlock the keyring, or {}", env_hint(service));
+    Ok(())
+}
+
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+fn secret_service_set(service: &str, _value: &str) -> anyhow::Result<()> {
+    anyhow::bail!("{}", no_store(service))
+}
+
+/// How to set a secret in the environment instead of a store.
+fn env_hint(service: &str) -> String {
+    format!("set {} in the environment that runs jazari", env_name(service))
+}
+
+/// The error when this system has no secret store that jazari can use.
+fn no_store(service: &str) -> String {
+    if cfg!(unix) {
+        format!("no secret store: install `secret-tool` (Debian and Ubuntu: `sudo apt install libsecret-tools`), or {}", env_hint(service))
+    } else {
+        format!("no secret store on this system: {}", env_hint(service))
+    }
+}
+
+/// Whether the environment variable of `service` already holds `value`.
+fn env_holds(service: &str, value: &str) -> bool {
+    std::env::var(env_name(service)).is_ok_and(|v| v.trim() == value)
 }
 
 /// Whether `security -i` can take a value as one plain word: letters, digits and `:_-.`.
@@ -69,7 +133,9 @@ fn add_command(user: &str, service: &str, value: &str) -> anyhow::Result<String>
     Ok(format!("add-generic-password -U -a {user} -s {service} -w {value}\n"))
 }
 
-/// Stores a value in the Keychain through `security -i` on stdin, then reads it back.
+/// Stores a value in the Keychain through `security -i` on stdin, or in the Secret Service, then
+/// reads it back. When there is no store but the environment variable already holds the value,
+/// there is nothing to store, so the entry is saved with its secret in the environment.
 pub fn set(service: &str, value: &str) -> anyhow::Result<()> {
     if cfg!(target_os = "macos") {
         let user = std::env::var("USER").unwrap_or_else(|_| "jazari".into());
@@ -82,14 +148,21 @@ pub fn set(service: &str, value: &str) -> anyhow::Result<()> {
         anyhow::ensure!(ok, "couldn't save {service} in the Keychain");
         return Ok(());
     }
-    anyhow::bail!("no Keychain on this system: set {} in the environment that runs jazari", env_name(service))
+    match secret_service_set(service, value) {
+        Err(_) if env_holds(service, value) => Ok(()),
+        r => r,
+    }
 }
 
-/// Removes a value from the Keychain. Returns whether there was one to remove; a missing one, or
-/// a system without a Keychain, is not an error.
+/// Removes a value from the Keychain or the Secret Service. Returns whether there was one to
+/// remove; a missing one, or a system without a store, is not an error.
 pub fn delete(service: &str) -> anyhow::Result<bool> {
     if !cfg!(target_os = "macos") {
-        return Ok(false);
+        if !cfg!(unix) || keychain_get(service).is_none() {
+            return Ok(false);
+        }
+        let cleared = Command::new("secret-tool").args(secret_tool_args("clear", service)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?.success();
+        return Ok(cleared);
     }
     let removed = Command::new("security").args(["delete-generic-password", "-s", service]).stdout(Stdio::null()).stderr(Stdio::null()).status()?.success();
     Ok(removed)
@@ -99,8 +172,10 @@ pub fn delete(service: &str) -> anyhow::Result<bool> {
 pub fn how_to_add(service: &str) -> String {
     if cfg!(target_os = "macos") {
         format!("run `security add-generic-password -a \"$USER\" -s {service} -w` in a terminal and paste it when asked")
+    } else if cfg!(unix) {
+        format!("run `secret-tool store --label 'jazari: {service}' application jazari service {service}` in a terminal and paste it when asked, or {}", env_hint(service))
     } else {
-        format!("set {} in the environment that runs jazari", env_name(service))
+        env_hint(service)
     }
 }
 
@@ -118,10 +193,23 @@ mod tests {
     }
 
     #[test]
+    fn the_secret_service_entry_is_found_by_application_and_service() {
+        assert_eq!(secret_tool_args("lookup", "jazari-claude-token.work"), ["lookup", "application", "jazari", "service", "jazari-claude-token.work"]);
+        assert_eq!(secret_tool_args("clear", TELEGRAM_CHAT), ["clear", "application", "jazari", "service", TELEGRAM_CHAT]);
+        assert_eq!(
+            secret_tool_args("store", TELEGRAM_TOKEN),
+            ["store", "--label", "jazari: jazari-telegram-token", "application", "jazari", "service", TELEGRAM_TOKEN]
+        );
+    }
+
+    #[test]
     fn each_service_has_an_environment_override() {
         assert_eq!(env_name(TELEGRAM_TOKEN), "JAZARI_TELEGRAM_TOKEN");
         assert_eq!(env_name(CLAUDE_TOKEN), "JAZARI_CLAUDE_TOKEN");
-        assert!(how_to_add(TELEGRAM_TOKEN).contains(if cfg!(target_os = "macos") { TELEGRAM_TOKEN } else { "JAZARI_TELEGRAM_TOKEN" }));
+        assert!(how_to_add(TELEGRAM_TOKEN).contains(if cfg!(unix) { TELEGRAM_TOKEN } else { "JAZARI_TELEGRAM_TOKEN" }));
+        if cfg!(all(unix, not(target_os = "macos"))) {
+            assert!(how_to_add(TELEGRAM_TOKEN).contains("JAZARI_TELEGRAM_TOKEN"));
+        }
     }
 
     #[test]

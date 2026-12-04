@@ -603,8 +603,12 @@ jazari build claude remove work                  # remove it and its secret
 jazari build claude auto-switch on               # use the next token when the first one is full
 ```
 
-- The secret goes to the Keychain as `jazari-claude-token.<id>`. On other systems, set
-  `JAZARI_CLAUDE_TOKEN_<ID>`. `settings.json` keeps only the names, the order and the choices
+- The secret goes to the Keychain as `jazari-claude-token.<id>`. On Linux it goes to the Secret
+  Service (GNOME Keyring or KWallet) through `secret-tool`, with the attributes
+  `application jazari` and `service jazari-claude-token.<id>`. On Debian and Ubuntu,
+  `sudo apt install libsecret-tools` installs `secret-tool`. Without a secret store, set
+  `JAZARI_CLAUDE_TOKEN_<ID>`, then run `add` and paste the same token: jazari saves the name and
+  reads the token from the environment. `settings.json` keeps only the names, the order and the choices
   (`jazari.claude_tokens`, `jazari.claude_auto_switch`).
 - `add --mine` marks a token whose account your own Claude Code sessions use too.
 - Each token has its own plan and caps. A token's entry in `jazari.claude_tokens` can have
