@@ -6,6 +6,7 @@ GitHub release. Keep each bullet to one short line.
 ## 1.1.16 - 2026-12-05
 
 - `jazari update` works when the GitHub API refuses requests because of its hourly limit
+- On Linux with a desktop, the Build view's `S`, `/new`, `/idea`, `/task` and approvals ask for your password in the polkit dialog
 
 ## 1.1.15 - 2026-12-04
 
