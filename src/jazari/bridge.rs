@@ -140,7 +140,7 @@ pub fn wait_for_code<T: Transport>(
             }
             if !looks_like_code(&sent) {
                 if hinted.insert(u.chat_id) {
-                    let _ = bot.send(u.chat_id, "Send the 10-character code shown in your terminal."); // push: a reply to the founder's own message
+                    let _ = bot.send(u.chat_id, "Send the 10-character code that jazari shows."); // push: a reply to the founder's own message
                 }
                 continue;
             }
@@ -153,18 +153,47 @@ pub fn wait_for_code<T: Transport>(
     anyhow::bail!("no code arrived in {} minutes; run `jazari build telegram pair` again", PAIR_SECS / 60.0)
 }
 
+/// A step of pairing, for the terminal or the dashboard to show.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pairing {
+    /// The bot's @username and the code to send it.
+    Code { bot: String, code: String },
+    /// A wrong code came from a chat.
+    Note(String),
+}
+
+/// `jazari build telegram pair`: prints the code and each note, and waits for the code.
 pub fn pair<T: Transport>(bot: &Bot<T>, dir: &Path) -> anyhow::Result<()> {
-    let name = bot.username()?;
-    // Whatever was sent before the code was shown is acknowledged and ignored.
-    let (_, offset) = bot.updates(Some(-1), 0)?;
-    let code = pairing_code();
-    println!("Open a private chat with @{name} in Telegram and send this code within 10 minutes:\n\n    {code}\n");
-    let (chat, offset) = wait_for_code(bot, &code, offset, crate::now() + PAIR_SECS, crate::now, &mut |line| println!("{line}"))?;
+    let mut print = |step: Pairing| match step {
+        Pairing::Code { bot, code } => println!("Open a private chat with @{bot} in Telegram and send this code within 10 minutes:\n\n    {code}\n"),
+        Pairing::Note(line) => println!("{line}"),
+    };
+    pair_with(bot, dir, &mut print, &|| false)?;
+    println!("Paired with that chat. Telegram works while the supervisor runs: S in the Build view, or `jazari build supervisor`.");
+    Ok(())
+}
+
+/// Pairs a private chat with `bot`: `show` gets the code and each note, and `stop` ends the wait
+/// at the next poll. The chat is saved in the secret store.
+pub fn pair_with<T: Transport>(bot: &Bot<T>, dir: &Path, show: &mut dyn FnMut(Pairing), stop: &dyn Fn() -> bool) -> anyhow::Result<()> {
+    let (chat, offset) = wait_for_pairing(bot, &pairing_code(), show, stop, &crate::now)?;
     super::secrets::set(&super::secrets::telegram_chat_service(&bot.account), &chat.to_string())?;
     save_offset(dir, &bot.account, offset);
     bot.send(chat, "Paired. Only this chat can control jazari now. Send /help for the commands.")?; // push: a reply: the pairing the founder started is done
-    println!("Paired with that chat. `jazari build bridge` starts listening for commands.");
     Ok(())
+}
+
+/// Gives `code` to `show`, then waits up to 10 minutes for it in a private chat. Returns the chat
+/// and the next offset. Once `stop` is true, the wait ends at the next poll.
+fn wait_for_pairing<T: Transport>(bot: &Bot<T>, code: &str, show: &mut dyn FnMut(Pairing), stop: &dyn Fn() -> bool, now: &dyn Fn() -> f64) -> anyhow::Result<(i64, Option<i64>)> {
+    let name = bot.username()?;
+    // Whatever was sent before the code was shown is acknowledged and ignored.
+    let (_, offset) = bot.updates(Some(-1), 0)?;
+    show(Pairing::Code { bot: name, code: code.to_string() });
+    let deadline = now() + PAIR_SECS;
+    let found = wait_for_code(bot, code, offset, deadline, || if stop() { f64::INFINITY } else { now() }, &mut |line| show(Pairing::Note(line.to_string())));
+    anyhow::ensure!(!stop(), "pairing stopped");
+    found
 }
 
 // ---------- the bridge loop ----------
@@ -1059,6 +1088,29 @@ mod tests {
 
         let err = wait_for_code(&Bot::new(Fake::default()), "ABCDE-FGHJK", None, 1.0, || 2.0, &mut |_| {}).unwrap_err();
         assert!(err.to_string().contains("no code arrived"), "{err}");
+    }
+
+    #[test]
+    fn pairing_gives_the_code_to_the_caller_and_can_stop() {
+        let fake = Fake::default();
+        fake.replies.borrow_mut().extend([json!({"id": 9, "username": "jazari_bot"}), json!([]), json!([msg(3, 77, "private", "AAAAA-AAAAA"), msg(4, 42, "private", "abcde-fghjk")])]);
+        let bot = Bot::new(fake);
+        let mut steps = Vec::new();
+        let found = wait_for_pairing(&bot, "ABCDE-FGHJK", &mut |s| steps.push(s), &|| false, &|| 0.0).unwrap();
+        assert_eq!(found, (42, Some(5)));
+        assert_eq!(steps[0], Pairing::Code { bot: "jazari_bot".into(), code: "ABCDE-FGHJK".into() }, "the code comes first");
+        assert!(matches!(&steps[1], Pairing::Note(n) if n.contains("chat 77")), "{steps:?}");
+        assert_eq!(steps.len(), 2);
+
+        // A stop ends the wait before the next poll.
+        let fake = Fake::default();
+        fake.replies.borrow_mut().extend([json!({"id": 9, "username": "jazari_bot"}), json!([])]);
+        let bot = Bot::new(fake);
+        let mut steps = Vec::new();
+        let err = wait_for_pairing(&bot, "ABCDE-FGHJK", &mut |s| steps.push(s), &|| true, &|| 0.0).unwrap_err();
+        assert_eq!(err.to_string(), "pairing stopped");
+        assert_eq!(steps.len(), 1, "the code was shown before the stop");
+        assert_eq!(bot.transport.calls.borrow().len(), 2, "no poll after the stop");
     }
 
     #[test]

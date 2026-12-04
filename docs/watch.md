@@ -111,9 +111,42 @@ A session can type keys into the dashboard, so the view sorts changes by how saf
   (for example over SSH), and on Windows, the view shows the command to run in a terminal instead.
 - Some settings are only shown, with the command that changes them. `jazari watch answering` can be
   changed only from a terminal outside Claude Code. A shorter history retention deletes history.
-  Models, disk limits and Build settings are free text or belong to the Build view.
+  Models, disk limits and the other Build settings are free text or belong to the Build view.
 
 Changes go through the same code as the matching command, so `jazari watch actions` lists them.
+
+### Claude tokens and Telegram
+
+You can set up Claude tokens and a Telegram bot in the Build group of the view. You do not need a
+terminal. Each action runs the same code as the matching `jazari build claude` or
+`jazari build telegram` command.
+
+- **Claude tokens** row:
+  - `a` opens a form that saves a new token. Type a name, such as `work`. When the `default` entry
+    has no token yet, the name starts as `default`. Choose the plan with `←→` (you can leave it
+    unset). Then paste the token from `claude setup-token`. The token field shows only dots.
+    jazari never draws the token and never writes it to a message or a log. `tab` or `↑↓` moves
+    between fields, `enter` on the last field saves, and `esc` cancels.
+  - `enter` opens the list of saved tokens. Select one and press `enter` to run the next task on
+    it. This is the same as `jazari build claude use <name>`.
+- **Telegram bot** row:
+  - `a` opens the same form for a bot: a name and the token that @BotFather gave you. jazari asks
+    Telegram if the token works before it saves it.
+  - `enter` opens the list of saved bots. `enter` chooses the bot that jazari talks through. `p`
+    pairs a chat with the selected bot. A bot must be paired before you can choose it.
+  - `p` on the row pairs a chat with the bot in use.
+- **Telegram bridge** row: `enter` pairs a chat with the bot in use.
+
+Pairing shows a one-time code in a large box, for example:
+"Send this code to @your_bot in a private chat within 10 minutes: ABCDE-FGHJK". Open Telegram,
+start a private chat with the bot, and send the code. The box counts down the time that is left
+and tells you about each wrong code. At the end it shows that the chat is paired, or why pairing
+failed. `esc` stops a pairing that still waits for the code. After pairing, Telegram works while
+the supervisor runs. Press `S` in the Build view to start or stop the supervisor.
+
+Saving a Claude token and choosing a token or a bot ask for Touch ID or your password first, the
+same as the terminal commands. Saving a bot and pairing don't ask. When this computer can't ask
+(for example over SSH), the view changes nothing and shows the command to run in a terminal.
 
 ## Idle and active
 

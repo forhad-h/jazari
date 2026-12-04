@@ -6,16 +6,24 @@
 //! keeps jazari as safe, or makes it safer, is saved at once. Settings that only the user may
 //! change, from a terminal outside Claude Code, are shown with the command to run. Writes run on a
 //! worker thread that reports through a channel read in `tick()`.
+//!
+//! The Claude token and Telegram rows open small forms: one saves a token with the typing hidden,
+//! one chooses the token or bot in use, and one pairs a Telegram chat. They run the same code as
+//! `jazari build claude|telegram`, and they ask for Touch ID or the password where that command
+//! does. A pasted token is never drawn and never put in a message.
 
+use crate::jazari::accounts::AccountCmd;
 use crate::rules::Choice;
 use ratatui::Frame;
-use ratatui::crossterm::event::KeyCode;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Instant;
 
 /// The current value of every setting the view shows.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -54,11 +62,21 @@ pub struct Snapshot {
     pub auto_switch: bool,
     /// The Telegram bot in use.
     pub telegram_bot: String,
+    /// The saved Claude tokens in the order of use: each one's name, and false when jazari skips it.
+    pub tokens: Vec<(String, bool)>,
+    /// The saved Telegram bots: each one's name and @username.
+    pub bots: Vec<(String, Option<String>)>,
+    /// The name of the bot in use.
+    pub bot_in_use: String,
 }
 
 impl Snapshot {
     pub fn load() -> Self {
+        use crate::jazari::accounts;
         let risk = crate::risk::Config::load();
+        let j = accounts::settings();
+        let bots = accounts::telegram_bots(&j);
+        let active = accounts::active_bot(&j);
         Snapshot {
             alerts: crate::settings::alerts(),
             mouse_wheel: crate::settings::mouse_wheel(),
@@ -86,9 +104,12 @@ impl Snapshot {
             generator_model: crate::settings::generator_model(),
             judge_model: crate::settings::get("models").and_then(|m| m["clean_judge"].as_str().map(str::to_string)).filter(|m| !m.trim().is_empty()),
             plan: crate::jazari::plan_label().to_string(),
-            claude_tokens: crate::jazari::accounts::tokens_line(&crate::jazari::accounts::settings()),
-            auto_switch: crate::jazari::accounts::auto_switch(&crate::jazari::accounts::settings()),
-            telegram_bot: crate::jazari::accounts::bot_line(&crate::jazari::accounts::settings()),
+            claude_tokens: accounts::tokens_line(&j),
+            auto_switch: accounts::auto_switch(&j),
+            telegram_bot: accounts::bot_line(&j),
+            tokens: accounts::claude_tokens(&j).into_iter().map(|t| (t.name, t.use_it)).collect(),
+            bot_in_use: bots.iter().find(|b| b.id == active).map_or(active.clone(), |b| b.name.clone()),
+            bots: bots.into_iter().map(|b| (b.name, b.username)).collect(),
         }
     }
 }
@@ -166,11 +187,11 @@ pub const ROWS: &[Row] = &[
     Row { id: Id::GeneratorModel, area: "Models", name: "Prompt writer", help: "The model that writes a prompt from a rough idea (`n`). Edit `generator_model` in settings.json." },
     Row { id: Id::JudgeModel, area: "Models", name: "Cleanup advice", help: "The model that `J` asks about data in the disk view. Edit `models.clean_judge` in settings.json." },
     Row { id: Id::Plan, area: "Build", name: "Claude plan", help: "Your Claude plan. jazari's workers keep part of the usage window free for you, based on it." },
-    Row { id: Id::ClaudeTokens, area: "Build", name: "Claude tokens", help: "The Claude login tokens that jazari's work runs on, in the order of use. The first one runs the next task. A running task keeps its token." },
+    Row { id: Id::ClaudeTokens, area: "Build", name: "Claude tokens", help: "The Claude login tokens that jazari's work runs on, in order. The first one runs the next task. Press a to save a new token from `claude setup-token`, or enter to choose the token in use." },
     Row { id: Id::AutoSwitch, area: "Build", name: "Auto-switch tokens", help: "When the first token's usage window is full, the next task runs on the next token, and the work goes back once the window resets. Turning it on asks for Touch ID or your password." },
     Row { id: Id::AutoAnswer, area: "Build", name: "Auto-answer", help: "Per product: jazari answers a worker's routine question with the worker's recommended option." },
-    Row { id: Id::Telegram, area: "Build", name: "Telegram bridge", help: "Lets you give commands from your paired Telegram chat. Pair a chat first, then run the bridge." },
-    Row { id: Id::TelegramBot, area: "Build", name: "Telegram bot", help: "The saved bot that jazari talks through. A switch moves the open cards to the new bot." },
+    Row { id: Id::Telegram, area: "Build", name: "Telegram bridge", help: "Lets you give commands from your paired Telegram chat. Press enter to pair a chat with the bot in use. After pairing, Telegram works while the supervisor runs (S in the Build view)." },
+    Row { id: Id::TelegramBot, area: "Build", name: "Telegram bot", help: "The saved bot that jazari talks through. Press a to save a new bot from @BotFather, p to pair a chat with the bot in use, or enter to choose the bot. A switch moves the open cards." },
 ];
 
 /// A change the view saves.
@@ -367,13 +388,15 @@ pub fn command(id: Id) -> Option<&'static str> {
         Id::GeneratorModel => "\"generator_model\" in settings.json",
         Id::JudgeModel => "\"models\": { \"clean_judge\": ... } in settings.json",
         Id::Plan => "jazari build plan pro|max5|max20",
-        Id::ClaudeTokens => "jazari build claude tokens|use|order",
-        Id::TelegramBot => "jazari build telegram bots|use",
         Id::AutoAnswer => "jazari build auto-answer <product> on|off",
-        Id::Telegram => "jazari build telegram pair, then jazari build bridge",
         _ => return None,
     })
 }
+
+/// Runs a change to the saved tokens or bots, with the pasted token; see [`Env::account`].
+type AccountFn = dyn Fn(&AccountCmd, Option<String>) -> anyhow::Result<String> + Send + Sync;
+/// Pairs a chat with a saved bot; see [`Env::pair`].
+type PairFn = dyn Fn(&str, &mut dyn FnMut(&str, &str), &mut dyn FnMut(&str), &dyn Fn() -> bool) -> anyhow::Result<String> + Send + Sync;
 
 /// What the view reads, writes and asks, replaced in tests.
 #[derive(Clone)]
@@ -384,12 +407,41 @@ pub struct Env {
     pub confirm: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     /// Whether this machine can ask for Touch ID or the password at all.
     pub presence: bool,
+    /// Runs a change to the saved Claude tokens or Telegram bots as `jazari build claude|telegram`
+    /// does, with the pasted token in place of the terminal.
+    pub account: Arc<AccountFn>,
+    /// Pairs a chat with the saved bot of this name: the first callback gets the bot's @username
+    /// and the code, the second each wrong code, and the last says when to stop waiting.
+    pub pair: Arc<PairFn>,
+    /// Whether the saved entry called `default` of this kind has no token yet, so a new one can
+    /// take that name.
+    pub default_free: Arc<dyn Fn(Kind) -> bool + Send + Sync>,
 }
 
 impl Env {
     pub fn real() -> Self {
-        Env { load: Arc::new(Snapshot::load), write: Arc::new(apply), confirm: Arc::new(crate::presence::confirm), presence: crate::presence::available() }
+        Env {
+            load: Arc::new(Snapshot::load),
+            write: Arc::new(apply),
+            confirm: Arc::new(crate::presence::confirm),
+            presence: crate::presence::available(),
+            account: Arc::new(|cmd: &AccountCmd, secret: Option<String>| crate::jazari::run_account_given(cmd, crate::jazari::Given { secret, pairing: None })),
+            pair: Arc::new(crate::jazari::pair_bot),
+            default_free: Arc::new(default_free),
+        }
     }
+}
+
+/// Whether the saved `default` token or bot has no token in the secret store, or there is none.
+fn default_free(kind: Kind) -> bool {
+    use crate::jazari::{accounts, secrets};
+    let j = accounts::settings();
+    let is_default = |id: &str, name: &str| id == accounts::DEFAULT || name.eq_ignore_ascii_case(accounts::DEFAULT);
+    let service = match kind {
+        Kind::Token => accounts::claude_tokens(&j).into_iter().find(|t| is_default(&t.id, &t.name)).map(|t| secrets::claude_token_service(&t.id)),
+        Kind::Bot => accounts::telegram_bots(&j).into_iter().find(|b| is_default(&b.id, &b.name)).map(|b| secrets::telegram_token_service(&b.id)),
+    };
+    service.is_none_or(|s| secrets::get(&s).is_none())
 }
 
 /// Saves one change through the same functions as the matching command, so the action log
@@ -432,6 +484,189 @@ fn apply(w: Write) -> anyhow::Result<()> {
 enum Msg {
     /// The write's result and the values read after it.
     Done(Result<String, String>, Box<Snapshot>),
+    /// Telegram answered during pairing: the bot's @username and the code to send it.
+    Code(String, String),
+    /// A wrong code came during pairing.
+    Note(String),
+    /// Whether the `default` entry of this kind has no token yet.
+    DefaultFree(Kind, bool),
+}
+
+/// What a form saves: a Claude token or a Telegram bot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Token,
+    Bot,
+}
+
+/// A field of the form that saves a token.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Field {
+    Name,
+    Plan,
+    Secret,
+}
+
+/// The Claude plans the form offers; the empty one leaves the plan unset.
+const PLANS: &[&str] = &["", "pro", "max5", "max20"];
+
+/// What a key does to the form.
+#[derive(Debug, PartialEq)]
+enum FormKey {
+    Stay,
+    Cancel,
+    Save,
+}
+
+/// The form that saves a Claude token or a Telegram bot. The token stays here, and in the worker
+/// that saves it. It is drawn as dots, and it never goes into a message.
+pub struct Form {
+    pub kind: Kind,
+    pub name: String,
+    /// The plan, as an index into [`PLANS`].
+    pub plan: usize,
+    secret: String,
+    pub field: Field,
+    /// The name was typed, so the suggested `default` doesn't replace it.
+    named: bool,
+    /// Why the last try to save was refused.
+    pub error: Option<String>,
+}
+
+impl Form {
+    pub fn new(kind: Kind) -> Self {
+        Form { kind, name: String::new(), plan: 0, secret: String::new(), field: Field::Name, named: false, error: None }
+    }
+
+    fn fields(&self) -> &'static [Field] {
+        match self.kind {
+            Kind::Token => &[Field::Name, Field::Plan, Field::Secret],
+            Kind::Bot => &[Field::Name, Field::Secret],
+        }
+    }
+
+    fn step(&mut self, delta: isize) {
+        let fields = self.fields();
+        let i = fields.iter().position(|f| *f == self.field).unwrap_or(0) as isize;
+        self.field = fields[(i + delta).clamp(0, fields.len() as isize - 1) as usize];
+    }
+
+    fn last(&self) -> bool {
+        self.fields().last() == Some(&self.field)
+    }
+
+    /// The token as drawn: one dot for each character, at most 40.
+    pub fn dots(&self) -> String {
+        "•".repeat(self.secret.chars().count().min(40))
+    }
+
+    fn on_key(&mut self, key: KeyEvent) -> FormKey {
+        let ctrl = key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Esc => return FormKey::Cancel,
+            KeyCode::Enter if self.last() => return FormKey::Save,
+            KeyCode::Enter | KeyCode::Tab | KeyCode::Down => self.step(1),
+            KeyCode::BackTab | KeyCode::Up => self.step(-1),
+            KeyCode::Left if self.field == Field::Plan => self.plan = (self.plan + PLANS.len() - 1) % PLANS.len(),
+            KeyCode::Right | KeyCode::Char(' ') if self.field == Field::Plan => self.plan = (self.plan + 1) % PLANS.len(),
+            KeyCode::Char('u') if ctrl => match self.field {
+                Field::Name => self.name.clear(),
+                Field::Secret => self.secret.clear(),
+                Field::Plan => self.plan = 0,
+            },
+            KeyCode::Backspace => match self.field {
+                Field::Name => {
+                    self.name.pop();
+                    self.named = true;
+                }
+                Field::Secret => {
+                    self.secret.pop();
+                }
+                Field::Plan => self.plan = 0,
+            },
+            KeyCode::Char(c) if !ctrl && !c.is_whitespace() => match self.field {
+                Field::Name => {
+                    self.name.push(c);
+                    self.named = true;
+                }
+                Field::Secret => self.secret.push(c),
+                Field::Plan => {}
+            },
+            _ => {}
+        }
+        FormKey::Stay
+    }
+
+    /// A paste goes into the field it lands on. A pasted token loses the spaces and the line
+    /// break around it.
+    fn on_paste(&mut self, text: &str) {
+        match self.field {
+            Field::Name => {
+                self.name.extend(text.chars().filter(|c| !c.is_whitespace()));
+                self.named = true;
+            }
+            Field::Secret => self.secret.push_str(text.trim()),
+            Field::Plan => {}
+        }
+    }
+
+    /// The command that saves the form, with its token; or what is missing.
+    fn command(&self) -> Result<(AccountCmd, String), String> {
+        let name = self.name.trim().to_string();
+        if name.is_empty() {
+            return Err("Type a name, such as work.".into());
+        }
+        let secret = self.secret.trim().to_string();
+        if secret.is_empty() {
+            return Err(match self.kind {
+                Kind::Token => "Paste the token from `claude setup-token`.".into(),
+                Kind::Bot => "Paste the token that @BotFather gave you.".into(),
+            });
+        }
+        let cmd = match self.kind {
+            Kind::Token => AccountCmd::AddToken { name, plan: Some(PLANS[self.plan]).filter(|p| !p.is_empty()).map(String::from), mine: false },
+            Kind::Bot => AccountCmd::AddBot(name),
+        };
+        Ok((cmd, secret))
+    }
+}
+
+/// The list that chooses the token or the bot in use.
+pub struct Choose {
+    pub kind: Kind,
+    pub selected: usize,
+}
+
+/// Pairing a Telegram chat with a saved bot, while it runs and after it ends.
+pub struct Pair {
+    /// The saved bot's name.
+    pub bot: String,
+    /// The bot's @username and the code to send it, once Telegram answered.
+    pub code: Option<(String, String)>,
+    code_at: Option<Instant>,
+    /// The wrong codes that came.
+    pub notes: Vec<String>,
+    /// How it ended.
+    pub result: Option<Result<String, String>>,
+    stop: Arc<AtomicBool>,
+}
+
+/// How long the code is good for, as `bridge::pair` waits.
+const PAIR_SECS: u64 = 600;
+
+impl Pair {
+    /// What is left of the 10 minutes, as `9:41`.
+    fn left(&self) -> Option<String> {
+        let secs = PAIR_SECS.saturating_sub(self.code_at?.elapsed().as_secs());
+        Some(format!("{}:{:02}", secs / 60, secs % 60))
+    }
+}
+
+/// A form or a list over the view.
+pub enum Popup {
+    Add(Form),
+    Choose(Choose),
+    Pair(Pair),
 }
 
 pub struct SettingsView {
@@ -441,8 +676,11 @@ pub struct SettingsView {
     pub pending: Option<String>,
     /// The last result or hint.
     pub note: Option<String>,
+    /// The form or list that is open.
+    pub popup: Option<Popup>,
     env: Env,
-    rx: Option<Receiver<Msg>>,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
 }
 
 impl SettingsView {
@@ -451,25 +689,52 @@ impl SettingsView {
     }
 
     pub fn with(env: Env) -> Self {
-        SettingsView { snap: (env.load)(), selected: 0, pending: None, note: None, env, rx: None }
+        let (tx, rx) = channel();
+        SettingsView { snap: (env.load)(), selected: 0, pending: None, note: None, popup: None, env, tx, rx }
     }
 
     pub fn row(&self) -> &'static Row {
         &ROWS[self.selected.min(ROWS.len() - 1)]
     }
 
+    /// Whether a form or a list is open. It takes every key, so a name or a token can hold any
+    /// letter.
+    pub fn popup_open(&self) -> bool {
+        self.popup.is_some()
+    }
+
     /// Handles a key; false closes the view.
     pub fn on_key(&mut self, code: KeyCode) -> bool {
-        match code {
+        self.on_key_event(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    /// Handles a key with its modifiers; false closes the view.
+    pub fn on_key_event(&mut self, key: KeyEvent) -> bool {
+        if self.popup.is_some() {
+            self.on_popup_key(key);
+            return true;
+        }
+        let id = self.row().id;
+        match key.code {
             KeyCode::Esc | KeyCode::Char('q' | ',') | KeyCode::Left | KeyCode::Char('h') => return false,
             KeyCode::Down | KeyCode::Char('j') => self.selected = (self.selected + 1).min(ROWS.len() - 1),
             KeyCode::Up | KeyCode::Char('k') => self.selected = self.selected.saturating_sub(1),
             KeyCode::Home | KeyCode::Char('g') => self.selected = 0,
             KeyCode::End | KeyCode::Char('G') => self.selected = ROWS.len() - 1,
             KeyCode::Enter | KeyCode::Char(' ') => self.change(),
+            KeyCode::Char('a') if id == Id::ClaudeTokens => self.open_add(Kind::Token),
+            KeyCode::Char('a') if id == Id::TelegramBot => self.open_add(Kind::Bot),
+            KeyCode::Char('p') if matches!(id, Id::TelegramBot | Id::Telegram) => self.start_pair(self.snap.bot_in_use.clone()),
             _ => {}
         }
         true
+    }
+
+    /// A paste goes into the open form.
+    pub fn on_paste(&mut self, text: &str) {
+        if let Some(Popup::Add(form)) = self.popup.as_mut() {
+            form.on_paste(text);
+        }
     }
 
     fn change(&mut self) {
@@ -477,6 +742,12 @@ impl SettingsView {
             return;
         }
         let row = self.row();
+        match row.id {
+            Id::ClaudeTokens => return self.open_choose(Kind::Token),
+            Id::TelegramBot => return self.open_choose(Kind::Bot),
+            Id::Telegram => return self.start_pair(self.snap.bot_in_use.clone()),
+            _ => {}
+        }
         let Some(w) = next(row.id, &self.snap) else {
             self.note = command(row.id).map(|c| format!("Change it from a terminal: {c}"));
             return;
@@ -490,7 +761,7 @@ impl SettingsView {
         self.pending = Some(if presence { format!("{what} · confirm with Touch ID or your password") } else { format!("{what} · saving") });
         self.note = None;
         let env = self.env.clone();
-        let (tx, rx) = channel();
+        let tx = self.tx.clone();
         std::thread::spawn(move || {
             let result = if presence && !(env.confirm)(&format!("change the jazari setting {what}")) {
                 Err(format!("Not changed: {what}. Touch ID or the password was not confirmed."))
@@ -499,21 +770,279 @@ impl SettingsView {
             };
             let _ = tx.send(Msg::Done(result, Box::new((env.load)())));
         });
-        self.rx = Some(rx);
     }
 
-    /// Takes the worker's result, if it has one.
+    /// The message for a change that needs Touch ID on a computer that can't ask for it.
+    fn no_presence(cmd: &AccountCmd) -> String {
+        format!("This needs Touch ID or your password, which this computer can't ask for, so nothing was changed. Run it in a terminal: {}", cmd.cli())
+    }
+
+    /// Opens the form that saves a token or a bot. Where saving needs Touch ID and this computer
+    /// can't ask for it, it shows the command instead, before a token is pasted for nothing.
+    fn open_add(&mut self, kind: Kind) {
+        if self.pending.is_some() {
+            return;
+        }
+        let probe = match kind {
+            Kind::Token => AccountCmd::AddToken { name: "<name>".into(), plan: None, mine: false },
+            Kind::Bot => AccountCmd::AddBot("<name>".into()),
+        };
+        if probe.needs_presence() && !self.env.presence {
+            self.note = Some(Self::no_presence(&probe));
+            return;
+        }
+        self.popup = Some(Popup::Add(Form::new(kind)));
+        self.note = None;
+        let (env, tx) = (self.env.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::DefaultFree(kind, (env.default_free)(kind)));
+        });
+    }
+
+    fn open_choose(&mut self, kind: Kind) {
+        let selected = match kind {
+            Kind::Token => self.snap.tokens.iter().position(|(_, on)| *on).unwrap_or(0),
+            Kind::Bot => self.snap.bots.iter().position(|(n, _)| *n == self.snap.bot_in_use).unwrap_or(0),
+        };
+        self.popup = Some(Popup::Choose(Choose { kind, selected }));
+        self.note = None;
+    }
+
+    /// The names the list of this kind shows.
+    fn names(&self, kind: Kind) -> Vec<String> {
+        match kind {
+            Kind::Token => self.snap.tokens.iter().map(|(n, _)| n.clone()).collect(),
+            Kind::Bot => self.snap.bots.iter().map(|(n, _)| n.clone()).collect(),
+        }
+    }
+
+    fn on_popup_key(&mut self, key: KeyEvent) {
+        match self.popup.as_mut() {
+            Some(Popup::Add(form)) => match form.on_key(key) {
+                FormKey::Stay => {}
+                FormKey::Cancel => self.popup = None,
+                FormKey::Save => match form.command() {
+                    Err(e) => form.error = Some(e),
+                    Ok((cmd, secret)) => {
+                        // The form, and the token in it, go away here.
+                        self.popup = None;
+                        self.run_account(cmd, Some(secret));
+                    }
+                },
+            },
+            Some(Popup::Choose(choose)) => {
+                let (kind, selected) = (choose.kind, choose.selected);
+                self.on_choose_key(kind, selected, key.code);
+            }
+            Some(Popup::Pair(pair)) => match (&pair.result, key.code) {
+                (None, KeyCode::Esc | KeyCode::Char('q')) => {
+                    // The worker stops at its next poll of Telegram, so it can take a while.
+                    pair.stop.store(true, Ordering::Relaxed);
+                    self.popup = None;
+                    self.pending = Some("Stopping the pairing · this can take up to 25 seconds".into());
+                }
+                (Some(_), KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter) => self.popup = None,
+                _ => {}
+            },
+            None => {}
+        }
+    }
+
+    fn on_choose_key(&mut self, kind: Kind, selected: usize, code: KeyCode) {
+        let names = self.names(kind);
+        let picked = names.get(selected).cloned();
+        let moved = match code {
+            KeyCode::Down | KeyCode::Char('j') => (selected + 1).min(names.len().saturating_sub(1)),
+            KeyCode::Up | KeyCode::Char('k') => selected.saturating_sub(1),
+            _ => selected,
+        };
+        if let Some(Popup::Choose(choose)) = self.popup.as_mut() {
+            choose.selected = moved;
+        }
+        match (code, picked) {
+            (KeyCode::Esc | KeyCode::Char('q') | KeyCode::Left, _) => self.popup = None,
+            (KeyCode::Char('a'), _) => {
+                self.popup = None;
+                self.open_add(kind);
+            }
+            (KeyCode::Char('p'), Some(name)) if kind == Kind::Bot => {
+                self.popup = None;
+                self.start_pair(name);
+            }
+            (KeyCode::Enter, Some(name)) => {
+                self.popup = None;
+                self.run_account(if kind == Kind::Token { AccountCmd::UseToken(name) } else { AccountCmd::UseBot(name) }, None);
+            }
+            _ => {}
+        }
+    }
+
+    /// Runs a change to the saved tokens or bots on the worker, after Touch ID or the password
+    /// where the same command at a terminal asks for it.
+    fn run_account(&mut self, cmd: AccountCmd, secret: Option<String>) {
+        if self.pending.is_some() {
+            self.note = Some("Wait until the change that is running ends.".into());
+            return;
+        }
+        let presence = cmd.needs_presence();
+        if presence && !self.env.presence {
+            self.note = Some(Self::no_presence(&cmd));
+            return;
+        }
+        let what = doing(&cmd);
+        self.pending = Some(if presence { format!("{what} · confirm with Touch ID or your password") } else { format!("{what}…") });
+        self.note = None;
+        let (env, tx) = (self.env.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            let result = if presence && !(env.confirm)(&cmd.reason()) {
+                Err("Not changed: Touch ID or the password was not confirmed.".to_string())
+            } else {
+                (env.account)(&cmd, secret.clone()).map(|text| done(&cmd, &text)).map_err(|e| format!("Not changed: {e}"))
+            };
+            // A message never holds the token, even when an error quotes it.
+            let hide = |text: String| match secret.as_deref().filter(|s| !s.is_empty()) {
+                Some(s) => text.replace(s, "•••"),
+                None => text,
+            };
+            let _ = tx.send(Msg::Done(result.map(hide).map_err(hide), Box::new((env.load)())));
+        });
+    }
+
+    /// Starts pairing a chat with the saved bot `bot` on the worker. The code shows in the
+    /// dashboard as soon as Telegram answers.
+    fn start_pair(&mut self, bot: String) {
+        if self.pending.is_some() {
+            self.note = Some("Wait until the change that is running ends.".into());
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        self.popup = Some(Popup::Pair(Pair { bot: bot.clone(), code: None, code_at: None, notes: Vec::new(), result: None, stop: stop.clone() }));
+        self.pending = Some(format!("Pairing a Telegram chat with the bot {bot}"));
+        self.note = None;
+        let (env, tx) = (self.env.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            let (code_tx, note_tx) = (tx.clone(), tx.clone());
+            let result = (env.pair)(
+                &bot,
+                &mut |username, code| {
+                    let _ = code_tx.send(Msg::Code(username.to_string(), code.to_string()));
+                },
+                &mut |note| {
+                    let _ = note_tx.send(Msg::Note(note.to_string()));
+                },
+                &|| stop.load(Ordering::Relaxed),
+            );
+            let result = match result {
+                Ok(text) => Ok(format!("{bot}: {text}")),
+                Err(_) if stop.load(Ordering::Relaxed) => Err("Pairing stopped. Nothing was changed.".to_string()),
+                Err(e) => Err(format!("Pairing failed: {e}")),
+            };
+            let _ = tx.send(Msg::Done(result, Box::new((env.load)())));
+        });
+    }
+
+    /// Takes the workers' results and steps.
     pub fn tick(&mut self) {
-        if let Some(Ok(Msg::Done(result, snap))) = self.rx.as_ref().map(|rx| rx.try_recv()) {
-            self.rx = None;
-            self.pending = None;
-            self.snap = *snap;
-            self.note = Some(result.unwrap_or_else(|e| e));
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                Msg::Done(result, snap) => {
+                    self.pending = None;
+                    self.snap = *snap;
+                    if let Some(Popup::Pair(pair)) = self.popup.as_mut() {
+                        pair.result = Some(result.clone());
+                    }
+                    self.note = Some(result.unwrap_or_else(|e| e));
+                }
+                Msg::Code(username, code) => {
+                    if let Some(Popup::Pair(pair)) = self.popup.as_mut() {
+                        pair.code = Some((username, code));
+                        pair.code_at = Some(Instant::now());
+                    }
+                }
+                Msg::Note(note) => {
+                    if let Some(Popup::Pair(pair)) = self.popup.as_mut() {
+                        pair.notes.push(note);
+                    }
+                }
+                Msg::DefaultFree(kind, free) => {
+                    if let Some(Popup::Add(form)) = self.popup.as_mut()
+                        && form.kind == kind
+                        && free
+                        && !form.named
+                        && form.name.is_empty()
+                    {
+                        form.name = crate::jazari::accounts::DEFAULT.into();
+                    }
+                }
+            }
         }
     }
 
     pub fn keys(&self) -> Vec<(&'static str, &'static str)> {
-        vec![("↑↓", "select"), ("enter", "change"), ("g/G", "top/bottom"), ("q/esc", "back")]
+        match &self.popup {
+            Some(Popup::Add(form)) => {
+                let mut keys = vec![("tab/↑↓", "next field")];
+                if form.field == Field::Plan {
+                    keys.push(("←→", "plan"));
+                }
+                keys.extend([("enter", if form.last() { "save" } else { "next" }), ("esc", "cancel")]);
+                keys
+            }
+            Some(Popup::Choose(choose)) => {
+                let mut keys = vec![("↑↓", "select"), ("enter", "use it")];
+                if choose.kind == Kind::Bot {
+                    keys.push(("p", "pair"));
+                }
+                keys.extend([("a", "add"), ("esc", "back")]);
+                keys
+            }
+            Some(Popup::Pair(pair)) if pair.result.is_none() => vec![("esc", "stop")],
+            Some(Popup::Pair(_)) => vec![("enter/esc", "close")],
+            None => {
+                let mut keys = vec![("↑↓", "select")];
+                match self.row().id {
+                    Id::ClaudeTokens => keys.extend([("enter", "choose"), ("a", "add")]),
+                    Id::TelegramBot => keys.extend([("enter", "choose"), ("a", "add"), ("p", "pair")]),
+                    Id::Telegram => keys.push(("enter", "pair")),
+                    _ => keys.push(("enter", "change")),
+                }
+                keys.extend([("g/G", "top/bottom"), ("q/esc", "back")]);
+                keys
+            }
+        }
+    }
+}
+
+impl Drop for SettingsView {
+    /// Closing the view stops a pairing that still waits for its code.
+    fn drop(&mut self) {
+        if let Some(Popup::Pair(pair)) = &self.popup {
+            pair.stop.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// What the worker shows while it runs a change to the tokens or bots.
+fn doing(cmd: &AccountCmd) -> String {
+    match cmd {
+        AccountCmd::AddToken { name, .. } => format!("Saving the Claude token {name}"),
+        AccountCmd::UseToken(name) => format!("Choosing the Claude token {name}"),
+        AccountCmd::AddBot(name) => format!("Checking the token with Telegram and saving the bot {name}"),
+        AccountCmd::UseBot(name) => format!("Choosing the Telegram bot {name}"),
+        _ => cmd.cli(),
+    }
+}
+
+/// What the view shows once a change to the tokens or bots is saved: the command's own words,
+/// with the next step in the dashboard in place of the terminal command.
+fn done(cmd: &AccountCmd, text: &str) -> String {
+    match cmd {
+        AccountCmd::AddToken { name, .. } => format!("Saved the Claude token {name}. Press enter on this row to choose the token in use."),
+        AccountCmd::AddBot(name) => {
+            let saved = text.split(" Next:").next().unwrap_or(text);
+            format!("{saved} Next: press enter on this row, select {name} and press p to pair a chat with it.")
+        }
+        _ => text.to_string(),
     }
 }
 
@@ -552,6 +1081,14 @@ const FRAME: Style = Style::new().fg(Color::Indexed(240));
 
 /// The short hint at the end of a row: how enter changes it.
 fn hint(id: Id, s: &Snapshot, presence: bool) -> String {
+    match id {
+        Id::ClaudeTokens if presence => return "enter · choose · a · add · asks for Touch ID".into(),
+        Id::ClaudeTokens => return "needs Touch ID · run: jazari build claude add|use".into(),
+        Id::TelegramBot if presence => return "enter · choose · a · add · p · pair".into(),
+        Id::TelegramBot => return "a · add · p · pair · choose: jazari build telegram use".into(),
+        Id::Telegram => return "enter · pair a chat".into(),
+        _ => {}
+    }
     match next(id, s) {
         None => command(id).unwrap_or("").to_string(),
         Some(w) if needs_presence(w, s) && !presence => format!("needs Touch ID · run: {}", write_command(w)),
@@ -621,6 +1158,141 @@ pub fn draw(f: &mut Frame, area: Rect, v: &SettingsView) {
     };
     let text = vec![Line::from(Span::styled(format!(" {}", row.help), Style::new().fg(MUTED))), Line::from(status)];
     f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(Block::new().borders(ratatui::widgets::Borders::TOP).border_style(FRAME)), detail);
+
+    match &v.popup {
+        Some(Popup::Add(form)) => draw_form(f, area, form),
+        Some(Popup::Choose(choose)) => draw_choose(f, area, v, choose),
+        Some(Popup::Pair(pair)) => draw_pair(f, area, pair),
+        None => {}
+    }
+}
+
+/// A box of this size in the middle of `area`, cleared, with a title and a space on each side.
+fn popup(f: &mut Frame, area: Rect, width: u16, height: u16, title: &str) -> Rect {
+    let (w, h) = (width.min(area.width.saturating_sub(4)), height.min(area.height.saturating_sub(2)));
+    let rect = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
+    f.render_widget(Clear, rect);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(ACCENT))
+        .padding(ratatui::widgets::Padding::horizontal(1))
+        .title(Span::styled(format!(" {title} "), Style::new().fg(ACCENT).bold()));
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    inner
+}
+
+fn draw_form(f: &mut Frame, area: Rect, form: &Form) {
+    let (title, height) = if form.kind == Kind::Token { ("Save a Claude token", 13) } else { ("Save a Telegram bot", 11) };
+    let inner = popup(f, area, 80, height, title);
+    let dim = |t: &str| Span::styled(t.to_string(), Style::new().fg(MUTED));
+    let cursor = |on: bool| Span::styled(if on { "▏" } else { "" }, Style::new().fg(ACCENT));
+    let label = |field: Field, name: &str| {
+        let on = form.field == field;
+        Span::styled(format!("{} {name:<7}", if on { "▸" } else { " " }), if on { Style::new().fg(ACCENT).bold() } else { Style::new() })
+    };
+    let mut lines = vec![Line::default()];
+    let name = if form.name.is_empty() && form.field != Field::Name { dim("(none)") } else { Span::raw(form.name.clone()) };
+    lines.push(Line::from(vec![label(Field::Name, "Name"), name, cursor(form.field == Field::Name)]));
+    if form.kind == Kind::Token {
+        let mut spans = vec![label(Field::Plan, "Plan")];
+        for (i, p) in PLANS.iter().enumerate() {
+            let word = if p.is_empty() { "not set" } else { p };
+            let style = if i == form.plan { Style::new().fg(ACCENT).reversed() } else { Style::new().fg(MUTED) };
+            spans.extend([Span::styled(format!(" {word} "), style), Span::raw(" ")]);
+        }
+        if form.field == Field::Plan {
+            spans.push(dim(" ←→ changes it"));
+        }
+        lines.push(Line::from(spans));
+    }
+    let dots = form.dots();
+    let secret = if dots.is_empty() { dim("paste it here; it is never shown") } else { Span::raw(dots) };
+    lines.push(Line::from(vec![label(Field::Secret, "Token"), secret, cursor(form.field == Field::Secret)]));
+    lines.push(Line::default());
+    let help = match form.kind {
+        Kind::Token => "Run `claude setup-token` in a terminal and copy the token it shows. Choose any name, such as work. Saving asks for Touch ID or your password.",
+        Kind::Bot => "Make a bot with @BotFather in Telegram and copy the token it gives you. jazari checks the token with Telegram before it saves it.",
+    };
+    lines.push(Line::from(dim(help)));
+    if let Some(e) = &form.error {
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(e.clone(), Style::new().fg(Color::Red))));
+    }
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn draw_choose(f: &mut Frame, area: Rect, v: &SettingsView, choose: &Choose) {
+    let (title, rows): (&str, Vec<(String, &str)>) = match choose.kind {
+        Kind::Token => {
+            let first = v.snap.tokens.iter().position(|(_, on)| *on);
+            ("Choose the Claude token in use", v.snap.tokens.iter().enumerate().map(|(i, (n, on))| (n.clone(), if Some(i) == first { "in use" } else if *on { "" } else { "skipped" })).collect())
+        }
+        Kind::Bot => (
+            "Choose the Telegram bot in use",
+            v.snap.bots.iter().map(|(n, u)| (u.as_ref().map_or(n.clone(), |u| format!("{n} (@{u})")), if *n == v.snap.bot_in_use { "in use" } else { "" })).collect(),
+        ),
+    };
+    let inner = popup(f, area, 72, rows.len().max(1) as u16 + 7, title);
+    let mut lines = vec![Line::default()];
+    if rows.is_empty() {
+        lines.push(Line::from(Span::styled("None is saved yet. Press a to add one.", Style::new().fg(MUTED))));
+    }
+    let width = rows.iter().map(|(n, _)| n.chars().count()).max().unwrap_or(0) + 2;
+    for (i, (name, state)) in rows.iter().enumerate() {
+        let style = if i == choose.selected { Style::new().reversed() } else { Style::new() };
+        lines.push(Line::from(vec![Span::styled(format!("{} {name:<width$}", if i == choose.selected { "▸" } else { " " }), style), Span::styled(format!(" {state}"), Style::new().fg(Color::Green))]));
+    }
+    lines.push(Line::default());
+    let help = match choose.kind {
+        Kind::Token => "The token you choose runs the next task. Choosing asks for Touch ID or your password.",
+        Kind::Bot => "Pair a chat with a bot (p) before you choose it. Choosing asks for Touch ID or your password.",
+    };
+    lines.push(Line::from(Span::styled(help, Style::new().fg(MUTED))));
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn draw_pair(f: &mut Frame, area: Rect, pair: &Pair) {
+    let Some((username, code)) = &pair.code else {
+        let inner = popup(f, area, 96, 8, "Pair a Telegram chat");
+        let text = match &pair.result {
+            None => format!("Asking Telegram about the bot {}…", pair.bot),
+            Some(_) => format!("Pairing a chat with the bot {} has ended.", pair.bot),
+        };
+        let mut lines = vec![Line::default(), Line::from(text)];
+        lines.extend(result_lines(pair));
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        return;
+    };
+    let inner = popup(f, area, 96, 13 + 2 * pair.notes.len().min(3) as u16, "Pair a Telegram chat");
+    let [top, code_area, rest] = Layout::vertical([Constraint::Length(3), Constraint::Length(3), Constraint::Min(1)]).areas(inner);
+    let ask = format!("Send this code to @{username} in a private chat within 10 minutes: {code}");
+    f.render_widget(Paragraph::new(vec![Line::default(), Line::from(ask)]).wrap(Wrap { trim: false }), top);
+    // The code alone, in a box of its own, so it is easy to read and type.
+    let w = (code.chars().count() as u16 + 8).min(code_area.width);
+    let boxed = Rect::new(code_area.x + (code_area.width - w) / 2, code_area.y, w, code_area.height);
+    let code_block = Block::bordered().border_type(BorderType::Thick).border_style(Style::new().fg(Color::Yellow));
+    f.render_widget(Paragraph::new(Span::styled(code.clone(), Style::new().fg(Color::Yellow).bold())).alignment(Alignment::Center).block(code_block), boxed);
+    let mut lines = vec![Line::default()];
+    if pair.result.is_none() {
+        let left = pair.left().map_or(String::new(), |l| format!(" · {l} left"));
+        lines.push(Line::from(Span::styled(format!("Waiting for the code{left}"), Style::new().fg(ACCENT))));
+        lines.push(Line::from(Span::styled("Open Telegram, start a private chat with the bot, and send the code. Spaces and small letters are fine.", Style::new().fg(MUTED))));
+    }
+    for note in pair.notes.iter().rev().take(3).rev() {
+        lines.push(Line::from(Span::styled(note.clone(), Style::new().fg(Color::Yellow))));
+    }
+    lines.extend(result_lines(pair));
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), rest);
+}
+
+/// How the pairing ended, in green or red.
+fn result_lines(pair: &Pair) -> Vec<Line<'static>> {
+    match &pair.result {
+        None => Vec::new(),
+        Some(Ok(text)) => vec![Line::default(), Line::from(Span::styled(format!("✓ {text}"), Style::new().fg(Color::Green)))],
+        Some(Err(text)) => vec![Line::default(), Line::from(Span::styled(text.clone(), Style::new().fg(Color::Red)))],
+    }
 }
 
 #[cfg(test)]
@@ -630,10 +1302,14 @@ mod tests {
 
     /// A fake machine: the settings live in memory, and every write and every Touch ID question is
     /// recorded.
+    /// Each change to the tokens or bots: its command and the token it was given.
+    type Calls = Arc<Mutex<Vec<(AccountCmd, Option<String>)>>>;
+
     struct Fake {
         snap: Arc<Mutex<Snapshot>>,
         writes: Arc<Mutex<Vec<Write>>>,
         asked: Arc<Mutex<Vec<String>>>,
+        accounts: Calls,
     }
 
     fn fake(start: Snapshot, presence: bool, confirms: bool) -> (SettingsView, Fake) {
@@ -642,6 +1318,8 @@ mod tests {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let (s, w, a) = (snap.clone(), writes.clone(), asked.clone());
         let s2 = snap.clone();
+        let accounts = Arc::new(Mutex::new(Vec::new()));
+        let acc = accounts.clone();
         let env = Env {
             load: Arc::new(move || s2.lock().unwrap().clone()),
             write: Arc::new(move |write| {
@@ -663,12 +1341,41 @@ mod tests {
                 confirms
             }),
             presence,
+            // A token that starts with `bad` is refused, with the token in the error, as an
+            // error from another program might quote it.
+            account: Arc::new(move |cmd: &AccountCmd, secret: Option<String>| {
+                acc.lock().unwrap().push((cmd.clone(), secret.clone()));
+                match secret.filter(|s| s.starts_with("bad")) {
+                    Some(s) => anyhow::bail!("the token {s} was refused"),
+                    None => Ok(format!("ran {}", cmd.cli())),
+                }
+            }),
+            pair: Arc::new(|bot: &str, code: &mut dyn FnMut(&str, &str), note: &mut dyn FnMut(&str), _stop: &dyn Fn() -> bool| {
+                code(&format!("{bot}_bot"), "ABCDE-FGHJK");
+                note("A wrong code came from Telegram chat 77 (1 so far).");
+                Ok("Paired with your chat.".into())
+            }),
+            default_free: Arc::new(|kind| kind == Kind::Token),
         };
-        (SettingsView::with(env), Fake { snap, writes, asked })
+        (SettingsView::with(env), Fake { snap, writes, asked, accounts })
     }
 
     fn safe() -> Snapshot {
-        Snapshot { alerts: true, command_check: true, osv: false, disk_guard: true, resources_guard: true, warn: Some(80), block: Some(90), usage_warn: Some(90), usage_block: Some(98), ..Snapshot::default() }
+        Snapshot {
+            alerts: true,
+            command_check: true,
+            osv: false,
+            disk_guard: true,
+            resources_guard: true,
+            warn: Some(80),
+            block: Some(90),
+            usage_warn: Some(90),
+            usage_block: Some(98),
+            tokens: vec![("default".into(), true), ("work".into(), true)],
+            bots: vec![("default".into(), Some("jazari_bot".into())), ("spare".into(), None)],
+            bot_in_use: "default".into(),
+            ..Snapshot::default()
+        }
     }
 
     fn select(v: &mut SettingsView, id: Id) {
@@ -795,7 +1502,7 @@ mod tests {
         assert!(!needs_presence(Write::AutoSwitch(false), &safe()));
         assert_eq!(write_command(Write::AutoSwitch(true)), "jazari build claude auto-switch on");
         assert_eq!(next(Id::AutoSwitch, &safe()), Some(Write::AutoSwitch(true)));
-        assert_eq!(next(Id::ClaudeTokens, &safe()), None, "tokens are chosen from a terminal");
+        assert_eq!(next(Id::ClaudeTokens, &safe()), None, "tokens are chosen in a list of their own");
         assert!(!needs_presence(Write::AutoClean(false), &safe()));
         assert!(needs_presence(Write::AutoCleanB(true), &safe()) && !needs_presence(Write::AutoCleanB(false), &safe()));
         use crate::disk::Level;
@@ -828,7 +1535,292 @@ mod tests {
     fn every_changeable_row_has_a_command_or_a_change() {
         let s = safe();
         for row in ROWS {
-            assert!(next(row.id, &s).is_some() != command(row.id).is_some(), "{:?}", row.id);
+            let form = matches!(row.id, Id::ClaudeTokens | Id::TelegramBot | Id::Telegram);
+            assert!(form || next(row.id, &s).is_some() != command(row.id).is_some(), "{:?}", row.id);
+            assert!(!form || (next(row.id, &s).is_none() && command(row.id).is_none()), "{:?}", row.id);
         }
+    }
+
+    fn press(v: &mut SettingsView, keys: &str) {
+        for c in keys.chars() {
+            v.on_key(KeyCode::Char(c));
+        }
+    }
+
+    fn form(v: &SettingsView) -> &Form {
+        match &v.popup {
+            Some(Popup::Add(form)) => form,
+            _ => panic!("no form is open"),
+        }
+    }
+
+    /// Everything the view draws at this size, as text.
+    fn screen(v: &SettingsView, w: u16, h: u16) -> String {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        term.draw(|f| draw(f, f.area(), v)).unwrap();
+        let buf = term.backend().buffer();
+        (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn the_token_form_moves_between_fields_and_cycles_the_plan() {
+        let mut f = Form::new(Kind::Token);
+        let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
+        for c in "work".chars() {
+            f.on_key(key(KeyCode::Char(c)));
+        }
+        f.on_key(key(KeyCode::Char(' ')));
+        assert_eq!(f.name, "work", "a name has no spaces");
+        assert_eq!(f.on_key(key(KeyCode::Enter)), FormKey::Stay, "enter on a field that is not the last moves on");
+        assert_eq!(f.field, Field::Plan);
+        f.on_key(key(KeyCode::Right));
+        f.on_key(key(KeyCode::Right));
+        assert_eq!(PLANS[f.plan], "max5");
+        f.on_key(key(KeyCode::Left));
+        f.on_key(key(KeyCode::Left));
+        f.on_key(key(KeyCode::Left));
+        assert_eq!(PLANS[f.plan], "max20", "the plan wraps around");
+        f.on_key(key(KeyCode::Tab));
+        assert_eq!(f.field, Field::Secret);
+        f.on_key(key(KeyCode::Tab));
+        assert_eq!(f.field, Field::Secret, "the last field stays");
+        assert_eq!(f.command().unwrap_err(), "Paste the token from `claude setup-token`.");
+        f.on_paste("  sk-ant-oat01-secret\n");
+        f.on_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
+        assert_eq!(f.dots(), "•".repeat("sk-ant-oat01-secret".len()), "ctrl keys are not typed");
+        assert_eq!(f.on_key(key(KeyCode::Enter)), FormKey::Save);
+        let (cmd, secret) = f.command().unwrap();
+        assert_eq!(cmd, AccountCmd::AddToken { name: "work".into(), plan: Some("max20".into()), mine: false });
+        assert_eq!(secret, "sk-ant-oat01-secret");
+        f.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(f.dots(), "", "ctrl+u clears the field");
+        f.on_key(key(KeyCode::BackTab));
+        f.on_key(key(KeyCode::BackTab));
+        f.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(f.command().unwrap_err(), "Type a name, such as work.");
+
+        let mut bot = Form::new(Kind::Bot);
+        bot.on_key(key(KeyCode::Tab));
+        assert_eq!(bot.field, Field::Secret, "a bot has no plan");
+        assert_eq!(bot.on_key(key(KeyCode::Esc)), FormKey::Cancel);
+    }
+
+    #[test]
+    fn the_pasted_token_is_never_drawn() {
+        let (mut v, _) = fake(safe(), true, true);
+        select(&mut v, Id::ClaudeTokens);
+        v.on_key(KeyCode::Char('a'));
+        press(&mut v, "work");
+        v.on_key(KeyCode::Tab);
+        v.on_key(KeyCode::Tab);
+        v.on_paste("sk-ant-oat01-VERYSECRET");
+        assert_eq!(form(&v).field, Field::Secret);
+        for (w, h) in [(182, 37), (110, 33), (60, 20)] {
+            let text = screen(&v, w, h);
+            assert!(!text.contains("VERYSECRET") && !text.contains("sk-ant"), "{text}");
+            assert!(text.contains("•••••"), "{text}");
+        }
+    }
+
+    #[test]
+    fn saving_a_token_asks_first_and_gives_the_pasted_token_to_the_command() {
+        let (mut v, f) = fake(safe(), true, true);
+        select(&mut v, Id::ClaudeTokens);
+        v.on_key(KeyCode::Char('a'));
+        assert!(v.popup_open());
+        v.on_key(KeyCode::Char('q'));
+        assert!(v.popup_open(), "q is typed into the name, not a close");
+        v.on_key(KeyCode::Backspace);
+        press(&mut v, "work");
+        v.on_key(KeyCode::Tab);
+        v.on_key(KeyCode::Right);
+        v.on_key(KeyCode::Tab);
+        v.on_paste("sk-ant-oat01-abc\n");
+        v.on_key(KeyCode::Enter);
+        assert!(!v.popup_open(), "the form and its token are gone");
+        settle(&mut v);
+        let calls = f.accounts.lock().unwrap().clone();
+        assert_eq!(calls, vec![(AccountCmd::AddToken { name: "work".into(), plan: Some("pro".into()), mine: false }, Some("sk-ant-oat01-abc".into()))]);
+        assert_eq!(*f.asked.lock().unwrap(), vec!["save the Claude token work".to_string()], "the same reason as the CLI");
+        assert_eq!(v.note.as_deref(), Some("Saved the Claude token work. Press enter on this row to choose the token in use."));
+    }
+
+    #[test]
+    fn a_refusal_or_an_error_never_shows_the_token() {
+        let (mut v, f) = fake(safe(), true, false);
+        select(&mut v, Id::ClaudeTokens);
+        v.on_key(KeyCode::Char('a'));
+        press(&mut v, "x");
+        v.on_key(KeyCode::Tab);
+        v.on_key(KeyCode::Tab);
+        v.on_paste("sk-1");
+        v.on_key(KeyCode::Enter);
+        settle(&mut v);
+        assert!(f.accounts.lock().unwrap().is_empty(), "nothing is saved without Touch ID");
+        assert!(v.note.as_deref().unwrap().starts_with("Not changed"));
+
+        let (mut v, f) = fake(safe(), true, true);
+        select(&mut v, Id::TelegramBot);
+        v.on_key(KeyCode::Char('a'));
+        press(&mut v, "spare");
+        v.on_key(KeyCode::Tab);
+        v.on_paste("bad:SECRET");
+        v.on_key(KeyCode::Enter);
+        settle(&mut v);
+        assert_eq!(f.accounts.lock().unwrap()[0].0, AccountCmd::AddBot("spare".into()));
+        assert!(f.asked.lock().unwrap().is_empty(), "adding a bot needs no check, as at the terminal");
+        let note = v.note.clone().unwrap();
+        assert!(note.contains("was refused") && !note.contains("SECRET"), "{note}");
+    }
+
+    #[test]
+    fn without_touch_id_a_token_is_not_asked_for_and_nothing_changes() {
+        let (mut v, f) = fake(safe(), false, true);
+        select(&mut v, Id::ClaudeTokens);
+        v.on_key(KeyCode::Char('a'));
+        assert!(!v.popup_open(), "no token is pasted for nothing");
+        assert!(v.note.as_deref().unwrap().contains("jazari build claude add <name>"), "{:?}", v.note);
+        v.on_key(KeyCode::Enter);
+        v.on_key(KeyCode::Enter);
+        assert!(v.pending.is_none() && !v.popup_open());
+        assert!(v.note.as_deref().unwrap().contains("nothing was changed") && v.note.as_deref().unwrap().contains("jazari build claude use default"), "{:?}", v.note);
+        // Adding a bot needs no check, so its form opens.
+        select(&mut v, Id::TelegramBot);
+        v.on_key(KeyCode::Char('a'));
+        assert!(v.popup_open());
+        assert!(f.accounts.lock().unwrap().is_empty() && f.asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_name_starts_as_default_only_while_that_entry_has_no_token() {
+        let (mut v, _) = fake(safe(), true, true);
+        select(&mut v, Id::ClaudeTokens);
+        v.on_key(KeyCode::Char('a'));
+        for _ in 0..200 {
+            v.tick();
+            if form(&v).name == "default" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(form(&v).name, "default");
+
+        // In the fake, the bot `default` has a token, so the name stays empty.
+        select(&mut v, Id::TelegramBot);
+        v.popup = None;
+        v.on_key(KeyCode::Char('a'));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        v.tick();
+        assert_eq!(form(&v).name, "");
+
+        // A name typed before the answer is kept.
+        let mut f = Form::new(Kind::Token);
+        f.on_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        f.on_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        v.popup = Some(Popup::Add(f));
+        v.tx.send(Msg::DefaultFree(Kind::Token, true)).unwrap();
+        v.tick();
+        assert_eq!(form(&v).name, "", "the user emptied it on purpose");
+    }
+
+    #[test]
+    fn the_list_chooses_the_token_or_bot_in_use() {
+        let (mut v, f) = fake(safe(), true, true);
+        select(&mut v, Id::ClaudeTokens);
+        v.on_key(KeyCode::Enter);
+        assert!(matches!(&v.popup, Some(Popup::Choose(c)) if c.kind == Kind::Token && c.selected == 0));
+        v.on_key(KeyCode::Down);
+        v.on_key(KeyCode::Down);
+        v.on_key(KeyCode::Enter);
+        settle(&mut v);
+        assert_eq!(f.accounts.lock().unwrap().pop().unwrap(), (AccountCmd::UseToken("work".into()), None));
+        assert_eq!(f.asked.lock().unwrap().pop().unwrap(), "run its work on the Claude token work");
+        assert_eq!(v.note.as_deref(), Some("ran jazari build claude use work"));
+
+        select(&mut v, Id::TelegramBot);
+        v.on_key(KeyCode::Enter);
+        v.on_key(KeyCode::Char('j'));
+        v.on_key(KeyCode::Enter);
+        settle(&mut v);
+        assert_eq!(f.accounts.lock().unwrap().pop().unwrap(), (AccountCmd::UseBot("spare".into()), None));
+        assert_eq!(f.asked.lock().unwrap().pop().unwrap(), "talk through the Telegram bot spare");
+
+        v.on_key(KeyCode::Enter);
+        v.on_key(KeyCode::Esc);
+        assert!(!v.popup_open());
+        assert!(v.on_key(KeyCode::Down), "the view stays open after the list closes");
+    }
+
+    #[test]
+    fn pairing_shows_the_code_the_notes_and_the_end() {
+        let (mut v, f) = fake(safe(), false, false);
+        select(&mut v, Id::TelegramBot);
+        v.on_key(KeyCode::Enter);
+        v.on_key(KeyCode::Down);
+        v.on_key(KeyCode::Char('p'));
+        let Some(Popup::Pair(pair)) = &v.popup else { panic!("pairing is not shown") };
+        assert_eq!(pair.bot, "spare");
+        assert!(v.pending.is_some(), "pairing runs on the worker");
+        settle(&mut v);
+        let Some(Popup::Pair(pair)) = &v.popup else { panic!("pairing is not shown") };
+        assert_eq!(pair.code, Some(("spare_bot".into(), "ABCDE-FGHJK".into())));
+        assert_eq!(pair.notes.len(), 1);
+        assert_eq!(pair.result, Some(Ok("spare: Paired with your chat.".into())));
+        assert!(f.asked.lock().unwrap().is_empty(), "pairing needs no check, as at the terminal");
+        let text = screen(&v, 110, 33);
+        assert!(text.contains("Send this code to @spare_bot in a private chat within 10 minutes"), "{text}");
+        assert!(text.contains("ABCDE-FGHJK") && text.contains("Paired with your chat"), "{text}");
+        assert_eq!(v.keys(), vec![("enter/esc", "close")]);
+        v.on_key(KeyCode::Enter);
+        assert!(!v.popup_open());
+
+        // Enter on the bridge row pairs the bot in use.
+        select(&mut v, Id::Telegram);
+        v.on_key(KeyCode::Enter);
+        assert!(matches!(&v.popup, Some(Popup::Pair(p)) if p.bot == "default"));
+        settle(&mut v);
+    }
+
+    #[test]
+    fn esc_stops_a_pairing_that_waits_for_its_code() {
+        let (mut v, _) = fake(safe(), true, true);
+        v.env.pair = Arc::new(|_: &str, code: &mut dyn FnMut(&str, &str), _: &mut dyn FnMut(&str), stop: &dyn Fn() -> bool| {
+            code("jazari_bot", "ABCDE-FGHJK");
+            for _ in 0..200 {
+                if stop() {
+                    anyhow::bail!("pairing stopped");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            anyhow::bail!("never stopped")
+        });
+        select(&mut v, Id::Telegram);
+        v.on_key(KeyCode::Char('p'));
+        assert_eq!(v.keys(), vec![("esc", "stop")]);
+        v.on_key(KeyCode::Esc);
+        assert!(!v.popup_open());
+        assert!(v.pending.as_deref().unwrap().starts_with("Stopping"));
+        v.on_key(KeyCode::Enter);
+        assert!(!v.popup_open(), "nothing new starts while it stops");
+        settle(&mut v);
+        assert_eq!(v.note.as_deref(), Some("Pairing stopped. Nothing was changed."));
+    }
+
+    #[test]
+    fn the_footer_names_the_keys_of_each_row_and_form() {
+        let (mut v, _) = fake(safe(), true, true);
+        select(&mut v, Id::ClaudeTokens);
+        assert_eq!(v.keys(), vec![("↑↓", "select"), ("enter", "choose"), ("a", "add"), ("g/G", "top/bottom"), ("q/esc", "back")]);
+        select(&mut v, Id::TelegramBot);
+        assert!(v.keys().contains(&("p", "pair")));
+        select(&mut v, Id::Alerts);
+        assert!(v.keys().contains(&("enter", "change")));
+        select(&mut v, Id::ClaudeTokens);
+        v.on_key(KeyCode::Char('a'));
+        assert_eq!(v.keys(), vec![("tab/↑↓", "next field"), ("enter", "next"), ("esc", "cancel")]);
+        v.on_key(KeyCode::Tab);
+        assert!(v.keys().contains(&("←→", "plan")));
+        v.on_key(KeyCode::Tab);
+        assert!(v.keys().contains(&("enter", "save")));
     }
 }
