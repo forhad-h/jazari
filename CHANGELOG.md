@@ -3,7 +3,7 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## Unreleased
+## 1.1.15 - 2026-12-04
 
 - On Linux, Claude tokens, Telegram bot tokens and the paired chat are saved in the Secret Service (GNOME Keyring or KWallet)
 - `add` with the token already in its environment variable saves the name instead of failing
