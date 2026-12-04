@@ -590,7 +590,10 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        JazariCmd::Bridge => bridge::run(&|id: &str| Ok((bot_of(id)?, chat_of(id)?)), &accounts::active_bot_id, &dir()),
+        JazariCmd::Bridge => {
+            crate::act::set_origin(crate::act::Origin::Telegram);
+            bridge::run(&|id: &str| Ok((bot_of(id)?, chat_of(id)?)), &accounts::active_bot_id, &dir())
+        }
         JazariCmd::Service(cmd) => {
             let e = service::Env::real()?;
             let print = &mut |line: String| println!("{line}");
@@ -1758,6 +1761,30 @@ fn tell_founder(text: &str, buttons: &[supervisor::Button]) {
     }
 }
 
+/// Takes commands from the paired Telegram chat inside the supervisor, on its own thread, so that
+/// one switch starts and stops all of jazari's work: the tasks and Telegram, both ways. With no
+/// paired bot, or while a separate `jazari build bridge` holds the bridge's lock, it waits and tries
+/// again, so pairing a bot later needs no restart. The thread ends with the supervisor.
+fn start_telegram_thread(dir: std::path::PathBuf) {
+    let spawned = std::thread::Builder::new().name("telegram".into()).spawn(move || {
+        let mut said: Option<String> = None;
+        loop {
+            let ran = bridge::run(&|id: &str| Ok((bot_of(id)?, chat_of(id)?)), &accounts::active_bot_id, &dir);
+            if let Err(e) = ran {
+                let line = e.to_string();
+                if said.as_deref() != Some(line.as_str()) {
+                    spinner::eline(&format!("[jazari] Telegram is off for now, trying again every minute: {line}"));
+                    said = Some(line);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    });
+    if let Err(e) = spawned {
+        spinner::eline(&format!("[jazari] couldn't start the Telegram thread: {e}"));
+    }
+}
+
 fn run_supervisor(once: bool, skip_evals: bool) -> anyhow::Result<()> {
     let dir = dir();
     std::fs::create_dir_all(&dir)?;
@@ -1799,6 +1826,9 @@ fn run_supervisor(once: bool, skip_evals: bool) -> anyhow::Result<()> {
     let requeued = store.requeue_running(crate::now())?;
     if requeued > 0 {
         println!("{requeued} task(s) left running by an earlier supervisor went back in the queue.");
+    }
+    if !once {
+        start_telegram_thread(dir.clone());
     }
     let runner = worker::Docker;
     let audit_path = dir.join("audit.jsonl");

@@ -604,9 +604,8 @@ jazari build claude auto-switch on               # use the next token when the f
 ```
 
 - The secret goes to the Keychain as `jazari-claude-token.<id>`. On Linux it goes to the Secret
-  Service (GNOME Keyring or KWallet) through `secret-tool`, with the attributes
-  `application jazari` and `service jazari-claude-token.<id>`. On Debian and Ubuntu,
-  `sudo apt install libsecret-tools` installs `secret-tool`. Without a secret store, set
+  Service (GNOME Keyring or KWallet) over D-Bus, with the attributes `application jazari` and
+  `service jazari-claude-token.<id>`. No other program is needed. Without a secret store, set
   `JAZARI_CLAUDE_TOKEN_<ID>`, then run `add` and paste the same token: jazari saves the name and
   reads the token from the environment. `settings.json` keeps only the names, the order and the choices
   (`jazari.claude_tokens`, `jazari.claude_auto_switch`).
@@ -766,10 +765,13 @@ such as `/new`, `/idea` and `/task`. Use `jazari build ...` in a terminal for th
 `Press S to start it`, and `S` is the first key in the footer.
 
 - `S` asks for Touch ID or the Mac password first. If you cancel the check, nothing starts.
-- On macOS, `S` installs the supervisor's background service, the same as
-  `jazari build service install supervisor`. So the supervisor keeps running after the dashboard
-  closes, and it starts again at login. On other systems, `S` starts `jazari build supervisor` in the
-  background, with its output in `logs/supervisor.log` in jazari's data folder.
+- The supervisor also takes your messages from the paired Telegram chat. So `S` starts all of
+  jazari's work, the tasks and Telegram in both directions, and `S` again stops all of it.
+- On macOS and on Linux with systemd, `S` installs the supervisor's background service, the same as
+  `jazari build service install supervisor`: a LaunchAgent on macOS, a systemd user unit on Linux.
+  So the supervisor keeps running after the dashboard closes, and it starts again at login. On
+  other systems, `S` starts `jazari build supervisor` in the background. The output goes to
+  `logs/supervisor.log` in jazari's data folder.
 - A computer that can't ask (Windows, or Linux without a desktop) starts nothing. The status line gives the
   command to run in a terminal instead: `jazari build supervisor`.
 - While the supervisor starts, the title says `starting the supervisor…`. It checks the roles and
@@ -911,4 +913,4 @@ A worker can't take a message while it runs, so the keys do different things on 
 - `t` says that a worker takes no messages.
 
 A worker's question does not play the dashboard's alert sound. It reaches you through the count
-next to `B` and through Telegram, when the bridge runs.
+next to `B` and through Telegram, while the supervisor runs.

@@ -772,7 +772,7 @@ pub type Resolve<'a, T> = &'a dyn Fn(&str) -> anyhow::Result<(Bot<T>, i64)>;
 /// keeps the old bot's offset and goes on through the new bot, in the same process.
 pub fn run<T: Transport>(resolve: Resolve<T>, active: &dyn Fn() -> String, dir: &Path) -> anyhow::Result<()> {
     let _lock = try_lock(dir)?;
-    crate::act::set_origin(crate::act::Origin::Telegram);
+    crate::act::set_thread_origin(&crate::act::TELEGRAM);
     let (mut bot, mut chat) = resolve(&active())?;
     let store = super::open()?;
     start_bot(&bot, chat, &store, &Machine::default());
