@@ -754,8 +754,11 @@ selection.
 
 `1`–`4` picks an option with one key, and then Touch ID confirms it. `y` and `n` ask first: `y`
 confirms, and any other key cancels. Every write that approves or speaks for you asks for Touch ID
-or your Mac password first. A deny needs no check. On a computer without Touch ID (Linux and
-Windows), the Build view refuses approvals. It still sends answers and picked options, and it
+or your Mac password first. A deny needs no check. On Linux, the check is the desktop's password
+dialog (polkit, opened through `pkexec`). It asks for the password of an administrator, which is
+your own password when you are in the `sudo` group, or a fingerprint where the system offers one. A
+Claude Code session can type into the dashboard, but it can't answer this dialog. On a computer
+that can't ask (Windows, or Linux without a desktop, for example over SSH), the Build view refuses approvals. It still sends answers and picked options, and it
 records them in the actions log. Its command line refuses the other commands that need the check,
 such as `/new`, `/idea` and `/task`. Use `jazari build ...` in a terminal for them.
 
@@ -767,7 +770,7 @@ such as `/new`, `/idea` and `/task`. Use `jazari build ...` in a terminal for th
   `jazari build service install supervisor`. So the supervisor keeps running after the dashboard
   closes, and it starts again at login. On other systems, `S` starts `jazari build supervisor` in the
   background, with its output in `logs/supervisor.log` in jazari's data folder.
-- A computer that can't ask for Touch ID (Linux and Windows) starts nothing. The status line gives the
+- A computer that can't ask (Windows, or Linux without a desktop) starts nothing. The status line gives the
   command to run in a terminal instead: `jazari build supervisor`.
 - While the supervisor starts, the title says `starting the supervisor…`. It checks the roles and
   the judges before its first heartbeat, and this can take a few minutes. When the heartbeat comes,
