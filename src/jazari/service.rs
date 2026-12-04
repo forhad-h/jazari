@@ -1,6 +1,7 @@
 //! Background services: the Telegram bridge and the supervisor as user-level LaunchAgents on
-//! macOS, so they start at login and come back after a crash or a reboot. Nothing is installed
-//! unless the founder runs `jazari build service install`.
+//! macOS and systemd user units on Linux, so they start at login and come back after a crash or a
+//! reboot. Nothing is installed until the founder starts the supervisor (`S` in the Build view) or
+//! runs `jazari build service install`.
 
 use std::path::{Path, PathBuf};
 
@@ -34,13 +35,90 @@ impl Part {
     }
 }
 
-/// Where the LaunchAgent files live: `~/Library/LaunchAgents`.
+/// Whether services are systemd user units (Linux) rather than LaunchAgents (macOS).
+const SYSTEMD: bool = cfg!(target_os = "linux");
+
+/// Where the service files live: `~/Library/LaunchAgents` on macOS, `~/.config/systemd/user` on
+/// Linux.
 pub fn agents_dir() -> PathBuf {
+    if SYSTEMD {
+        return dirs::config_dir().unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".config")).join("systemd").join("user");
+    }
     dirs::home_dir().unwrap_or_default().join("Library").join("LaunchAgents")
 }
 
+/// The service file of `part`: `jazari.<part>.plist` on macOS, `jazari-<part>.service` on Linux.
 pub fn plist_path(agents: &Path, part: Part) -> PathBuf {
+    if SYSTEMD {
+        return agents.join(unit_name(part));
+    }
     agents.join(format!("{}.plist", part.label()))
+}
+
+/// The systemd unit name of `part`: `jazari-supervisor.service`.
+pub fn unit_name(part: Part) -> String {
+    format!("jazari-{}.service", part.name())
+}
+
+/// A value for a systemd unit file: `%` doubled, and `\` and `"` escaped for a quoted string.
+fn unit_value(text: &str) -> String {
+    text.replace('%', "%%").replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// The systemd user unit for `part`, the Linux form of [`plist`]. It starts at login, and systemd
+/// starts it again 60 seconds after it stops with an error, or after it exits with
+/// [`RESTART_CODE`] to run a new binary. A clean exit stays stopped.
+pub fn unit(part: Part, exe: &Path, log: &Path, env: &[(String, String)]) -> String {
+    let mut exec = format!("\"{}\"", unit_value(&exe.to_string_lossy()));
+    for a in part.args() {
+        exec.push(' ');
+        exec.push_str(a);
+    }
+    let mut vars = String::new();
+    for (k, v) in env {
+        vars.push_str(&format!("Environment=\"{}={}\"\n", unit_value(k), unit_value(v)));
+    }
+    let log = log.to_string_lossy().replace('%', "%%");
+    let what = match part {
+        Part::Bridge => "jazari Telegram bridge",
+        Part::Supervisor => "jazari supervisor: tasks and Telegram",
+    };
+    format!(
+        "[Unit]\nDescription={what}\n\n[Service]\nExecStart={exec}\n{vars}Restart=on-failure\nRestartSec=60\nRestartForceExitStatus={RESTART_CODE}\nTimeoutStopSec={EXIT_TIMEOUT_SECS}\nStandardOutput=append:{log}\nStandardError=append:{log}\n\n[Install]\nWantedBy=default.target\n"
+    )
+}
+
+/// The text of `part`'s service file on this system.
+fn service_file(part: Part, exe: &Path, log: &Path, env: &[(String, String)]) -> String {
+    if SYSTEMD { unit(part, exe, log, env) } else { plist(part, exe, log, env) }
+}
+
+/// What `systemctl --user show` says about a unit, in the same shape as [`parse_print`].
+pub fn parse_show(out: &str) -> State {
+    let mut s = State::default();
+    let (mut active, mut sub) = ("", "");
+    for line in out.lines() {
+        match line.split_once('=') {
+            Some(("ActiveState", v)) => active = v.trim(),
+            Some(("SubState", v)) => sub = v.trim(),
+            Some(("MainPID", v)) => s.pid = v.trim().parse().ok().filter(|p| *p != 0),
+            Some(("ExecMainStatus", v)) => s.last_exit = Some(v.trim().to_string()),
+            _ => {}
+        }
+    }
+    s.running = active == "active" && sub == "running";
+    // A unit that stopped with an error, or that waits to be started again after one.
+    if active == "failed" || sub == "auto-restart" {
+        s.last_exit.get_or_insert_with(|| "1".into());
+    } else if active != "inactive" {
+        s.last_exit = None;
+    }
+    s
+}
+
+/// The `systemctl --user show` arguments for `part`.
+fn show_args(part: Part) -> Vec<String> {
+    ["show", "-p", "ActiveState", "-p", "SubState", "-p", "MainPID", "-p", "ExecMainStatus"].iter().map(|a| a.to_string()).chain([unit_name(part)]).collect()
 }
 
 /// Where a service's output goes: `<data dir>/logs/<name>.log`.
@@ -147,7 +225,14 @@ pub fn parse_print(out: &str) -> State {
 pub type Launchctl<'a> = &'a dyn Fn(&[String]) -> (bool, String);
 
 pub fn launchctl(args: &[String]) -> (bool, String) {
-    match std::process::Command::new("launchctl").args(args).output() {
+    let mut cmd = if SYSTEMD {
+        let mut c = std::process::Command::new("systemctl");
+        c.arg("--user");
+        c
+    } else {
+        std::process::Command::new("launchctl")
+    };
+    match cmd.args(args).stdin(std::process::Stdio::null()).output() {
         Ok(o) => (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))),
         Err(e) => (false, e.to_string()),
     }
@@ -205,24 +290,69 @@ impl Env<'_> {
     }
 }
 
-fn unsupported() -> anyhow::Result<()> {
-    anyhow::ensure!(cfg!(target_os = "macos"), "background services work only on macOS so far. Elsewhere, run `jazari build bridge` and `jazari build supervisor` in tmux, screen or a terminal that stays open.");
+/// Whether this system has a service manager that jazari can use: launchd on macOS, and a running
+/// systemd user manager on Linux.
+fn supported(e: &Env) -> bool {
+    cfg!(target_os = "macos") || (SYSTEMD && (e.launchctl)(&["show-environment".into()]).0)
+}
+
+fn unsupported(e: &Env) -> anyhow::Result<()> {
+    anyhow::ensure!(supported(e), "background services work only on macOS and on Linux with systemd. Elsewhere, run `jazari build supervisor` in tmux, screen or a terminal that stays open.");
     Ok(())
+}
+
+/// Loads the service file of `part`, which is written already, and starts it.
+fn load(e: &Env, part: Part, path: &Path) -> anyhow::Result<()> {
+    if SYSTEMD {
+        let _ = (e.launchctl)(&["daemon-reload".into()]);
+        let (ok, said) = (e.launchctl)(&["enable".into(), "--now".into(), unit_name(part)]);
+        anyhow::ensure!(ok, "systemctl couldn't start {}: {}", unit_name(part), said.trim());
+    } else {
+        let (ok, said) = (e.launchctl)(&["bootstrap".into(), e.domain.clone(), path.to_string_lossy().into()]);
+        anyhow::ensure!(ok, "launchctl couldn't load {}: {}", path.display(), said.trim());
+    }
+    Ok(())
+}
+
+/// Stops `part` and keeps it from starting at login. `wait` false returns at once, while a
+/// running task still finishes.
+fn unload(e: &Env, part: Part, wait: bool) -> bool {
+    if SYSTEMD {
+        let mut args: Vec<String> = vec!["disable".into(), "--now".into()];
+        if !wait {
+            args.push("--no-block".into());
+        }
+        args.push(unit_name(part));
+        (e.launchctl)(&args).0
+    } else {
+        (e.launchctl)(&["bootout".into(), format!("{}/{}", e.domain, part.label())]).0
+    }
+}
+
+/// The state of `part` from its service manager: whether it is loaded, and its state.
+fn state(e: &Env, part: Part) -> (bool, State) {
+    if SYSTEMD {
+        let (ok, said) = (e.launchctl)(&show_args(part));
+        let s = parse_show(&said);
+        (ok && said.contains("ActiveState=") && !said.contains("LoadState=not-found"), s)
+    } else {
+        let (ok, said) = (e.launchctl)(&["print".into(), format!("{}/{}", e.domain, part.label())]);
+        (ok, parse_print(&said))
+    }
 }
 
 /// Writes and loads the LaunchAgents for `parts`. A service that is already loaded is replaced, so
 /// a new jazari binary or PATH takes effect.
 pub fn install(e: &Env, parts: &[Part], out: &mut dyn FnMut(String)) -> anyhow::Result<()> {
-    unsupported()?;
+    unsupported(e)?;
     std::fs::create_dir_all(&e.agents)?;
     std::fs::create_dir_all(e.data.join("logs"))?;
     for &part in parts {
         let path = plist_path(&e.agents, part);
         let log = log_path(&e.data, part);
-        let _ = (e.launchctl)(&["bootout".into(), format!("{}/{}", e.domain, part.label())]);
-        std::fs::write(&path, plist(part, &e.exe, &log, &e.env))?;
-        let (ok, said) = (e.launchctl)(&["bootstrap".into(), e.domain.clone(), path.to_string_lossy().into()]);
-        anyhow::ensure!(ok, "launchctl couldn't load {}: {}", path.display(), said.trim());
+        let _ = unload(e, part, true);
+        std::fs::write(&path, service_file(part, &e.exe, &log, &e.env))?;
+        load(e, part, &path)?;
         out(format!("Installed the {}: it runs now, and again at each login. Log: {}", part.name(), log.display()));
         out(format!("Stop any {} you started by hand first: only one can run at a time.", part.name()));
     }
@@ -231,11 +361,14 @@ pub fn install(e: &Env, parts: &[Part], out: &mut dyn FnMut(String)) -> anyhow::
 
 /// Stops and removes the LaunchAgents for `parts`. The logs are kept.
 pub fn uninstall(e: &Env, parts: &[Part], out: &mut dyn FnMut(String)) -> anyhow::Result<()> {
-    unsupported()?;
+    unsupported(e)?;
     for &part in parts {
         let path = plist_path(&e.agents, part);
-        let (stopped, _) = (e.launchctl)(&["bootout".into(), format!("{}/{}", e.domain, part.label())]);
+        let stopped = unload(e, part, true);
         let removed = std::fs::remove_file(&path).is_ok();
+        if SYSTEMD {
+            let _ = (e.launchctl)(&["daemon-reload".into()]);
+        }
         out(if stopped || removed { format!("Removed the {}.", part.name()) } else { format!("The {} wasn't installed.", part.name()) });
     }
     Ok(())
@@ -246,7 +379,7 @@ pub fn uninstall(e: &Env, parts: &[Part], out: &mut dyn FnMut(String)) -> anyhow
 /// `launchctl kickstart -k` restarts the service, which waits for it to exit. A supervisor in the
 /// middle of a task is left alone: it notices the new binary after the task and restarts itself.
 pub fn refresh(e: &Env, out: &mut dyn FnMut(String)) -> anyhow::Result<()> {
-    if !cfg!(target_os = "macos") {
+    if !cfg!(target_os = "macos") && !SYSTEMD {
         return Ok(());
     }
     for part in Part::ALL {
@@ -256,11 +389,19 @@ pub fn refresh(e: &Env, out: &mut dyn FnMut(String)) -> anyhow::Result<()> {
             out("supervisor: a task is running, so it restarts on the new version when the task ends.".into());
             continue;
         }
-        let want = plist(part, &e.exe, &log_path(&e.data, part), &e.env);
+        let want = service_file(part, &e.exe, &log_path(&e.data, part), &e.env);
         let target = format!("{}/{}", e.domain, part.label());
         let a = crate::act::Action::new(crate::act::Kind::Install, part.label()).detail("restart on the new version").on_its_own(true);
         let result = (e.act)(&a, &mut || {
-            if have != want {
+            if SYSTEMD {
+                if have != want {
+                    std::fs::write(&path, &want)?;
+                    let _ = (e.launchctl)(&["daemon-reload".into()]);
+                }
+                // Only a unit that runs now is started again; a stopped one stays stopped.
+                let (ok, said) = (e.launchctl)(&["try-restart".into(), unit_name(part)]);
+                anyhow::ensure!(ok, "systemctl couldn't restart {}: {}", unit_name(part), said.trim());
+            } else if have != want {
                 std::fs::write(&path, &want)?;
                 let _ = (e.launchctl)(&["bootout".into(), target.clone()]);
                 let (ok, said) = (e.launchctl)(&["bootstrap".into(), e.domain.clone(), path.to_string_lossy().into()]);
@@ -292,14 +433,13 @@ fn last_log_line(log: &Path) -> Option<String> {
 
 /// One line per part: installed or not, running or not, and the log.
 pub fn status(e: &Env, out: &mut dyn FnMut(String)) -> anyhow::Result<()> {
-    unsupported()?;
+    unsupported(e)?;
     for part in Part::ALL {
         if !plist_path(&e.agents, part).exists() {
             out(format!("{}: not installed", part.name()));
             continue;
         }
-        let (loaded, said) = (e.launchctl)(&["print".into(), format!("{}/{}", e.domain, part.label())]);
-        let s = parse_print(&said);
+        let (loaded, s) = state(e, part);
         let state = if !loaded {
             "installed, but not loaded (run `jazari build service install` again)".to_string()
         } else if s.running {
@@ -343,13 +483,12 @@ enum Launched {
 /// LaunchAgent is removed, so launchd doesn't start it again every minute.
 pub fn start_supervisor(e: &Env, alive: &dyn Fn() -> bool, wait: &dyn Fn()) -> anyhow::Result<String> {
     let log = log_path(&e.data, Part::Supervisor);
-    let mut launched = if cfg!(target_os = "macos") {
+    let mut launched = if supported(e) {
         install(e, &[Part::Supervisor], &mut |_| {})?;
         Launched::Service
     } else {
         Launched::Process(spawn_detached(e, &log)?)
     };
-    let target = format!("{}/{}", e.domain, Part::Supervisor.label());
     for _ in 0..START_CHECKS {
         if alive() {
             return Ok(format!("The supervisor runs. Log: {}", short(&log)));
@@ -357,15 +496,18 @@ pub fn start_supervisor(e: &Env, alive: &dyn Fn() -> bool, wait: &dyn Fn()) -> a
         let ended = match &mut launched {
             // `(never exited)` until the first exit.
             Launched::Service => {
-                let s = parse_print(&(e.launchctl)(&["print".into(), target.clone()]).1);
+                let s = state(e, Part::Supervisor).1;
                 !s.running && s.last_exit.as_deref().is_some_and(|c| !c.starts_with('('))
             }
             Launched::Process(child) => child.try_wait().ok().flatten().is_some(),
         };
         if ended {
             if matches!(launched, Launched::Service) {
-                let _ = (e.launchctl)(&["bootout".into(), target.clone()]);
+                let _ = unload(e, Part::Supervisor, true);
                 let _ = std::fs::remove_file(plist_path(&e.agents, Part::Supervisor));
+                if SYSTEMD {
+                    let _ = (e.launchctl)(&["daemon-reload".into()]);
+                }
             }
             let why = last_log_line(&log).unwrap_or_else(|| "it stopped".into());
             anyhow::bail!("The supervisor didn't start: {why}. Log: {}", short(&log));
@@ -424,6 +566,18 @@ pub fn terminate(pid: u32) -> anyhow::Result<()> {
 /// that holds the lock gets the signal.
 pub fn stop_supervisor(e: &Env, signal: &dyn Fn(u32) -> anyhow::Result<()>) -> anyhow::Result<String> {
     let plist = plist_path(&e.agents, Part::Supervisor);
+    if SYSTEMD && plist.exists() {
+        let (_, s) = state(e, Part::Supervisor);
+        // Disabled and stopped without waiting: systemd sends SIGTERM, and a running task finishes
+        // first. The unit file goes, so it doesn't start at login.
+        let ok = unload(e, Part::Supervisor, false);
+        let _ = std::fs::remove_file(&plist);
+        let _ = (e.launchctl)(&["daemon-reload".into()]);
+        if s.running || s.pid.is_some() {
+            anyhow::ensure!(ok, "systemctl couldn't stop {}", unit_name(Part::Supervisor));
+            return Ok(format!("{STOPPING} Its background service is removed, so it doesn't start at login."));
+        }
+    }
     if cfg!(target_os = "macos") && plist.exists() {
         let target = format!("{}/{}", e.domain, Part::Supervisor.label());
         let (loaded, said) = (e.launchctl)(&["print".into(), target.clone()]);
@@ -458,6 +612,34 @@ mod tests {
         assert!(p.contains("<key>ExitTimeOut</key>\n    <integer>120</integer>"), "{p}");
         assert_eq!(p.matches("<string>/x/logs/supervisor.log</string>").count(), 2);
         assert!(plist(Part::Bridge, Path::new("/j"), Path::new("/l"), &[]).contains("<string>build</string>\n        <string>bridge</string>"));
+    }
+
+    #[test]
+    fn the_systemd_unit_runs_jazari_with_the_environment_and_logs() {
+        let env = vec![("PATH".to_string(), "/usr/bin:/bin".to_string()), ("JAZARI_HOME".to_string(), "/x/50% \"a\"".to_string())];
+        let u = unit(Part::Supervisor, Path::new("/home/u/.cargo/bin/jazari"), Path::new("/x/logs/supervisor.log"), &env);
+        assert!(u.contains("ExecStart=\"/home/u/.cargo/bin/jazari\" build supervisor\n"), "{u}");
+        assert!(u.contains("Environment=\"PATH=/usr/bin:/bin\"\n"), "{u}");
+        assert!(u.contains("Environment=\"JAZARI_HOME=/x/50%% \\\"a\\\"\"\n"), "% and quotes are escaped: {u}");
+        assert!(u.contains("Restart=on-failure\nRestartSec=60\n"), "restarted only after an error");
+        assert!(u.contains(&format!("RestartForceExitStatus={RESTART_CODE}\n")), "restarted on a new binary");
+        assert!(u.contains(&format!("TimeoutStopSec={EXIT_TIMEOUT_SECS}\n")));
+        assert!(u.contains("StandardOutput=append:/x/logs/supervisor.log\nStandardError=append:/x/logs/supervisor.log\n"));
+        assert!(u.ends_with("[Install]\nWantedBy=default.target\n"), "starts at login");
+        assert!(unit(Part::Bridge, Path::new("/j"), Path::new("/l"), &[]).contains("ExecStart=\"/j\" build bridge\n"));
+        assert_eq!(unit_name(Part::Supervisor), "jazari-supervisor.service");
+    }
+
+    #[test]
+    fn systemctl_show_gives_the_state() {
+        let running = "ActiveState=active\nSubState=running\nMainPID=4321\nExecMainStatus=0\n";
+        assert_eq!(parse_show(running), State { running: true, pid: Some(4321), last_exit: None });
+        let failed = "ActiveState=failed\nSubState=failed\nMainPID=0\nExecMainStatus=1\n";
+        assert_eq!(parse_show(failed), State { running: false, pid: None, last_exit: Some("1".into()) });
+        let waits = "ActiveState=activating\nSubState=auto-restart\nMainPID=0\nExecMainStatus=1\n";
+        assert!(!parse_show(waits).running && parse_show(waits).last_exit.is_some(), "waiting to restart after an error counts as stopped");
+        let starting = "ActiveState=activating\nSubState=start\nMainPID=99\nExecMainStatus=0\n";
+        assert_eq!(parse_show(starting).last_exit, None, "a unit that is starting has not ended");
     }
 
     #[test]

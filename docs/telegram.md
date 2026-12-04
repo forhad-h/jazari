@@ -20,9 +20,12 @@ until you set it up, and nothing is sent anywhere before that.
    code, such as `/start`, do not count. After a wrong code, the bot ignores that chat until you
    pair again, and the terminal tells you. From then on, the bot obeys
    only the paired chat. Every other chat is ignored and gets no reply.
-4. Start the bridge: `jazari build bridge` keeps running until you stop it, so run it in tmux or a
-   spare terminal. On macOS, `jazari build service install` runs it in the background instead (see
-   Background services).
+4. Start the supervisor: `S` in the dashboard's Build view. The supervisor runs the tasks and also
+   takes your messages from Telegram, so one switch starts and stops all of it. While the
+   supervisor is stopped, the bot does not answer. If no bot is paired when the supervisor starts,
+   it tries again every minute, so you can pair later with no restart.
+   `jazari build bridge` still runs the Telegram part alone, for example in tmux. While it runs, the
+   supervisor leaves Telegram to it.
 
 ### More than one bot
 
@@ -59,19 +62,22 @@ jazari build telegram remove old     # remove a bot that is not in use, with its
 
 ### Background services
 
-On macOS, jazari can run the bridge and the supervisor as background services. A service starts
-when you log in. If it stops with an error, macOS starts it again after 60 seconds. Nothing runs
-this way until you install it.
+On macOS and on Linux with systemd, jazari runs the supervisor as a background service when you
+press `S` in the Build view. A service starts when you log in. If it stops with an error, the system
+starts it again after 60 seconds. `S` again stops it and removes the service. Nothing runs this way
+until you start it.
 
 ```sh
-jazari build service install               # the bridge
-jazari build service install supervisor    # the supervisor too; it spends your Claude usage
+jazari build service install supervisor    # the same as S: the supervisor with Telegram; it spends your Claude usage
+jazari build service install               # only the Telegram bridge, without the tasks
 jazari build service status                # installed? running? where is the log?
 jazari build service uninstall             # stop and remove both; the logs stay
 ```
 
-- Each service is a LaunchAgent in `~/Library/LaunchAgents` (`jazari.bridge.plist`,
-  `jazari.supervisor.plist`).
+- On macOS, each service is a LaunchAgent in `~/Library/LaunchAgents` (`jazari.bridge.plist`,
+  `jazari.supervisor.plist`). On Linux, each one is a systemd user unit in
+  `~/.config/systemd/user` (`jazari-bridge.service`, `jazari-supervisor.service`).
+  `systemctl --user status jazari-supervisor` shows it too.
 - Its output goes to `~/.jazari/logs/bridge.log` or `supervisor.log`.
 - The service gets the `PATH` of the shell that installed it, so it finds `docker` and `git`. After
   you change your `PATH`, run `install` again.
@@ -81,8 +87,9 @@ jazari build service uninstall             # stop and remove both; the logs stay
 - Stop any bridge you started by hand first. Only one bridge can run at a time. If another copy
   is still running, the service keeps stopping and starting again every minute, and
   `service status` tells you.
-- Other systems are not supported yet. There, run `jazari build bridge` and `jazari build supervisor` in
-  tmux or a terminal that stays open.
+- On other systems (Windows, or Linux without a systemd user manager), `S` starts the supervisor
+  as a background process that stops when you log out. Or run `jazari build supervisor` in tmux or a
+  terminal that stays open.
 
 Telegram controls only jazari's own work: products, tasks, the workers' questions and approvals,
 and the supervisor. The sessions you start yourself are controlled only at your computer, from the

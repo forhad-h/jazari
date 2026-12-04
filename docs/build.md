@@ -766,10 +766,13 @@ such as `/new`, `/idea` and `/task`. Use `jazari build ...` in a terminal for th
 `Press S to start it`, and `S` is the first key in the footer.
 
 - `S` asks for Touch ID or the Mac password first. If you cancel the check, nothing starts.
-- On macOS, `S` installs the supervisor's background service, the same as
-  `jazari build service install supervisor`. So the supervisor keeps running after the dashboard
-  closes, and it starts again at login. On other systems, `S` starts `jazari build supervisor` in the
-  background, with its output in `logs/supervisor.log` in jazari's data folder.
+- The supervisor also takes your messages from the paired Telegram chat. So `S` starts all of
+  jazari's work, the tasks and Telegram in both directions, and `S` again stops all of it.
+- On macOS and on Linux with systemd, `S` installs the supervisor's background service, the same as
+  `jazari build service install supervisor`: a LaunchAgent on macOS, a systemd user unit on Linux.
+  So the supervisor keeps running after the dashboard closes, and it starts again at login. On
+  other systems, `S` starts `jazari build supervisor` in the background. The output goes to
+  `logs/supervisor.log` in jazari's data folder.
 - A computer that can't ask (Windows, or Linux without a desktop) starts nothing. The status line gives the
   command to run in a terminal instead: `jazari build supervisor`.
 - While the supervisor starts, the title says `starting the supervisor…`. It checks the roles and
@@ -911,4 +914,4 @@ A worker can't take a message while it runs, so the keys do different things on 
 - `t` says that a worker takes no messages.
 
 A worker's question does not play the dashboard's alert sound. It reaches you through the count
-next to `B` and through Telegram, when the bridge runs.
+next to `B` and through Telegram, while the supervisor runs.
