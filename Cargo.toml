@@ -1,6 +1,6 @@
 [package]
 name = "jazari"
-version = "1.1.16"
+version = "1.1.17"
 edition = "2024"
 description = "An AI software team on your Claude subscription, and a live dashboard for every Claude Code session"
 license = "MIT"
@@ -27,6 +27,10 @@ unicode-width = "0.2.2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Secrets on Linux and the BSDs: the Secret Service (GNOME Keyring, KWallet) over D-Bus, in pure Rust.
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+secret-service = { version = "6.0.0", features = ["crypto-rust"] }
 
 # Touch ID or the Mac password before the dashboard allows a session's tool call.
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -590,7 +590,10 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        JazariCmd::Bridge => bridge::run(&|id: &str| Ok((bot_of(id)?, chat_of(id)?)), &accounts::active_bot_id, &dir()),
+        JazariCmd::Bridge => {
+            crate::act::set_origin(crate::act::Origin::Telegram);
+            bridge::run(&|id: &str| Ok((bot_of(id)?, chat_of(id)?)), &accounts::active_bot_id, &dir())
+        }
         JazariCmd::Service(cmd) => {
             let e = service::Env::real()?;
             let print = &mut |line: String| println!("{line}");
@@ -953,6 +956,43 @@ fn read_secret(prompt: &str) -> anyhow::Result<String> {
     Ok(typed)
 }
 
+/// Where `telegram pair` shows each step, and whether it should stop waiting for the code.
+pub(crate) type PairingHooks<'a> = (&'a mut dyn FnMut(bridge::Pairing), &'a dyn Fn() -> bool);
+
+/// What the dashboard gives a command in place of the terminal: the pasted secret, and where
+/// pairing shows its code and its notes. The default reads the secret at the terminal and prints
+/// the code, as `jazari build ...` does.
+#[derive(Default)]
+pub(crate) struct Given<'a> {
+    /// The pasted token of `claude add` or `telegram add`.
+    pub secret: Option<String>,
+    /// Where `telegram pair` shows its steps, in place of printing them.
+    pub pairing: Option<PairingHooks<'a>>,
+}
+
+/// The secret a command saves: the one the dashboard gives, or one pasted at the terminal.
+fn take_secret(given: Option<String>, prompt: &str) -> anyhow::Result<String> {
+    match given {
+        Some(secret) => {
+            let secret = secret.trim().to_string();
+            anyhow::ensure!(!secret.is_empty(), "no token was pasted");
+            Ok(secret)
+        }
+        None => read_secret(prompt),
+    }
+}
+
+/// Pairs a private chat with the saved bot `name`, for the dashboard: `code` gets the bot's
+/// @username and the code to send, `note` gets each wrong code, and `stop` ends the wait at the
+/// next poll. Returns what to show once the chat is paired.
+pub(crate) fn pair_bot(name: &str, code: &mut dyn FnMut(&str, &str), note: &mut dyn FnMut(&str), stop: &dyn Fn() -> bool) -> anyhow::Result<String> {
+    let mut show = |step: bridge::Pairing| match step {
+        bridge::Pairing::Code { bot, code: c } => code(&bot, &c),
+        bridge::Pairing::Note(line) => note(&line),
+    };
+    run_account_given(&accounts::AccountCmd::PairBot(Some(name.to_string())), Given { secret: None, pairing: Some((&mut show, stop)) })
+}
+
 /// A saved Claude token's secret, by its id: the secret store, or the environment.
 fn claude_secret(id: &str) -> Option<String> {
     secrets::get(&secrets::claude_token_service(id))
@@ -961,6 +1001,12 @@ fn claude_secret(id: &str) -> Option<String> {
 /// Runs one change to the saved Claude tokens or Telegram bots, and returns what to print.
 /// Settings keep only names and choices; each secret goes to the secret store.
 pub(crate) fn run_account(cmd: &accounts::AccountCmd) -> anyhow::Result<String> {
+    run_account_given(cmd, Given::default())
+}
+
+/// [`run_account`], with the secret or the pairing steps that the dashboard gives in place of the
+/// terminal.
+pub(crate) fn run_account_given(cmd: &accounts::AccountCmd, mut given: Given) -> anyhow::Result<String> {
     use accounts::AccountCmd as A;
     let mut j = accounts::settings();
     let token_stored = |id: &str| secrets::get(&secrets::claude_token_service(id)).is_some();
@@ -982,7 +1028,7 @@ pub(crate) fn run_account(cmd: &accounts::AccountCmd) -> anyhow::Result<String> 
                 }
                 None => accounts::new_id(name, &tokens.iter().map(|t| t.id.as_str()).collect::<Vec<_>>()),
             };
-            let secret = read_secret(&format!("Paste the token from `claude setup-token` for {name} (it is not shown), then press Enter: "))?;
+            let secret = take_secret(given.secret.take(), &format!("Paste the token from `claude setup-token` for {name} (it is not shown), then press Enter: "))?;
             anyhow::ensure!(!secret.chars().any(char::is_whitespace), "a Claude token is one word with no spaces");
             secrets::set(&secrets::claude_token_service(&id), &secret)?;
             match existing {
@@ -1050,7 +1096,7 @@ pub(crate) fn run_account(cmd: &accounts::AccountCmd) -> anyhow::Result<String> 
                 }
                 None => accounts::new_id(name, &bots.iter().map(|b| b.id.as_str()).collect::<Vec<_>>()),
             };
-            let secret = read_secret(&format!("Paste the token that @BotFather gave for {name} (it is not shown), then press Enter: "))?;
+            let secret = take_secret(given.secret.take(), &format!("Paste the token that @BotFather gave for {name} (it is not shown), then press Enter: "))?;
             let (bot_id, username) = Bot::of(&id, Curl::new(secret.clone())).me()?;
             if let Some(other) = bots.iter().find(|b| b.bot_id == Some(bot_id) && b.id != id) {
                 anyhow::bail!("@{username} is saved already, as {}", other.name);
@@ -1072,7 +1118,16 @@ pub(crate) fn run_account(cmd: &accounts::AccountCmd) -> anyhow::Result<String> 
                 None => accounts::active_bot(&j),
             };
             let bot = bot_of(&id)?;
-            bridge::pair(&bot, &dir())?;
+            let done = match given.pairing.take() {
+                Some((show, stop)) => {
+                    bridge::pair_with(&bot, &dir(), show, stop)?;
+                    "Paired with your chat. Telegram works while the supervisor runs (S in the Build view).".to_string()
+                }
+                None => {
+                    bridge::pair(&bot, &dir())?;
+                    String::new()
+                }
+            };
             // The bot's id and name, for `telegram bots` and to find a bot saved twice.
             if let (Ok((bot_id, username)), Some(i)) = (bot.me(), bots.iter().position(|b| b.id == id))
                 && bots[i].bot_id != Some(bot_id)
@@ -1082,7 +1137,7 @@ pub(crate) fn run_account(cmd: &accounts::AccountCmd) -> anyhow::Result<String> 
                 accounts::set_telegram_bots(&mut j, &bots);
                 accounts::save(j)?;
             }
-            Ok(String::new())
+            Ok(done)
         }
         A::UseBot(name) => {
             let bots = accounts::telegram_bots(&j);
@@ -1706,6 +1761,30 @@ fn tell_founder(text: &str, buttons: &[supervisor::Button]) {
     }
 }
 
+/// Takes commands from the paired Telegram chat inside the supervisor, on its own thread, so that
+/// one switch starts and stops all of jazari's work: the tasks and Telegram, both ways. With no
+/// paired bot, or while a separate `jazari build bridge` holds the bridge's lock, it waits and tries
+/// again, so pairing a bot later needs no restart. The thread ends with the supervisor.
+fn start_telegram_thread(dir: std::path::PathBuf) {
+    let spawned = std::thread::Builder::new().name("telegram".into()).spawn(move || {
+        let mut said: Option<String> = None;
+        loop {
+            let ran = bridge::run(&|id: &str| Ok((bot_of(id)?, chat_of(id)?)), &accounts::active_bot_id, &dir);
+            if let Err(e) = ran {
+                let line = e.to_string();
+                if said.as_deref() != Some(line.as_str()) {
+                    spinner::eline(&format!("[jazari] Telegram is off for now, trying again every minute: {line}"));
+                    said = Some(line);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    });
+    if let Err(e) = spawned {
+        spinner::eline(&format!("[jazari] couldn't start the Telegram thread: {e}"));
+    }
+}
+
 fn run_supervisor(once: bool, skip_evals: bool) -> anyhow::Result<()> {
     let dir = dir();
     std::fs::create_dir_all(&dir)?;
@@ -1747,6 +1826,9 @@ fn run_supervisor(once: bool, skip_evals: bool) -> anyhow::Result<()> {
     let requeued = store.requeue_running(crate::now())?;
     if requeued > 0 {
         println!("{requeued} task(s) left running by an earlier supervisor went back in the queue.");
+    }
+    if !once {
+        start_telegram_thread(dir.clone());
     }
     let runner = worker::Docker;
     let audit_path = dir.join("audit.jsonl");

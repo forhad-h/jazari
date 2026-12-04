@@ -56,6 +56,20 @@ impl Origin {
 
 static ORIGIN: OnceLock<Origin> = OnceLock::new();
 
+/// The Telegram origin, for a thread that acts for the paired chat.
+pub static TELEGRAM: Origin = Origin::Telegram;
+
+thread_local! {
+    /// Who acts for this thread, when it is not who acts for the process: the supervisor's
+    /// Telegram thread acts for the founder's chat, and the rest of the supervisor does not.
+    static THREAD_ORIGIN: std::cell::Cell<Option<&'static Origin>> = const { std::cell::Cell::new(None) };
+}
+
+/// Fixes who is acting for the calling thread only.
+pub fn set_thread_origin(o: &'static Origin) {
+    THREAD_ORIGIN.with(|c| c.set(Some(o)));
+}
+
 /// Fixes who is acting for this process; set once, before the first action.
 pub fn set_origin(o: Origin) {
     let _ = ORIGIN.set(o);
@@ -64,6 +78,9 @@ pub fn set_origin(o: Origin) {
 /// Who is acting: set by `main` for the dashboard, watcher and hooks, otherwise worked out on first
 /// use from Claude Code's variables and the process tree.
 pub fn origin() -> &'static Origin {
+    if let Some(o) = THREAD_ORIGIN.with(|c| c.get()) {
+        return o;
+    }
     ORIGIN.get_or_init(detect)
 }
 
