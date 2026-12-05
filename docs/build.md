@@ -467,7 +467,15 @@ and jazari says so when it builds that image.
 - It also sleeps if a window refused the run.
 - It sleeps when it is ahead of an even pace through the week. This weekly pace applies only when the work
   can't move to another token. That is the case with one token, or with automatic switching off (see Claude tokens).
-- A task refused for usage goes back in the queue without counting as a failure.
+- A task refused for usage goes back in the queue without counting as a failure. The same is true for a run
+  that the limit cuts off in the middle of its work. Claude Code can end such a run without the worker's
+  report. Then the run ends with Claude Code's own notice, for example `You've hit your limit · resets 2:10pm`
+  or `5-hour limit reached`, or with an API error 429. jazari then marks the fullest window of that run's
+  reading as refused. So the task waits for the reset of that window, and it does not retry at once. If the
+  limit cuts the run off again right after the reset, the task waits for the next reset. Without any reading,
+  the task waits 15 minutes and tries again.
+- A window with the status `allowed_warning` only warns that the limit is near. The run continues, and its
+  result counts as usual.
 - Near the point where work stops, a task waits unless the 5-hour window has room for a run of its own model.
   Opus and Fable need 6 points of the window, Sonnet 3 and Haiku 1. After 5 runs of a model, jazari uses the
   median rise of the window over those runs instead. The task keeps its model and shows why it waits, for
@@ -634,6 +642,10 @@ jazari build claude auto-switch on               # use the next token when the f
   a Claude Code session runs them.
 - Telegram can't list or change the tokens. The Settings view shows the token in use and has a
   row for automatic switching.
+- Automatic switching also helps your own sessions at the usage limit. A session that stopped there
+  can continue before the reset, in a fresh session from its handoff. That session runs on a token
+  that is not marked `--mine` and can take work now. The section "Going on after the reset" in
+  [guards.md](guards.md) has the details.
 
 **How the scheduler picks the token.** Before each task, the scheduler (see "Scheduling by the
 token budget") looks at each token on its own. A token can't run a task in these cases:

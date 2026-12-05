@@ -40,6 +40,7 @@ Keys in the session list:
 - `t` sends the session a message. `ctrl+v` in the box pastes an image.
 - `x` stops it before its next tool call.
 - `X` interrupts it now.
+- `C` cancels what jazari would do for the session after the usage reset. The session then waits at its prompt until you write to it.
 - `r` answers the session's permission prompt, question or plan, with an option or your own text (`e`). Turn this on first with `jazari watch answering on`. A question opens full screen with its tabs, option descriptions and previews.
 - For a jazari team row (in the `jazari` group), `r` opens its oldest waiting question in the Build view. `x` stops the run that works now. See "jazari's teams in the session list".
 - `u` shows usage history.
@@ -254,6 +255,23 @@ Near the usage limit, jazari protects the work of every session. At 90% of the 5
 window, each session is told once to write a handoff. At 98%, only reading, searching and the
 handoff run until the window resets. `jazari watch usage-guard` shows the figures and sets both
 levels. The section "Usage limit guard" in [guards.md](guards.md) has the details.
+
+After the reset, jazari starts such a session again by itself. While the session waits, its `now`
+line says what jazari will do at the reset:
+
+- `continues api at 2:10pm`: jazari tells the session to go on.
+- `starts a fresh session for api at 2:10pm (context 87%) from 20261205-101010-abcd1234`: the context is
+  at the handoff warning or higher. So a new session starts from the saved handoff, and the old
+  session ends.
+- `starts a fresh session for api now on Work (context 87%) from 20261205-101010-abcd1234`: the
+  same, but at once, on another saved Claude account that can take work now.
+
+`C` on the session cancels the plan. The Build view lists the same plans. After the reset, if the
+usage is still too high, the line says `usage reset at 2:10pm · waits for the usage to drop`.
+Afterwards the `jazari` line says `resumed after the usage reset at 2:10pm`, or that the work went
+on in a fresh session, until your next prompt. The background watcher does this, so it works while
+the dashboard is closed. The section "Going on after the reset" in [guards.md](guards.md) has the
+details.
 
 Auto-compact point: 967K on native 1M-context models, otherwise the full window, or your
 `autoCompactWindow` / `CLAUDE_CODE_AUTO_COMPACT_WINDOW` if set.

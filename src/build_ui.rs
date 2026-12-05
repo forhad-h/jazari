@@ -40,7 +40,14 @@ fn window(len: usize, selected: usize, height: usize) -> std::ops::Range<usize> 
     start..len.min(start + height)
 }
 
+#[cfg(test)]
 pub fn draw(f: &mut Frame, area: Rect, v: &BuildView) {
+    draw_with(f, area, v, &[]);
+}
+
+/// [`draw`] with what jazari will do for each session that stopped at the usage limit, after the
+/// reset ([`resume_lines`]).
+pub fn draw_with(f: &mut Frame, area: Rect, v: &BuildView, resumes: &[String]) {
     // chat view: it covers the whole view while it is open.
     if let Some(chat) = &v.chat {
         crate::chat_ui::draw(f, area, chat);
@@ -87,8 +94,9 @@ pub fn draw(f: &mut Frame, area: Rect, v: &BuildView) {
         Constraint::Length(needs_h),
         Constraint::Min(3),
         Constraint::Length(input_h),
-        // One line per Claude token when there are several (token wiring).
-        Constraint::Length(1 + v.snap.limits.lines().count().clamp(1, 4) as u16),
+        // One line per Claude token when there are several (token wiring), then the plans for
+        // after the usage reset.
+        Constraint::Length(1 + v.snap.limits.lines().count().clamp(1, 4) as u16 + resumes.len().min(MAX_RESUMES) as u16),
     ])
     .areas(inner);
 
@@ -120,7 +128,19 @@ pub fn draw(f: &mut Frame, area: Rect, v: &BuildView) {
     } else if let Some(input) = &v.input {
         draw_input(f, input_area, input);
     }
-    draw_status(f, status_area, v);
+    draw_status(f, status_area, v, resumes);
+}
+
+/// The most plans for after the usage reset that the status area shows.
+const MAX_RESUMES: usize = 3;
+
+/// One line per session that waits for the usage reset with a plan: "After the reset, jazari
+/// continues api at 2:10pm". `C` on the session in the session list cancels it.
+/// None while "Resume after the reset" is off (`on`).
+pub fn resume_lines<'a>(sessions: impl Iterator<Item = &'a crate::model::Session>, on: bool) -> Vec<String> {
+    let mut plans: Vec<(f64, String)> = sessions.filter_map(|s| crate::after_reset::shown(s, on).map(|p| (p.stop.resets_at, p.describe(&s.project())))).collect();
+    plans.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    plans.into_iter().map(|(_, text)| format!("After the reset, jazari {text}")).collect()
 }
 
 fn health_style(h: Health) -> Style {
@@ -422,7 +442,7 @@ fn draw_line(f: &mut Frame, area: Rect, v: &BuildView) {
     f.render_widget(Paragraph::new(line), inner);
 }
 
-fn draw_status(f: &mut Frame, area: Rect, v: &BuildView) {
+fn draw_status(f: &mut Frame, area: Rect, v: &BuildView, resumes: &[String]) {
     let mut lines = Vec::new();
     lines.push(match v.status() {
         Some((t, true)) => Line::from(Span::styled(format!(" {t}"), Style::new().fg(Color::Red))),
@@ -432,6 +452,9 @@ fn draw_status(f: &mut Frame, area: Rect, v: &BuildView) {
     });
     for l in v.snap.limits.lines() {
         lines.push(Line::from(dim(format!(" {l}"))));
+    }
+    for l in resumes.iter().take(MAX_RESUMES) {
+        lines.push(Line::from(Span::styled(format!(" {}", cut(l, (area.width as usize).saturating_sub(2))), Style::new().fg(Color::Yellow))));
     }
     f.render_widget(Paragraph::new(lines), area);
 }

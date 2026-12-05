@@ -50,6 +50,10 @@ enum HandoffCmd {
         /// Start with the old session's prompts and skills and your defaults only.
         #[arg(long)]
         no_pick: bool,
+        /// Start on this saved Claude account (its id in `jazari build claude tokens`) instead of
+        /// your own login.
+        #[arg(long, value_name = "TOKEN")]
+        account: Option<String>,
     },
     /// List saved handoffs, newest first.
     List,
@@ -90,7 +94,7 @@ pub fn pick_on() -> bool {
     crate::settings::get(PICK_SETTING).and_then(|v| v.as_bool()).unwrap_or(true)
 }
 
-fn dir() -> PathBuf {
+pub(crate) fn dir() -> PathBuf {
     crate::claude_data_dir().join("handoffs")
 }
 
@@ -102,7 +106,7 @@ pub fn auto_close() -> bool {
 
 pub fn run(a: HandoffArgs) -> anyhow::Result<()> {
     match a.cmd {
-        Some(HandoffCmd::Resume { id, no_pick }) => return resume(&id, no_pick),
+        Some(HandoffCmd::Resume { id, no_pick, account }) => return resume(&id, no_pick, account.as_deref()),
         Some(HandoffCmd::List) => return list(),
         Some(HandoffCmd::Close { session, tmux_pane }) => {
             std::thread::sleep(CLOSE_DELAY);
@@ -292,13 +296,30 @@ fn old_set(pid: u32) -> Option<Vec<String>> {
 /// The event that records the prompts and skills a session started with, for the dashboard.
 pub const LAUNCH_SET_EVENT: &str = "JazariLaunchSet";
 
-fn resume(id: &str, no_pick: bool) -> anyhow::Result<()> {
+/// The token of the saved Claude account `id`, for a session that starts on it. Only an account
+/// with "use" on counts. The token goes only into the new session's environment.
+fn account_token(id: &str, tokens: &[crate::jazari::accounts::ClaudeToken], get: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<(String, String)> {
+    let t = tokens.iter().find(|t| t.id == id && t.use_it).ok_or_else(|| anyhow::anyhow!("no saved Claude account {id:?} with use on (`jazari build claude tokens` lists them)"))?;
+    let token = get(&crate::jazari::secrets::claude_token_service(&t.id)).ok_or_else(|| anyhow::anyhow!("the token of the Claude account {} is not stored", t.name))?;
+    Ok((t.name.clone(), token))
+}
+
+fn resume(id: &str, no_pick: bool, account: Option<&str>) -> anyhow::Result<()> {
     use crate::handoff_pick::Pick;
     let r = load(&dir(), id)?;
     let cwd = PathBuf::from(&r.cwd);
     if !cwd.is_dir() {
         bail!("the handoff's folder {} no longer exists", r.cwd);
     }
+    let token = match account {
+        Some(a) => {
+            let accounts = crate::jazari::accounts::claude_tokens(&crate::jazari::accounts::settings());
+            let (name, token) = account_token(a, &accounts, &crate::jazari::secrets::get)?;
+            println!("This session runs on the Claude account {name}.");
+            Some(token)
+        }
+        None => None,
+    };
     let lib = crate::rules::pickable();
     // The old session's set, plus the project's set (the global defaults when it has none).
     let data = crate::data_dir();
@@ -334,6 +355,9 @@ fn resume(id: &str, no_pick: bool) -> anyhow::Result<()> {
     args.push(prompt.into());
     let mut cmd = std::process::Command::new(claude());
     cmd.args(&args).current_dir(&cwd);
+    if let Some(t) = &token {
+        cmd.env("CLAUDE_CODE_OAUTH_TOKEN", t);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -343,7 +367,13 @@ fn resume(id: &str, no_pick: bool) -> anyhow::Result<()> {
     #[cfg(not(unix))]
     {
         let status = match cmd.status() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::process::Command::new("claude.cmd").args(&args).current_dir(&cwd).status(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut cmd = std::process::Command::new("claude.cmd");
+                if let Some(t) = &token {
+                    cmd.env("CLAUDE_CODE_OAUTH_TOKEN", t);
+                }
+                cmd.args(&args).current_dir(&cwd).status()
+            }
             other => other,
         }
         .context("couldn't start claude")?;
@@ -438,6 +468,17 @@ pub fn context_note(pct: f64, exe: &str, close: bool, block: Option<u32>) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_starts_only_on_a_saved_account_with_use_on_and_a_stored_token() {
+        let token = |id: &str, use_it: bool| crate::jazari::accounts::ClaudeToken { id: id.into(), name: format!("{id} name"), added: 0.0, use_it, plan: None, mine: false, extra: Default::default() };
+        let tokens = [token("work", true), token("off", false), token("empty", true)];
+        let keychain = |service: &str| (service == crate::jazari::secrets::claude_token_service("work")).then(|| "sk-test".to_string());
+        assert_eq!(account_token("work", &tokens, &keychain).unwrap(), ("work name".to_string(), "sk-test".to_string()));
+        assert!(account_token("off", &tokens, &keychain).is_err(), "use off");
+        assert!(account_token("empty", &tokens, &keychain).unwrap_err().to_string().contains("not stored"));
+        assert!(account_token("none", &tokens, &keychain).is_err());
+    }
 
     #[test]
     fn only_a_plain_tmux_pane_id_is_closed() {

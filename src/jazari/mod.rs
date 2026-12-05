@@ -1759,6 +1759,22 @@ fn open() -> anyhow::Result<store::Store> {
     store::Store::open(&dir().join("jazari.db"))
 }
 
+/// A saved Claude account that the user's own sessions don't use and that can take work now:
+/// automatic switching on, "use" on, its token stored, and no stop on it. A session that stopped at
+/// the usage limit can start a fresh session on it before the reset. Reads no secret.
+pub(crate) fn usable_other_account() -> Option<crate::after_reset::Account> {
+    let tokens = schedule::saved();
+    if !tokens.auto_switch {
+        return None;
+    }
+    let mine: Vec<String> = accounts::claude_tokens(&accounts::settings()).into_iter().filter(|t| t.mine).map(|t| t.id).collect();
+    let store = open().ok()?;
+    let now = crate::now();
+    let list: Vec<(String, String, bool, bool)> =
+        tokens.list.iter().map(|t| (t.id.clone(), t.name.clone(), mine.contains(&t.id), schedule::on_token(&store, t, false, false, now).gate.is_none())).collect();
+    crate::after_reset::pick_account(&list, tokens.auto_switch)
+}
+
 /// An error that names the products when `name` is not one of them.
 pub(crate) fn ensure_product(store: &store::Store, name: &str) -> anyhow::Result<()> {
     if store.product(name)?.is_some() {
