@@ -46,14 +46,22 @@ The bot's token is like a password. Anyone who has the token can control the bot
 After you pair your chat, the bot obeys only that private chat. It ignores every other chat and
 sends it no reply.
 
-**If the token leaks:** send `/revoke` to @BotFather and choose the bot. The leaked token stops
-working at once. jazari can't replace the token of the bot in use. So create a new bot and switch
-to it, as "Replace a bot" shows.
+**If the token leaks:** give the bot a new token. The paired chat stays paired.
+
+1. Send `/revoke` to @BotFather and choose the bot. The leaked token stops working at once, and
+   BotFather gives you a new token for the same bot.
+2. Run `jazari build telegram token <name>` and paste the new token when it asks. `<name>` is the
+   saved bot, such as `default`. `jazari build telegram bots` lists the names. jazari checks with
+   Telegram that the new token is for the same bot before it saves the token.
+3. Stop the supervisor and start it again (`S` twice in the Build view). A supervisor or a bridge
+   that is running still has the old token.
 
 ### Replace a bot
 
-jazari can't remove the bot in use. So add the new bot first, switch to it, and then remove the old
-bot. The first bot's name is `default`.
+To keep the same bot with a new token, use `jazari build telegram token <name>`, as "If the token
+leaks" shows. To move to a different bot, follow these steps. jazari can't remove the bot in use.
+So add the new bot first, switch to it, and then remove the old bot. The first bot's name is
+`default`.
 
 1. Create the new bot as "Create the bot safely" shows.
 2. Run `jazari build telegram add <new>` and paste the new token when it asks.
@@ -71,6 +79,7 @@ version keeps working with no change.
 ```sh
 jazari build telegram bots           # the saved bots, the one in use, and whether each is paired
 jazari build telegram add alerts     # save a bot: paste its token, which is not shown
+jazari build telegram token alerts   # a new token for a saved bot; the pairing stays (asks for Touch ID or your password)
 jazari build telegram pair alerts    # pair your chat with that bot
 jazari build telegram use alerts     # talk through that bot (asks for Touch ID or your password)
 jazari build telegram remove old     # remove a bot that is not in use, with its token and pairing
@@ -81,6 +90,11 @@ jazari build telegram remove old     # remove a bot that is not in use, with its
   `jazari-telegram-token.<id>`. Without a secret store, set `JAZARI_TELEGRAM_TOKEN_<ID>`, then
   run `add` and paste the same token: jazari saves the name and reads the token from the
   environment.
+- `token` reads the new token in the same way as `add`, and asks Telegram which bot the token is
+  for. If the token is for another bot, jazari changes nothing and tells you to save that bot with
+  `add`. If the token is for the same bot, jazari saves it in place of the old token. The paired
+  chat stays paired. A bot that was saved before jazari kept its Telegram id and @username can't be
+  compared. So jazari saves the new token and removes the pairing, and you run `pair` again.
 - `use` works only for a bot that is paired. It runs these steps:
   1. It saves the new bot as the bot in use.
   2. Through the old bot, it edits each card that still waits for you. The buttons go, and a new
@@ -93,7 +107,7 @@ jazari build telegram remove old     # remove a bot that is not in use, with its
   old bot's message 57. jazari stores the bot beside each message id. So a reply in the new chat
   never answers a card in the old chat.
 - Telegram can't list, add or switch bots. These commands work only at your computer. jazari asks
-  you before a Claude Code session runs `use`, `add`, `pair` or `remove`.
+  you before a Claude Code session runs `use`, `add`, `token`, `pair` or `remove`.
 
 ### Background services
 

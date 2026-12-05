@@ -11,6 +11,7 @@ GitHub release. Keep each bullet to one short line.
 - Help answers questions about a single key, such as "what does S do?"
 - The Telegram docs show how to create a bot safely, replace a bot, and what to do when a token leaks
 - `jazari uninstall` also stops and removes the background services, and prints the command to finish if that fails
+- `jazari build telegram token <name>`, or `t` in the settings view's bot list, saves a new token for a bot after `/revoke` and keeps its pairing
 
 ## 1.1.18 - 2026-12-05
 
