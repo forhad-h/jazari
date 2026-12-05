@@ -928,8 +928,8 @@ pub(crate) fn simple_commands(cmd: &str, depth: usize) -> Option<Vec<Vec<String>
 
 /// What a jazari subcommand with these arguments does that needs the user's yes.
 fn acting(sub: &str, args: &[&str]) -> Option<&'static str> {
-    // Help only prints text, so it never asks.
-    if args.iter().any(|a| matches!(*a, "--help" | "-h")) {
+    // Help only prints text, so it never asks. After `--`, `--help` is a plain value.
+    if args.iter().take_while(|a| **a != "--").any(|a| matches!(*a, "--help" | "-h")) {
         return None;
     }
     let has = |flag: &str| args.iter().any(|a| *a == flag || a.starts_with(&format!("{flag}=")));
@@ -1245,6 +1245,7 @@ jazari watch system --wait >/dev/null 2>&1; cargo test --locked probe_tmp -- --n
     fn uninstall_still_asks() {
         assert!(asks("jazari uninstall"));
         assert!(asks("jazari uninstall --keep-data"));
+        assert!(asks("jazari build telegram add -- --help"), "after --, --help is a value");
     }
 
     #[test]
