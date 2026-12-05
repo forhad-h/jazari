@@ -4,6 +4,10 @@
 //! and keeps an optional ballast file that it deletes to give a full disk room to recover.
 //! The first `SessionStart` hook starts it; it exits on its own once no session has run for
 //! ten minutes.
+//!
+//! It also wakes each session that stopped at the usage limit and still waits at its prompt, once
+//! the window has reset and the usage is low again (see [`Watcher::resume`]). A session that waits
+//! at its prompt is a live session, so the watcher runs as long as one waits.
 
 use crate::disk::{Level, Reading, Thresholds};
 use serde_json::{Value, json};
@@ -59,6 +63,13 @@ pub struct Live {
     pub pid: Option<u32>,
     /// When this run of the session started (Unix seconds); its process can't be younger.
     pub since: f64,
+    /// The stop at the usage limit that the session waits on at its prompt.
+    pub limit: Option<crate::usage_guard::LimitStop>,
+    /// The plan for that stop that the event log already shows.
+    pub plan: Option<crate::after_reset::Plan>,
+    pub transcript: Option<PathBuf>,
+    /// The session leads an agent team that works now.
+    pub lead: bool,
 }
 
 type Measure = Box<dyn Fn(&Path) -> Option<Reading>>;
@@ -66,6 +77,12 @@ type Alert = Box<dyn FnMut(&str, &str)>;
 type Curl = Box<dyn FnMut(&[String])>;
 type Halted = Box<dyn FnMut(&str, &Reading)>;
 type Interrupt = Box<dyn FnMut(u32, &str) -> bool>;
+type Resume = Box<dyn FnMut(&str, &crate::usage_guard::LimitStop, Option<f64>) -> crate::channel::Woke>;
+type Resumed = Box<dyn FnMut(&str, &crate::usage_guard::LimitStop, &str, Option<&str>)>;
+type Context = Box<dyn FnMut(&Live) -> Option<f64>>;
+type HandoffFor = Box<dyn FnMut(&Live, &crate::usage_guard::LimitStop) -> Option<String>>;
+type Planned = Box<dyn FnMut(&str, &crate::after_reset::Plan)>;
+type Fresh = Box<dyn FnMut(&str, &str, Option<&str>) -> bool>;
 
 /// Everything the watcher reads from or does to the machine, so tests can replace it.
 pub struct Env {
@@ -97,6 +114,32 @@ pub struct Env {
     pub halted: Halted,
     /// The ballast file.
     pub ballast: PathBuf,
+    /// The usage below which a session that stopped at the limit may go on; None while the resume
+    /// is off or jazari is paused.
+    pub resume_level: Box<dyn FnMut() -> Option<u32>>,
+    /// The newest usage reading, of any age.
+    pub usage: Box<dyn FnMut() -> Option<crate::model::StatusSnapshot>>,
+    /// Whether the session is a teammate of an agent team: its lead goes on and tells it.
+    pub is_teammate: Box<dyn Fn(&Live) -> bool>,
+    /// Holds the note for the session and wakes it. The figure is the context percent of a
+    /// session that must write a handoff first.
+    pub resume: Resume,
+    /// Records what became of a stop: `sent`, `fresh` (with the handoff), `teammate` or
+    /// `unreachable`.
+    pub resumed: Resumed,
+    /// The handoff warning level from the settings; None when it is off.
+    pub handoff_warning: Box<dyn FnMut() -> Option<u32>>,
+    /// How full the session's context is, in percent of the auto-compact point.
+    pub context: Context,
+    /// The id of the handoff that the session saved for the stop.
+    pub handoff: HandoffFor,
+    /// Records the plan for the dashboard.
+    pub planned: Planned,
+    /// Starts a new session from the handoff, on the saved account when one is given, and ends the
+    /// old one; false when it couldn't start.
+    pub fresh: Fresh,
+    /// Another saved Claude account that a fresh session can start on before the reset.
+    pub account: Box<dyn FnMut() -> Option<crate::after_reset::Account>>,
 }
 
 /// What the watcher remembers between checks.
@@ -108,6 +151,12 @@ pub struct Watcher {
     /// Pids interrupted during the current emergency crossing.
     interrupted: HashSet<u32>,
     idle_since: Option<f64>,
+    /// Stops already handled, by session and reset time, until the event log shows it.
+    resumed: HashSet<(String, i64)>,
+    /// The plan for each stop, chosen once: None for a teammate, which its lead tells to go on.
+    plans: std::collections::HashMap<(String, i64), Option<crate::after_reset::Plan>>,
+    /// Stops whose new session couldn't start: they go on in place after the reset.
+    fresh_failed: HashSet<(String, i64)>,
 }
 
 impl Watcher {
@@ -168,6 +217,7 @@ impl Watcher {
                 (env.alert)(&format!("jazari · machine {}", level.key()), &body);
             }
         }
+        self.resume(env, &sessions, now);
         if sessions.is_empty() {
             let since = *self.idle_since.get_or_insert(now);
             now - since < IDLE_EXIT_SECS
@@ -175,6 +225,86 @@ impl Watcher {
             self.idle_since = None;
             true
         }
+    }
+
+    /// Goes on with each session that stopped at the usage limit and still waits at its prompt,
+    /// once its window has reset and the usage is low again: one action per stop, as its plan says
+    /// (see [`crate::after_reset`]). The plan is chosen and logged as soon as the session waits, so
+    /// the dashboard shows it before the reset. Only a fresh session on another saved account starts
+    /// before the reset. A teammate is left to its lead. A session that works again is tried at the
+    /// next check; one that can't be reached is recorded and left for the user. A new session that
+    /// can't start falls back to waking the old one after the reset.
+    fn resume(&mut self, env: &mut Env, sessions: &[Live], now: f64) {
+        let waiting: Vec<(&Live, crate::usage_guard::LimitStop)> = sessions.iter().filter_map(|s| Some((s, s.limit?))).collect();
+        if waiting.is_empty() {
+            return;
+        }
+        let Some(level) = (env.resume_level)() else { return };
+        let usage = (env.usage)();
+        for (s, stop) in waiting {
+            let key = (s.id.clone(), stop.resets_at.round() as i64);
+            if self.resumed.contains(&key) {
+                continue;
+            }
+            let plan = self.plan(env, s, &stop, &key);
+            let reset = crate::usage_guard::may_resume(&stop, usage.as_ref(), level, now);
+            let Some(plan) = plan else {
+                if reset {
+                    self.resumed.insert(key);
+                    (env.resumed)(&s.id, &stop, "teammate", None);
+                }
+                continue;
+            };
+            let mut handoff = None;
+            let mut outcome = None;
+            if let crate::after_reset::How::Fresh(h) = &plan.how
+                && !self.fresh_failed.contains(&key)
+                && (reset || plan.now())
+            {
+                // After the reset the user's own account works again.
+                let account = plan.account.as_ref().filter(|_| !reset).map(|a| a.id.as_str());
+                if (env.fresh)(&s.id, h, account) {
+                    handoff = Some(h.clone());
+                    outcome = Some("fresh");
+                } else {
+                    self.fresh_failed.insert(key.clone());
+                }
+            }
+            let outcome = match outcome {
+                Some(o) => o,
+                None if !reset => continue,
+                None => {
+                    let first = if plan.how == crate::after_reset::How::HandoffFirst { plan.context_pct } else { None };
+                    match (env.resume)(&s.id, &stop, first) {
+                        crate::channel::Woke::Sent => "sent",
+                        crate::channel::Woke::NotIdle => continue,
+                        crate::channel::Woke::Unreachable => "unreachable",
+                    }
+                }
+            };
+            self.resumed.insert(key);
+            (env.resumed)(&s.id, &stop, outcome, handoff.as_deref());
+        }
+    }
+
+    /// The plan for a stop, chosen once and logged when the event log doesn't show it yet.
+    fn plan(&mut self, env: &mut Env, s: &Live, stop: &crate::usage_guard::LimitStop, key: &(String, i64)) -> Option<crate::after_reset::Plan> {
+        if let Some(plan) = self.plans.get(key) {
+            return plan.clone();
+        }
+        let plan = if (env.is_teammate)(s) {
+            None
+        } else {
+            let context_pct = (env.context)(s);
+            let how = crate::after_reset::choose(context_pct, (env.handoff_warning)(), (env.handoff)(s, stop), s.lead);
+            let account = if matches!(how, crate::after_reset::How::Fresh(_)) { (env.account)() } else { None };
+            Some(crate::after_reset::Plan { stop: *stop, how, context_pct, account })
+        };
+        if let Some(p) = plan.as_ref().filter(|p| s.plan.as_ref() != Some(*p)) {
+            (env.planned)(&s.id, p);
+        }
+        self.plans.insert(key.clone(), plan.clone());
+        plan
     }
 
     /// SIGINT to each session's Claude Code process, once per emergency crossing.
@@ -479,7 +609,7 @@ impl Env {
                 }
                 crate::app::mark_exited(&mut sessions, &mut sys);
                 sessions.retain(|_, s| s.status != crate::model::Status::Ended);
-                sessions.values().map(|s| Live { id: s.id.clone(), cwd: s.cwd.clone(), pid: s.pid, since: s.run_started.max(s.started) }).collect()
+                live_sessions(&sessions)
             }),
             measure: Box::new(crate::disk::measure),
             alert: Box::new(|title, body| {
@@ -509,8 +639,69 @@ impl Env {
             }),
             halted: Box::new(crate::disk::log_halt),
             ballast: ballast_path(),
+            resume_level: Box::new(|| if crate::act::paused() { None } else { crate::usage_guard::resume_level() }),
+            usage: Box::new(|| crate::usage_guard::newest_reading(&crate::statusline::status_dir())),
+            is_teammate: Box::new(|s| {
+                s.transcript.as_ref().is_some_and(|p| {
+                    let mut r = crate::transcript::TranscriptReader::new(p.clone());
+                    r.poll();
+                    r.stats().teammate.is_some()
+                })
+            }),
+            resume: Box::new(resume_session),
+            resumed: Box::new(crate::usage_guard::log_resumed),
+            handoff_warning: Box::new(crate::settings::context_warning),
+            context: Box::new(|s| crate::context::pct_of(&s.id, s.transcript.as_deref())),
+            handoff: Box::new(|s, stop| crate::after_reset::handoff_for(&s.id, stop).map(|h| h.id)),
+            planned: Box::new(crate::after_reset::log_plan),
+            fresh: Box::new(crate::after_reset::start_fresh),
+            account: Box::new(crate::after_reset::usable_account),
         }
     }
+}
+
+/// The sessions that have not ended, as the watcher sees them. The watcher builds them from the
+/// whole hook log when it starts, so a stop at the usage limit whose reset passed while no watcher
+/// ran is still found, and one that the log shows as resumed is not woken again.
+fn live_sessions(sessions: &std::collections::HashMap<String, crate::model::Session>) -> Vec<Live> {
+    sessions
+        .values()
+        .filter(|s| s.status != crate::model::Status::Ended)
+        .map(|s| Live {
+            id: s.id.clone(),
+            cwd: s.cwd.clone(),
+            pid: s.pid,
+            since: s.run_started.max(s.started),
+            limit: s.waits_for_reset().copied(),
+            plan: s.resume_plan().cloned(),
+            transcript: s.transcript_path.clone(),
+            lead: !s.teammates.is_empty(),
+        })
+        .collect()
+}
+
+/// Holds the note for the session, then wakes it; the note goes when the wake-up didn't reach
+/// it. The action log records each wake-up.
+fn resume_session(id: &str, stop: &crate::usage_guard::LimitStop, handoff_first: Option<f64>) -> crate::channel::Woke {
+    use crate::channel::Woke;
+    let a = crate::act::Action::new(crate::act::Kind::Message, id).detail(format!("go on after the usage reset ({})", stop.describe())).on_its_own(true);
+    if crate::act::check(&a).is_err() {
+        return Woke::Unreachable;
+    }
+    if let Err(e) = crate::usage_guard::hold_note(id, stop, handoff_first) {
+        crate::act::record(&a, "failed", &format!("couldn't keep the note: {e}"));
+        return Woke::Unreachable;
+    }
+    let woke = crate::channel::wake_with(id, crate::usage_guard::WAKE_TEXT);
+    match woke {
+        Woke::Sent => crate::act::record(&a, "done", ""),
+        Woke::NotIdle => crate::usage_guard::drop_note(id),
+        Woke::Unreachable => {
+            crate::usage_guard::drop_note(id);
+            crate::act::record(&a, "failed", "no idle session with a socket to wake");
+        }
+    }
+    woke
 }
 
 /// `jazari guard`: runs the watcher until no session has run for ten minutes.
@@ -562,6 +753,18 @@ mod tests {
         halted: Vec<String>,
         /// Checks that may ask the founder to close apps.
         focus: usize,
+        /// Sessions woken after the usage reset.
+        woken: Vec<String>,
+        /// (session, outcome) of each stop handled after its reset.
+        resumed: Vec<(String, String)>,
+        /// The context figure of each woken session's handoff-first note.
+        firsts: Vec<Option<f64>>,
+        /// (session, plan) of each plan logged.
+        planned: Vec<(String, String)>,
+        /// (old session, handoff, account) of each new session started.
+        fresh: Vec<(String, String, Option<String>)>,
+        /// The handoff of each `fresh` outcome.
+        handoffs: Vec<Option<String>>,
     }
 
     struct Fake {
@@ -572,6 +775,21 @@ mod tests {
         seen: Rc<RefCell<Seen>>,
         /// Pressure readings still to come, last first.
         pressure: Rc<RefCell<Vec<(crate::pressure::Level, String)>>>,
+        /// The resume's level; None is off.
+        resume_level: Rc<Cell<Option<u32>>>,
+        usage: Rc<RefCell<Option<crate::model::StatusSnapshot>>>,
+        /// What a wake-up does.
+        woke: Rc<Cell<crate::channel::Woke>>,
+        /// The handoff warning from the settings.
+        warning: Rc<Cell<Option<u32>>>,
+        /// Each session's context percent.
+        context: Rc<RefCell<std::collections::HashMap<String, f64>>>,
+        /// Each session's saved handoff.
+        saved: Rc<RefCell<std::collections::HashMap<String, String>>>,
+        /// Whether a new session can start.
+        fresh_ok: Rc<Cell<bool>>,
+        /// Another saved account that can take work now.
+        account: Rc<RefCell<Option<crate::after_reset::Account>>>,
     }
 
     fn fake(ballast: PathBuf) -> (Fake, Env) {
@@ -582,8 +800,19 @@ mod tests {
             settings: Rc::new(RefCell::new(Settings::default())),
             seen: Rc::new(RefCell::new(Seen::default())),
             pressure: Rc::new(RefCell::new(Vec::new())),
+            resume_level: Rc::new(Cell::new(Some(90))),
+            usage: Rc::new(RefCell::new(None)),
+            woke: Rc::new(Cell::new(crate::channel::Woke::Sent)),
+            warning: Rc::new(Cell::new(Some(80))),
+            context: Rc::new(RefCell::new(std::collections::HashMap::new())),
+            saved: Rc::new(RefCell::new(std::collections::HashMap::new())),
+            fresh_ok: Rc::new(Cell::new(true)),
+            account: Rc::new(RefCell::new(None)),
         };
+        let (warning, context, saved, fresh_ok, account) = (f.warning.clone(), f.context.clone(), f.saved.clone(), f.fresh_ok.clone(), f.account.clone());
+        let (s9, s10) = (f.seen.clone(), f.seen.clone());
         let p = f.pressure.clone();
+        let (level, usage, woke, s7, s8) = (f.resume_level.clone(), f.usage.clone(), f.woke.clone(), f.seen.clone(), f.seen.clone());
         let names = |pid: u32| match pid {
             100 => Some("claude"),
             200 => Some("node"),
@@ -612,12 +841,294 @@ mod tests {
             }),
             halted: Box::new(move |id, _| s5.borrow_mut().halted.push(id.to_string())),
             ballast,
+            resume_level: Box::new(move || level.get()),
+            usage: Box::new(move || usage.borrow().clone()),
+            is_teammate: Box::new(|s| s.id.starts_with("mate")),
+            resume: Box::new(move |id, _, first| {
+                let w = woke.get();
+                if w == crate::channel::Woke::Sent {
+                    s7.borrow_mut().woken.push(id.to_string());
+                    s7.borrow_mut().firsts.push(first);
+                }
+                w
+            }),
+            resumed: Box::new(move |id, _, outcome, handoff| {
+                let mut seen = s8.borrow_mut();
+                seen.resumed.push((id.to_string(), outcome.to_string()));
+                if outcome == "fresh" {
+                    seen.handoffs.push(handoff.map(String::from));
+                }
+            }),
+            handoff_warning: Box::new(move || warning.get()),
+            context: Box::new(move |s| context.borrow().get(&s.id).copied()),
+            handoff: Box::new(move |s, _| saved.borrow().get(&s.id).cloned()),
+            planned: Box::new(move |id, p| s9.borrow_mut().planned.push((id.to_string(), p.describe(id)))),
+            fresh: Box::new(move |id, h, account| {
+                if fresh_ok.get() {
+                    s10.borrow_mut().fresh.push((id.to_string(), h.to_string(), account.map(String::from)));
+                }
+                fresh_ok.get()
+            }),
+            account: Box::new(move || account.borrow().clone()),
         };
         (f, env)
     }
 
     fn live(id: &str, pid: Option<u32>) -> Live {
-        Live { id: id.into(), cwd: format!("/p/{id}"), pid, since: 0.0 }
+        Live { id: id.into(), cwd: format!("/p/{id}"), pid, since: 0.0, limit: None, plan: None, transcript: None, lead: false }
+    }
+
+    /// A session that stopped at the 5-hour window resetting at `reset` and waits at its prompt.
+    fn stopped(id: &str, reset: f64) -> Live {
+        let limit = crate::usage_guard::LimitStop { kind: crate::usage_guard::Kind::FiveHour, resets_at: reset, at: reset - 3600.0 };
+        Live { limit: Some(limit), ..live(id, Some(100)) }
+    }
+
+    fn usage(five: (f64, f64), seven: (f64, f64)) -> Option<crate::model::StatusSnapshot> {
+        let w = |(p, r): (f64, f64)| crate::model::RateWindow { used_pct: p, resets_at: Some(r) };
+        Some(crate::model::StatusSnapshot { ts: 0.0, five_hour: Some(w(five)), seven_day: Some(w(seven)), ..Default::default() })
+    }
+
+    #[test]
+    fn a_watcher_that_starts_after_the_reset_finds_the_stop_in_the_log_and_skips_ended_sessions() {
+        let stop = json!({"hook_event_name": crate::usage_guard::STOP_EVENT, "window": "five_hour", "resets_at": 10_000.0});
+        let log = |id: &str, tail: &[Value]| {
+            let mut evs = vec![json!({"hook_event_name": "SessionStart", "source": "startup", "pid": 100}), json!({"hook_event_name": "UserPromptSubmit"}), stop.clone(), json!({"hook_event_name": "Stop"})];
+            evs.extend(tail.iter().cloned());
+            evs.into_iter().enumerate().map(|(i, mut e)| {
+                e["session_id"] = json!(id);
+                e["ts"] = json!(1000.0 + i as f64 * 10.0);
+                e
+            }).collect::<Vec<Value>>()
+        };
+        let resumed = json!({"hook_event_name": crate::usage_guard::RESUMED_EVENT, "window": "five_hour", "resets_at": 10_000.0, "outcome": "sent"});
+        let mut map = std::collections::HashMap::new();
+        for ev in [log("waiting", &[]), log("ended", &[json!({"hook_event_name": "SessionEnd"})]), log("done", &[resumed])].concat() {
+            crate::events::apply(&mut map, &ev);
+        }
+        let live = live_sessions(&map);
+        let ids = |f: fn(&Live) -> bool| { let mut v: Vec<String> = live.iter().filter(|s| f(s)).map(|s| s.id.clone()).collect(); v.sort(); v };
+        assert_eq!(ids(|_| true), ["done", "waiting"], "an ended session is skipped");
+        assert_eq!(ids(|s| s.limit.is_some()), ["waiting"], "a stop already handled is not handled again");
+
+        // A fresh watcher, long after the reset, wakes it once.
+        let (f, mut env) = fake(temp("resume-restart").join("ballast"));
+        f.sessions.borrow_mut().extend(live);
+        f.now.set(50_000.0);
+        let mut w = Watcher::default();
+        w.tick(&mut env);
+        assert_eq!(f.seen.borrow().woken, ["waiting"]);
+    }
+
+    #[test]
+    fn near_the_context_limit_a_saved_handoff_starts_a_fresh_session_after_the_reset() {
+        let (f, mut env) = fake(temp("resume-fresh").join("ballast"));
+        let reset = 10_000.0;
+        f.sessions.borrow_mut().extend([stopped("full", reset), stopped("nohandoff", reset), stopped("light", reset)]);
+        f.context.borrow_mut().extend([("full".to_string(), 87.0), ("nohandoff".to_string(), 85.0), ("light".to_string(), 40.0)]);
+        f.saved.borrow_mut().extend([("full".to_string(), "h-full".to_string()), ("light".to_string(), "h-light".to_string())]);
+        let mut w = Watcher::default();
+        // Before the reset: each plan is chosen and logged once, and nothing happens yet.
+        f.now.set(reset - 600.0);
+        w.tick(&mut env);
+        w.tick(&mut env);
+        {
+            let seen = f.seen.borrow();
+            let mut planned: Vec<String> = seen.planned.iter().map(|(id, p)| format!("{id}: {p}")).collect();
+            planned.sort();
+            assert_eq!(planned.len(), 3, "{planned:?}");
+            assert!(planned[0].starts_with("full: starts a fresh session for full at ") && planned[0].ends_with("(context 87%) from h-full"), "{planned:?}");
+            assert!(planned[1].starts_with("light: continues light at "), "{planned:?}");
+            assert!(planned[2].starts_with("nohandoff: continues nohandoff at ") && planned[2].contains("handoff first (context 85%)"), "{planned:?}");
+            assert!(seen.woken.is_empty() && seen.fresh.is_empty());
+        }
+        f.now.set(reset + 120.0);
+        w.tick(&mut env);
+        w.tick(&mut env);
+        let seen = f.seen.borrow();
+        assert_eq!(seen.fresh, [("full".to_string(), "h-full".to_string(), None)], "one new session, from the saved handoff, on the user's own account");
+        assert_eq!(seen.handoffs, [Some("h-full".to_string())]);
+        let mut woken: Vec<(String, Option<f64>)> = seen.woken.iter().cloned().zip(seen.firsts.iter().copied()).collect();
+        woken.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(woken, [("light".to_string(), None), ("nohandoff".to_string(), Some(85.0))], "the handoff stays a fallback; without one the note asks for it");
+        let mut outcomes: Vec<String> = seen.resumed.iter().map(|(id, o)| format!("{id} {o}")).collect();
+        outcomes.sort();
+        assert_eq!(outcomes, ["full fresh", "light sent", "nohandoff sent"]);
+    }
+
+    #[test]
+    fn with_another_account_only_a_fresh_session_starts_before_the_reset() {
+        let (f, mut env) = fake(temp("resume-account").join("ballast"));
+        let reset = 10_000.0;
+        *f.account.borrow_mut() = Some(crate::after_reset::Account { id: "work".into(), name: "Work".into() });
+        f.sessions.borrow_mut().extend([stopped("full", reset), stopped("light", reset)]);
+        f.context.borrow_mut().extend([("full".to_string(), 87.0), ("light".to_string(), 40.0)]);
+        f.saved.borrow_mut().extend([("full".to_string(), "h-full".to_string()), ("light".to_string(), "h-light".to_string())]);
+        let mut w = Watcher::default();
+        f.now.set(reset - 3000.0);
+        w.tick(&mut env);
+        w.tick(&mut env);
+        let seen = f.seen.borrow();
+        assert!(seen.planned.iter().any(|(id, p)| id == "full" && p == "starts a fresh session for full now on Work (context 87%) from h-full"), "{:?}", seen.planned);
+        assert_eq!(seen.fresh, [("full".to_string(), "h-full".to_string(), Some("work".to_string()))]);
+        assert!(seen.woken.is_empty(), "a session that continues in place waits for the reset");
+    }
+
+    #[test]
+    fn a_fresh_session_on_another_account_that_cannot_start_waits_for_the_reset() {
+        let (f, mut env) = fake(temp("resume-account-fail").join("ballast"));
+        let reset = 10_000.0;
+        *f.account.borrow_mut() = Some(crate::after_reset::Account { id: "work".into(), name: "Work".into() });
+        f.sessions.borrow_mut().push(stopped("full", reset));
+        f.context.borrow_mut().insert("full".into(), 92.0);
+        f.saved.borrow_mut().insert("full".into(), "h-full".into());
+        f.fresh_ok.set(false);
+        let mut w = Watcher::default();
+        f.now.set(reset - 3000.0);
+        w.tick(&mut env);
+        assert!(f.seen.borrow().woken.is_empty() && f.seen.borrow().resumed.is_empty(), "no wake-up before the reset");
+        f.fresh_ok.set(true);
+        f.now.set(reset + 120.0);
+        w.tick(&mut env);
+        let seen = f.seen.borrow();
+        assert!(seen.fresh.is_empty(), "a failed start is not tried again");
+        assert_eq!(seen.woken, ["full"]);
+    }
+
+    #[test]
+    fn the_handoff_warning_from_the_settings_decides_and_a_team_lead_stays() {
+        let (f, mut env) = fake(temp("resume-level").join("ballast"));
+        let reset = 10_000.0;
+        f.warning.set(Some(90));
+        let lead = Live { lead: true, ..stopped("lead", reset) };
+        f.sessions.borrow_mut().extend([stopped("s1", reset), lead]);
+        f.context.borrow_mut().extend([("s1".to_string(), 87.0), ("lead".to_string(), 95.0)]);
+        f.saved.borrow_mut().extend([("s1".to_string(), "h1".to_string()), ("lead".to_string(), "h2".to_string())]);
+        let mut w = Watcher::default();
+        f.now.set(reset + 120.0);
+        w.tick(&mut env);
+        let seen = f.seen.borrow();
+        assert!(seen.fresh.is_empty(), "87% is below a 90% warning, and a lead keeps its team");
+        let mut woken = seen.woken.clone();
+        woken.sort();
+        assert_eq!(woken, ["lead", "s1"]);
+    }
+
+    #[test]
+    fn a_fresh_session_that_cannot_start_falls_back_to_waking_the_old_one() {
+        let (f, mut env) = fake(temp("resume-nofresh").join("ballast"));
+        f.sessions.borrow_mut().push(stopped("full", 10_000.0));
+        f.context.borrow_mut().insert("full".into(), 92.0);
+        f.saved.borrow_mut().insert("full".into(), "h-full".into());
+        f.fresh_ok.set(false);
+        f.woke.set(crate::channel::Woke::NotIdle);
+        let mut w = Watcher::default();
+        f.now.set(20_000.0);
+        w.tick(&mut env);
+        f.fresh_ok.set(true);
+        f.woke.set(crate::channel::Woke::Sent);
+        w.tick(&mut env);
+        let seen = f.seen.borrow();
+        assert!(seen.fresh.is_empty(), "a failed start is not tried again");
+        assert_eq!((seen.woken.as_slice(), seen.firsts.as_slice()), (["full".to_string()].as_slice(), [None].as_slice()));
+        assert_eq!(seen.resumed, [("full".to_string(), "sent".to_string())]);
+    }
+
+    #[test]
+    fn a_plan_that_the_log_shows_is_not_logged_again() {
+        let (f, mut env) = fake(temp("resume-logged").join("ballast"));
+        let stop = stopped("s1", 10_000.0);
+        let plan = crate::after_reset::Plan { stop: stop.limit.unwrap(), how: crate::after_reset::How::Continue, context_pct: None, account: None };
+        f.sessions.borrow_mut().push(Live { plan: Some(plan), ..stop });
+        let mut w = Watcher::default();
+        f.now.set(5_000.0);
+        w.tick(&mut env);
+        assert!(f.seen.borrow().planned.is_empty());
+    }
+
+    #[test]
+    fn a_session_stopped_at_the_limit_is_woken_once_after_the_reset() {
+        let (f, mut env) = fake(temp("resume-once").join("ballast"));
+        let reset = 10_000.0;
+        *f.usage.borrow_mut() = usage((99.0, reset), (50.0, 900_000.0));
+        f.sessions.borrow_mut().extend([stopped("lead", reset), live("other", Some(100))]);
+        let mut w = Watcher::default();
+        f.now.set(reset - 60.0);
+        w.tick(&mut env);
+        assert!(f.seen.borrow().woken.is_empty(), "before the reset");
+        for t in [reset + 120.0, reset + 140.0, reset + 160.0] {
+            f.now.set(t);
+            w.tick(&mut env);
+        }
+        let seen = f.seen.borrow();
+        assert_eq!(seen.woken, ["lead"], "one wake-up per stop, and none for a session that didn't stop");
+        assert_eq!(seen.resumed, [("lead".to_string(), "sent".to_string())]);
+    }
+
+    #[test]
+    fn no_wake_up_while_the_usage_is_still_high() {
+        let (f, mut env) = fake(temp("resume-high").join("ballast"));
+        let (reset, week) = (10_000.0, 50_000.0);
+        // The 7-day window is near its limit too.
+        *f.usage.borrow_mut() = usage((99.0, reset), (95.0, week));
+        f.sessions.borrow_mut().push(stopped("lead", reset));
+        let mut w = Watcher::default();
+        f.now.set(reset + 600.0);
+        w.tick(&mut env);
+        assert!(f.seen.borrow().woken.is_empty());
+        f.now.set(week + 120.0);
+        w.tick(&mut env);
+        assert_eq!(f.seen.borrow().woken, ["lead"], "after the 7-day reset too");
+    }
+
+    #[test]
+    fn a_teams_lead_is_woken_and_its_teammates_are_left_to_it() {
+        let (f, mut env) = fake(temp("resume-team").join("ballast"));
+        let reset = 10_000.0;
+        f.sessions.borrow_mut().extend([stopped("lead", reset), stopped("mate-1", reset), stopped("mate-2", reset)]);
+        let mut w = Watcher::default();
+        f.now.set(reset + 120.0);
+        w.tick(&mut env);
+        w.tick(&mut env);
+        let seen = f.seen.borrow();
+        assert_eq!(seen.woken, ["lead"]);
+        let mut outcomes: Vec<String> = seen.resumed.iter().map(|(id, o)| format!("{id} {o}")).collect();
+        outcomes.sort();
+        assert_eq!(outcomes, ["lead sent", "mate-1 teammate", "mate-2 teammate"]);
+    }
+
+    #[test]
+    fn the_setting_turns_the_wake_up_off() {
+        let (f, mut env) = fake(temp("resume-off").join("ballast"));
+        f.resume_level.set(None);
+        f.sessions.borrow_mut().push(stopped("lead", 10_000.0));
+        let mut w = Watcher::default();
+        f.now.set(20_000.0);
+        w.tick(&mut env);
+        assert!(f.seen.borrow().woken.is_empty() && f.seen.borrow().resumed.is_empty());
+    }
+
+    #[test]
+    fn a_working_session_is_tried_again_and_an_unreachable_one_is_given_up() {
+        let (f, mut env) = fake(temp("resume-busy").join("ballast"));
+        f.sessions.borrow_mut().push(stopped("lead", 10_000.0));
+        let mut w = Watcher::default();
+        f.now.set(20_000.0);
+        f.woke.set(crate::channel::Woke::NotIdle);
+        w.tick(&mut env);
+        assert!(f.seen.borrow().resumed.is_empty(), "not idle: tried at the next check");
+        f.woke.set(crate::channel::Woke::Sent);
+        w.tick(&mut env);
+        assert_eq!(f.seen.borrow().woken, ["lead"]);
+
+        let (f, mut env) = fake(temp("resume-gone").join("ballast"));
+        f.sessions.borrow_mut().push(stopped("lead", 10_000.0));
+        let mut w = Watcher::default();
+        f.now.set(20_000.0);
+        f.woke.set(crate::channel::Woke::Unreachable);
+        w.tick(&mut env);
+        w.tick(&mut env);
+        assert_eq!(f.seen.borrow().resumed, [("lead".to_string(), "unreachable".to_string())], "recorded once, never faked as sent");
     }
 
     fn temp(name: &str) -> PathBuf {

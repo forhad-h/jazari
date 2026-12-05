@@ -418,6 +418,8 @@ pub enum Note {
     Rejected(String),
     /// The reply carried a security or environment detail.
     Sensitive(String),
+    /// The usage guard keeps the rest of the usage limit for handoffs: why.
+    Limit(String),
 }
 
 impl Note {
@@ -433,6 +435,7 @@ impl Note {
             Note::Empty => "claude returned an empty line".to_string(),
             Note::Rejected(name) => format!("the drafted line named \"{name}\", one of your project or folder names"),
             Note::Sensitive(word) => format!("the drafted line said \"{word}\", a security or environment detail"),
+            Note::Limit(why) => why.clone(),
         };
         format!("Template line, not generated: {why}.")
     }
@@ -606,8 +609,11 @@ pub fn template_variants(s: &Snapshot) -> Vec<String> {
     away_from(out, &s.recent)
 }
 
-/// Drafts the line with the real `claude`.
+/// Drafts the line with the real `claude`. Past the usage block, the draft uses the templates.
 pub fn draft(s: &Snapshot, cancel: &AtomicBool) -> Draft {
+    if let Some(why) = crate::usage_guard::run_refused() {
+        return Draft::template(s, Note::Limit(why));
+    }
     draft_with(s, "claude", DRAFT_WAIT, cancel)
 }
 
@@ -670,7 +676,7 @@ fn variants_of(text: &str) -> Vec<String> {
 /// and no transcript, so no ghost session.
 fn claude_command(program: &str, cwd: &Path) -> Command {
     let mut cmd = Command::new(program);
-    cmd.args(["-p", "--safe-mode", "--no-session-persistence", "--tools", "", "--model", "haiku", "--output-format", "json"])
+    cmd.args(["-p", "--safe-mode", "--no-session-persistence", "--tools", "", "--model", "haiku", "--output-format", "stream-json", "--verbose"])
         .args(["--system-prompt", SYSTEM_PROMPT])
         .current_dir(cwd);
     cmd
@@ -689,12 +695,13 @@ fn ask(program: &str, summary: &str, wait: Duration, cancel: &AtomicBool) -> Res
         RunError::Timeout => Note::Timeout,
         RunError::Cancelled => Note::Cancelled,
     })?;
+    crate::usage_guard::record_run_usage(&out.stdout);
     reply(&out)
 }
 
-/// The reply's text from `claude -p --output-format json`, or the note for what went wrong.
+/// The reply's text from `claude -p --output-format stream-json`, or the note for what went wrong.
 fn reply(out: &Captured) -> Result<String, Note> {
-    let json: Option<serde_json::Value> = serde_json::from_slice(&out.stdout).ok();
+    let json = crate::usage_guard::stream_result(&out.stdout);
     let result = json.as_ref().and_then(|v| v["result"].as_str()).unwrap_or("");
     if json.as_ref().is_some_and(|v| v["is_error"].as_bool() == Some(true)) {
         return Err(Note::Error(first_line(result).unwrap_or("no details").to_string()));
@@ -1108,8 +1115,10 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// A fake `claude` that prints a stream-json reply, as the real one does.
     fn answer(text: &str) -> String {
-        format!("printf '%s\\n' '{}'", serde_json::json!({ "type": "result", "is_error": false, "result": text }))
+        let event = serde_json::json!({ "type": "rate_limit_event", "rate_limit_info": { "status": "allowed", "unifiedWindows": { "five_hour": { "utilization": 0.5, "resetsAt": 1 } } } });
+        format!("printf '%s\\n' '{event}' '{}'", serde_json::json!({ "type": "result", "is_error": false, "result": text }))
     }
 
     fn never() -> AtomicBool {
@@ -1251,7 +1260,7 @@ mod tests {
         assert_eq!(d, Draft::line("I planned and shipped an invoice parser, using users and projects data."));
         let args = std::fs::read_to_string(dir.join("args")).unwrap();
         let args: Vec<&str> = args.lines().collect();
-        assert_eq!(&args[..10], ["-p", "--safe-mode", "--no-session-persistence", "--tools", "", "--model", "haiku", "--output-format", "json", "--system-prompt"]);
+        assert_eq!(&args[..11], ["-p", "--safe-mode", "--no-session-persistence", "--tools", "", "--model", "haiku", "--output-format", "stream-json", "--verbose", "--system-prompt"]);
         assert!(!args.contains(&"--max-turns") && !args.contains(&"--resume") && !args.contains(&"--continue"));
         let stdin = std::fs::read_to_string(dir.join("stdin")).unwrap();
         assert!(!stdin.to_lowercase().contains("acme"), "{stdin}");
@@ -1314,6 +1323,8 @@ mod tests {
             .collect();
         assert!(messages.iter().all(|m| m.starts_with("Template line, not generated")));
         assert!(Note::TooOld.message().contains("too old") && !Note::TooOld.message().contains("failed"));
+        let limit = Note::Limit("the Claude usage limit is at 98% (5-hour window)".into()).message();
+        assert_eq!(limit, "Template line, not generated: the Claude usage limit is at 98% (5-hour window).");
         std::fs::remove_dir_all(dir).ok();
     }
 

@@ -234,8 +234,14 @@ fn hook() -> Option<String> {
 /// How full the session's context is, in percent of the auto-compact point, from the status line
 /// report or the transcript, whichever is newer.
 fn session_pct(raw: &Value, id: &str) -> Option<f64> {
+    pct_of(id, raw["transcript_path"].as_str().map(Path::new))
+}
+
+/// How full the context of session `id` is, in percent of the auto-compact point, from its status
+/// line report or its transcript, whichever is newer.
+pub fn pct_of(id: &str, transcript: Option<&Path>) -> Option<f64> {
     let snapshot = crate::statusline::load(&crate::statusline::status_dir().join(format!("{id}.json")));
-    let tail = raw["transcript_path"].as_str().and_then(|p| last_context(Path::new(p)));
+    let tail = transcript.and_then(last_context);
     Some(fresher_context(snapshot.as_ref(), tail.as_ref())?.used_ratio() * 100.0)
 }
 

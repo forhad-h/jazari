@@ -238,7 +238,7 @@ pub fn args_for(model: Option<&str>, prompt_file: &Path, kind: Kind) -> Vec<Stri
         args.extend(["--model".into(), model.trim().into()]);
     }
     let schema = if kind == Kind::Skill { SKILL_SCHEMA } else { SCHEMA };
-    args.extend(["--effort", "high", "--output-format", "json", "--json-schema", schema].map(String::from));
+    args.extend(["--effort", "high", "--output-format", "stream-json", "--verbose", "--json-schema", schema].map(String::from));
     args.extend(["--append-system-prompt-file".into(), prompt_file.to_string_lossy().into_owned()]);
     args
 }
@@ -251,7 +251,7 @@ enum Failure {
     Other(String),
 }
 
-/// The draft in a `claude -p --output-format json` reply: `structured_output`, or else the JSON in
+/// The draft in a `claude -p --output-format stream-json` reply: `structured_output`, or else the JSON in
 /// `result`.
 #[cfg(test)]
 fn parse(out: &Captured) -> Result<Draft, Failure> {
@@ -259,7 +259,7 @@ fn parse(out: &Captured) -> Result<Draft, Failure> {
 }
 
 fn parse_as(out: &Captured, kind: Kind) -> Result<Draft, Failure> {
-    let json: Option<serde_json::Value> = serde_json::from_slice(&out.stdout).ok();
+    let json = crate::usage_guard::stream_result(&out.stdout);
     let result = json.as_ref().and_then(|v| v["result"].as_str()).unwrap_or("");
     if let Some(v) = json.as_ref().filter(|v| v["is_error"].as_bool() == Some(true)) {
         if v["api_error_status"].as_u64() == Some(404) || result.contains("selected model") {
@@ -303,8 +303,11 @@ fn program() -> std::ffi::OsString {
     std::env::var_os(PROGRAM_ENV).filter(|p| !p.is_empty()).unwrap_or_else(|| "claude".into())
 }
 
-/// Writes a draft with the real `claude` and the configured model.
+/// Writes a draft with the real `claude` and the configured model. Past the usage block no run starts.
 pub fn generate(req: &Request, cancel: &AtomicBool) -> Result<Draft, String> {
+    if let Some(why) = crate::usage_guard::run_refused() {
+        return Err(format!("jazari didn't ask Claude: {why}"));
+    }
     generate_with(&program(), &crate::settings::generator_model(), &crate::data_dir(), req, WAIT, cancel)
 }
 
@@ -327,6 +330,7 @@ fn generate_with(program: &std::ffi::OsStr, model: &str, data: &Path, req: &Requ
             RunError::Timeout => format!("claude did not finish within {} minutes", wait.as_secs() / 60),
             RunError::Cancelled => "cancelled".into(),
         })?;
+        crate::usage_guard::record_run_usage(&out.stdout);
         match parse_as(&out, req.kind) {
             Ok(draft) => return Ok(draft),
             Err(Failure::ModelRejected) => continue,
@@ -905,7 +909,7 @@ mod tests {
             assert!(a.iter().any(|x| x == flag), "{flag} missing: {a:?}");
         }
         assert!(has("--tools", "") && has("--max-turns", MAX_TURNS) && has("--model", "fable") && has("--effort", "high"));
-        assert!(has("--output-format", "json") && has("--json-schema", SCHEMA));
+        assert!(has("--output-format", "stream-json") && a.iter().any(|x| x == "--verbose") && has("--json-schema", SCHEMA));
         assert_eq!(a[a.len() - 2..], ["--append-system-prompt-file".to_string(), "/d/generator/abc.md".into()], "the only, so last, prompt file");
         assert!(!a.iter().any(|x| x == "--bare"), "--bare needs an API key");
         assert!(!args(None, file).iter().any(|x| x == "--model"), "no model: the session default");
@@ -975,9 +979,9 @@ mod tests {
     #[test]
     fn bad_output_and_errors_are_explained() {
         assert_eq!(parse(&captured("not json")), Err(Failure::Other("claude's output wasn't JSON".into())));
-        let err = serde_json::json!({ "is_error": true, "result": "Credit balance is too low\nmore" }).to_string();
+        let err = serde_json::json!({ "type": "result", "is_error": true, "result": "Credit balance is too low\nmore" }).to_string();
         assert_eq!(parse(&captured(&err)), Err(Failure::Other("claude returned an error: Credit balance is too low".into())));
-        let model = serde_json::json!({ "is_error": true, "api_error_status": 404, "result": "There's an issue with the selected model (x)." });
+        let model = serde_json::json!({ "type": "result", "is_error": true, "api_error_status": 404, "result": "There's an issue with the selected model (x)." });
         assert_eq!(parse(&captured(&model.to_string())), Err(Failure::ModelRejected));
         let failed = Captured { success: false, stdout: Vec::new(), stderr: b"error: unknown option '--safe-mode'\n".to_vec() };
         assert!(matches!(parse(&failed), Err(Failure::Other(why)) if why.contains("too old")));
@@ -1091,7 +1095,7 @@ mod tests {
     #[test]
     fn a_rejected_model_falls_back_to_opus_then_the_default() {
         let dir = scratch("fallback");
-        let rejected = serde_json::json!({ "is_error": true, "api_error_status": 404, "result": "There's an issue with the selected model" });
+        let rejected = serde_json::json!({ "type": "result", "is_error": true, "api_error_status": 404, "result": "There's an issue with the selected model" });
         // Rejects any run given --model, answers the one without.
         let body = format!(
             "if grep -q -- '^--model$' '{d}/args.now' 2>/dev/null; then printf '%s' '{rejected}'; else printf '%s' '{ok}'; fi",

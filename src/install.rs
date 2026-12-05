@@ -1,5 +1,6 @@
 //! Adds/removes jazari hook entries in ~/.claude/settings.json without touching anything else.
 
+use crate::jazari::service;
 use anyhow::{Context, bail};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
@@ -683,6 +684,23 @@ fn uninstall_at(path: &Path, original: &Path) -> anyhow::Result<Edited<bool>> {
     Ok(edited)
 }
 
+/// The command that finishes removing the background services by hand.
+const SERVICE_UNINSTALL: &str = "jazari build service uninstall";
+
+/// Stops and removes jazari's background services. It says nothing when none is installed, and it
+/// never fails: when the removal fails, it prints the command that finishes it.
+fn uninstall_services(e: Result<&service::Env, String>, say: &mut dyn FnMut(String)) {
+    let result = e.map_err(|err| anyhow::anyhow!(err)).and_then(service::remove_installed);
+    match result {
+        Ok(parts) if parts.is_empty() => {}
+        Ok(parts) => {
+            let names: Vec<_> = parts.iter().map(|p| p.label()).collect();
+            say(format!("Stopped and removed the background services: {}", names.join(", ")));
+        }
+        Err(err) => say(format!("Couldn't stop the background services ({err}). Run `{SERVICE_UNINSTALL}` to finish.")),
+    }
+}
+
 pub fn uninstall() -> anyhow::Result<()> {
     let path = settings_path();
     let edited = uninstall_at(&path, &crate::statusline::original_path())?;
@@ -694,6 +712,8 @@ pub fn uninstall() -> anyhow::Result<()> {
     }
     let _ = std::fs::remove_file(record_path());
     println!("Removed jazari hooks from {}", path.display());
+    let env = service::Env::real();
+    uninstall_services(env.as_ref().map_err(|e| e.to_string()), &mut |line| println!("{line}"));
     if skill_dir().exists() {
         std::fs::remove_dir_all(skill_dir())?;
         println!("Removed the jazari-usage skill");
@@ -1340,5 +1360,95 @@ mod tests {
         }
         assert!(!path.with_extension("json.jazari-backup").exists());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The action gate for tests: runs the action.
+    fn pass_gate(_: &crate::act::Action, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        f()
+    }
+
+    /// A scratch folder with a service file for each of `parts`, and a service environment whose
+    /// service manager is `fake`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn service_dirs(name: &str, parts: &[service::Part]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("jazari-uninstall-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("agents")).unwrap();
+        for &part in parts {
+            std::fs::write(service::plist_path(&root.join("agents"), part), "service file").unwrap();
+        }
+        root
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn service_env<'a>(root: &Path, fake: service::Launchctl<'a>) -> service::Env<'a> {
+        service::Env { agents: root.join("agents"), data: root.join("data"), exe: "/bin/jazari".into(), env: vec![], domain: "gui/501".into(), launchctl: fake, task_running: &|| false, act: &pass_gate }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn uninstall_stops_and_removes_the_installed_services() {
+        let root = service_dirs("stops", &service::Part::ALL);
+        let calls = std::cell::RefCell::new(Vec::<String>::new());
+        let fake = |args: &[String]| {
+            calls.borrow_mut().push(args.join(" "));
+            (true, String::new())
+        };
+        let e = service_env(&root, &fake);
+        let mut lines = Vec::new();
+        uninstall_services(Ok(&e), &mut |l| lines.push(l));
+        assert_eq!(lines, ["Stopped and removed the background services: jazari.bridge, jazari.supervisor"]);
+        assert!(service::installed(&e).is_empty(), "the service files are gone");
+        assert!(calls.borrow().iter().any(|c| c.contains("jazari-bridge") || c.contains("jazari.bridge")), "{:?}", calls.borrow());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn uninstall_says_nothing_when_no_service_is_installed() {
+        let root = std::env::temp_dir().join(format!("jazari-uninstall-none-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let calls = std::cell::Cell::new(0);
+        let fake = |_: &[String]| {
+            calls.set(calls.get() + 1);
+            (true, String::new())
+        };
+        let e = service::Env { agents: root.join("agents"), data: root.join("data"), exe: "/bin/jazari".into(), env: vec![], domain: "gui/501".into(), launchctl: &fake, task_running: &|| false, act: &pass_gate };
+        let mut lines = Vec::new();
+        uninstall_services(Ok(&e), &mut |l| lines.push(l));
+        assert!(lines.is_empty(), "{lines:?}");
+        assert_eq!(calls.get(), 0, "the service manager is not asked");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn uninstall_keeps_going_and_prints_the_command_when_a_service_cannot_be_stopped() {
+        let root = service_dirs("fails", &[service::Part::Supervisor]);
+        // The manager refuses to stop the service, which still runs.
+        let fake = |args: &[String]| match args[0].as_str() {
+            "disable" | "bootout" => (false, "Access denied".to_string()),
+            "show" => (true, "ActiveState=active\nSubState=running\nMainPID=5\nExecMainStatus=0\n".to_string()),
+            "print" => (true, "\tstate = running\n\tpid = 5\n".to_string()),
+            _ => (true, String::new()),
+        };
+        let e = service_env(&root, &fake);
+        let settings = temp_settings("service-fails", &json!({}));
+        install_at(&settings, "/x/jazari", None).unwrap();
+        assert!(load_at(&settings).unwrap().contains_key("hooks"));
+        uninstall_at(&settings, &settings.with_file_name("none.json")).unwrap();
+        let mut lines = Vec::new();
+        uninstall_services(Ok(&e), &mut |l| lines.push(l));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("Couldn't stop the background services (couldn't stop the supervisor)."), "{lines:?}");
+        assert!(lines[0].ends_with("Run `jazari build service uninstall` to finish."), "{lines:?}");
+        assert!(!load_at(&settings).unwrap().contains_key("hooks"), "the hooks are removed anyway");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(settings.parent().unwrap());
+    }
+
+    #[test]
+    fn uninstall_prints_the_command_when_the_service_environment_is_missing() {
+        let mut lines = Vec::new();
+        uninstall_services(Err("no executable".into()), &mut |l| lines.push(l));
+        assert_eq!(lines, ["Couldn't stop the background services (no executable). Run `jazari build service uninstall` to finish."]);
     }
 }

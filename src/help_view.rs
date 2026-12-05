@@ -17,6 +17,9 @@ const PAGE: i32 = 10;
 /// The rows that one turn of the mouse wheel scrolls.
 const WHEEL: i32 = 3;
 const BUSY: &str = "jazari is still answering. Ask your next question when the answer is in.";
+const CLEARED: &str = "New chat. The earlier questions are gone.";
+/// What typed in the box starts a new chat, as `ctrl+l` does. It never goes to the model.
+const NEW_CHAT: [&str; 2] = ["/clear", "/new"];
 
 /// Answers a question: the question, the chat so far and where the user is.
 pub type Ask = dyn Fn(&str, &[Exchange], &str) -> Result<String, String> + Send + Sync;
@@ -36,6 +39,8 @@ pub struct HelpView {
     pub thinking: Option<Instant>,
     /// Why the last question got no answer, shown in red over the input box.
     pub error: Option<String>,
+    /// A short note over the input box, such as "New chat", until the next question.
+    pub notice: Option<String>,
     /// The transcript row at the top of the pane. None follows the newest answer.
     pub scroll: Option<u16>,
     /// The last row that scrolling can bring to the top, set when the transcript is drawn.
@@ -50,7 +55,7 @@ pub struct HelpView {
 impl HelpView {
     pub fn new(ask: Arc<Ask>) -> Self {
         let (tx, rx) = channel();
-        HelpView { open: false, turns: Vec::new(), input: TextBox::default(), thinking: None, error: None, scroll: None, last_row: Cell::new(0), place: String::new(), ask, tx, rx }
+        HelpView { open: false, turns: Vec::new(), input: TextBox::default(), thinking: None, error: None, notice: None, scroll: None, last_row: Cell::new(0), place: String::new(), ask, tx, rx }
     }
 
     /// The real model, through `claude -p`.
@@ -92,10 +97,10 @@ impl HelpView {
         (!self.open).then_some(note)
     }
 
-    /// Every key of the window, for the footer. Letters, digits and `?` are always typed, so every
+    /// Every key of the window, for its bottom border and the footer. Letters, digits and `?` are always typed, so every
     /// action uses a key that types nothing.
     pub fn keys(&self) -> Vec<(&'static str, &'static str)> {
-        vec![("enter", "ask"), ("↑↓ pgup/pgdn", "scroll"), ("ctrl+l", "new chat"), ("esc", "close")]
+        vec![("enter", "ask"), ("↑↓ pgup/pgdn", "scroll"), ("ctrl+l or /clear", "new chat"), ("esc", "close")]
     }
 
     /// The line over the input box. The bool is true for an error.
@@ -106,7 +111,7 @@ impl HelpView {
         if self.scroll.is_some_and(|s| s < self.last_row.get()) {
             return Some(("You scrolled up. ↓ or pgdn goes back to the newest answer.".into(), false));
         }
-        None
+        self.notice.clone().map(|n| (n, false))
     }
 
     pub fn on_wheel(&mut self, down: bool) {
@@ -144,16 +149,19 @@ impl HelpView {
         }
     }
 
-    /// Starts a new chat. A question that waits for its answer finishes first.
+    /// Starts a new chat: the earlier questions no longer pick the docs or reach the model. A
+    /// question that waits for its answer finishes first.
     fn clear(&mut self) {
         if self.thinking.is_some() {
             self.error = Some(BUSY.into());
             return;
         }
         (self.turns, self.error, self.scroll) = (Vec::new(), None, None);
+        self.notice = Some(CLEARED.into());
     }
 
-    /// Shows the question at once and asks the model on a thread.
+    /// Shows the question at once and asks the model on a thread. `/clear` and `/new` start a new
+    /// chat instead.
     fn submit(&mut self) {
         let question = self.input.text().trim().to_string();
         if question.is_empty() {
@@ -163,11 +171,16 @@ impl HelpView {
             self.error = Some(BUSY.into());
             return;
         }
+        if NEW_CHAT.contains(&question.to_lowercase().as_str()) {
+            self.input = TextBox::default();
+            self.clear();
+            return;
+        }
         let history: Vec<Exchange> =
             self.turns.iter().filter_map(|t| Some(Exchange { question: t.question.clone(), answer: t.answer.clone()? })).collect();
         self.turns.push(Turn { question: question.clone(), answer: None });
         self.input = TextBox::default();
-        (self.thinking, self.error, self.scroll) = (Some(Instant::now()), None, None);
+        (self.thinking, self.error, self.notice, self.scroll) = (Some(Instant::now()), None, None, None);
         let (ask, tx, place) = (self.ask.clone(), self.tx.clone(), self.place.clone());
         std::thread::spawn(move || {
             let _ = tx.send(ask(&question, &history, &place));
@@ -238,6 +251,38 @@ mod tests {
         assert!(v.turns.is_empty());
         assert_eq!(v.input.text(), "hello");
         assert_eq!(v.status(), Some(("Claude Code was not found.".to_string(), true)));
+    }
+
+    #[test]
+    fn clear_new_and_ctrl_l_start_a_new_chat_without_the_model() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let mut v = HelpView::new(Arc::new(move |q: &str, h: &[Exchange], _: &str| {
+            log.lock().unwrap().push((q.to_string(), h.len()));
+            Ok("ok".to_string())
+        }));
+        v.show("x");
+        for clear in ["/clear", " /NEW ", "ctrl+l"] {
+            typed(&mut v, "a question");
+            v.on_key(KeyEvent::from(KeyCode::Enter));
+            wait(&mut v);
+            assert_eq!(v.turns.len(), 1);
+            if clear == "ctrl+l" {
+                v.on_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
+            } else {
+                typed(&mut v, clear);
+                v.on_key(KeyEvent::from(KeyCode::Enter));
+            }
+            assert!(v.turns.is_empty() && v.input.text().is_empty() && v.thinking.is_none(), "{clear}");
+            assert_eq!(v.status(), Some((CLEARED.to_string(), false)), "{clear}");
+        }
+        typed(&mut v, "after");
+        v.on_key(KeyEvent::from(KeyCode::Enter));
+        wait(&mut v);
+        assert_eq!(v.status(), None, "a new question hides the note");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 4, "the commands never reach the model: {seen:?}");
+        assert!(seen.iter().all(|(_, history)| *history == 0), "each question starts with no history: {seen:?}");
     }
 
     #[test]

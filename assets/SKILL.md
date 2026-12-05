@@ -42,7 +42,7 @@ jazari build pause --for 2h | resume | plan max5   # change what jazari does on 
 jazari build ci [<product>] on|off                  # run the product's GitHub CI on each task branch; jazari asks the user first, so only when the user asks
 jazari build connections [--format json]            # what jazari's build work is connected to: the Claude Code token (required), the Telegram bot (optional) and the supervisor (required), each OK or missing with the exact fix; JSON has ready, claude, telegram, background (how the supervisor runs, pid, log) and data; it only reads
 jazari build claude tokens | telegram bots          # the saved Claude tokens (order, in use, "don't use") and Telegram bots; they only read
-jazari build claude use|order|skip|remove|auto-switch, telegram add|pair|use|remove # change them; jazari asks the user first, so only when the user asks (`claude add` and `telegram add` read a secret the user pastes)
+jazari build claude use|order|skip|remove|auto-switch, telegram add|token|pair|use|remove # change them; jazari asks the user first, so only when the user asks (`claude add`, `telegram add` and `telegram token` read a secret the user pastes; `telegram token <name>` puts a new token from @BotFather on a saved bot and keeps its pairing)
                                                     # never run `jazari build` with no command or pipe into it: it is the user's build shell, and jazari asks the user first
 jazari build report <task> --ai                     # what jazari did for a build task and why: the full report
 jazari build reports                                # every task report, newest first
@@ -152,7 +152,7 @@ detached tmux session) running `claude` with it in the session's folder. Then te
 new session is and stop working in this one. By default jazari ends this session 5 s later
 (`--keep` keeps it), so stop as soon as the command succeeds. If no terminal opens, it prints the
 `jazari build handoff resume <id>` command for the user to run. `jazari build handoff list` shows saved
-handoffs. `jazari watch context --warn <pct|off>` changes the threshold. Don't hand off on your own when
+handoffs. `resume <id> --account <token>` starts a handoff on a saved Claude account. `jazari watch context --warn <pct|off>` changes the threshold. Don't hand off on your own when
 the user asked you to keep going in this session.
 
 At 90% (`--block <pct|off>`), jazari refuses every tool call except reading, searching, `git
@@ -165,7 +165,7 @@ next compact.
 
 ```sh
 jazari watch usage-guard                 # the 5-hour and 7-day usage, when each resets, and the guard levels
-jazari watch usage-guard --format json   # windows: window / used_pct / resets_at / reported_at, warn_pct, block_pct
+jazari watch usage-guard --format json   # windows: window / used_pct / resets_at / reported_at, warn_pct, block_pct, resume
 ```
 
 The 5-hour and 7-day usage limits belong to the whole Claude account. jazari reads the newest
@@ -186,6 +186,15 @@ reading, searching, `git status|diff|log`, `jazari watch context|usage-guard|sta
 the handoff. A subagent is refused too, and it should stop and report back. The block ends when the
 window resets or the user switches to another Claude account. Only the user changes the levels
 (`--warn <pct|off>`, `--block <pct|off>`).
+
+When `resume` is true (the default), jazari continues the work of a session that stopped at the limit
+after the reset. Sometimes the session's context is at the handoff warning or higher, and it saved a
+handoff. Then jazari starts a fresh session from that handoff and ends the old one. Otherwise you get
+a short line that asks for a tool call, then the note "[jazari] The usage limit has reset (...). Go on
+with the work from where you stopped". Read your handoff and continue from its next step. If the note
+says that your context is nearly full and you have no saved handoff, write the handoff first. If you
+lead an agent team, tell your teammates to continue. Only the user turns this off (`--resume off`).
+The user can also cancel it for one session (`jazari watch usage-guard --cancel <session>`).
 
 ## Several sessions in one repo
 

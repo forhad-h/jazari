@@ -248,6 +248,50 @@ pub fn remove_bot(bots: &mut Vec<TelegramBot>, active: &str, name: &str) -> anyh
     Ok(bots.remove(i))
 }
 
+/// What `telegram token <name>` changed.
+#[derive(Debug, PartialEq)]
+pub struct NewBotToken {
+    /// The saved bot's id and name.
+    pub id: String,
+    pub name: String,
+    /// The @username that Telegram gave for the new token.
+    pub username: String,
+    /// True when the new token is for the same Telegram bot, so the paired chat stays. False when
+    /// jazari had no bot id or @username to compare, so the caller removes the pairing.
+    pub keeps_pairing: bool,
+}
+
+/// Gives the saved bot `name` a new token, for example after `/revoke` in @BotFather. `me` asks
+/// Telegram which bot a token belongs to, and `store` saves the token of a saved bot's id.
+/// A token of another bot is refused, because the paired chat belongs to the old bot. A bot
+/// that was saved without an id or a @username gets the token, and its pairing is removed.
+/// Nothing is stored when Telegram does not accept the token or the bot is different.
+pub fn replace_bot_token(
+    bots: &mut [TelegramBot],
+    name: &str,
+    secret: &str,
+    me: impl FnOnce(&str) -> anyhow::Result<(i64, String)>,
+    store: impl FnOnce(&str, &str) -> anyhow::Result<()>,
+) -> anyhow::Result<NewBotToken> {
+    let i = position(bots, bot_key, name).ok_or_else(|| no_entry("Telegram bot", name, bots.iter().map(|b| b.name.as_str())))?;
+    let (bot_id, username) = me(secret).map_err(|e| anyhow::anyhow!("couldn't check the new token with Telegram, so nothing changed: {e}"))?;
+    let saved = &bots[i];
+    let other_bot = |what: String| anyhow::anyhow!("the new token is for @{username}, but {} is {what}. Nothing changed. To use @{username}, save it as a new bot with `jazari build telegram add <name>`.", saved.name);
+    let keeps_pairing = match (saved.bot_id, saved.username.as_deref()) {
+        (Some(old), _) if old != bot_id => return Err(other_bot(saved.username.as_deref().map_or_else(|| format!("the bot with the id {old}"), |u| format!("@{u}")))),
+        (Some(_), _) => true,
+        (None, Some(old)) if !old.eq_ignore_ascii_case(&username) => return Err(other_bot(format!("@{old}"))),
+        (None, Some(_)) => true,
+        (None, None) => false,
+    };
+    if let Some(other) = bots.iter().enumerate().find(|(j, b)| *j != i && b.bot_id == Some(bot_id)).map(|(_, b)| b) {
+        anyhow::bail!("@{username} is saved already, as {}", other.name);
+    }
+    store(&bots[i].id, secret)?;
+    (bots[i].bot_id, bots[i].username) = (Some(bot_id), Some(username.clone()));
+    Ok(NewBotToken { id: bots[i].id.clone(), name: bots[i].name.clone(), username, keeps_pairing })
+}
+
 // ---------- the token in use ----------
 
 /// The secret of the token in use for jazari's own model calls on the host (sorting messages,
@@ -273,7 +317,7 @@ pub fn host_token() -> Option<(String, String)> {
 
 // ---------- the commands ----------
 
-/// `jazari build claude ...` and `jazari build telegram bots|add|pair|use|remove`.
+/// `jazari build claude ...` and `jazari build telegram bots|add|token|pair|use|remove`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AccountCmd {
     /// The saved tokens, in the order of use.
@@ -287,6 +331,8 @@ pub enum AccountCmd {
     AutoSwitch(bool),
     Bots,
     AddBot(String),
+    /// A new token for a saved bot, such as after `/revoke` in @BotFather.
+    BotToken(String),
     PairBot(Option<String>),
     UseBot(String),
     RemoveBot(String),
@@ -319,17 +365,19 @@ impl AccountCmd {
         Ok(match words.as_slice() {
             [] | ["bots" | "list"] => AccountCmd::Bots,
             ["add", name] => AccountCmd::AddBot(name.to_string()),
+            ["token", name] => AccountCmd::BotToken(name.to_string()),
             ["pair"] => AccountCmd::PairBot(None),
             ["pair", name] => AccountCmd::PairBot(Some(name.to_string())),
             ["use", name] => AccountCmd::UseBot(name.to_string()),
             ["remove", name] => AccountCmd::RemoveBot(name.to_string()),
-            _ => return Err("Usage: /telegram bots|add <name>|pair <name>|use <name>|remove <name>".into()),
+            _ => return Err("Usage: /telegram bots|add <name>|token <name>|pair <name>|use <name>|remove <name>".into()),
         })
     }
 
     /// Whether the change needs Touch ID or the Mac password first: everything that can move
-    /// jazari's work to another account or bot, or remove one. "Don't use" and turning automatic
-    /// switching off only make jazari use less, so they are safe.
+    /// jazari's work to another account or bot, remove one, or change the token of a saved bot.
+    /// "Don't use" and turning automatic switching off only make jazari use less, so they are
+    /// safe.
     pub fn needs_presence(&self) -> bool {
         matches!(
             self,
@@ -340,6 +388,7 @@ impl AccountCmd {
                 | AccountCmd::Skip { on: false, .. }
                 | AccountCmd::AutoSwitch(true)
                 | AccountCmd::UseBot(_)
+                | AccountCmd::BotToken(_)
                 | AccountCmd::RemoveBot(_)
         )
     }
@@ -352,7 +401,7 @@ impl AccountCmd {
     /// It needs the founder to type a secret or a code at a terminal, so the build shell and
     /// Telegram can't run it.
     pub fn terminal_only(&self) -> bool {
-        matches!(self, AccountCmd::AddToken { .. } | AccountCmd::AddBot(_) | AccountCmd::PairBot(_))
+        matches!(self, AccountCmd::AddToken { .. } | AccountCmd::AddBot(_) | AccountCmd::BotToken(_) | AccountCmd::PairBot(_))
     }
 
     /// The command line, as `jazari build ...` takes it.
@@ -376,6 +425,7 @@ impl AccountCmd {
             AccountCmd::AutoSwitch(on) => format!("jazari build claude auto-switch {}", if *on { "on" } else { "off" }),
             AccountCmd::Bots => "jazari build telegram bots".into(),
             AccountCmd::AddBot(n) => format!("jazari build telegram add {n}"),
+            AccountCmd::BotToken(n) => format!("jazari build telegram token {n}"),
             AccountCmd::PairBot(None) => "jazari build telegram pair".into(),
             AccountCmd::PairBot(Some(n)) => format!("jazari build telegram pair {n}"),
             AccountCmd::UseBot(n) => format!("jazari build telegram use {n}"),
@@ -394,6 +444,7 @@ impl AccountCmd {
             AccountCmd::AutoSwitch(_) => "switch Claude tokens on its own when one is full".into(),
             AccountCmd::UseBot(n) => format!("talk through the Telegram bot {n}"),
             AccountCmd::RemoveBot(n) => format!("remove the Telegram bot {n}"),
+            AccountCmd::BotToken(n) => format!("replace the token of the Telegram bot {n}"),
             _ => "change its Claude tokens or Telegram bots".into(),
         }
     }
@@ -562,7 +613,7 @@ mod tests {
         ] {
             assert_eq!(AccountCmd::parse_claude(line).unwrap().needs_presence(), presence, "{line}");
         }
-        for (line, presence) in [("bots", false), ("add alerts", false), ("pair alerts", false), ("use alerts", true), ("remove alerts", true)] {
+        for (line, presence) in [("bots", false), ("add alerts", false), ("token alerts", true), ("pair alerts", false), ("use alerts", true), ("remove alerts", true)] {
             assert_eq!(AccountCmd::parse_telegram(line).unwrap().needs_presence(), presence, "{line}");
         }
         assert_eq!(AccountCmd::parse_claude("add work --plan MAX20 --mine").unwrap(), AccountCmd::AddToken { name: "work".into(), plan: Some("max20".into()), mine: true });
@@ -593,5 +644,77 @@ mod tests {
         assert_eq!(tokens_line(&j), "b +2 more");
         assert_eq!(bot_line(&j), "new");
         assert_eq!(bot_line(&json!({})), "default");
+    }
+
+    /// Two saved bots: `default` is @main_bot with the id 111, and `alerts` is @alerts_bot.
+    fn saved_bots() -> Vec<TelegramBot> {
+        vec![
+            TelegramBot { bot_id: Some(111), username: Some("main_bot".into()), ..default_bot() },
+            TelegramBot { id: "alerts".into(), name: "alerts".into(), bot_id: Some(222), username: Some("alerts_bot".into()), ..default_bot() },
+        ]
+    }
+
+    /// Runs `replace_bot_token` with Telegram's answer `me`, and returns the result and what was
+    /// stored.
+    fn replace(bots: &mut [TelegramBot], name: &str, me: anyhow::Result<(i64, String)>) -> (anyhow::Result<NewBotToken>, Option<(String, String)>) {
+        let mut stored = None;
+        let result = replace_bot_token(bots, name, "123:new", |_| me, |id, secret| {
+            stored = Some((id.to_string(), secret.to_string()));
+            Ok(())
+        });
+        (result, stored)
+    }
+
+    #[test]
+    fn a_new_token_for_the_same_bot_is_stored_and_keeps_the_pairing() {
+        let mut bots = saved_bots();
+        let (result, stored) = replace(&mut bots, "Default", Ok((111, "main_bot".into())));
+        assert_eq!(result.unwrap(), NewBotToken { id: DEFAULT.into(), name: "default".into(), username: "main_bot".into(), keeps_pairing: true });
+        assert_eq!(stored, Some(("default".into(), "123:new".into())), "the token goes to the saved bot's own service");
+        assert_eq!(bots, saved_bots(), "the saved bots don't change");
+    }
+
+    #[test]
+    fn a_token_of_another_bot_is_refused_and_nothing_is_stored() {
+        let mut bots = saved_bots();
+        let (result, stored) = replace(&mut bots, "default", Ok((333, "other_bot".into())));
+        let e = result.unwrap_err().to_string();
+        assert!(e.contains("@other_bot") && e.contains("@main_bot") && e.contains("jazari build telegram add"), "{e}");
+        assert_eq!((stored, &bots), (None, &saved_bots()));
+        // The token of another saved bot is refused too.
+        let (result, stored) = replace(&mut bots, "default", Ok((222, "alerts_bot".into())));
+        assert!(result.is_err() && stored.is_none());
+        // With no bot id saved, the @username decides.
+        let mut bots = vec![TelegramBot { username: Some("main_bot".into()), ..default_bot() }];
+        let (result, stored) = replace(&mut bots, "default", Ok((333, "other_bot".into())));
+        assert!(result.is_err() && stored.is_none());
+        let (result, _) = replace(&mut bots, "default", Ok((111, "Main_Bot".into())));
+        assert!(result.unwrap().keeps_pairing);
+        assert_eq!(bots[0].bot_id, Some(111), "the bot id is saved for the next time");
+    }
+
+    #[test]
+    fn a_token_that_telegram_does_not_accept_changes_nothing() {
+        let mut bots = saved_bots();
+        let (result, stored) = replace(&mut bots, "alerts", Err(anyhow::anyhow!("Telegram refused getMe: Unauthorized")));
+        let e = result.unwrap_err().to_string();
+        assert!(e.contains("nothing changed") && e.contains("Unauthorized"), "{e}");
+        assert_eq!((stored, bots), (None, saved_bots()));
+        // A bot that is not saved: Telegram is not asked.
+        let mut bots = saved_bots();
+        let (result, stored) = replace(&mut bots, "nope", Ok((111, "main_bot".into())));
+        assert!(result.unwrap_err().to_string().contains("saved: default, alerts"));
+        assert!(stored.is_none());
+    }
+
+    #[test]
+    fn a_bot_saved_without_an_id_or_a_username_gets_the_token_and_loses_its_pairing() {
+        let mut bots = vec![default_bot()];
+        let (result, stored) = replace(&mut bots, "default", Ok((111, "main_bot".into())));
+        assert!(!result.unwrap().keeps_pairing, "jazari can't tell that it is the same bot, so the old chat is not trusted");
+        assert!(stored.is_some());
+        assert_eq!((bots[0].bot_id, bots[0].username.as_deref()), (Some(111), Some("main_bot")));
+        assert_eq!(AccountCmd::parse_telegram("token alerts").unwrap().cli(), "jazari build telegram token alerts");
+        assert!(AccountCmd::BotToken("alerts".into()).terminal_only());
     }
 }

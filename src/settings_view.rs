@@ -42,6 +42,7 @@ pub struct Snapshot {
     pub block: Option<u32>,
     pub usage_warn: Option<u32>,
     pub usage_block: Option<u32>,
+    pub usage_resume: bool,
     pub handoff_pick: bool,
     pub handoff_close: bool,
     pub skill_check: bool,
@@ -91,6 +92,7 @@ impl Snapshot {
             block: crate::settings::context_block(),
             usage_warn: crate::settings::usage_warning(),
             usage_block: crate::settings::usage_block(),
+            usage_resume: crate::settings::usage_resume(),
             handoff_pick: crate::handoff::pick_on(),
             handoff_close: crate::handoff::auto_close(),
             skill_check: crate::settings::skill_check(),
@@ -130,6 +132,7 @@ pub enum Id {
     Block,
     UsageWarn,
     UsageBlock,
+    UsageResume,
     HandoffPick,
     HandoffClose,
     SkillCheck,
@@ -175,6 +178,7 @@ pub const ROWS: &[Row] = &[
     Row { id: Id::HandoffClose, area: "Context and handoff", name: "Handoff ends old session", help: "A handoff ends the old session after the new one opens. Any change asks for Touch ID or your password, because it decides whether jazari ends sessions." },
     Row { id: Id::UsageWarn, area: "Usage limit", name: "Usage limit warning", help: "Tells each session once to write a handoff when the 5-hour or 7-day usage window reaches this percent. Each press makes it earlier, then off. Turning it off asks for Touch ID or your password." },
     Row { id: Id::UsageBlock, area: "Usage limit", name: "Usage limit block", help: "Refuses tool calls except reading, searching and the handoff when a usage window reaches this percent, until it resets. Each press makes it earlier, then off. Turning it off asks for Touch ID or your password." },
+    Row { id: Id::UsageResume, area: "Usage limit", name: "Resume after the reset", help: "After the usage window resets, jazari goes on with each session that stopped at the limit and still waits at its prompt. If its context is at the handoff warning or above and it saved a handoff, a fresh session starts from the handoff and the old one ends. Otherwise the session is told to go on. The session list shows the plan before the reset, and C cancels it. For an agent team, only the lead is told; it tells its teammates. It works while the dashboard is closed." },
     Row { id: Id::SkillCheck, area: "Skills", name: "Skill timing check", help: "A skill can list the steps that it must be loaded before: a commit, a PR, a .md file or a long final reply. jazari refuses such a step until the session has loaded the skill. Turning it off asks for Touch ID or your password." },
     Row { id: Id::AutoClean, area: "Disk", name: "Auto-clean tier A", help: "Removes caches that rebuild on their own when the disk reaches the warning level. At the critical level jazari removes them either way. Turning it on asks for Touch ID or your password." },
     Row { id: Id::AutoCleanB, area: "Disk", name: "Auto-clean tier B", help: "When tier A is not enough, also removes items that are slow to get back but hold no data, such as unused Docker images and the node_modules of idle projects. It goes from the largest and stops when the disk is below the warning level. It needs auto-clean tier A. Turning it on asks for Touch ID or your password." },
@@ -210,6 +214,7 @@ pub enum Write {
     Block(Option<u32>),
     UsageWarn(Option<u32>),
     UsageBlock(Option<u32>),
+    UsageResume(bool),
     HandoffPick(bool),
     HandoffClose(bool),
     SkillCheck(bool),
@@ -267,6 +272,7 @@ pub fn value(id: Id, s: &Snapshot) -> String {
         Id::Block => pct_label(s.block),
         Id::UsageWarn => pct_label(s.usage_warn),
         Id::UsageBlock => pct_label(s.usage_block),
+        Id::UsageResume => on_off(s.usage_resume).into(),
         Id::HandoffPick => on_off(s.handoff_pick).into(),
         Id::HandoffClose => on_off(s.handoff_close).into(),
         Id::SkillCheck => on_off(s.skill_check).into(),
@@ -308,6 +314,7 @@ pub fn next(id: Id, s: &Snapshot) -> Option<Write> {
         Id::Block => Write::Block(next_pct(s.block, BLOCK_STEPS)),
         Id::UsageWarn => Write::UsageWarn(next_pct(s.usage_warn, USAGE_WARN_STEPS)),
         Id::UsageBlock => Write::UsageBlock(next_pct(s.usage_block, USAGE_BLOCK_STEPS)),
+        Id::UsageResume => Write::UsageResume(!s.usage_resume),
         Id::HandoffPick => Write::HandoffPick(!s.handoff_pick),
         Id::HandoffClose => Write::HandoffClose(!s.handoff_close),
         Id::SkillCheck => Write::SkillCheck(!s.skill_check),
@@ -346,7 +353,7 @@ pub fn needs_presence(w: Write, s: &Snapshot) -> bool {
         Write::Block(p) => later(s.block, p),
         Write::UsageWarn(p) => later(s.usage_warn, p),
         Write::UsageBlock(p) => later(s.usage_block, p),
-        Write::Alerts(_) | Write::MouseWheel(_) | Write::LaunchMode(_) | Write::Resume | Write::HandoffPick(_) | Write::FocusAuto(_) => false,
+        Write::Alerts(_) | Write::MouseWheel(_) | Write::LaunchMode(_) | Write::Resume | Write::HandoffPick(_) | Write::FocusAuto(_) | Write::UsageResume(_) => false,
     }
 }
 
@@ -364,6 +371,7 @@ pub fn write_command(w: Write) -> String {
         Write::Block(p) => format!("jazari watch context --block {}", p.map_or("off".into(), |p| p.to_string())),
         Write::UsageWarn(p) => format!("jazari watch usage-guard --warn {}", p.map_or("off".into(), |p| p.to_string())),
         Write::UsageBlock(p) => format!("jazari watch usage-guard --block {}", p.map_or("off".into(), |p| p.to_string())),
+        Write::UsageResume(on) => format!("jazari watch usage-guard --resume {}", on_off(on)),
         Write::HandoffPick(on) => format!("jazari build handoff --pick {}", on_off(on)),
         Write::HandoffClose(on) => format!("jazari build handoff --auto-close {}", on_off(on)),
         Write::AutoClean(on) => format!("press o in the disk view to turn auto-clean {}", on_off(on)),
@@ -462,6 +470,7 @@ fn apply(w: Write) -> anyhow::Result<()> {
         Write::Block(p) => crate::settings::set_context_block(p),
         Write::UsageWarn(p) => crate::settings::set_usage_warning(p),
         Write::UsageBlock(p) => crate::settings::set_usage_block(p),
+        Write::UsageResume(on) => crate::settings::set_usage_resume(on),
         Write::HandoffPick(on) => crate::settings::set(crate::handoff::PICK_SETTING, json!(on)),
         Write::HandoffClose(on) => crate::settings::set(crate::handoff::CLOSE_SETTING, json!(on)),
         Write::SkillCheck(on) => crate::settings::set_skill_check(on),
@@ -531,15 +540,24 @@ pub struct Form {
     named: bool,
     /// Why the last try to save was refused.
     pub error: Option<String>,
+    /// A new token for the saved bot `name`, such as after `/revoke` in @BotFather. Only the token
+    /// field is asked.
+    pub replace: bool,
 }
 
 impl Form {
     pub fn new(kind: Kind) -> Self {
-        Form { kind, name: String::new(), plan: 0, secret: String::new(), field: Field::Name, named: false, error: None }
+        Form { kind, name: String::new(), plan: 0, secret: String::new(), field: Field::Name, named: false, error: None, replace: false }
+    }
+
+    /// The form that saves a new token for the saved bot `name`.
+    pub fn new_token(name: String) -> Self {
+        Form { name, field: Field::Secret, named: true, replace: true, ..Form::new(Kind::Bot) }
     }
 
     fn fields(&self) -> &'static [Field] {
         match self.kind {
+            _ if self.replace => &[Field::Secret],
             Kind::Token => &[Field::Name, Field::Plan, Field::Secret],
             Kind::Bot => &[Field::Name, Field::Secret],
         }
@@ -625,6 +643,7 @@ impl Form {
         }
         let cmd = match self.kind {
             Kind::Token => AccountCmd::AddToken { name, plan: Some(PLANS[self.plan]).filter(|p| !p.is_empty()).map(String::from), mine: false },
+            Kind::Bot if self.replace => AccountCmd::BotToken(name),
             Kind::Bot => AccountCmd::AddBot(name),
         };
         Ok((cmd, secret))
@@ -799,6 +818,21 @@ impl SettingsView {
         });
     }
 
+    /// Opens the form that saves a new token for the saved bot `name`. Where that needs Touch ID
+    /// and this computer can't ask for it, it shows the command instead.
+    fn open_token(&mut self, name: String) {
+        if self.pending.is_some() {
+            return;
+        }
+        let cmd = AccountCmd::BotToken(name.clone());
+        if cmd.needs_presence() && !self.env.presence {
+            self.note = Some(Self::no_presence(&cmd));
+            return;
+        }
+        self.popup = Some(Popup::Add(Form::new_token(name)));
+        self.note = None;
+    }
+
     fn open_choose(&mut self, kind: Kind) {
         let selected = match kind {
             Kind::Token => self.snap.tokens.iter().position(|(_, on)| *on).unwrap_or(0),
@@ -868,6 +902,10 @@ impl SettingsView {
             (KeyCode::Char('p'), Some(name)) if kind == Kind::Bot => {
                 self.popup = None;
                 self.start_pair(name);
+            }
+            (KeyCode::Char('t'), Some(name)) if kind == Kind::Bot => {
+                self.popup = None;
+                self.open_token(name);
             }
             (KeyCode::Enter, Some(name)) => {
                 self.popup = None;
@@ -981,7 +1019,7 @@ impl SettingsView {
     pub fn keys(&self) -> Vec<(&'static str, &'static str)> {
         match &self.popup {
             Some(Popup::Add(form)) => {
-                let mut keys = vec![("tab/↑↓", "next field")];
+                let mut keys = if form.replace { vec![] } else { vec![("tab/↑↓", "next field")] };
                 if form.field == Field::Plan {
                     keys.push(("←→", "plan"));
                 }
@@ -991,7 +1029,7 @@ impl SettingsView {
             Some(Popup::Choose(choose)) => {
                 let mut keys = vec![("↑↓", "select"), ("enter", "use it")];
                 if choose.kind == Kind::Bot {
-                    keys.push(("p", "pair"));
+                    keys.extend([("p", "pair"), ("t", "new token")]);
                 }
                 keys.extend([("a", "add"), ("esc", "back")]);
                 keys
@@ -1028,6 +1066,7 @@ fn doing(cmd: &AccountCmd) -> String {
         AccountCmd::AddToken { name, .. } => format!("Saving the Claude token {name}"),
         AccountCmd::UseToken(name) => format!("Choosing the Claude token {name}"),
         AccountCmd::AddBot(name) => format!("Checking the token with Telegram and saving the bot {name}"),
+        AccountCmd::BotToken(name) => format!("Checking the new token with Telegram and saving it for the bot {name}"),
         AccountCmd::UseBot(name) => format!("Choosing the Telegram bot {name}"),
         _ => cmd.cli(),
     }
@@ -1063,6 +1102,7 @@ fn after(id: Id, w: Write, s: &Snapshot) -> String {
         Write::Block(v) => s.block = v,
         Write::UsageWarn(v) => s.usage_warn = v,
         Write::UsageBlock(v) => s.usage_block = v,
+        Write::UsageResume(v) => s.usage_resume = v,
         Write::HandoffPick(v) => s.handoff_pick = v,
         Write::HandoffClose(v) => s.handoff_close = v,
         Write::SkillCheck(v) => s.skill_check = v,
@@ -1159,16 +1199,18 @@ pub fn draw(f: &mut Frame, area: Rect, v: &SettingsView) {
     let text = vec![Line::from(Span::styled(format!(" {}", row.help), Style::new().fg(MUTED))), Line::from(status)];
     f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(Block::new().borders(ratatui::widgets::Borders::TOP).border_style(FRAME)), detail);
 
+    let keys = crate::keys::ranked(v.keys());
     match &v.popup {
-        Some(Popup::Add(form)) => draw_form(f, area, form),
-        Some(Popup::Choose(choose)) => draw_choose(f, area, v, choose),
-        Some(Popup::Pair(pair)) => draw_pair(f, area, pair),
+        Some(Popup::Add(form)) => draw_form(f, area, form, &keys),
+        Some(Popup::Choose(choose)) => draw_choose(f, area, v, choose, &keys),
+        Some(Popup::Pair(pair)) => draw_pair(f, area, pair, &keys),
         None => {}
     }
 }
 
-/// A box of this size in the middle of `area`, cleared, with a title and a space on each side.
-fn popup(f: &mut Frame, area: Rect, width: u16, height: u16, title: &str) -> Rect {
+/// A box of this size in the middle of `area`, cleared, with a title and a space on each side, and
+/// the window's `keys` on its bottom border.
+fn popup(f: &mut Frame, area: Rect, width: u16, height: u16, title: &str, keys: &[crate::keys::Key]) -> Rect {
     let (w, h) = (width.min(area.width.saturating_sub(4)), height.min(area.height.saturating_sub(2)));
     let rect = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
     f.render_widget(Clear, rect);
@@ -1176,15 +1218,20 @@ fn popup(f: &mut Frame, area: Rect, width: u16, height: u16, title: &str) -> Rec
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(ACCENT))
         .padding(ratatui::widgets::Padding::horizontal(1))
-        .title(Span::styled(format!(" {title} "), Style::new().fg(ACCENT).bold()));
+        .title(Span::styled(format!(" {title} "), Style::new().fg(ACCENT).bold()))
+        .title_bottom(crate::ui::window_keys(keys, rect.width));
     let inner = block.inner(rect);
     f.render_widget(block, rect);
     inner
 }
 
-fn draw_form(f: &mut Frame, area: Rect, form: &Form) {
-    let (title, height) = if form.kind == Kind::Token { ("Save a Claude token", 13) } else { ("Save a Telegram bot", 11) };
-    let inner = popup(f, area, 80, height, title);
+fn draw_form(f: &mut Frame, area: Rect, form: &Form, keys: &[crate::keys::Key]) {
+    let (title, height) = match form.kind {
+        _ if form.replace => (format!("New token for the bot {}", form.name), 11),
+        Kind::Token => ("Save a Claude token".to_string(), 13),
+        Kind::Bot => ("Save a Telegram bot".to_string(), 11),
+    };
+    let inner = popup(f, area, 80, height, &title, keys);
     let dim = |t: &str| Span::styled(t.to_string(), Style::new().fg(MUTED));
     let cursor = |on: bool| Span::styled(if on { "▏" } else { "" }, Style::new().fg(ACCENT));
     let label = |field: Field, name: &str| {
@@ -1211,6 +1258,7 @@ fn draw_form(f: &mut Frame, area: Rect, form: &Form) {
     lines.push(Line::from(vec![label(Field::Secret, "Token"), secret, cursor(form.field == Field::Secret)]));
     lines.push(Line::default());
     let help = match form.kind {
+        _ if form.replace => "Send /revoke to @BotFather, choose the bot and copy the new token. jazari checks that the token is for the same bot, and the paired chat stays paired. Saving asks for Touch ID or your password.",
         Kind::Token => "Run `claude setup-token` in a terminal and copy the token it shows. Choose any name, such as work. Saving asks for Touch ID or your password.",
         Kind::Bot => "Make a bot with @BotFather in Telegram and copy the token it gives you. jazari checks the token with Telegram before it saves it.",
     };
@@ -1222,7 +1270,7 @@ fn draw_form(f: &mut Frame, area: Rect, form: &Form) {
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
-fn draw_choose(f: &mut Frame, area: Rect, v: &SettingsView, choose: &Choose) {
+fn draw_choose(f: &mut Frame, area: Rect, v: &SettingsView, choose: &Choose, keys: &[crate::keys::Key]) {
     let (title, rows): (&str, Vec<(String, &str)>) = match choose.kind {
         Kind::Token => {
             let first = v.snap.tokens.iter().position(|(_, on)| *on);
@@ -1233,7 +1281,7 @@ fn draw_choose(f: &mut Frame, area: Rect, v: &SettingsView, choose: &Choose) {
             v.snap.bots.iter().map(|(n, u)| (u.as_ref().map_or(n.clone(), |u| format!("{n} (@{u})")), if *n == v.snap.bot_in_use { "in use" } else { "" })).collect(),
         ),
     };
-    let inner = popup(f, area, 72, rows.len().max(1) as u16 + 7, title);
+    let inner = popup(f, area, 72, rows.len().max(1) as u16 + 7, title, keys);
     let mut lines = vec![Line::default()];
     if rows.is_empty() {
         lines.push(Line::from(Span::styled("None is saved yet. Press a to add one.", Style::new().fg(MUTED))));
@@ -1252,9 +1300,9 @@ fn draw_choose(f: &mut Frame, area: Rect, v: &SettingsView, choose: &Choose) {
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
-fn draw_pair(f: &mut Frame, area: Rect, pair: &Pair) {
+fn draw_pair(f: &mut Frame, area: Rect, pair: &Pair, keys: &[crate::keys::Key]) {
     let Some((username, code)) = &pair.code else {
-        let inner = popup(f, area, 96, 8, "Pair a Telegram chat");
+        let inner = popup(f, area, 96, 8, "Pair a Telegram chat", keys);
         let text = match &pair.result {
             None => format!("Asking Telegram about the bot {}…", pair.bot),
             Some(_) => format!("Pairing a chat with the bot {} has ended.", pair.bot),
@@ -1264,7 +1312,7 @@ fn draw_pair(f: &mut Frame, area: Rect, pair: &Pair) {
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
         return;
     };
-    let inner = popup(f, area, 96, 13 + 2 * pair.notes.len().min(3) as u16, "Pair a Telegram chat");
+    let inner = popup(f, area, 96, 13 + 2 * pair.notes.len().min(3) as u16, "Pair a Telegram chat", keys);
     let [top, code_area, rest] = Layout::vertical([Constraint::Length(3), Constraint::Length(3), Constraint::Min(1)]).areas(inner);
     let ask = format!("Send this code to @{username} in a private chat within 10 minutes: {code}");
     f.render_widget(Paragraph::new(vec![Line::default(), Line::from(ask)]).wrap(Wrap { trim: false }), top);
@@ -1486,6 +1534,15 @@ mod tests {
         assert!(needs_presence(Write::UsageBlock(Some(99)), &s) && needs_presence(Write::UsageBlock(None), &s));
         assert!(needs_presence(Write::UsageWarn(None), &s) && !needs_presence(Write::UsageWarn(Some(90)), &Snapshot { usage_warn: None, ..s.clone() }));
         assert_eq!(write_command(Write::UsageBlock(None)), "jazari watch usage-guard --block off");
+    }
+
+    #[test]
+    fn the_resume_after_the_reset_toggles_without_asking() {
+        let s = Snapshot { usage_resume: true, ..safe() };
+        assert_eq!(next(Id::UsageResume, &s), Some(Write::UsageResume(false)));
+        assert!(!needs_presence(Write::UsageResume(false), &s) && !needs_presence(Write::UsageResume(true), &s));
+        assert_eq!(write_command(Write::UsageResume(false)), "jazari watch usage-guard --resume off");
+        assert_eq!(after(Id::UsageResume, Write::UsageResume(false), &s), "off");
     }
 
     #[test]
@@ -1752,6 +1809,33 @@ mod tests {
     }
 
     #[test]
+    fn t_in_the_bot_list_saves_a_new_token_for_the_selected_bot() {
+        let (mut v, f) = fake(safe(), true, true);
+        select(&mut v, Id::TelegramBot);
+        v.on_key(KeyCode::Enter);
+        v.on_key(KeyCode::Down);
+        v.on_key(KeyCode::Char('t'));
+        assert!(matches!(&v.popup, Some(Popup::Add(form)) if form.replace && form.name == "spare" && form.field == Field::Secret));
+        assert_eq!(v.keys(), vec![("enter", "save"), ("esc", "cancel")], "the token is the only field");
+        v.on_key(KeyCode::Tab);
+        v.on_paste("123:NEW\n");
+        v.on_key(KeyCode::Enter);
+        assert!(!v.popup_open(), "the form and its token are gone");
+        settle(&mut v);
+        assert_eq!(f.accounts.lock().unwrap().clone(), vec![(AccountCmd::BotToken("spare".into()), Some("123:NEW".into()))]);
+        assert_eq!(*f.asked.lock().unwrap(), vec!["replace the token of the Telegram bot spare".to_string()], "the same reason as the CLI");
+
+        // Without Touch ID, no token is asked for, and the note gives the command.
+        let (mut v, f) = fake(safe(), false, true);
+        select(&mut v, Id::TelegramBot);
+        v.on_key(KeyCode::Enter);
+        v.on_key(KeyCode::Char('t'));
+        assert!(!v.popup_open());
+        assert!(v.note.as_deref().unwrap().contains("jazari build telegram token default"), "{:?}", v.note);
+        assert!(f.accounts.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn pairing_shows_the_code_the_notes_and_the_end() {
         let (mut v, f) = fake(safe(), false, false);
         select(&mut v, Id::TelegramBot);
@@ -1822,5 +1906,33 @@ mod tests {
         assert!(v.keys().contains(&("←→", "plan")));
         v.on_key(KeyCode::Tab);
         assert!(v.keys().contains(&("enter", "save")));
+    }
+
+    #[test]
+    fn every_popup_shows_its_keys_on_its_bottom_border_at_the_narrow_size() {
+        let border = |text: &str, needle: &str| text.lines().any(|r| r.contains('╰') && r.contains(needle));
+        for (w, h) in [(182, 37), (110, 33)] {
+            let (mut v, _) = fake(safe(), true, true);
+            select(&mut v, Id::ClaudeTokens);
+            v.on_key(KeyCode::Char('a'));
+            let text = screen(&v, w, h);
+            assert!(border(&text, "tab/↑↓ next field") && border(&text, "esc cancel"), "{w}x{h}\n{text}");
+            v.on_key(KeyCode::Esc);
+            v.on_key(KeyCode::Enter);
+            let text = screen(&v, w, h);
+            assert!(border(&text, "↑↓ select") && border(&text, "enter use it") && border(&text, "esc back"), "{w}x{h}\n{text}");
+            v.on_key(KeyCode::Esc);
+            select(&mut v, Id::TelegramBot);
+            v.on_key(KeyCode::Enter);
+            let text = screen(&v, w, h);
+            assert!(border(&text, "p pair") && border(&text, "t new token") && border(&text, "esc back"), "{w}x{h}\n{text}");
+            v.on_key(KeyCode::Char('t'));
+            let text = screen(&v, w, h);
+            assert!(text.contains("New token for the bot default") && border(&text, "enter save") && border(&text, "esc cancel"), "{w}x{h}\n{text}");
+            v.on_key(KeyCode::Esc);
+            v.popup = Some(Popup::Pair(Pair { bot: "main".into(), code: None, code_at: None, notes: Vec::new(), result: None, stop: Default::default() }));
+            let text = screen(&v, w, h);
+            assert!(border(&text, "esc stop"), "{w}x{h}\n{text}");
+        }
     }
 }

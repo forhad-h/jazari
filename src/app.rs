@@ -861,6 +861,19 @@ impl App {
         }
     }
 
+    /// `C`: jazari does nothing for the selected session after the usage reset, so it waits at its
+    /// prompt until the user writes to it.
+    fn cancel_resume(&mut self) {
+        let Some((id, project, stop)) = self.selected_session().and_then(|s| Some((s.id.clone(), s.project(), *s.waits_for_reset()?))) else {
+            self.info = Some("this session doesn't wait for the usage reset ".into());
+            return;
+        };
+        match crate::after_reset::cancel_stop(&id, &stop) {
+            Ok(()) => self.info = Some(format!("cancelled: {project} waits at its prompt after the usage reset ")),
+            Err(e) => self.error = Some(format!("couldn't cancel: {e}")),
+        }
+    }
+
     /// Account-wide 5-hour and 7-day usage, from the most recent status line report.
     pub fn rate_limits(&self) -> Option<(Option<RateWindow>, Option<RateWindow>)> {
         latest_rate_limits(&self.sessions)
@@ -1932,6 +1945,7 @@ impl App {
                 }
                 None => {}
             },
+            (View::List, KeyCode::Char('C')) => self.cancel_resume(),
             (View::List, KeyCode::Char('B')) => self.open_build(),
             (View::List, KeyCode::Char('D')) => {
                 // A view that still removes items is opened again, so its queue and progress stay.
