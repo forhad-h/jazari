@@ -10,6 +10,7 @@ GitHub release. Keep each bullet to one short line.
 - The Build view shows what jazari is connected to: the Claude Code account, Telegram and the background supervisor, each marked required or optional and OK or missing, with the fix
 - `L` in the Build view opens the Connections box: every saved token and bot, how the supervisor runs, its log, and where jazari keeps its data and hooks
 - `jazari build connections` prints the same facts, and `--format json` prints them for tools
+- jazari keeps a change that you save to `~/.claude/settings.json` while it edits the file
 
 ## 1.1.16 - 2026-12-05
 

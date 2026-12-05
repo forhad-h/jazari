@@ -98,55 +98,137 @@ fn add_hooks(settings: &mut Map<String, Value>, exe: &str) -> anyhow::Result<()>
     Ok(())
 }
 
-fn load() -> anyhow::Result<(PathBuf, Map<String, Value>)> {
-    let path = settings_path();
-    let settings = load_at(&path)?;
-    Ok((path, settings))
+/// The settings in the file at `path`. A missing or empty file has none. A file that can't be
+/// read is an error, so no edit ever starts from nothing and writes over the user's settings.
+fn load_at(path: &Path) -> anyhow::Result<Map<String, Value>> {
+    parse(path, read_bytes(path)?.as_deref())
 }
 
-fn load_at(path: &Path) -> anyhow::Result<Map<String, Value>> {
-    let settings = match std::fs::read_to_string(path) {
-        Ok(text) if !text.trim().is_empty() => serde_json::from_str::<Value>(&text)
-            .with_context(|| format!("{} is not valid JSON", path.display()))?,
+/// The settings in `bytes`, the content of the file at `path` (None when there is no file).
+fn parse(path: &Path, bytes: Option<&[u8]>) -> anyhow::Result<Map<String, Value>> {
+    let settings = match bytes {
+        Some(b) if !b.iter().all(u8::is_ascii_whitespace) => {
+            serde_json::from_slice::<Value>(b).with_context(|| format!("{} is not valid JSON", path.display()))?
+        }
         _ => json!({}),
     };
     let Value::Object(map) = settings else { bail!("{} is not a JSON object", path.display()) };
     Ok(map)
 }
 
-fn save(path: &Path, settings: Map<String, Value>) -> anyhow::Result<()> {
-    if let Some(backup) = save_at(path, settings)? {
-        println!("Backed up settings to {}", backup.display());
+/// The file's bytes, or None when there is no file.
+fn read_bytes(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("couldn't read {}", path.display())),
+    }
+}
+
+/// How many times [`edit_settings`] reads settings.json again when someone else saves it during
+/// an edit.
+const EDIT_TRIES: usize = 5;
+
+/// What [`edit_settings`] did.
+struct Edited<T> {
+    /// What the edit returned, from the try that counted.
+    value: T,
+    /// The copy of the user's file that this write made. Only the first write makes one, and an
+    /// edit that changes nothing writes nothing.
+    backup: Option<PathBuf>,
+}
+
+/// The only way jazari changes Claude Code's settings.json. `edit` gets every key of the file and
+/// changes only jazari's own entries, so the user's other settings stay as they are.
+///
+/// The user, Claude Code or an editor can save the file while jazari edits it. So the new file
+/// is written to a temporary file first. Then settings.json is read again, and the temporary
+/// file replaces it only when its bytes are still the bytes that `edit` started from. If the file
+/// changed, `edit` runs again on the new content, so the other change is kept. After
+/// [`EDIT_TRIES`] tries the edit stops with an error and settings.json stays as it is.
+///
+/// A settings.json that is a link (to a dotfiles folder, for example) stays a link: the edit
+/// writes to the file that the link names. The first write keeps a copy of the user's file next
+/// to it, which later writes leave alone.
+fn edit_settings<T>(path: &Path, edit: impl FnMut(&mut Map<String, Value>) -> anyhow::Result<T>) -> anyhow::Result<Edited<T>> {
+    edit_settings_with(path, edit, || {})
+}
+
+/// [`edit_settings`], which runs `before_check` after the new file is ready and before the file is
+/// read again. Tests use it to save a change of their own at that moment.
+fn edit_settings_with<T>(
+    path: &Path,
+    mut edit: impl FnMut(&mut Map<String, Value>) -> anyhow::Result<T>,
+    mut before_check: impl FnMut(),
+) -> anyhow::Result<Edited<T>> {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let dir = path.parent().context("settings.json has no folder")?;
+    let tmp = path.with_extension(format!("json.jazari-tmp-{}", std::process::id()));
+    let backup = path.with_extension("json.jazari-backup");
+    for _ in 0..EDIT_TRIES {
+        let before = read_bytes(&path)?;
+        let mut settings = parse(&path, before.as_deref())?;
+        let unchanged = serde_json::to_string_pretty(&settings)?;
+        let value = edit(&mut settings)?;
+        let text = serde_json::to_string_pretty(&settings)?;
+        if text == unchanged {
+            return Ok(Edited { value, backup: None });
+        }
+        std::fs::create_dir_all(dir)?;
+        write_new(&tmp, &path, &(text + "\n"))?;
+        before_check();
+        // Another program saved the file after it was read: start again from its new content.
+        let now = read_bytes(&path);
+        if !matches!(&now, Ok(now) if *now == before) {
+            let _ = std::fs::remove_file(&tmp);
+            now?;
+            continue;
+        }
+        let mut backed_up = None;
+        if before.is_some() && !backup.exists() {
+            if let Err(e) = std::fs::copy(&path, &backup) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e).with_context(|| format!("couldn't back up {}", path.display()));
+            }
+            backed_up = Some(backup);
+        }
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("couldn't replace {}", path.display()));
+        }
+        return Ok(Edited { value, backup: backed_up });
+    }
+    bail!(
+        "{} kept changing while jazari was editing it, so jazari did not change it. Try again in a moment.",
+        path.display()
+    )
+}
+
+/// Writes `text` to the new file `tmp`, with the permissions of `path` when it exists:
+/// settings.json can hold tokens in `env`, so a file that only its owner can read stays that way.
+fn write_new(tmp: &Path, path: &Path, text: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::File::create(tmp).with_context(|| format!("couldn't create {}", tmp.display()))?;
+    let mut fill = || -> std::io::Result<()> {
+        #[cfg(unix)]
+        if let Ok(meta) = std::fs::metadata(path) {
+            file.set_permissions(meta.permissions())?;
+        }
+        #[cfg(not(unix))]
+        let _ = path;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
+    };
+    if let Err(e) = fill() {
+        drop(file);
+        let _ = std::fs::remove_file(tmp);
+        return Err(e).with_context(|| format!("couldn't write {}", tmp.display()));
     }
     Ok(())
 }
 
-/// Writes settings.json through a temporary file and a rename, so Claude Code never reads a
-/// half-written file. The first write keeps a copy of the user's file, which later writes leave
-/// alone. Returns that copy's path when it was made now.
-fn save_at(path: &Path, settings: Map<String, Value>) -> anyhow::Result<Option<PathBuf>> {
-    // A settings.json that links into a dotfiles folder stays a link: write to its target.
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let dir = path.parent().context("settings.json has no folder")?;
-    std::fs::create_dir_all(dir)?;
-    let backup = path.with_extension("json.jazari-backup");
-    let backed_up = if path.exists() && !backup.exists() {
-        std::fs::copy(&path, &backup)?;
-        Some(backup)
-    } else {
-        None
-    };
-    let text = serde_json::to_string_pretty(&Value::Object(settings))? + "\n";
-    let tmp = path.with_extension(format!("json.jazari-tmp-{}", std::process::id()));
-    std::fs::write(&tmp, text)?;
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("couldn't replace {}", path.display()));
-    }
-    Ok(backed_up)
-}
-
-/// Removes our entries from every event; drops events (and `hooks`) left empty.
+/// Removes our entries from every event, and drops the events left empty. An empty `hooks` stays
+/// where it is, so hooks added back later keep their place among the user's keys.
 fn strip(settings: &mut Map<String, Value>) {
     let Some(Value::Object(hooks)) = settings.get_mut("hooks") else { return };
     for entries in hooks.values_mut() {
@@ -155,8 +237,13 @@ fn strip(settings: &mut Map<String, Value>) {
         }
     }
     hooks.retain(|_, v| !v.as_array().is_some_and(Vec::is_empty));
-    if hooks.is_empty() {
-        settings.remove("hooks");
+}
+
+/// Drops `hooks` when it is empty. `shift_remove` keeps the order of the other keys, but `remove`
+/// would move the last key into the free place.
+fn drop_empty_hooks(settings: &mut Map<String, Value>) {
+    if settings.get("hooks").and_then(Value::as_object).is_some_and(Map::is_empty) {
+        settings.shift_remove("hooks");
     }
 }
 
@@ -164,46 +251,57 @@ fn is_our_statusline(v: &Value) -> bool {
     v["command"].as_str().and_then(jazari_args) == Some("statusline")
 }
 
+/// What [`install_statusline`] found in `statusLine`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Line {
+    /// Another program's status line. It is now wrapped: `jazari statusline` runs it and prints its
+    /// output.
+    Wrapped,
+    /// jazari's own, from an earlier install.
+    Ours,
+    /// No status line, or one without a command. A saved original from an earlier install is out
+    /// of date, and [`install_at`] removes it after the write.
+    New,
+}
+
 /// Points statusLine at jazari. An existing, foreign status line is saved and
 /// wrapped: `jazari statusline` keeps running it and prints its output.
 /// `original` is where a replaced statusLine is kept (`statusline::original_path()` outside tests).
-fn install_statusline(settings: &mut Map<String, Value>, exe: &str, original: &Path) -> anyhow::Result<()> {
+/// The copy is written before settings.json, so the foreign line is never lost. A second try of
+/// the edit writes it again from the file it read.
+fn install_statusline(settings: &mut Map<String, Value>, exe: &str, original: &Path) -> anyhow::Result<Line> {
     let command = format!("\"{exe}\" statusline");
-    let mut line = match settings.get("statusLine") {
+    let (mut line, found) = match settings.get("statusLine") {
         Some(existing) if !is_our_statusline(existing) && existing["command"].is_string() => {
             if let Some(dir) = original.parent() {
                 std::fs::create_dir_all(dir)?;
             }
             std::fs::write(original, serde_json::to_vec_pretty(existing)?)?;
-            println!("Wrapped your existing status line; it keeps showing as before.");
-            existing.clone()
+            (existing.clone(), Line::Wrapped)
         }
-        Some(existing) if is_our_statusline(existing) => existing.clone(),
-        _ => {
-            // No status line to wrap: drop any original left from an earlier install, or
-            // `jazari statusline` would keep running a command the user already removed.
-            let _ = std::fs::remove_file(original);
-            json!({})
-        }
+        Some(existing) if is_our_statusline(existing) => (existing.clone(), Line::Ours),
+        _ => (json!({}), Line::New),
     };
     line["type"] = json!("command");
     line["command"] = json!(command);
     settings.insert("statusLine".into(), line);
-    Ok(())
+    Ok(found)
 }
 
-fn uninstall_statusline(settings: &mut Map<String, Value>, original: &Path) {
+/// Puts back the status line that jazari wrapped, or removes jazari's own. Returns true when the
+/// saved original was put back: the caller removes that copy after settings.json is written.
+fn uninstall_statusline(settings: &mut Map<String, Value>, original: &Path) -> bool {
     if !settings.get("statusLine").is_some_and(is_our_statusline) {
-        return;
+        return false;
     }
     match std::fs::read(original).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
         Some(prev) => {
             settings.insert("statusLine".into(), prev);
-            let _ = std::fs::remove_file(original);
-            println!("Restored your original status line.");
+            true
         }
         None => {
-            settings.remove("statusLine");
+            settings.shift_remove("statusLine");
+            false
         }
     }
 }
@@ -365,6 +463,7 @@ fn refresh_settings(settings: &mut Map<String, Value>, exe: &str, record: Option
     if line_moved && let Some(v) = settings.get_mut("statusLine") {
         v["command"] = json!(line);
     }
+    drop_empty_hooks(settings);
     Ok((Refresh::Updated, next))
 }
 
@@ -406,11 +505,8 @@ fn refresh_at(path: &Path, record_at: &Path, exe: &str, installed: Option<&Path>
     if let Some(why) = skip_reason(Path::new(exe), record.as_ref().and_then(|r| r.exe.as_deref()), installed, scratch_home) {
         return Ok(Refresh::Skipped(why));
     }
-    let mut settings = load_at(path)?;
-    let (outcome, hooks) = refresh_settings(&mut settings, exe, record.as_ref().map(|r| &r.hooks))?;
-    if outcome == Refresh::Updated {
-        save_at(path, settings)?;
-    }
+    let edited = edit_settings(path, |settings| refresh_settings(settings, exe, record.as_ref().map(|r| &r.hooks)))?;
+    let (outcome, hooks) = edited.value;
     let next = Installed { exe: Some(exe.to_string()), hooks };
     if outcome != Refresh::NotInstalled && record.as_ref() != Some(&next) {
         save_record(record_at, &next)?;
@@ -474,20 +570,24 @@ fn restore_answer_hook_at(path: &Path, record_at: &Path, exe: &str, scratch_home
     if let Some(why) = skip_reason(Path::new(exe), record.as_ref().and_then(|r| r.exe.as_deref()), None, scratch_home) {
         return Ok(AnswerHook::Skipped(why));
     }
-    let mut settings = load_at(path)?;
-    if ours_by_event(&settings).is_empty() {
-        return Ok(AnswerHook::NotInstalled);
+    let edited = edit_settings(path, |settings| {
+        if ours_by_event(settings).is_empty() {
+            return Ok(AnswerHook::NotInstalled);
+        }
+        if has_answer_hook(settings) {
+            return Ok(AnswerHook::Present);
+        }
+        let (_, _, entry) = wanted_hooks(exe)?.into_iter().find(|(_, key, _)| key == ANSWER_KEY).context("this version has no answer hook")?;
+        let hooks = settings.entry("hooks").or_insert_with(|| json!({}));
+        let Value::Object(hooks) = hooks else { bail!("`hooks` in settings.json is not an object") };
+        let list = hooks.entry("PermissionRequest").or_insert_with(|| json!([]));
+        let Value::Array(list) = list else { bail!("hooks.PermissionRequest is not an array") };
+        list.push(entry);
+        Ok(AnswerHook::Added)
+    })?;
+    if edited.value != AnswerHook::Added {
+        return Ok(edited.value);
     }
-    if has_answer_hook(&settings) {
-        return Ok(AnswerHook::Present);
-    }
-    let (_, _, entry) = wanted_hooks(exe)?.into_iter().find(|(_, key, _)| key == ANSWER_KEY).context("this version has no answer hook")?;
-    let hooks = settings.entry("hooks").or_insert_with(|| json!({}));
-    let Value::Object(hooks) = hooks else { bail!("`hooks` in settings.json is not an object") };
-    let list = hooks.entry("PermissionRequest").or_insert_with(|| json!([]));
-    let Value::Array(list) = list else { bail!("hooks.PermissionRequest is not an array") };
-    list.push(entry);
-    save_at(path, settings)?;
     let mut next = record.unwrap_or_default();
     next.exe = Some(exe.to_string());
     next.hooks.insert(ANSWER_KEY.to_string());
@@ -509,23 +609,43 @@ pub fn refresh_cli(installed: Option<&Path>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Adds jazari's hooks, and its status line when `statusline_original` is given, to the
+/// settings.json at `path`. Returns how many entries still run `marsad` (see [`older_entries`])
+/// and what was in `statusLine`.
+fn install_at(path: &Path, exe: &str, statusline_original: Option<&Path>) -> anyhow::Result<Edited<(usize, Option<Line>)>> {
+    let edited = edit_settings(path, |settings| {
+        let older = older_entries(settings);
+        strip(settings);
+        let line = statusline_original.map(|original| install_statusline(settings, exe, original)).transpose()?;
+        add_hooks(settings, exe)?;
+        Ok((older, line))
+    })?;
+    // With no status line to wrap, a saved original from an earlier install must go, or
+    // `jazari statusline` would keep running a command that the user already removed.
+    if let (Some(Line::New), Some(original)) = (edited.value.1, statusline_original) {
+        let _ = std::fs::remove_file(original);
+    }
+    Ok(edited)
+}
+
 pub fn install(with_statusline: bool) -> anyhow::Result<()> {
     let exe = std::env::current_exe()?.canonicalize()?;
-    let (path, mut settings) = load()?;
-    let older = older_entries(&settings);
+    let path = settings_path();
+    let original = crate::statusline::original_path();
+    let edited = install_at(&path, &exe.display().to_string(), with_statusline.then_some(original.as_path()))?;
+    let (older, line) = edited.value;
     if older > 0 {
         println!(
             "Note: {older} hook or status line entries in {} still run `marsad`. Remove them, or both would check every tool call.",
             path.display()
         );
     }
-    strip(&mut settings);
-    if with_statusline {
-        install_statusline(&mut settings, &exe.display().to_string(), &crate::statusline::original_path())?;
+    if line == Some(Line::Wrapped) {
+        println!("Wrapped your existing status line; it keeps showing as before.");
     }
-
-    add_hooks(&mut settings, &exe.display().to_string())?;
-    save(&path, settings)?;
+    if let Some(backup) = edited.backup {
+        println!("Backed up settings to {}", backup.display());
+    }
     let hooks: Record = wanted_hooks(&exe.display().to_string())?.into_iter().map(|(_, key, _)| key).collect();
     save_record(&record_path(), &Installed { exe: Some(exe.display().to_string()), hooks })?;
     std::fs::create_dir_all(crate::data_dir())?;
@@ -549,11 +669,29 @@ pub(crate) const NEXT_STEPS: &str = "Next:
   jazari build new <name> \"<idea>\"       start a product from an idea
   jazari build telegram pair             talk to jazari from your phone (optional)";
 
+/// Removes jazari's hooks and status line from the settings.json at `path`. A status line that
+/// jazari wrapped is put back from `original`, and that copy is removed after the write.
+fn uninstall_at(path: &Path, original: &Path) -> anyhow::Result<Edited<bool>> {
+    let edited = edit_settings(path, |settings| {
+        strip(settings);
+        drop_empty_hooks(settings);
+        Ok(uninstall_statusline(settings, original))
+    })?;
+    if edited.value {
+        let _ = std::fs::remove_file(original);
+    }
+    Ok(edited)
+}
+
 pub fn uninstall() -> anyhow::Result<()> {
-    let (path, mut settings) = load()?;
-    strip(&mut settings);
-    uninstall_statusline(&mut settings, &crate::statusline::original_path());
-    save(&path, settings)?;
+    let path = settings_path();
+    let edited = uninstall_at(&path, &crate::statusline::original_path())?;
+    if edited.value {
+        println!("Restored your original status line.");
+    }
+    if let Some(backup) = edited.backup {
+        println!("Backed up settings to {}", backup.display());
+    }
     let _ = std::fs::remove_file(record_path());
     println!("Removed jazari hooks from {}", path.display());
     if skill_dir().exists() {
@@ -608,19 +746,19 @@ mod tests {
         let foreign = json!({ "type": "command", "command": "~/bin/my-line", "padding": 2 });
         let mut s = settings(json!({ "statusLine": foreign.clone() }));
 
-        install_statusline(&mut s, "/x/jazari", &original).unwrap();
+        assert_eq!(install_statusline(&mut s, "/x/jazari", &original).unwrap(), Line::Wrapped);
         assert_eq!(s["statusLine"]["command"], OURS);
         assert_eq!(s["statusLine"]["padding"], 2, "other statusLine fields are kept");
         let saved: Value = serde_json::from_slice(&std::fs::read(&original).unwrap()).unwrap();
         assert_eq!(saved, foreign);
 
-        install_statusline(&mut s, "/x/jazari", &original).unwrap();
+        assert_eq!(install_statusline(&mut s, "/x/jazari", &original).unwrap(), Line::Ours);
         let saved: Value = serde_json::from_slice(&std::fs::read(&original).unwrap()).unwrap();
         assert_eq!(saved, foreign, "re-install must not overwrite the saved original");
 
-        uninstall_statusline(&mut s, &original);
+        assert!(uninstall_statusline(&mut s, &original), "the saved original is put back");
         assert_eq!(s["statusLine"], foreign);
-        assert!(!original.exists());
+        assert!(original.exists(), "the copy stays until settings.json is written");
         std::fs::remove_dir_all(original.parent().unwrap()).ok();
     }
 
@@ -630,7 +768,7 @@ mod tests {
         let mut s = settings(json!({ "model": "opus" }));
         install_statusline(&mut s, "/x/jazari", &original).unwrap();
         assert_eq!(s["statusLine"]["command"], OURS);
-        uninstall_statusline(&mut s, &original);
+        assert!(!uninstall_statusline(&mut s, &original));
         assert!(!s.contains_key("statusLine"));
         assert_eq!(s["model"], "opus");
 
@@ -654,13 +792,14 @@ mod tests {
         uninstall_statusline(&mut s, &original);
         assert_eq!(s["statusLine"], foreign, "uninstall leaves a status line it does not own");
 
-        let mut empty = settings(json!({}));
-        install_statusline(&mut empty, "/x/jazari", &original).unwrap();
-        assert!(!original.exists(), "a stale original from an earlier install is dropped");
-
         let mut odd = settings(json!({ "statusLine": { "type": "static" } }));
-        install_statusline(&mut odd, "/x/jazari", &original).unwrap();
-        assert!(!original.exists(), "a statusLine without a command is not wrapped");
+        assert_eq!(install_statusline(&mut odd, "/x/jazari", &original).unwrap(), Line::New, "a statusLine without a command is not wrapped");
+
+        // An install with no status line to wrap drops the original of an earlier install.
+        let path = temp_settings("stale", &json!({}));
+        install_at(&path, "/x/jazari", Some(&original)).unwrap();
+        assert!(!original.exists(), "an out-of-date original from an earlier install is dropped");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
         std::fs::remove_dir_all(original.parent().unwrap()).ok();
     }
 
@@ -817,9 +956,11 @@ mod tests {
         refresh_at(&path, &record, "/x/jazari", None, false).unwrap();
         assert!(load_record(&record).unwrap().hooks.contains("PreToolUse guard"), "the first refresh writes the record");
         // The user removes the guard hook from PreToolUse by hand.
-        let mut s = load_at(&path).unwrap();
-        s["hooks"]["PreToolUse"].as_array_mut().unwrap().retain(|e| kind_of(e) != Some("guard"));
-        save_at(&path, s).unwrap();
+        edit_settings(&path, |s| {
+            s["hooks"]["PreToolUse"].as_array_mut().unwrap().retain(|e| kind_of(e) != Some("guard"));
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(refresh_at(&path, &record, "/x/jazari", None, false).unwrap(), Refresh::Unchanged);
         assert_eq!(commands(&load_at(&path).unwrap(), "PreToolUse"), ["rtk hook claude", "\"/x/jazari\" hook"]);
         // A newer binary in another place keeps it out too, and moves the rest.
@@ -984,5 +1125,219 @@ mod tests {
         assert!(!record.exists());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
         let _ = std::fs::remove_dir_all(path2.parent().unwrap());
+    }
+
+    /// A user's settings.json with keys that jazari doesn't own, its own hooks next to jazari's,
+    /// and a status line that jazari wraps.
+    fn users_settings() -> Value {
+        json!({
+            "env": { "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1", "MY_TOKEN": "abc" },
+            "teammateMode": "tmux",
+            "statusLine": { "type": "command", "command": "~/bin/my-line", "padding": 1 },
+            "permissions": { "allow": ["Bash(ls:*)"], "deny": ["Read(./.env)"], "defaultMode": "acceptEdits" },
+            "hooks": {
+                "PreToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "rtk hook claude" }] }],
+                "Stop": [{ "hooks": [{ "type": "command", "command": "say done" }] }]
+            },
+            "enabledPlugins": { "formatter@market": true },
+            "aFutureKey": { "nested": [1, { "b": null }], "z": "last" },
+            "model": "opus"
+        })
+    }
+
+    /// The settings without jazari's hooks and without the status line, as text, so the order of
+    /// the keys counts too.
+    fn users_part(s: &Map<String, Value>) -> String {
+        let mut s = s.clone();
+        strip(&mut s);
+        drop_empty_hooks(&mut s);
+        s.shift_remove("statusLine");
+        serde_json::to_string_pretty(&s).unwrap()
+    }
+
+    fn no_temporary_file_in(dir: &Path) -> bool {
+        std::fs::read_dir(dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains("jazari-tmp"))
+    }
+
+    #[test]
+    fn install_refresh_and_uninstall_keep_the_users_settings_and_their_order() {
+        let user = users_settings();
+        let path = temp_settings("keep", &user);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let original = path.with_file_name("statusline-original.json");
+        let record = path.with_file_name("record.json");
+        let expected = users_part(&settings(user.clone()));
+        let keys = ["env", "teammateMode", "statusLine", "permissions", "hooks", "enabledPlugins", "aFutureKey", "model"];
+
+        let edited = install_at(&path, "/x/jazari", Some(&original)).unwrap();
+        assert_eq!(edited.value, (0, Some(Line::Wrapped)));
+        let backup = path.with_extension("json.jazari-backup");
+        assert_eq!(edited.backup.as_deref(), Some(backup.as_path()));
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), serde_json::to_string_pretty(&user).unwrap(), "the backup is the user's file");
+        let s = load_at(&path).unwrap();
+        assert_eq!(users_part(&s), expected);
+        assert_eq!(s.keys().map(String::as_str).collect::<Vec<_>>(), keys);
+        assert_eq!(commands(&s, "PreToolUse"), ["rtk hook claude", "\"/x/jazari\" hook", "\"/x/jazari\" guard --hook"]);
+        assert_eq!(commands(&s, "Stop")[0], "say done");
+        assert_eq!(s["statusLine"]["command"], OURS);
+
+        // A second install changes nothing, so it writes nothing.
+        let first = std::fs::read(&path).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let again = install_at(&path, "/x/jazari", Some(&original)).unwrap();
+        assert_eq!((again.value, again.backup), ((0, Some(Line::Ours)), None));
+        assert_eq!(std::fs::read(&path).unwrap(), first);
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), modified);
+
+        assert_eq!(refresh_at(&path, &record, "/new/jazari", Some(Path::new("/new/jazari")), false).unwrap(), Refresh::Updated);
+        let s = load_at(&path).unwrap();
+        assert_eq!(users_part(&s), expected);
+        assert_eq!(s.keys().map(String::as_str).collect::<Vec<_>>(), keys);
+        assert_eq!(s["statusLine"]["command"], "\"/new/jazari\" statusline");
+
+        let edited = uninstall_at(&path, &original).unwrap();
+        assert!(edited.value, "the user's status line is put back");
+        assert!(!original.exists());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            serde_json::to_string_pretty(&user).unwrap() + "\n",
+            "after uninstall, the file has the user's settings in the user's order"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600, "the file's permissions are kept");
+        }
+        assert!(no_temporary_file_in(path.parent().unwrap()));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        // Without hooks of the user's own, `hooks` comes and goes, and the other keys keep their order.
+        let plain = json!({ "env": { "A": "1" }, "teammateMode": "auto", "model": "opus" });
+        let path = temp_settings("keep-plain", &plain);
+        let record = path.with_file_name("record.json");
+        install_at(&path, "/x/jazari", None).unwrap();
+        assert_eq!(refresh_at(&path, &record, "/new/jazari", Some(Path::new("/new/jazari")), false).unwrap(), Refresh::Updated);
+        assert_eq!(load_at(&path).unwrap().keys().map(String::as_str).collect::<Vec<_>>(), ["env", "teammateMode", "model", "hooks"]);
+        uninstall_at(&path, &path.with_file_name("none.json")).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), serde_json::to_string_pretty(&plain).unwrap() + "\n");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        // jazari's status line and hooks in the middle of the file, with the user's keys after them.
+        let middle = json!({
+            "env": { "A": "1" },
+            "statusLine": { "type": "command", "command": OURS },
+            "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": "\"/x/jazari\" hook" }] }] },
+            "teammateMode": "auto",
+            "model": "opus"
+        });
+        let path = temp_settings("keep-middle", &middle);
+        let record = path.with_file_name("record.json");
+        assert_eq!(refresh_at(&path, &record, "/x/jazari", None, false).unwrap(), Refresh::Updated);
+        assert_eq!(load_at(&path).unwrap().keys().map(String::as_str).collect::<Vec<_>>(), ["env", "statusLine", "hooks", "teammateMode", "model"]);
+        uninstall_at(&path, &path.with_file_name("none.json")).unwrap();
+        assert_eq!(load_at(&path).unwrap().keys().map(String::as_str).collect::<Vec<_>>(), ["env", "teammateMode", "model"]);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_change_saved_during_an_edit_is_kept_and_the_edit_is_done_again() {
+        let path = temp_settings("race", &old_install("/x/jazari"));
+        // What the user saves after jazari read the file: a new key and a new value in `env`.
+        let mut theirs = old_install("/x/jazari");
+        theirs["env"] = json!({ "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1" });
+        theirs["teammateMode"] = json!("tmux");
+        let (mut edits, mut checks) = (0, 0);
+        let edited = edit_settings_with(
+            &path,
+            |s| {
+                edits += 1;
+                refresh_settings(s, "/x/jazari", None)
+            },
+            || {
+                checks += 1;
+                if checks == 1 {
+                    std::fs::write(&path, serde_json::to_string_pretty(&theirs).unwrap()).unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!((edits, checks), (2, 2), "the edit ran again on the file that the user saved");
+        assert_eq!(edited.value.0, Refresh::Updated);
+        let s = load_at(&path).unwrap();
+        assert_eq!(s.keys().map(String::as_str).collect::<Vec<_>>(), ["permissions", "statusLine", "hooks", "env", "teammateMode"]);
+        assert_eq!(s["env"], theirs["env"]);
+        assert_eq!(s["teammateMode"], "tmux");
+        assert_eq!(commands(&s, "PreToolUse"), ["rtk hook claude", "\"/x/jazari\" hook", "\"/x/jazari\" guard --hook"], "jazari's edit is done on the user's new file");
+        assert_eq!(load_at(&path.with_extension("json.jazari-backup")).unwrap(), settings(theirs), "the backup is the file that jazari replaced");
+        assert!(no_temporary_file_in(path.parent().unwrap()));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_file_that_keeps_changing_is_left_as_the_user_saved_it() {
+        let path = temp_settings("busy", &old_install("/x/jazari"));
+        let users_save = |n: usize| {
+            let mut v = old_install("/x/jazari");
+            v["model"] = json!(format!("model-{n}"));
+            serde_json::to_string_pretty(&v).unwrap()
+        };
+        let (mut edits, mut saves) = (0, 0);
+        let err = edit_settings_with(
+            &path,
+            |s| {
+                edits += 1;
+                refresh_settings(s, "/x/jazari", None)
+            },
+            || {
+                saves += 1;
+                std::fs::write(&path, users_save(saves)).unwrap();
+            },
+        )
+        .err()
+        .expect("jazari gives up");
+        assert!(format!("{err:#}").contains("kept changing"), "{err:#}");
+        assert_eq!(edits, EDIT_TRIES);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), users_save(EDIT_TRIES), "jazari wrote nothing");
+        assert!(!path.with_extension("json.jazari-backup").exists());
+        assert!(no_temporary_file_in(path.parent().unwrap()));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn an_edit_that_changes_nothing_writes_nothing() {
+        let path = temp_settings("same", &json!({ "model": "opus" }));
+        let before = std::fs::read(&path).unwrap();
+        let edited = edit_settings_with(
+            &path,
+            |s| {
+                s.insert("model".into(), json!("opus"));
+                Ok(())
+            },
+            || panic!("nothing is written"),
+        )
+        .unwrap();
+        assert!(edited.backup.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let missing = path.with_file_name("missing.json");
+        edit_settings_with(&missing, |_| Ok(()), || panic!("nothing is written")).unwrap();
+        assert!(!missing.exists());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_file_that_is_not_json_is_never_replaced() {
+        let path = temp_settings("broken", &json!({}));
+        for bytes in [b"{ \"model\": \"opus\",".as_slice(), b"{\"a\": \"\xff\"}".as_slice()] {
+            std::fs::write(&path, bytes).unwrap();
+            assert!(install_at(&path, "/x/jazari", None).is_err());
+            assert!(uninstall_at(&path, &path.with_file_name("none.json")).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        assert!(!path.with_extension("json.jazari-backup").exists());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }
