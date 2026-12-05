@@ -92,7 +92,7 @@ jazari build status                                                  # products,
 | `,` | settings |
 | `M` | mouse: select text with a drag, or scroll with the wheel |
 | `D` | disk cleanup |
-| `?` | every key of the current view |
+| `?` | Help: every key of the current view, and answers to your questions about jazari |
 | `q` | quit |
 
 The full key list is in [Commands and keys](docs/watch.md#commands-and-keys).

@@ -179,8 +179,9 @@ pub struct App {
     note_shown: Option<(String, Instant)>,
     /// The launch command to copy by hand when the clipboard couldn't be reached; the next key clears it.
     pub copy_note: Option<CopyNote>,
-    /// The `?` box with every key of the current view, drawn over it while open.
-    pub keys_open: bool,
+    /// The Help window (`?`): every key of the current view, and a chat that answers questions
+    /// from jazari's docs. Drawn over the view while open; the chat stays after it closes.
+    pub help: crate::help_view::HelpView,
     /// The `c` picker for which rules the copied command loads, drawn over the current view while open.
     pub rules_picker: Option<RulesPicker>,
     /// Each session folder's project set, read for the history view's "started" line.
@@ -772,7 +773,7 @@ impl App {
             info: None,
             note_shown: None,
             copy_note: None,
-            keys_open: false,
+            help: crate::help_view::HelpView::real(),
             rules_picker: None,
             project_sets: HashMap::new(),
             prompt_view: None,
@@ -1432,6 +1433,12 @@ impl App {
         if let Some(stats) = self.usage.tick() {
             self.after_sync(stats);
         }
+        // An answer that comes back after the Help window was closed is named in the footer.
+        match self.help.tick() {
+            Some(Ok(note)) => self.info = Some(note),
+            Some(Err(note)) => self.error = Some(note),
+            None => {}
+        }
         if let Some(view) = self.prompt_view.as_mut() {
             view.tick();
         }
@@ -1726,6 +1733,10 @@ impl App {
     /// Scrolls the wheel as ↓/↑ would, except over a text box or a waiting y/n question, which a
     /// stray scroll shouldn't type into or answer.
     fn on_wheel(&mut self, down: bool) {
+        if self.help.open {
+            self.help.on_wheel(down);
+            return;
+        }
         // chat view: the wheel scrolls its transcript, although its input box has the keys.
         if self.view == View::Build && self.build.as_mut().is_some_and(|b| b.on_wheel(down)) {
             return;
@@ -1755,9 +1766,34 @@ impl App {
         }
     }
 
+    /// Where the user is, in words, for the Help window's model: the window or view on top.
+    fn place(&self) -> &'static str {
+        if self.share.is_some() {
+            return "the share view (p)";
+        }
+        if self.prompt_view.is_some() {
+            return "the prompt writer (n)";
+        }
+        if self.rules_picker.is_some() {
+            return "the launch command picker (c)";
+        }
+        if self.reply.is_some() {
+            return "a session's last reply (o)";
+        }
+        match self.view {
+            View::List => "the session list, the dashboard's main view",
+            View::History => "session details (enter on a session)",
+            View::Usage => "the usage history (u)",
+            View::Board => "the board (b)",
+            View::Clean => "disk cleanup (D)",
+            View::Build => "the Build view (B)",
+            View::Settings => "the settings view (,)",
+        }
+    }
+
     /// Whether a text box or a waiting question has the keys, so `?` is typed or answers it instead
-    /// of opening the key list.
-    fn typing(&self) -> bool {
+    /// of opening the Help window.
+    pub(crate) fn typing(&self) -> bool {
         self.compose.is_some()
             || self.control.is_some()
             || self.answer_view.as_ref().is_some_and(|v| v.typing())
@@ -1768,11 +1804,17 @@ impl App {
             || (self.view == View::Build && self.build.as_ref().is_some_and(|b| b.asking()))
     }
 
-    /// Handles one key press. The key list takes every key while open; after it, the share view
+    /// Handles one key press. The Help window takes every key while open; after it, the share view
     /// gets keys first, so `q` there cancels the share.
     fn on_key(&mut self, key: KeyEvent) -> Action {
-        if let Some(open) = keys_list_key(self.keys_open, self.typing(), key.code) {
-            self.keys_open = open;
+        if self.help.open {
+            self.help.on_key(key);
+            return Action::None;
+        }
+        if opens_help(self.typing(), key) {
+            let place = self.place();
+            self.help.show(place);
+            (self.error, self.info, self.note_shown) = (None, None, None);
             return Action::None;
         }
         if let Some(share) = self.share.as_mut() {
@@ -2043,14 +2085,11 @@ fn history_of(s: &Session, filter: HistoryFilter) -> Vec<TimelineEntry<'_>> {
     list
 }
 
-/// A key for the `?` key list: whether the list is open after it, or None when the key goes on to
-/// the view. Open, the list takes every key, and Esc, `?` or `q` close it. Closed, `?` opens it,
-/// except while a text box or a waiting question has the keys.
-fn keys_list_key(open: bool, typing: bool, code: KeyCode) -> Option<bool> {
-    if open {
-        return Some(!matches!(code, KeyCode::Esc | KeyCode::Char('?' | 'q')));
-    }
-    (code == KeyCode::Char('?') && !typing).then_some(true)
+/// Whether a key opens the Help window: `?`, except while a text box or a waiting question has the
+/// keys. Open, the window takes every key, and only esc closes it, because letters, `q` and `?` are
+/// typed into its input box.
+fn opens_help(typing: bool, key: KeyEvent) -> bool {
+    key.code == KeyCode::Char('?') && !typing && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
 }
 
 type Tui = ratatui::Terminal<crate::term::Aligned<ratatui::backend::CrosstermBackend<std::io::Stdout>>>;
@@ -2219,7 +2258,9 @@ pub fn run() -> anyhow::Result<()> {
             if event::poll(Duration::from_millis(250))? {
                 match event::read()? {
                     Event::Paste(text) => {
-                        if app.on_compose_paste(&text) {
+                        if app.help.open {
+                            app.help.on_paste(&text);
+                        } else if app.on_compose_paste(&text) {
                         } else if let Some(share) = app.share.as_mut() {
                             share.on_paste(&text);
                         } else if let Some(view) = app.prompt_view.as_mut() {
@@ -2675,17 +2716,21 @@ mod tests {
     }
 
     #[test]
-    fn question_mark_opens_the_key_list_except_in_a_text_box() {
-        let q = KeyCode::Char('?');
-        assert_eq!(keys_list_key(false, false, q), Some(true), "? opens the list");
-        assert_eq!(keys_list_key(false, true, q), None, "in a text box, ? is text");
-        assert_eq!(keys_list_key(false, false, KeyCode::Char('j')), None, "other keys go to the view");
-        for close in [KeyCode::Esc, q, KeyCode::Char('q')] {
-            assert_eq!(keys_list_key(true, false, close), Some(false), "{close:?} closes the list");
+    fn question_mark_opens_help_except_in_a_text_box() {
+        let q = KeyEvent::from(KeyCode::Char('?'));
+        assert!(opens_help(false, q), "? opens the Help window");
+        assert!(!opens_help(true, q), "in a text box, ? is text");
+        assert!(!opens_help(false, KeyEvent::from(KeyCode::Char('j'))), "other keys go to the view");
+        assert!(!opens_help(false, KeyEvent::new(KeyCode::Char('?'), KeyModifiers::ALT)));
+        let mut help = crate::help_view::HelpView::new(std::sync::Arc::new(|_: &str, _: &[crate::help_chat::Exchange], _: &str| Ok(String::new())));
+        help.show("the session list");
+        for typed in ['q', '?', 'x'] {
+            help.on_key(KeyEvent::from(KeyCode::Char(typed)));
+            assert!(help.open, "{typed} is typed into the Ask box");
         }
-        for kept in [KeyCode::Char('x'), KeyCode::Enter, KeyCode::Down] {
-            assert_eq!(keys_list_key(true, false, kept), Some(true), "{kept:?} does nothing while the list is open");
-        }
+        assert_eq!(help.input.text(), "q?x");
+        help.on_key(KeyEvent::from(KeyCode::Esc));
+        assert!(!help.open, "esc closes the window");
     }
 
     fn rule(key: &str) -> crate::rules::Rule {
