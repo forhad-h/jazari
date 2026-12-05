@@ -159,11 +159,12 @@ release's installer. The installer writes into the same directory as the running
 
 After it installs, the new version updates jazari's hooks in `~/.claude/settings.json`. It adds
 the hooks that are new in that version and points the others at the new binary. Your own hooks
-and the status line stay as they are. A jazari hook that you removed yourself stays removed:
-jazari keeps a list of the hooks it added in `~/.jazari/installed-hooks.json`. Each new session
-does the same check, so the hooks also stay current if you never run `jazari update`. After
-`jazari uninstall`, nothing is added back. Sessions that are already running use the new hooks
-after a restart (or `/hooks reload`).
+and the status line stay as they are. You or Claude Code can save the file while jazari edits it.
+Then jazari starts again from the saved file, so it keeps your change. A jazari hook that you
+removed yourself stays removed: jazari keeps a list of the hooks it added in
+`~/.jazari/installed-hooks.json`. Each new session does the same check, so the hooks also stay
+current if you never run `jazari update`. After `jazari uninstall`, nothing is added back.
+Sessions that are already running use the new hooks after a restart (or `/hooks reload`).
 
 ```sh
 jazari update --auto on    # the dashboard installs new versions in the background
