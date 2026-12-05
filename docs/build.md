@@ -642,6 +642,10 @@ jazari build claude auto-switch on               # use the next token when the f
   a Claude Code session runs them.
 - Telegram can't list or change the tokens. The Settings view shows the token in use and has a
   row for automatic switching.
+- Automatic switching also helps your own sessions at the usage limit. A session that stopped there
+  can continue before the reset, in a fresh session from its handoff. That session runs on a token
+  that is not marked `--mine` and can take work now. The section "Going on after the reset" in
+  [guards.md](guards.md) has the details.
 
 **How the scheduler picks the token.** Before each task, the scheduler (see "Scheduling by the
 token budget") looks at each token on its own. A token can't run a task in these cases:

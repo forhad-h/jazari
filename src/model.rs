@@ -571,8 +571,11 @@ pub struct Session {
     /// The usage window that stopped the session, until it is resumed, gets a new prompt, is
     /// stopped from jazari or ends.
     pub limit_stop: Option<crate::usage_guard::LimitStop>,
-    /// The stop that jazari woke the session from after the reset, until the next prompt.
-    pub limit_resumed: Option<crate::usage_guard::LimitStop>,
+    /// What became of the stop after the reset, until the next prompt.
+    pub limit_resumed: Option<crate::after_reset::Done>,
+    /// What jazari will do for the stop after the reset. It counts only while the session waits
+    /// on that same stop ([`Session::resume_plan`]).
+    pub limit_plan: Option<crate::after_reset::Plan>,
     pub subagents: BTreeMap<String, Subagent>,
     /// Names of the teammates that work now: separate sessions that this one started as their lead.
     pub teammates: Vec<String>,
@@ -616,6 +619,7 @@ impl Session {
             stop_requested: false,
             limit_stop: None,
             limit_resumed: None,
+            limit_plan: None,
             subagents: BTreeMap::new(),
             teammates: Vec::new(),
             held: false,
@@ -740,6 +744,12 @@ impl Session {
             && self.idle_cause == IdleCause::Finished
             && self.last_hook >= stop.at;
         waits.then_some(stop)
+    }
+
+    /// What jazari will do after the reset for the stop that the session waits on.
+    pub fn resume_plan(&self) -> Option<&crate::after_reset::Plan> {
+        let stop = self.waits_for_reset()?;
+        self.limit_plan.as_ref().filter(|p| p.stop.same_window(stop))
     }
 
     /// The jazari worker behind the session, if a worker runs it.

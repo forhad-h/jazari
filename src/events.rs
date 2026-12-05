@@ -8,6 +8,20 @@ use std::path::PathBuf;
 /// A prompt this soon after a stop at the usage limit is the prompt that the stop's note came with.
 const PROMPT_SLACK_SECS: f64 = 5.0;
 
+/// A plan for after the usage reset, or what became of the stop.
+fn after_reset(session: &mut Session, ev: &Value, event: &str, stop: crate::usage_guard::LimitStop, ts: f64) {
+    if event == crate::after_reset::PLAN_EVENT {
+        session.limit_plan = crate::after_reset::Plan::from_event(ev, stop.at).filter(|p| p.stop.same_window(&stop));
+        return;
+    }
+    // Only the stop it names: a newer stop waits for its own reset.
+    if crate::usage_guard::LimitStop::from_event(ev, ts).is_some_and(|done| done.same_window(&stop)) {
+        session.limit_stop = None;
+        session.limit_plan = None;
+        session.limit_resumed = crate::after_reset::Done::from_event(ev, stop);
+    }
+}
+
 pub fn apply(sessions: &mut HashMap<String, Session>, ev: &Value) {
     let s = |k: &str| ev.get(k).and_then(Value::as_str);
     let (Some(id), Some(event)) = (s("session_id"), s("hook_event_name")) else { return };
@@ -26,6 +40,16 @@ pub fn apply(sessions: &mut HashMap<String, Session>, ev: &Value) {
             .flatten()
             .filter_map(|i| Some((i["key"].as_str()?.to_string(), i["why"].as_str().filter(|w| !w.is_empty()).map(str::to_string))))
             .collect();
+        return;
+    }
+    // jazari's own records of what it does after the usage reset: the session did nothing, so it
+    // still waits at its prompt.
+    if matches!(event, crate::usage_guard::RESUMED_EVENT | crate::after_reset::PLAN_EVENT) {
+        if !known {
+            sessions.remove(id);
+        } else if let Some(stop) = session.limit_stop {
+            after_reset(session, ev, event, stop, ts);
+        }
         return;
     }
     session.last_event = session.last_event.max(ts);
@@ -201,13 +225,7 @@ pub fn apply(sessions: &mut HashMap<String, Session>, ev: &Value) {
         crate::usage_guard::STOP_EVENT if ev.get("agent_id").is_none() => {
             session.limit_stop = crate::usage_guard::LimitStop::from_event(ev, ts);
             session.limit_resumed = None;
-        }
-        // Only the stop it names: a newer stop waits for its own reset.
-        crate::usage_guard::RESUMED_EVENT => {
-            if let (Some(done), Some(stop)) = (crate::usage_guard::LimitStop::from_event(ev, ts), session.limit_stop) && done.same_window(&stop) {
-                session.limit_stop = None;
-                session.limit_resumed = (s("outcome") == Some("sent")).then_some(stop);
-            }
+            session.limit_plan = None;
         }
         crate::disk::HALTED_EVENT => {
             // Stopped from jazari or for the disk: the user decides when it goes on.
@@ -379,7 +397,7 @@ mod tests {
         let stop = json!({"hook_event_name": "Stop"});
         let resumed = |outcome: &str| json!({"hook_event_name": crate::usage_guard::RESUMED_EVENT, "window": "five_hour", "resets_at": 1e9, "outcome": outcome});
         let s = run(&[limit_stop(), stop.clone(), resumed("sent")]);
-        assert_eq!((s.limit_stop, s.limit_resumed.map(|l| l.resets_at)), (None, Some(1e9)));
+        assert_eq!((s.limit_stop, s.limit_resumed.map(|l| (l.stop.resets_at, l.outcome))), (None, Some((1e9, crate::after_reset::Outcome::Continued))));
         let s = run(&[limit_stop(), stop.clone(), resumed("teammate")]);
         assert_eq!((s.limit_stop, s.limit_resumed), (None, None));
         // A wake-up for an older window leaves a newer stop waiting.
@@ -388,6 +406,21 @@ mod tests {
         let prompt = json!({"hook_event_name": "UserPromptSubmit", "prompt": "next"});
         let s = run(&[limit_stop(), stop.clone(), resumed("sent"), prompt]);
         assert_eq!(s.limit_resumed, None);
+    }
+
+    #[test]
+    fn the_plan_shows_while_the_session_waits_and_a_cancel_drops_it() {
+        let stop = json!({"hook_event_name": "Stop"});
+        let plan = |resets: f64| json!({"hook_event_name": crate::after_reset::PLAN_EVENT, "window": "five_hour", "resets_at": resets, "how": "fresh", "handoff": "20261205-101010-abcd1234", "context_pct": 87.0});
+        let s = run(&[limit_stop(), stop.clone(), plan(1e9)]);
+        assert!(s.resume_plan().is_some_and(|p| p.how == crate::after_reset::How::Fresh("20261205-101010-abcd1234".into()) && p.context_pct == Some(87.0)));
+        assert!(run(&[limit_stop(), stop.clone(), plan(1e9 - 18_000.0)]).resume_plan().is_none(), "a plan for another window");
+        let prompt = json!({"hook_event_name": "UserPromptSubmit", "prompt": "next"});
+        assert!(run(&[limit_stop(), stop.clone(), plan(1e9), prompt]).resume_plan().is_none(), "the user went on by hand");
+        let cancelled = json!({"hook_event_name": crate::usage_guard::RESUMED_EVENT, "window": "five_hour", "resets_at": 1e9, "outcome": "cancelled"});
+        let s = run(&[limit_stop(), stop.clone(), plan(1e9), cancelled]);
+        assert!(s.resume_plan().is_none() && s.waits_for_reset().is_none());
+        assert_eq!(s.limit_resumed.map(|d| d.outcome), Some(crate::after_reset::Outcome::Cancelled));
     }
 
     #[test]

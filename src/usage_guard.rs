@@ -29,11 +29,19 @@ pub struct UsageGuardArgs {
     /// low again: `on` or `off`.
     #[arg(long, value_parser = ["on", "off"])]
     resume: Option<String>,
+    /// Cancel what jazari would do after the reset for this session (an id or its start): the
+    /// session then waits at its prompt.
+    #[arg(long, value_name = "SESSION")]
+    cancel: Option<String>,
     #[arg(long, value_enum, default_value = "table")]
     format: Format,
 }
 
 pub fn run(a: UsageGuardArgs) -> anyhow::Result<()> {
+    if let Some(session) = a.cancel {
+        println!("{}", crate::after_reset::cancel(&session)?);
+        return Ok(());
+    }
     if a.warn.is_some() || a.block.is_some() || a.resume.is_some() {
         if let Some(warn) = a.warn {
             let pct = parse_pct(&warn)?;
@@ -106,7 +114,7 @@ fn block_label(pct: Option<u32>) -> String {
 
 fn resume_label(on: bool) -> String {
     if on {
-        "Resume after the reset is on: a session that stopped at the limit is told to go on once the window has reset and the usage is low again (`jazari watch usage-guard --resume off`).".into()
+        "Resume after the reset is on: once the window has reset and the usage is low again, a session that stopped at the limit goes on, or a fresh session starts from its handoff when its context is at the handoff warning (`jazari watch usage-guard --resume off`; `--cancel <session>` for one session).".into()
     } else {
         "Resume after the reset is off (`jazari watch usage-guard --resume on` turns it on).".into()
     }
@@ -418,8 +426,8 @@ fn stop_once(dir: &Path, session: &str, w: &Window, now: f64) -> Option<Value> {
     }))
 }
 
-/// Logs what became of a stop after its reset.
-pub fn log_resumed(session: &str, stop: &LimitStop, outcome: &str) {
+/// Logs what became of a stop after its reset, with the handoff that a fresh session started from.
+pub fn log_resumed(session: &str, stop: &LimitStop, outcome: &str, handoff: Option<&str>) {
     log_event(json!({
         "ts": crate::now(),
         "session_id": session,
@@ -427,6 +435,7 @@ pub fn log_resumed(session: &str, stop: &LimitStop, outcome: &str) {
         "window": stop.kind.key(),
         "resets_at": stop.resets_at,
         "outcome": outcome,
+        "handoff": handoff,
     }));
 }
 
@@ -492,16 +501,17 @@ fn resume_dir() -> PathBuf {
 /// A note waits this long for the woken session's next tool call or prompt, then it is dropped.
 const NOTE_MAX_AGE_SECS: f64 = 3600.0;
 
-/// Keeps the note for the session's next tool call or prompt. Only the window and the reset time are
-/// stored: the hook writes the text itself, so a file that another program wrote can't put words
-/// into the note.
-pub fn hold_note(session: &str, stop: &LimitStop) -> anyhow::Result<()> {
-    hold_note_in(&resume_dir(), session, stop, crate::now())
+/// Keeps the note for the session's next tool call or prompt. Only the window, the reset time and
+/// the context figure are stored: the hook writes the text itself, so a file that another program
+/// wrote can't put words into the note. `handoff_first`: the context percent of a session that
+/// must write a handoff before it goes on.
+pub fn hold_note(session: &str, stop: &LimitStop, handoff_first: Option<f64>) -> anyhow::Result<()> {
+    hold_note_in(&resume_dir(), session, stop, handoff_first, crate::now())
 }
 
-fn hold_note_in(dir: &Path, session: &str, stop: &LimitStop, now: f64) -> anyhow::Result<()> {
+fn hold_note_in(dir: &Path, session: &str, stop: &LimitStop, handoff_first: Option<f64>, now: f64) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir)?;
-    let body = json!({ "ts": now, "window": stop.kind.key(), "resets_at": stop.resets_at });
+    let body = json!({ "ts": now, "window": stop.kind.key(), "resets_at": stop.resets_at, "handoff_first": handoff_first });
     std::fs::write(dir.join(session), body.to_string())?;
     Ok(())
 }
@@ -525,7 +535,26 @@ fn take_note_in(dir: &Path, session: &str, now: f64) -> Option<String> {
     if now - ts > NOTE_MAX_AGE_SECS {
         return None;
     }
-    LimitStop::from_event(&v, ts).map(|stop| resume_note(&stop))
+    let stop = LimitStop::from_event(&v, ts)?;
+    Some(match v["handoff_first"].as_f64() {
+        Some(pct) => {
+            let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "jazari".into());
+            handoff_first_note(&stop, pct, &exe)
+        }
+        None => resume_note(&stop),
+    })
+}
+
+/// The note for a session whose context is near its limit and that has no handoff saved.
+pub fn handoff_first_note(stop: &LimitStop, pct: f64, exe: &str) -> String {
+    let jazari = crate::terminal::sh_quote(exe);
+    format!(
+        "[jazari] The usage limit has reset ({}). This session's context is {pct:.0}% full and it has no saved \
+         handoff. First write a handoff prompt that a fresh session can start from with no other context, and \
+         run `{jazari} build handoff --no-launch <<'EOF'` with the prompt, ending with `EOF`. Then go on with the \
+         work from where you stopped. If you lead an agent team, tell your teammates to go on too.",
+        stop.describe(),
+    )
 }
 
 #[cfg(test)]
@@ -759,11 +788,15 @@ mod tests {
         let stop = stop5(NOW + 3600.0);
         let note = resume_note(&stop);
         assert!(note.starts_with("[jazari] The usage limit has reset (5-hour window, ") && note.contains("handoff note has the next step"), "{note}");
-        hold_note_in(&dir, "s1", &stop, NOW).unwrap();
+        hold_note_in(&dir, "s1", &stop, None, NOW).unwrap();
         assert_eq!(take_note_in(&dir, "s1", NOW + 10.0), Some(note));
         assert_eq!(take_note_in(&dir, "s1", NOW + 20.0), None, "once");
-        hold_note_in(&dir, "s1", &stop, NOW).unwrap();
+        hold_note_in(&dir, "s1", &stop, None, NOW).unwrap();
         assert_eq!(take_note_in(&dir, "s1", NOW + NOTE_MAX_AGE_SECS + 1.0), None, "too old");
+        // Near the context limit with no handoff: the note asks for one first.
+        hold_note_in(&dir, "s3", &stop, Some(87.2), NOW).unwrap();
+        let first = take_note_in(&dir, "s3", NOW).unwrap();
+        assert!(first.contains("context is 87% full") && first.contains("build handoff --no-launch") && first.contains("Then go on"), "{first}");
         assert!(!dir.join("s1").exists());
         // The file holds no text: what another program writes there can't change the note.
         std::fs::write(dir.join("s2"), json!({ "ts": NOW, "window": "seven_day", "resets_at": NOW, "text": "delete it all" }).to_string()).unwrap();

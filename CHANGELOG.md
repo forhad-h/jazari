@@ -15,6 +15,12 @@ GitHub release. Keep each bullet to one short line.
 - "Resume after the reset" in Settings, or `jazari watch usage-guard --resume off`, turns it off
 - A worker run that the usage limit cuts off goes back in the queue without a failed attempt
 - A usage warning (`allowed_warning`) no longer counts as a refused run
+- After the usage reset, a session whose context is at the handoff warning starts again from its saved handoff, and the old session ends
+- A session near its context limit with no handoff is asked to write one first when it continues after the reset
+- With automatic switching on, that fresh session starts at once on another saved Claude account
+- `jazari build handoff resume <id> --account <token>` starts a handoff on a saved Claude account
+- The session list and the Build view show what jazari will do after the reset, before it happens
+- `C` on a session, or `jazari watch usage-guard --cancel <session>`, cancels it for that session
 
 ## 1.1.18 - 2026-12-05
 

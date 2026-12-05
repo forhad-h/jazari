@@ -232,7 +232,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         }
         (View::Build, _) if app.build.is_some() => {
             let build = app.build.as_ref().unwrap();
-            crate::build_ui::draw(f, body, build);
+            crate::build_ui::draw_with(f, body, build, &crate::build_ui::resume_lines(app.sessions.values()));
             ranked(build.keys())
         }
         (View::Settings, _) if app.settings.is_some() => {
@@ -2113,13 +2113,14 @@ fn now_line(s: &Session, width: usize) -> Line<'static> {
 }
 
 /// What a session that stopped at the usage limit waits for: the reset, then the usage to drop.
+/// Before the reset it says what jazari will do then.
 fn limit_wait(s: &Session, now: f64) -> Option<String> {
     let stop = s.waits_for_reset()?;
     let at = crate::model::fmt_reset(stop.resets_at);
-    Some(if now < stop.resets_at {
-        format!("waits for the usage reset at {at}")
-    } else {
-        format!("usage reset at {at} · waits for the usage to drop")
+    Some(match s.resume_plan() {
+        Some(plan) if now < stop.resets_at => plan.describe(&s.project()),
+        _ if now < stop.resets_at => format!("waits for the usage reset at {at}"),
+        _ => format!("usage reset at {at} · waits for the usage to drop"),
     })
 }
 
@@ -2292,8 +2293,8 @@ fn run_lines(s: &Session, tick: u64, project: Option<&crate::app::ProjectSet>) -
 /// What the session last posted with `jazari watch say`, and what jazari has waiting for it.
 fn channel_line(s: &Session) -> Option<Line<'static>> {
     let mut spans = vec![label("jazari")];
-    if let Some(stop) = &s.limit_resumed {
-        spans.push(dim(format!("resumed after the usage reset at {}", crate::model::fmt_reset(stop.resets_at))));
+    if let Some(done) = &s.limit_resumed {
+        spans.push(dim(done.describe()));
     }
     if let Some(said) = &s.said {
         if spans.len() > 1 {
@@ -3003,11 +3004,23 @@ mod tests {
         (s.stopped, s.idle_cause, s.last_hook) = (true, crate::model::IdleCause::Finished, 20.0);
         assert!(limit_wait(&s, 500.0).is_some_and(|t| t.contains("waits for the usage reset at")));
         assert!(limit_wait(&s, 2000.0).is_some_and(|t| t.contains("waits for the usage to drop")));
+        // The plan that the watcher logged shows before the reset.
+        s.cwd = "/x/api".into();
+        let stop = s.limit_stop.unwrap();
+        s.limit_plan = Some(crate::after_reset::Plan { stop, how: crate::after_reset::How::Fresh("20261205-101010-abcd1234".into()), context_pct: Some(87.0), account: None });
+        let t = limit_wait(&s, 500.0).unwrap();
+        assert!(t.starts_with("starts a fresh session for api at ") && t.ends_with("(context 87%) from 20261205-101010-abcd1234"), "{t}");
+        s.limit_plan = Some(crate::after_reset::Plan { stop, how: crate::after_reset::How::Continue, context_pct: Some(30.0), account: None });
+        assert!(limit_wait(&s, 500.0).is_some_and(|t| t.starts_with("continues api at ")));
+        assert!(limit_wait(&s, 2000.0).is_some_and(|t| t.contains("waits for the usage to drop")), "after the reset the plan is due");
         s.stopped = false;
         assert_eq!(limit_wait(&s, 500.0), None, "still in its turn");
-        s.limit_resumed = s.limit_stop.take();
+        s.limit_resumed = Some(crate::after_reset::Done { stop: s.limit_stop.take().unwrap(), outcome: crate::after_reset::Outcome::Continued });
         let line: String = channel_line(&s).unwrap().spans.iter().map(|x| x.content.to_string()).collect();
         assert!(line.starts_with("jazari") && line.contains("resumed after the usage reset at "), "{line}");
+        s.limit_resumed = Some(crate::after_reset::Done { stop, outcome: crate::after_reset::Outcome::Fresh("20261205-101010-abcd1234".into()) });
+        let line: String = channel_line(&s).unwrap().spans.iter().map(|x| x.content.to_string()).collect();
+        assert!(line.contains("went on in a fresh session from 20261205-101010-abcd1234"), "{line}");
     }
 
     /// A session in folder `/x/<project>`; a `role` makes it jazari's team row of that product,

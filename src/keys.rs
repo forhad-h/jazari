@@ -65,6 +65,8 @@ pub struct ListState {
     pub live: bool,
     /// `r` on the selected row answers something now.
     pub row_waits: bool,
+    /// The selected row has a plan for after the usage reset, which `C` cancels.
+    pub resume_plan: bool,
     pub show_ended: bool,
     pub pinned: bool,
     pub workers_folded: bool,
@@ -86,6 +88,7 @@ impl ListState {
             jazari: row.is_some_and(|s| Group::of(s) == Group::Jazari),
             live: row.is_some_and(|s| s.status != Status::Ended),
             row_waits: row.is_some_and(|s| row_waits(app, s)),
+            resume_plan: row.is_some_and(|s| s.resume_plan().is_some()),
             show_ended: app.show_ended,
             pinned: app.pin.is_some(),
             workers_folded: app.workers_folded,
@@ -115,6 +118,7 @@ pub fn list(st: &ListState) -> Vec<Key> {
         Key::new("t", "message", if st.live && !st.jazari { 12 } else { 44 }),
         Key::new("x", "stop", if st.jazari { 3 } else if st.live { 13 } else { 45 }),
         Key::new("X", "interrupt now", 46),
+        Key::new("C", "cancel resume", if st.resume_plan { 0 } else { 47 }),
         Key::new("o", "last reply", 14),
         Key::new("y", "copy name+id", 20),
         Key::new("u", "usage", 15),
@@ -249,6 +253,15 @@ mod tests {
         assert_eq!(p(None), ("share".to_string(), 23));
         assert_eq!(p(Some(false)), ("open share".to_string(), 5), "a hidden share opens again");
         assert_eq!(p(Some(true)), ("share ready".to_string(), 0), "a ready line comes first");
+    }
+
+    #[test]
+    fn c_comes_first_on_a_row_with_a_plan_for_after_the_usage_reset() {
+        let c = |plan| list(&ListState { resume_plan: plan, live: true, ..Default::default() }).into_iter().find(|k| k.keys == "C").map(|k| k.rank).unwrap();
+        assert_eq!(c(true), 0);
+        assert!(c(false) > FOOTER_MAX as u8, "otherwise only the Help window lists it");
+        let table = list(&ListState { resume_plan: true, live: true, ..Default::default() });
+        assert_eq!(footer(&table).0[0].keys, "C", "the footer shows it first");
     }
 
     #[test]
