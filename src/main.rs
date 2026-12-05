@@ -23,6 +23,9 @@ mod events;
 mod focus;
 mod handoff;
 mod handoff_pick;
+mod help_chat;
+mod help_ui;
+mod help_view;
 mod hook;
 mod install;
 mod jazari;
@@ -70,7 +73,7 @@ use std::path::PathBuf;
 /// jazari runs an AI software team on your Claude subscription, and watches every Claude Code
 /// session on this machine. `jazari` alone opens the dashboard.
 #[derive(Parser)]
-#[command(version, about, after_help = TOP_HELP)]
+#[command(version, about, after_help = TOP_HELP, disable_help_subcommand = true)]
 struct Cli {
     #[command(subcommand)]
     top: Option<Top>,
@@ -81,7 +84,8 @@ const TOP_HELP: &str = "Start here:
   jazari install   adds the hooks, then `jazari` opens the dashboard
   jazari build     builds products with a team of AI roles (`jazari build --help`)
 
-More help: `jazari watch --help` for sessions, usage and disk, and `jazari <command> --help`.";
+More help: `jazari watch --help` for sessions, usage and disk, and `jazari <command> --help`.
+Ask a question: `jazari help \"how do I connect Telegram?\"` answers from jazari's docs.";
 
 /// The most used `jazari watch` commands, after its list.
 const WATCH_HELP: &str = "Start here: run `jazari` alone to open the dashboard, or `jazari watch status` for the same
@@ -101,7 +105,7 @@ Commands by group:
   Preferences:  feedback, prefer, prefs, forget
   Settings:     mode, auto-answer, ci, plan, pause, resume
   Team:         personas, quality, retro, evals, audit
-  Setup:        claude, telegram, bridge, service, notify, supervisor
+  Setup:        connections, claude, telegram, bridge, service, notify, supervisor
   Your own Claude Code sessions: handoff, rules, prompt, skill, project, coordination
 
 Run `jazari build` with no command to open the build shell. It starts the supervisor, shows what
@@ -144,6 +148,12 @@ enum Top {
     Update(update::UpdateArgs),
     /// Remove jazari's hooks from ~/.claude/settings.json.
     Uninstall,
+    /// Answer a question about jazari from its docs, or show a command's help (`jazari help watch`).
+    Help {
+        /// The question, or the command whose help to show. Alone: this list of commands.
+        #[arg(trailing_var_arg = true)]
+        words: Vec<String>,
+    },
     /// List jazari's commands, roles and jobs (--format json for tools).
     Manifest(jazari::manifest::ManifestArgs),
     /// Hook entrypoint called by Claude Code (reads hook JSON on stdin).
@@ -170,6 +180,7 @@ impl Top {
             Top::Claude(a) => Some(Cmd::Claude(a)),
             Top::Install { no_statusline, refresh, exe } => Some(Cmd::Install { no_statusline, refresh, exe }),
             Top::Uninstall => Some(Cmd::Uninstall),
+            Top::Help { words } => Some(Cmd::Help(words)),
             Top::Manifest(a) => Some(Cmd::Manifest(a)),
             Top::Update(a) => Some(Cmd::Update(a)),
             Top::Hook => Some(Cmd::Hook),
@@ -284,6 +295,9 @@ enum Cmd {
     /// Never parsed: `jazari claude` reaches it through [`Top::Claude`] only.
     #[command(skip)]
     Claude(launch::ClaudeArgs),
+    /// Never parsed: `jazari help` reaches it through [`Top::Help`] only.
+    #[command(skip)]
+    Help(Vec<String>),
 }
 
 /// An environment setting, `JAZARI_<name>`. An empty value counts as unset.
@@ -420,8 +434,31 @@ fn dispatch(cmd: Option<Cmd>) -> anyhow::Result<()> {
         Some(Cmd::Actions(args)) => act::run_actions(args),
         Some(Cmd::Build(cmd)) => jazari::run(cmd),
         Some(Cmd::Claude(args)) => launch::run(args),
+        Some(Cmd::Help(words)) => help(&words),
         None => app::run(),
     }
+}
+
+/// `jazari help`: the help of the command that `words` name, such as `watch status`, or else an
+/// answer to `words` as a question, from jazari's docs.
+fn help(words: &[String]) -> anyhow::Result<()> {
+    use clap::CommandFactory;
+    let mut tree = Cli::command();
+    // Built, a command's usage line names its whole path, as `jazari watch status`.
+    tree.build();
+    match help_target(&mut tree, words) {
+        Some(cmd) => Ok(cmd.print_help()?),
+        None => help_chat::run_cli(&words.join(" ")),
+    }
+}
+
+/// The command that `words` name in `tree`, or None when they are a question.
+fn help_target<'a>(tree: &'a mut clap::Command, words: &[String]) -> Option<&'a mut clap::Command> {
+    let mut cur = tree;
+    for w in words {
+        cur = cur.find_subcommand_mut(w)?;
+    }
+    Some(cur)
 }
 
 /// `jazari watch answering [on|off] [--wait N]` as the arguments of `jazari watch answer`, which
@@ -471,7 +508,7 @@ mod cli_tests {
 
     #[test]
     fn every_command_of_1_0_15_still_parses() {
-        let top = ["watch", "build", "claude", "install", "uninstall", "update", "hook", "statusline", "guard"];
+        let top = ["watch", "build", "claude", "install", "uninstall", "update", "hook", "statusline", "guard", "help"];
         for name in top {
             assert!(Cli::try_parse_from(["jazari", name, "--help"]).is_err_and(|e| e.kind() == clap::error::ErrorKind::DisplayHelp)
                 || Cli::try_parse_from(["jazari", name]).is_ok(), "jazari {name}");
@@ -506,6 +543,23 @@ mod cli_tests {
         for cmd in b.get_subcommands().filter(|c| !c.is_hide_set()) {
             assert!(named.contains(&cmd.get_name()), "jazari build {} is in no group of BUILD_HELP", cmd.get_name());
         }
+    }
+
+    #[test]
+    fn help_shows_a_command_or_answers_a_question() {
+        let parsed = |args: &[&str]| match Cli::try_parse_from(args).ok().and_then(|c| c.top).and_then(Top::into_cmd) {
+            Some(Cmd::Help(words)) => words,
+            _ => panic!("{args:?} isn't `jazari help`"),
+        };
+        assert!(parsed(&["jazari", "help"]).is_empty());
+        assert_eq!(parsed(&["jazari", "help", "how", "do", "I", "use", "--resume?"]), ["how", "do", "I", "use", "--resume?"]);
+        assert_eq!(parsed(&["jazari", "help", "how do I connect Telegram?"]), ["how do I connect Telegram?"]);
+        let mut tree = Cli::command();
+        let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(help_target(&mut tree, &[]).map(|c| c.get_name().to_string()).as_deref(), Some("jazari"));
+        assert_eq!(help_target(&mut tree, &words(&["watch", "status"])).map(|c| c.get_name().to_string()).as_deref(), Some("status"));
+        assert!(help_target(&mut tree, &words(&["how", "do", "I", "pair"])).is_none(), "a question");
+        assert!(help_target(&mut tree, &words(&["watch", "how"])).is_none());
     }
 
     #[test]

@@ -89,10 +89,11 @@ jazari build status                                                  # products,
 | `B` | Build view: products, tasks and questions |
 | `c` / `C` | in the Build view: chat about the selected task / the product |
 | `S` | in the Build view: start or stop the supervisor |
+| `L` | in the Build view: what jazari is connected to (Claude Code, Telegram, background work) |
 | `,` | settings |
 | `M` | mouse: select text with a drag, or scroll with the wheel |
 | `D` | disk cleanup |
-| `?` | every key of the current view |
+| `?` | Help: every key of the current view, and answers to your questions about jazari |
 | `q` | quit |
 
 The full key list is in [Commands and keys](docs/watch.md#commands-and-keys).

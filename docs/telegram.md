@@ -27,6 +27,10 @@ until you set it up, and nothing is sent anywhere before that.
    `jazari build bridge` still runs the Telegram part alone, for example in tmux. While it runs, the
    supervisor leaves Telegram to it.
 
+To check Telegram, press `L` in the Build view or run `jazari build connections`. They show the
+saved bots, the bot in use and whether each bot is paired. They also show whether the supervisor
+or a bridge takes your messages now. Telegram is optional there: jazari builds without it.
+
 ### More than one bot
 
 jazari can keep several bots and talk through one of them. The first bot is saved as `default`. It

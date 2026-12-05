@@ -196,7 +196,7 @@ pub fn service_env() -> Vec<(String, String)> {
 }
 
 /// What `launchctl print` says about a loaded service.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
     pub running: bool,
     pub pid: Option<u32>,
@@ -339,6 +339,49 @@ fn state(e: &Env, part: Part) -> (bool, State) {
         let (ok, said) = (e.launchctl)(&["print".into(), format!("{}/{}", e.domain, part.label())]);
         (ok, parse_print(&said))
     }
+}
+
+/// What the service manager says about one part, for the status views. Reading it changes nothing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Observed {
+    /// Whether the service file is there.
+    pub installed: bool,
+    /// Whether the manager has it loaded.
+    pub loaded: bool,
+    pub state: State,
+    /// The service file.
+    pub file: PathBuf,
+    /// Where the service writes its output.
+    pub log: PathBuf,
+}
+
+/// The name of the service manager on this system: `systemd` or `launchd`.
+pub fn manager_name() -> &'static str {
+    if SYSTEMD { "systemd" } else { "launchd" }
+}
+
+/// Whether this system has a service manager that jazari can use.
+pub fn manager_available(e: &Env) -> bool {
+    supported(e)
+}
+
+/// The name the manager knows `part` by: the unit name on Linux, the label on macOS.
+pub fn service_id(part: Part) -> String {
+    if SYSTEMD { unit_name(part) } else { part.label() }
+}
+
+/// Looks at the service file and, when it is there, asks the manager for its state.
+pub fn observe(e: &Env, part: Part) -> Observed {
+    let file = plist_path(&e.agents, part);
+    let log = log_path(&e.data, part);
+    let installed = file.exists();
+    let (loaded, state) = if installed && supported(e) { state(e, part) } else { (false, State::default()) };
+    Observed { installed, loaded, state, file, log }
+}
+
+/// Whether a process holds this lock file now.
+pub fn lock_held(lock: &Path) -> bool {
+    std::fs::OpenOptions::new().read(true).write(true).open(lock).is_ok_and(|f| f.try_lock().is_err())
 }
 
 /// Writes and loads the LaunchAgents for `parts`. A service that is already loaded is replaced, so

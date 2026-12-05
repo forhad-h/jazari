@@ -57,10 +57,29 @@ Keys in the session list:
 - `M` switches the mouse between selecting text with a drag (the default) and scrolling with the wheel.
 - `s` cycles the sort column: status, project, context, time, tokens.
 - `S` reverses the sort.
-- `?` shows all keys of the current view.
+- `?` opens the Help window: all keys of the current view, and a box to ask questions about jazari.
 - `q` quits.
 
-When the window is too narrow for every key hint, the footer ends with `? more`. `?` opens a box with every key of the current view and what each key does. `esc` or `?` closes the box. In a text box, `?` is text, the same as any other letter.
+The footer ends with `? help`. When the window is too narrow for every key hint, the footer leaves out some keys. `? help` and the key that quits or goes back always stay. In a text box, `?` is text, the same as any other letter.
+
+### Help window
+
+`?` opens the Help window over the current view. At the top, it lists every key of that view and what each key does. Under the keys is a chat about jazari:
+
+1. Type a question, for example "how do I connect a Telegram bot?", and press `enter`.
+2. jazari finds the parts of its own docs that match the question. Claude Code (`claude`) answers from those parts only, in short steps with the exact keys and commands.
+3. Ask a follow-up question in the same way. The answer takes the earlier questions into account.
+
+Keys in the Help window:
+
+- `enter` asks the question in the box.
+- `↑↓`, `pgup`/`pgdn` and the mouse wheel scroll the answers.
+- `ctrl+l` starts a new chat.
+- `esc` closes the window. Letters, `q` and `?` go into the box, so they do not close it.
+
+The chat stays until you quit the dashboard, so `?` opens it again where you left it. If an answer comes in after you closed the window, the footer says so. If `claude` is missing or fails, the window says why. Then the question goes back into the box, so `enter` asks it again. Each question is one `claude -p` run with no tools and no saved session. So the run does not show in the session list.
+
+`jazari help "<question>"` gives the same answer in a terminal. `jazari help` alone lists the commands, and `jazari help watch status` shows the help of that command.
 
 The dashboard needs a terminal of at least 100 columns by 24 rows. In a smaller window it draws only the message "Make the window larger". The message shows the size that jazari needs and the size that the window has. A smaller window would cut the session table, the details and the System panel. Keys still work. You cannot make the window that `P` pins smaller than one full session row and the machine lines. So its text is never cut.
 
@@ -192,11 +211,12 @@ release's installer. The installer writes into the same directory as the running
 
 After it installs, the new version updates jazari's hooks in `~/.claude/settings.json`. It adds
 the hooks that are new in that version and points the others at the new binary. Your own hooks
-and the status line stay as they are. A jazari hook that you removed yourself stays removed:
-jazari keeps a list of the hooks it added in `~/.jazari/installed-hooks.json`. Each new session
-does the same check, so the hooks also stay current if you never run `jazari update`. After
-`jazari uninstall`, nothing is added back. Sessions that are already running use the new hooks
-after a restart (or `/hooks reload`).
+and the status line stay as they are. You or Claude Code can save the file while jazari edits it.
+Then jazari starts again from the saved file, so it keeps your change. A jazari hook that you
+removed yourself stays removed: jazari keeps a list of the hooks it added in
+`~/.jazari/installed-hooks.json`. Each new session does the same check, so the hooks also stay
+current if you never run `jazari update`. After `jazari uninstall`, nothing is added back.
+Sessions that are already running use the new hooks after a restart (or `/hooks reload`).
 
 ```sh
 jazari update --auto on    # the dashboard installs new versions in the background
