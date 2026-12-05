@@ -3,7 +3,7 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## Unreleased
+## 1.1.19 - 2026-12-05
 
 - Every popup window lists its own keys on its bottom border, so you don't need to look at the footer
 - In the Help window, `ctrl+l`, `/clear` or `/new` starts a new chat, and the chat's title line shows `ctrl+l`
