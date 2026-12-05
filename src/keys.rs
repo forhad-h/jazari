@@ -88,7 +88,7 @@ impl ListState {
             jazari: row.is_some_and(|s| Group::of(s) == Group::Jazari),
             live: row.is_some_and(|s| s.status != Status::Ended),
             row_waits: row.is_some_and(|s| row_waits(app, s)),
-            resume_plan: row.is_some_and(|s| s.resume_plan().is_some()),
+            resume_plan: row.is_some_and(|s| crate::after_reset::shown(s, crate::after_reset::resume_on()).is_some()),
             show_ended: app.show_ended,
             pinned: app.pin.is_some(),
             workers_folded: app.workers_folded,

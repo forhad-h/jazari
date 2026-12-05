@@ -104,9 +104,7 @@ impl Plan {
     pub fn now(&self) -> bool {
         self.account.is_some() && matches!(self.how, How::Fresh(_))
     }
-}
 
-impl Plan {
     /// The event that records the plan for `session`.
     pub fn event(&self, session: &str, now: f64) -> Value {
         json!({
@@ -148,6 +146,28 @@ impl Plan {
                 Some(a) => format!("starts a fresh session for {name} now on {}{ctx} from {h}", a.name),
                 None => format!("starts a fresh session for {name} at {at}{ctx} from {h}"),
             },
+        }
+    }
+}
+
+/// The plan that the dashboard shows for the session: none while "Resume after the reset" is off
+/// (`on`), because jazari then does nothing after the reset.
+pub fn shown(s: &crate::model::Session, on: bool) -> Option<&Plan> {
+    s.resume_plan().filter(|_| on)
+}
+
+/// Whether "Resume after the reset" is on. The dashboard asks at each frame, so the setting is read
+/// again at most every 2 seconds.
+pub fn resume_on() -> bool {
+    static CACHE: std::sync::Mutex<Option<(f64, bool)>> = std::sync::Mutex::new(None);
+    let now = crate::now();
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    match *cache {
+        Some((at, on)) if (0.0..2.0).contains(&(now - at)) => on,
+        _ => {
+            let on = crate::settings::usage_resume();
+            *cache = Some((now, on));
+            on
         }
     }
 }

@@ -136,8 +136,9 @@ const MAX_RESUMES: usize = 3;
 
 /// One line per session that waits for the usage reset with a plan: "After the reset, jazari
 /// continues api at 2:10pm". `C` on the session in the session list cancels it.
-pub fn resume_lines<'a>(sessions: impl Iterator<Item = &'a crate::model::Session>) -> Vec<String> {
-    let mut plans: Vec<(f64, String)> = sessions.filter_map(|s| Some((s.resume_plan()?.stop.resets_at, s.resume_plan()?.describe(&s.project())))).collect();
+/// None while "Resume after the reset" is off (`on`).
+pub fn resume_lines<'a>(sessions: impl Iterator<Item = &'a crate::model::Session>, on: bool) -> Vec<String> {
+    let mut plans: Vec<(f64, String)> = sessions.filter_map(|s| crate::after_reset::shown(s, on).map(|p| (p.stop.resets_at, p.describe(&s.project())))).collect();
     plans.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     plans.into_iter().map(|(_, text)| format!("After the reset, jazari {text}")).collect()
 }

@@ -232,7 +232,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         }
         (View::Build, _) if app.build.is_some() => {
             let build = app.build.as_ref().unwrap();
-            crate::build_ui::draw_with(f, body, build, &crate::build_ui::resume_lines(app.sessions.values()));
+            crate::build_ui::draw_with(f, body, build, &crate::build_ui::resume_lines(app.sessions.values(), crate::after_reset::resume_on()));
             ranked(build.keys())
         }
         (View::Settings, _) if app.settings.is_some() => {
@@ -2098,7 +2098,7 @@ fn type_line(s: &Session) -> Line<'static> {
 
 /// What the session is doing now, cut to `width`.
 fn now_line(s: &Session, width: usize) -> Line<'static> {
-    let now = if let Some(text) = limit_wait(s, crate::now()) {
+    let now = if let Some(text) = limit_wait(s, crate::now(), crate::after_reset::resume_on()) {
         Span::styled(text, Style::new().fg(Color::Yellow))
     } else if !s.detail.is_empty() {
         Span::raw(s.detail.clone())
@@ -2113,11 +2113,11 @@ fn now_line(s: &Session, width: usize) -> Line<'static> {
 }
 
 /// What a session that stopped at the usage limit waits for: the reset, then the usage to drop.
-/// Before the reset it says what jazari will do then.
-fn limit_wait(s: &Session, now: f64) -> Option<String> {
+/// Before the reset it says what jazari will do then, while "Resume after the reset" is on (`on`).
+fn limit_wait(s: &Session, now: f64, on: bool) -> Option<String> {
     let stop = s.waits_for_reset()?;
     let at = crate::model::fmt_reset(stop.resets_at);
-    Some(match s.resume_plan() {
+    Some(match crate::after_reset::shown(s, on) {
         Some(plan) if now < stop.resets_at => plan.describe(&s.project()),
         _ if now < stop.resets_at => format!("waits for the usage reset at {at}"),
         _ => format!("usage reset at {at} · waits for the usage to drop"),
@@ -3002,19 +3002,23 @@ mod tests {
         let mut s = Session::new("s1", 0.0);
         s.limit_stop = Some(crate::usage_guard::LimitStop { kind: crate::usage_guard::Kind::FiveHour, resets_at: 1000.0, at: 10.0 });
         (s.stopped, s.idle_cause, s.last_hook) = (true, crate::model::IdleCause::Finished, 20.0);
-        assert!(limit_wait(&s, 500.0).is_some_and(|t| t.contains("waits for the usage reset at")));
-        assert!(limit_wait(&s, 2000.0).is_some_and(|t| t.contains("waits for the usage to drop")));
+        assert!(limit_wait(&s, 500.0, true).is_some_and(|t| t.contains("waits for the usage reset at")));
+        assert!(limit_wait(&s, 2000.0, true).is_some_and(|t| t.contains("waits for the usage to drop")));
         // The plan that the watcher logged shows before the reset.
         s.cwd = "/x/api".into();
         let stop = s.limit_stop.unwrap();
         s.limit_plan = Some(crate::after_reset::Plan { stop, how: crate::after_reset::How::Fresh("20261205-101010-abcd1234".into()), context_pct: Some(87.0), account: None });
-        let t = limit_wait(&s, 500.0).unwrap();
+        let t = limit_wait(&s, 500.0, true).unwrap();
         assert!(t.starts_with("starts a fresh session for api at ") && t.ends_with("(context 87%) from 20261205-101010-abcd1234"), "{t}");
         s.limit_plan = Some(crate::after_reset::Plan { stop, how: crate::after_reset::How::Continue, context_pct: Some(30.0), account: None });
-        assert!(limit_wait(&s, 500.0).is_some_and(|t| t.starts_with("continues api at ")));
-        assert!(limit_wait(&s, 2000.0).is_some_and(|t| t.contains("waits for the usage to drop")), "after the reset the plan is due");
+        assert!(limit_wait(&s, 500.0, true).is_some_and(|t| t.starts_with("continues api at ")));
+        // With "Resume after the reset" off, jazari does nothing then, so no plan shows.
+        assert!(limit_wait(&s, 500.0, false).is_some_and(|t| t.starts_with("waits for the usage reset at")));
+        assert!(crate::build_ui::resume_lines(std::iter::once(&s), false).is_empty());
+        assert_eq!(crate::build_ui::resume_lines(std::iter::once(&s), true).len(), 1);
+        assert!(limit_wait(&s, 2000.0, true).is_some_and(|t| t.contains("waits for the usage to drop")), "after the reset the plan is due");
         s.stopped = false;
-        assert_eq!(limit_wait(&s, 500.0), None, "still in its turn");
+        assert_eq!(limit_wait(&s, 500.0, true), None, "still in its turn");
         s.limit_resumed = Some(crate::after_reset::Done { stop: s.limit_stop.take().unwrap(), outcome: crate::after_reset::Outcome::Continued });
         let line: String = channel_line(&s).unwrap().spans.iter().map(|x| x.content.to_string()).collect();
         assert!(line.starts_with("jazari") && line.contains("resumed after the usage reset at "), "{line}");
