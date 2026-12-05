@@ -51,6 +51,7 @@ jazari build threads                                # the user's discussions, ne
 jazari build job [<job>] [<product>]                # queue a scheduled job (bugs, red-team, ux, …) now as a task; no job: list them; only when the user asks
 jazari build cancel|retry|top <task>                # cancel a task, queue a failed or cancelled one again, or move a queued one to the top; only when the user asks
 jazari manifest [--format json]                     # jazari's build commands, roles, scheduled jobs and team/ files, with exact names
+jazari help "<question>"                            # how to do something with jazari, answered from its docs (one Claude run, no tools)
 jazari watch tell <session-id> "message"                  # queue a message; an idle session also gets a wake-up
 jazari watch tell <session-id> --stop                     # stop that session before its next tool call
 jazari watch answering [on|off]                           # whether the user answers prompts from the dashboard (--wait <secs>); on also adds a missing answer hook

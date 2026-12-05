@@ -743,7 +743,7 @@ Keys:
 - `c` discuss the selected task. `C` discuss the selected product.
 - `esc` or `q` close the box or the details. In the lists, `esc`, `q` and `B` go back to the
   session list.
-- `?` list every key of the view.
+- `?` open the Help window: every key of the view, and answers to questions about jazari.
 
 The task details use the same keys as session details in the dashboard. `↑↓`/`jk` select the
 previous or next task, and the details follow it. `J`/`K` scroll the details, `g`/`G` jump to the top
