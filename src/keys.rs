@@ -1,6 +1,6 @@
 //! The keys of each dashboard view, one table per view. The footer shows the most useful keys of
-//! the table (at most [`FOOTER_MAX`], by rank), and the `?` box lists the whole table in its order,
-//! so the two never disagree. A table can depend on the selected row: a row that waits for an
+//! the table (at most [`FOOTER_MAX`], by rank), and the Help window (`?`) lists the whole table in
+//! its order, so the two never disagree. A table can depend on the selected row: a row that waits for an
 //! answer puts `r` first.
 
 use crate::app::App;
@@ -16,7 +16,7 @@ pub struct Key {
     pub rank: u8,
 }
 
-/// The most keys the footer shows; the rest are in the `?` box.
+/// The most keys the footer shows; the rest are in the Help window (`?`).
 pub const FOOTER_MAX: usize = 8;
 /// The rank of the key that quits or goes back: the footer always shows it, last.
 pub const LEAVE: u8 = u8::MAX;

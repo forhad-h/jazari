@@ -3,6 +3,16 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## 1.1.18 - 2026-12-05
+
+- `?` opens a Help window: the keys of the view, and a chat that answers questions from jazari's docs
+- `jazari help "<question>"` answers a question about jazari in the terminal
+- The Build view shows what jazari is connected to: the Claude Code account, Telegram and the background supervisor, each marked required or optional and OK or missing, with the fix
+- `L` in the Build view opens the Connections box: every saved token and bot, how the supervisor runs, its log, and where jazari keeps its data and hooks
+- `jazari build connections` prints the same facts, and `--format json` prints them for tools
+- jazari keeps a change that you save to `~/.claude/settings.json` while it edits the file
+- A Claude Code session can run `jazari install` and any `--help` without a prompt; `jazari uninstall` still asks
+
 ## 1.1.17 - 2026-12-05
 
 - `S` in the Build view starts and stops all of jazari's work: the tasks and Telegram in both directions

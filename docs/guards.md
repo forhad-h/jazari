@@ -477,11 +477,16 @@ It removes caches, changes settings and updates itself. Every one of those goes 
   another reaches it marked as not from you. So Claude weighs it instead of following it.
 - **A session asks you first.** Some jazari commands make the hook show Claude Code's permission
   prompt, with the reason. These are the commands that stop, interrupt or end a session. They also remove
-  cleanup items with `--run`, change a guard or setting, pause jazari, or update or install it. Edits to
+  cleanup items with `--run`, change a guard or setting, pause jazari, update it, or uninstall it. Edits to
   jazari's data folder by a session ask too. Only the commands that the shell runs count. So a
   here-document body or a commit message that names `~/.jazari` does not ask. These run
   without asking: reading status,
-  `say`, `tell` with a message, a handoff of its own session and `jazari watch clean --tier-a`.
+  `say`, `tell` with a message, a handoff of its own session, `jazari watch clean --tier-a`,
+  `jazari install` and any command with `--help` or `-h`.
+- **Install and uninstall.** Earlier versions asked before a session ran `jazari install`, because it
+  edits `~/.claude/settings.json`. That prompt is gone. `install` only adds or refreshes jazari's own
+  hooks and keeps all other settings, and the prompt stopped autonomous work while it waited for you.
+  `jazari uninstall` still asks, because it turns jazari's checks off.
 - **No double run.** The same interrupt can't hit a session twice within 30 seconds. A second
   Ctrl-C quits Claude Code. The same end-session can't repeat within a minute, even from two
   dashboards.

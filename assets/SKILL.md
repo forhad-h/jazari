@@ -40,6 +40,7 @@ jazari build limits --max-5h 40 --max-7d 30         # the founder's caps on jaza
 jazari build new|idea|feedback|prefer|forget|mode   # jazari: start or steer products (see `jazari build --help`)
 jazari build pause --for 2h | resume | plan max5   # change what jazari does on its own; jazari asks the user first, so only when the user asks
 jazari build ci [<product>] on|off                  # run the product's GitHub CI on each task branch; jazari asks the user first, so only when the user asks
+jazari build connections [--format json]            # what jazari's build work is connected to: the Claude Code token (required), the Telegram bot (optional) and the supervisor (required), each OK or missing with the exact fix; JSON has ready, claude, telegram, background (how the supervisor runs, pid, log) and data; it only reads
 jazari build claude tokens | telegram bots          # the saved Claude tokens (order, in use, "don't use") and Telegram bots; they only read
 jazari build claude use|order|skip|remove|auto-switch, telegram add|pair|use|remove # change them; jazari asks the user first, so only when the user asks (`claude add` and `telegram add` read a secret the user pastes)
                                                     # never run `jazari build` with no command or pipe into it: it is the user's build shell, and jazari asks the user first
@@ -51,6 +52,7 @@ jazari build threads                                # the user's discussions, ne
 jazari build job [<job>] [<product>]                # queue a scheduled job (bugs, red-team, ux, …) now as a task; no job: list them; only when the user asks
 jazari build cancel|retry|top <task>                # cancel a task, queue a failed or cancelled one again, or move a queued one to the top; only when the user asks
 jazari manifest [--format json]                     # jazari's build commands, roles, scheduled jobs and team/ files, with exact names
+jazari help "<question>"                            # how to do something with jazari, answered from its docs (one Claude run, no tools)
 jazari watch tell <session-id> "message"                  # queue a message; an idle session also gets a wake-up
 jazari watch tell <session-id> --stop                     # stop that session before its next tool call
 jazari watch answering [on|off]                           # whether the user answers prompts from the dashboard (--wait <secs>); on also adds a missing answer hook
@@ -63,7 +65,7 @@ Only stop or interrupt another session when the user asks.
 
 jazari asks the user (Claude Code's permission prompt) before a session runs a jazari command that
 stops, interrupts or ends a session, removes items with `clean --run` or `clean --quick`, changes a guard or setting,
-pauses, updates or installs jazari, or edits jazari's data folder. If the user declines, don't look
+pauses, updates or uninstalls jazari, or edits jazari's data folder. If the user declines, don't look
 for another way. `jazari watch actions --format json` shows what jazari did and refused.
 
 ## Build task reports: why a jazari task went the way it did

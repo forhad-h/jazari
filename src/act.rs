@@ -928,6 +928,10 @@ pub(crate) fn simple_commands(cmd: &str, depth: usize) -> Option<Vec<Vec<String>
 
 /// What a jazari subcommand with these arguments does that needs the user's yes.
 fn acting(sub: &str, args: &[&str]) -> Option<&'static str> {
+    // Help only prints text, so it never asks. After `--`, `--help` is a plain value.
+    if args.iter().take_while(|a| **a != "--").any(|a| matches!(*a, "--help" | "-h")) {
+        return None;
+    }
     let has = |flag: &str| args.iter().any(|a| *a == flag || a.starts_with(&format!("{flag}=")));
     match sub {
         "tell" if has("--interrupt") => Some("interrupts another session"),
@@ -951,7 +955,7 @@ fn acting(sub: &str, args: &[&str]) -> Option<&'static str> {
         "plan" if args.iter().any(|a| !a.starts_with('-')) => Some("sets the Claude plan, which decides how much usage jazari leaves free"),
         "claude" if args.first().is_some_and(|a| !matches!(*a, "tokens" | "list" | "--help" | "-h")) => Some("changes the Claude tokens that jazari's work runs on"),
         "telegram" if matches!(args.first(), Some(&("add" | "pair" | "use" | "remove" | "unpair"))) => Some("changes the Telegram bot that jazari talks through"),
-        "install" | "uninstall" => Some("edits ~/.claude/settings.json"),
+        "uninstall" => Some("removes jazari's hooks and checks from ~/.claude/settings.json"),
         "import" => Some("merges data into jazari's history"),
         _ => None,
     }
@@ -1220,6 +1224,13 @@ jazari watch system --wait >/dev/null 2>&1; cargo test --locked probe_tmp -- --n
             "jazari build telegram status",
             "jazari build --help",
             "jazari update --check",
+            "jazari install",
+            "jazari install --refresh",
+            "jazari install --exe /usr/local/bin/jazari --no-statusline",
+            "jazari install --help",
+            "jazari update --help",
+            "jazari claude add --help",
+            "jazari uninstall --help",
             "jazari watch actions",
             "jazari watch risk --check 'rm -rf /'",
             "cat ~/.jazari/actions.jsonl",
@@ -1228,6 +1239,13 @@ jazari watch system --wait >/dev/null 2>&1; cargo test --locked probe_tmp -- --n
         ] {
             assert!(!asks(cmd), "{cmd}");
         }
+    }
+
+    #[test]
+    fn uninstall_still_asks() {
+        assert!(asks("jazari uninstall"));
+        assert!(asks("jazari uninstall --keep-data"));
+        assert!(asks("jazari build telegram add -- --help"), "after --, --help is a value");
     }
 
     #[test]

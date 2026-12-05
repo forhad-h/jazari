@@ -106,7 +106,7 @@ jazari build · shop (normal) · supervisor running · #42 qa-engineer: Test the
 **Before the first run:** save a long-lived Claude login token for the workers. Run `claude setup-token`,
 then on macOS save the token with `security add-generic-password -a "$USER" -s jazari-claude-token -w`.
 Elsewhere, set `JAZARI_CLAUDE_TOKEN`. You can also save it with `jazari build claude add <name>`
-(see Claude tokens). Docker must be running. New products' repos go in
+(see Claude tokens). `jazari build connections` checks the token, Telegram and the supervisor. Docker must be running. New products' repos go in
 `~/.jazari/build/products/`. When `JAZARI_HOME` is set, they go under it. You can also use the folder set by
 `jazari.products_dir` in `settings.json`.
 
@@ -727,6 +727,7 @@ questions that workers ask you. Each product's team also shows in the session li
 - An answer applies only once. If you answer a task that was answered already in another place,
   such as Telegram, the Build view says `Already answered in Telegram at 14:02: Try again` and
   changes nothing.
+- **Connections:** three rows under Now. They show what jazari is connected to. See "Connections".
 - **Status line:** whether the supervisor runs, and the 5-hour and 7-day usage.
 
 Keys:
@@ -741,9 +742,10 @@ Keys:
 - `n` deny. `d` also denies in this release.
 - `/` open the command line.
 - `c` discuss the selected task. `C` discuss the selected product.
+- `L` open the Connections box.
 - `esc` or `q` close the box or the details. In the lists, `esc`, `q` and `B` go back to the
   session list.
-- `?` list every key of the view.
+- `?` open the Help window: every key of the view, and answers to questions about jazari.
 
 The task details use the same keys as session details in the dashboard. `↑↓`/`jk` select the
 previous or next task, and the details follow it. `J`/`K` scroll the details, `g`/`G` jump to the top
@@ -760,6 +762,46 @@ Claude Code session can type into the dashboard, but it can't answer this dialog
 that can't ask (Windows, or Linux without a desktop, for example over SSH), the Build view refuses approvals. It still sends answers and picked options, and it
 records them in the actions log. Its command line refuses the other commands that need the check,
 such as `/new`, `/idea` and `/task`. Use `jazari build ...` in a terminal for them.
+
+**Connections.** jazari works in the background, so the Build view shows what it is connected to.
+Three rows under the Now line each have a mark, `required` or `optional`, and a state, `OK`,
+`Missing` or `Check`. When a row is not OK, it shows the exact fix.
+
+| Row | Mark | OK when | Fix when it is not OK |
+|---|---|---|---|
+| Claude Code | required | a saved token is not skipped and has its secret stored | `claude setup-token`, then `jazari build claude add <name>` |
+| Telegram | optional | the bot in use has its token stored and a paired chat | `jazari build telegram add <name>`, then `jazari build telegram pair` |
+| Background | required | the supervisor runs | `S`, or `jazari build service install supervisor` |
+
+- **Claude Code.** A task runs on a saved Claude token. Without one, no task starts. The row
+  shows how many tokens are saved. It names the token that the next task runs on, which is the
+  first token that is not skipped and has its secret stored. It also says whether automatic
+  switching is on. With no token stored, jazari's own model calls use your own Claude Code login.
+  These calls sort your messages and run the discussions.
+- **Telegram.** It is optional. jazari sends nothing to Telegram until you save a bot and pair a
+  chat. The row names the bot in use and says whether its chat is paired. It also says whether
+  the supervisor or a bridge takes your messages now.
+- **Background.** The supervisor runs the tasks and takes your Telegram messages. The row says
+  how it runs: as a systemd user unit, as a launchd agent, or as a plain process. It also shows
+  the process id and the log file.
+
+`L` opens the Connections box over Needs you and the panes. The box lists every saved token and
+bot with its state, and the fix for each problem. It also shows these facts:
+
+- where jazari keeps its data, and whether `JAZARI_HOME` sets that folder
+- where the secrets live
+- how many of Claude Code's hook events have a jazari hook in `~/.claude/settings.json`
+- the supervisor's log path
+
+The box changes no setting. `↑↓`, `pgup` and `pgdn` scroll. `r` reads again. `S` starts or stops
+the supervisor. `L`, `q` or `esc` close the box. A screen with fewer than 22 rows shows one row
+with the three states instead of three rows.
+
+jazari reads the secret store and the service manager on its own thread. It reads every 20
+seconds, and again each time the supervisor starts or stops. So the screen never waits for them.
+
+`jazari build connections` prints the same facts, and `--format json` prints them for tools. It
+changes nothing. Its `ready` field is true only when every required row is OK.
 
 **Starting the supervisor from the Build view.** When the supervisor is stopped, the Now line says
 `Press S to start it`, and `S` is the first key in the footer.
