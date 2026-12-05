@@ -109,6 +109,10 @@ jazari build service status                # installed? running? where is the lo
 jazari build service uninstall             # stop and remove both; the logs stay
 ```
 
+`jazari uninstall` does the same for each installed service, after it removes the hooks. When
+it cannot stop a service, it still removes the hooks. Then it prints
+`jazari build service uninstall`, so that you can finish removing the services.
+
 - On macOS, each service is a LaunchAgent in `~/Library/LaunchAgents` (`jazari.bridge.plist`,
   `jazari.supervisor.plist`). On Linux, each one is a systemd user unit in
   `~/.config/systemd/user` (`jazari-bridge.service`, `jazari-supervisor.service`).

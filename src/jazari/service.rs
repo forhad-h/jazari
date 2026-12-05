@@ -402,19 +402,49 @@ pub fn install(e: &Env, parts: &[Part], out: &mut dyn FnMut(String)) -> anyhow::
     Ok(())
 }
 
+/// Stops `part` and removes its service file: whether it was stopped, and whether the file went.
+fn remove(e: &Env, part: Part) -> (bool, bool) {
+    let stopped = unload(e, part, true);
+    let removed = std::fs::remove_file(plist_path(&e.agents, part)).is_ok();
+    if SYSTEMD {
+        let _ = (e.launchctl)(&["daemon-reload".into()]);
+    }
+    (stopped, removed)
+}
+
 /// Stops and removes the LaunchAgents for `parts`. The logs are kept.
 pub fn uninstall(e: &Env, parts: &[Part], out: &mut dyn FnMut(String)) -> anyhow::Result<()> {
     unsupported(e)?;
     for &part in parts {
-        let path = plist_path(&e.agents, part);
-        let stopped = unload(e, part, true);
-        let removed = std::fs::remove_file(&path).is_ok();
-        if SYSTEMD {
-            let _ = (e.launchctl)(&["daemon-reload".into()]);
-        }
+        let (stopped, removed) = remove(e, part);
         out(if stopped || removed { format!("Removed the {}.", part.name()) } else { format!("The {} wasn't installed.", part.name()) });
     }
     Ok(())
+}
+
+/// The parts that have a service file now.
+pub fn installed(e: &Env) -> Vec<Part> {
+    Part::ALL.into_iter().filter(|&p| plist_path(&e.agents, p).exists()).collect()
+}
+
+/// Stops and removes every installed service, for `jazari uninstall`. It returns the parts that
+/// were removed. It fails, and says why, when the service manager can't be used, or when a service
+/// file is still there or a service still runs afterwards.
+pub fn remove_installed(e: &Env) -> anyhow::Result<Vec<Part>> {
+    let parts = installed(e);
+    if parts.is_empty() {
+        return Ok(parts);
+    }
+    unsupported(e)?;
+    for &part in &parts {
+        let (stopped, removed) = remove(e, part);
+        anyhow::ensure!(removed, "couldn't remove {}", plist_path(&e.agents, part).display());
+        if !stopped {
+            let (loaded, s) = state(e, part);
+            anyhow::ensure!(!(loaded && (s.running || s.pid.is_some())), "couldn't stop the {}", part.name());
+        }
+    }
+    Ok(parts)
 }
 
 /// After an update: starts each installed service again on this binary. A plist that this version

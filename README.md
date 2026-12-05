@@ -67,6 +67,10 @@ jazari watch status   # the same sessions as text
 
 Restart running Claude Code sessions after `install` so that they load the hooks.
 
+`jazari uninstall` removes the hooks and the status line. It also stops and removes jazari's
+background services, if you installed any. If that step fails, it prints the command to finish it:
+`jazari build service uninstall`.
+
 ## Quick start: build
 
 ```sh

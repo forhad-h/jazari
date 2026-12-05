@@ -114,10 +114,10 @@
   {
     "id": "uninstall",
     "question": "how do I uninstall jazari?",
-    "must": ["jazari uninstall"],
+    "must": ["jazari uninstall", "service"],
     "must_not": [],
     "max_steps": 4,
-    "rubric": "`jazari uninstall` removes jazari's hooks, skill and generated prompt files from `~/.claude/settings.json` and restores the status line. If background services were installed, `jazari build service uninstall` removes them. Does not invent a command that removes the binary."
+    "rubric": "`jazari uninstall` removes jazari's hooks, skill and generated prompt files from `~/.claude/settings.json` and restores the status line. It also stops and removes jazari's background services (the supervisor and the Telegram bridge), if any are installed. If that fails, `jazari uninstall` prints the command `jazari build service uninstall` to finish it. Does not invent a command that removes the binary."
   },
   {
     "id": "usage",

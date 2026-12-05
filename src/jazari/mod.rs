@@ -32,7 +32,7 @@ mod routine;
 mod sandbox;
 mod schedule;
 pub mod secrets;
-mod service;
+pub(crate) mod service;
 mod spinner;
 pub(crate) mod shell;
 mod store;

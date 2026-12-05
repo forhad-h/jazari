@@ -9,7 +9,7 @@ jazari install     # registers hooks + status line in ~/.claude/settings.json (t
 jazari install --no-statusline   # hooks only; context size is then estimated from transcripts
 jazari             # open the dashboard
 jazari claude      # start Claude Code here with the project's prompts and skills (see "Prompts and skills per project")
-jazari uninstall   # removes only jazari's hooks, skill and generated prompt files (your own prompts stay)
+jazari uninstall   # removes jazari's hooks, skill and generated prompt files (your own prompts stay), and stops and removes the background services
 jazari update      # install the latest version (shows current → latest and what's new) and add the hooks it brings
 jazari watch status      # live sessions: status, activity, context left and usage limits ("No live Claude Code sessions." when none)
 jazari watch report      # token usage by day, session, skill, project, model and agent
