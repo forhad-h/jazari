@@ -118,9 +118,9 @@ pub fn describe(items: &[&Item], home: &Path) -> Value {
     json!({ "items": list })
 }
 
-/// The verdicts in a `claude -p --output-format json` reply, by index into the batch.
+/// The verdicts in a `claude -p --output-format stream-json` reply, by index into the batch.
 fn parse(stdout: &[u8], count: usize) -> Result<Vec<(usize, Verdict)>, Option<String>> {
-    let v: Value = serde_json::from_slice(stdout).map_err(|_| Some("claude's output wasn't JSON".to_string()))?;
+    let v = crate::usage_guard::stream_result(stdout).ok_or_else(|| Some("claude's output wasn't JSON".to_string()))?;
     let result = v["result"].as_str().unwrap_or("");
     if v["is_error"].as_bool() == Some(true) {
         // None: the model was rejected, so the next one is tried.
@@ -188,7 +188,7 @@ pub fn judge(items: &[&Item]) -> Result<Vec<(String, Verdict)>, String> {
         if let Some(m) = &model {
             args.extend(["--model".into(), m.clone()]);
         }
-        args.extend(["--output-format", "json", "--json-schema", SCHEMA].map(String::from));
+        args.extend(["--output-format", "stream-json", "--verbose", "--json-schema", SCHEMA].map(String::from));
         args.extend(["--append-system-prompt-file".into(), system.to_string_lossy().into_owned()]);
         let mut cmd = Command::new(&program);
         cmd.args(&args).current_dir(&dir).env(crate::prompt_gen::MARKER_ENV, "1");
@@ -198,6 +198,7 @@ pub fn judge(items: &[&Item]) -> Result<Vec<(String, Verdict)>, String> {
             crate::share::RunError::Spawn(why) => format!("couldn't run claude: {why}"),
             crate::share::RunError::Cancelled => "cancelled".to_string(),
         })?;
+        crate::usage_guard::record_run_usage(&out.stdout);
         match parse(&out.stdout, items.len()) {
             Ok(verdicts) => {
                 save(items, &verdicts);
@@ -238,17 +239,17 @@ mod tests {
 
     #[test]
     fn verdicts_parse_and_unknown_refs_or_calls_are_dropped() {
-        let out = json!({ "structured_output": { "verdicts": [
+        let out = json!({ "type": "result", "structured_output": { "verdicts": [
             { "ref": "1", "call": "safe", "reason": "an older copy; src still exists" },
             { "ref": "2", "call": "delete it all", "reason": "x" },
             { "ref": "9", "call": "keep", "reason": "x" },
         ] } });
         let got = parse(out.to_string().as_bytes(), 2).unwrap();
         assert_eq!(got, [(0, Verdict { call: "safe".into(), reason: "an older copy; src still exists".into() })]);
-        let rejected = json!({ "is_error": true, "api_error_status": 404, "result": "model not found" });
+        let rejected = json!({ "type": "result", "is_error": true, "api_error_status": 404, "result": "model not found" });
         assert_eq!(parse(rejected.to_string().as_bytes(), 1), Err(None), "a rejected model tries the next");
         assert!(matches!(parse(b"nope", 1), Err(Some(_))));
-        let backwards = json!({ "result": "} then {" });
+        let backwards = json!({ "type": "result", "result": "} then {" });
         assert!(matches!(parse(backwards.to_string().as_bytes(), 1), Err(Some(_))), "no panic on a brace before the opening one");
     }
 

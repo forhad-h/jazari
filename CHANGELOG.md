@@ -10,7 +10,8 @@ GitHub release. Keep each bullet to one short line.
 - Help answers give one clear path to your goal, with no extra options, and say how to handle a token or a deletion safely
 - Help answers questions about a single key, such as "what does S do?"
 - The Telegram docs show how to create a bot safely, replace a bot, and what to do when a token leaks
-- The usage limit guard sees the usage of jazari's own Help chat and help eval runs
+- The usage limit guard sees the usage of jazari's own Claude runs, such as the Help chat and the help eval
+- A session that shows older, lower usage figures no longer hides a higher figure from the usage limit guard
 - At the usage block level, jazari starts no Help chat, share draft, clean judge or prompt draft
 - The help eval stops at the usage warning level and saves the cases that ran
 

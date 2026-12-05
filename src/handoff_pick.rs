@@ -164,7 +164,7 @@ pub fn model_input(handoff: &str, project: &str, lib: &[Rule], have: &[String]) 
 /// The keys and reasons in the model's answer, checked strictly against the schema, the library
 /// and the set the session has already. Any other shape is an error.
 pub fn parse_answer(stdout: &[u8], lib: &[Rule], have: &[String]) -> Result<Vec<(String, String)>, String> {
-    let outer: Value = serde_json::from_slice(stdout).map_err(|_| "the model's output wasn't JSON".to_string())?;
+    let outer = crate::usage_guard::stream_result(stdout).ok_or_else(|| "the model's output wasn't JSON".to_string())?;
     if outer["is_error"].as_bool() == Some(true) {
         let why = outer["result"].as_str().unwrap_or("no details").lines().next().unwrap_or("no details");
         return Err(format!("the model returned an error: {why}"));
@@ -232,7 +232,7 @@ pub fn claude_runner(data: &Path) -> impl Fn(&str, Duration) -> Result<Vec<u8>, 
         let program = std::env::var_os("JAZARI_CLAUDE").filter(|p| !p.is_empty()).unwrap_or_else(|| "claude".into());
         let mut cmd = std::process::Command::new(&program);
         cmd.args(["-p", "--safe-mode", "--no-session-persistence", "--tools", "", "--max-turns", "3", "--model", MODEL])
-            .args(["--output-format", "json", "--json-schema", SCHEMA, "--system-prompt", INSTRUCTIONS])
+            .args(["--output-format", "stream-json", "--verbose", "--json-schema", SCHEMA, "--system-prompt", INSTRUCTIONS])
             .current_dir(&dir)
             .env(crate::prompt_gen::MARKER_ENV, "1");
         let cancel = std::sync::atomic::AtomicBool::new(false);
@@ -242,6 +242,7 @@ pub fn claude_runner(data: &Path) -> impl Fn(&str, Duration) -> Result<Vec<u8>, 
             crate::share::RunError::Timeout => format!("the model took longer than {} seconds", wait.as_secs()),
             crate::share::RunError::Cancelled => "cancelled".into(),
         })?;
+        crate::usage_guard::record_run_usage(&out.stdout);
         if out.stdout.is_empty() && !out.success {
             let stderr = String::from_utf8_lossy(&out.stderr);
             return Err(format!("claude failed: {}", stderr.lines().next().unwrap_or("no details")));
@@ -389,7 +390,7 @@ mod tests {
             answer(json!({ "add": [{ "key": "chrome-testing", "reason": "x", "body": "new prompt text" }] })),
             answer(json!({ "add": [{ "key": 3, "reason": "x" }] })),
             answer(json!(["chrome-testing"])),
-            json!({ "is_error": true, "result": "overloaded" }).to_string().into_bytes(),
+            json!({ "type": "result", "is_error": true, "result": "overloaded" }).to_string().into_bytes(),
         ] {
             assert!(parse_answer(&bad, &lib(), &have).is_err(), "{}", String::from_utf8_lossy(&bad));
         }

@@ -142,18 +142,29 @@ fn readings(dir: &Path, now: f64) -> Vec<StatusSnapshot> {
         .collect()
 }
 
-/// The usage the guard acts on: the windows of the newest reading that has usage limits. The
-/// limits belong to the account, so the newest reading of any session counts. A reading older than
-/// [`FRESH_SECS`] counts for nothing, and so does a window whose reset time has passed.
+/// The usage the guard acts on, for each kind of window. The limits belong to the account, so the
+/// readings of every session count. The newest reading of a kind names the current window, by its
+/// reset time. Usage in one window only grows until its reset. So the window's figure is the
+/// highest one among the readings with that reset time. A session that renders its status line
+/// again shows the figures from its own last reply, and these can be lower than a newer figure
+/// from another session. A reading older than [`FRESH_SECS`] counts for nothing, and so does a
+/// window whose reset time has passed.
 pub fn trusted(snaps: &[StatusSnapshot], now: f64) -> Vec<Window> {
-    let Some(snap) = snaps.iter().filter(|s| s.five_hour.is_some() || s.seven_day.is_some()).max_by(|a, b| a.ts.total_cmp(&b.ts)) else {
-        return Vec::new();
+    // The status line names no account. A tight match on the reset time keeps the readings of two
+    // accounts apart, unless their windows reset in the same minute.
+    const SAME_RESET_SECS: f64 = 60.0;
+    let fresh: Vec<&StatusSnapshot> = snaps.iter().filter(|s| now - s.ts <= FRESH_SECS && s.ts - now <= 60.0).collect();
+    let window = |kind: Kind, get: fn(&StatusSnapshot) -> Option<RateWindow>| -> Option<Window> {
+        let all: Vec<(f64, RateWindow)> = fresh.iter().filter_map(|s| get(s).map(|w| (s.ts, w))).collect();
+        let reset = all.iter().max_by(|a, b| a.0.total_cmp(&b.0))?.1.resets_at;
+        let same = |r: Option<f64>| match (r, reset) {
+            (Some(a), Some(b)) => (a - b).abs() < SAME_RESET_SECS,
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        let (at, w) = all.iter().filter(|(_, w)| same(w.resets_at)).max_by(|a, b| a.1.used_pct.total_cmp(&b.1.used_pct))?;
+        Some(Window { kind, used_pct: w.used_pct, resets_at: w.resets_at, at: *at })
     };
-    if now - snap.ts > FRESH_SECS || snap.ts - now > 60.0 {
-        return Vec::new();
-    }
-    let window = |kind, w: Option<RateWindow>| w.map(|w| Window { kind, used_pct: w.used_pct, resets_at: w.resets_at, at: snap.ts });
-    [window(Kind::FiveHour, snap.five_hour), window(Kind::SevenDay, snap.seven_day)]
+    [window(Kind::FiveHour, |s| s.five_hour), window(Kind::SevenDay, |s| s.seven_day)]
         .into_iter()
         .flatten()
         .filter(|w| w.resets_at.is_none_or(|r| r > now))
@@ -213,8 +224,12 @@ pub fn stream_result(stdout: &[u8]) -> Option<Value> {
 }
 
 /// Saves the usage from the last `rate_limit_event` of a stream-json reply. The guard trusts this
-/// reading like a status line report.
+/// reading like a status line report. Tests never write it, because the status folder is the real
+/// one in a test.
 pub fn record_run_usage(stdout: &[u8]) {
+    if cfg!(test) {
+        return;
+    }
     if let Some(limits) = stream_limits(stdout) {
         let _ = save_run_reading(&crate::statusline::status_dir(), &limits, crate::now());
     }
@@ -410,12 +425,32 @@ mod tests {
         vec![Window { kind: Kind::FiveHour, used_pct: pct, resets_at: Some(resets_at), at: NOW }]
     }
 
+    fn pcts(windows: &[Window]) -> Vec<(Kind, f64)> {
+        windows.iter().map(|w| (w.kind, w.used_pct)).collect()
+    }
+
     #[test]
-    fn the_newest_reading_of_any_session_counts() {
-        let old = snap(NOW - 120.0, Some((99.0, NOW + 3600.0)), None);
-        let new = snap(NOW - 10.0, Some((40.0, NOW + 3600.0)), Some((60.0, NOW + 86_400.0)));
-        let got = trusted(&[old, new.clone(), StatusSnapshot { ts: NOW, ..Default::default() }], NOW);
-        assert_eq!(got.iter().map(|w| (w.kind, w.used_pct)).collect::<Vec<_>>(), [(Kind::FiveHour, 40.0), (Kind::SevenDay, 60.0)], "a report without limits is skipped");
+    fn the_newest_window_of_any_session_counts() {
+        // A new 5-hour window began: the newest reading names a later reset, and the older window
+        // counts for nothing, even with a higher figure.
+        let old = snap(NOW - 120.0, Some((99.0, NOW + 600.0)), None);
+        let new = snap(NOW - 10.0, Some((4.0, NOW + 18_000.0)), Some((60.0, NOW + 86_400.0)));
+        let got = trusted(&[old, new, StatusSnapshot { ts: NOW, ..Default::default() }], NOW);
+        assert_eq!(pcts(&got), [(Kind::FiveHour, 4.0), (Kind::SevenDay, 60.0)], "a report without limits is skipped");
+    }
+
+    #[test]
+    fn a_lower_re_render_does_not_hide_a_higher_reading_of_the_same_window() {
+        // Usage in one window only grows until its reset. A session that renders its status line
+        // again shows the figures from its own last reply, which can be older than another reading.
+        let high = snap(NOW - 120.0, Some((95.0, NOW + 3600.0)), Some((41.0, NOW + 86_400.0)));
+        let rerender = snap(NOW - 10.0, Some((60.0, NOW + 3600.0)), Some((40.0, NOW + 86_400.0)));
+        let got = trusted(&[high, rerender.clone()], NOW);
+        assert_eq!(pcts(&got), [(Kind::FiveHour, 95.0), (Kind::SevenDay, 41.0)]);
+        assert_eq!(got[0].at, NOW - 120.0, "the window says when its figure was reported");
+        // A higher reading older than the freshness limit counts for nothing.
+        let old = snap(NOW - FRESH_SECS - 1.0, Some((95.0, NOW + 3600.0)), None);
+        assert_eq!(pcts(&trusted(&[old, rerender], NOW)), [(Kind::FiveHour, 60.0), (Kind::SevenDay, 40.0)]);
     }
 
     #[test]
@@ -428,6 +463,11 @@ mod tests {
         let got = trusted(&[snap(NOW - 60.0, Some((99.0, NOW - 1.0)), Some((50.0, NOW + 86_400.0)))], NOW);
         assert_eq!(got.iter().map(|w| w.kind).collect::<Vec<_>>(), [Kind::SevenDay]);
         assert!(trusted(&[], NOW).is_empty());
+        // The newest reading says that the window has reset: a higher figure from before counts for
+        // nothing.
+        let before = snap(NOW - 300.0, Some((99.0, NOW - 1.0)), None);
+        let after = snap(NOW - 30.0, Some((97.0, NOW - 1.0)), None);
+        assert!(trusted(&[before, after], NOW).is_empty());
     }
 
     #[test]
