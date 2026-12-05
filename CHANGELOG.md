@@ -13,6 +13,13 @@ GitHub release. Keep each bullet to one short line.
 - jazari keeps a change that you save to `~/.claude/settings.json` while it edits the file
 - A Claude Code session can run `jazari install` and any `--help` without a prompt; `jazari uninstall` still asks
 
+## 1.1.17 - 2026-12-05
+
+- `S` in the Build view starts and stops all of jazari's work: the tasks and Telegram in both directions
+- On Linux, the supervisor runs as a systemd user service, so it keeps running after the dashboard closes
+- Add Claude tokens and Telegram bots, choose the one in use, and pair a Telegram chat in the settings view (`,`)
+- On Linux, secrets go to GNOME Keyring or KWallet directly, with no `secret-tool` to install
+
 ## 1.1.16 - 2026-12-05
 
 - `jazari update` works when the GitHub API refuses requests because of its hourly limit

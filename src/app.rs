@@ -1802,6 +1802,7 @@ impl App {
             || self.rules_picker.as_ref().is_some_and(|p| p.deleting.is_some())
             || (self.view == View::Clean && self.clean.as_ref().is_some_and(|c| c.confirm.is_some()))
             || (self.view == View::Build && self.build.as_ref().is_some_and(|b| b.asking()))
+            || (self.view == View::Settings && self.settings.as_ref().is_some_and(|s| s.popup_open()))
     }
 
     /// Handles one key press. The Help window takes every key while open; after it, the share view
@@ -1865,6 +1866,13 @@ impl App {
                 self.build = None;
                 self.view = View::List;
             }
+            return Action::None;
+        }
+        // A form in the settings view gets every key, so a name or a token can hold `q` and `?`.
+        if self.view == View::Settings
+            && let Some(settings) = self.settings.as_mut().filter(|s| s.popup_open())
+        {
+            settings.on_key_event(key);
             return Action::None;
         }
         // Esc dismisses a badge note before it does anything else.
@@ -2269,6 +2277,10 @@ pub fn run() -> anyhow::Result<()> {
                             && let Some(build) = app.build.as_mut()
                         {
                             build.on_paste(&text);
+                        } else if app.view == View::Settings
+                            && let Some(settings) = app.settings.as_mut()
+                        {
+                            settings.on_paste(&text);
                         }
                     }
                     Event::Key(key) if key.kind == KeyEventKind::Press => match app.on_key(key) {
