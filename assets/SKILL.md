@@ -65,7 +65,7 @@ Only stop or interrupt another session when the user asks.
 
 jazari asks the user (Claude Code's permission prompt) before a session runs a jazari command that
 stops, interrupts or ends a session, removes items with `clean --run` or `clean --quick`, changes a guard or setting,
-pauses, updates or installs jazari, or edits jazari's data folder. If the user declines, don't look
+pauses, updates or uninstalls jazari, or edits jazari's data folder. If the user declines, don't look
 for another way. `jazari watch actions --format json` shows what jazari did and refused.
 
 ## Build task reports: why a jazari task went the way it did

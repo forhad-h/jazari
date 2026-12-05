@@ -11,6 +11,7 @@ GitHub release. Keep each bullet to one short line.
 - `L` in the Build view opens the Connections box: every saved token and bot, how the supervisor runs, its log, and where jazari keeps its data and hooks
 - `jazari build connections` prints the same facts, and `--format json` prints them for tools
 - jazari keeps a change that you save to `~/.claude/settings.json` while it edits the file
+- A Claude Code session can run `jazari install` and any `--help` without a prompt; `jazari uninstall` still asks
 
 ## 1.1.16 - 2026-12-05
 
