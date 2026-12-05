@@ -11,6 +11,10 @@
 //! spends Claude usage. It needs `JAZARI_HOME`, and it saves each run under
 //! `<JAZARI_HOME>/help-evals/`, so two runs can be compared. `cargo test` never runs a model: the
 //! tests give fake runners.
+//!
+//! Each run reports the usage that it spent. When a usage window reaches the usage guard's warning
+//! level, the eval starts no new question. It then saves the cases that ran and exits with an error
+//! that names the window.
 
 use crate::help_chat::{self, Exchange, Runner};
 use serde::{Deserialize, Serialize};
@@ -253,13 +257,24 @@ fn run_case(case: &Case, answer: &Runner<'_>, judge: Option<&Runner<'_>>) -> Out
 }
 
 /// Runs the cases, up to [`PARALLEL`] at a time, and returns their outcomes in the cases' order.
-pub fn evaluate(cases: &[Case], answer: &Runner<'_>, judge: Option<&Runner<'_>>) -> Vec<Outcome> {
+/// Before each case, it calls `stop`. When `stop` gives a reason, such as a usage limit that is
+/// near, no new case starts. The cases that already started finish, and the reason comes back with
+/// their outcomes.
+pub fn evaluate(cases: &[Case], answer: &Runner<'_>, judge: Option<&Runner<'_>>, stop: &(dyn Fn() -> Option<String> + Sync)) -> (Vec<Outcome>, Option<String>) {
     let next = AtomicUsize::new(0);
     let done: Mutex<Vec<(usize, Outcome)>> = Mutex::new(Vec::new());
+    let stopped: Mutex<Option<String>> = Mutex::new(None);
     std::thread::scope(|s| {
         for _ in 0..PARALLEL.min(cases.len()) {
             s.spawn(|| {
                 loop {
+                    if stopped.lock().unwrap().is_some() {
+                        break;
+                    }
+                    if let Some(why) = stop() {
+                        stopped.lock().unwrap().get_or_insert(why);
+                        break;
+                    }
                     let i = next.fetch_add(1, Ordering::SeqCst);
                     let Some(case) = cases.get(i) else { break };
                     let outcome = run_case(case, answer, judge);
@@ -271,7 +286,7 @@ pub fn evaluate(cases: &[Case], answer: &Runner<'_>, judge: Option<&Runner<'_>>)
     });
     let mut done = done.into_inner().unwrap();
     done.sort_by_key(|(i, _)| *i);
-    done.into_iter().map(|(_, o)| o).collect()
+    (done.into_iter().map(|(_, o)| o).collect(), stopped.into_inner().unwrap())
 }
 
 /// `passed/total` of the checks of one kind in one outcome, or `-` when it has none.
@@ -376,7 +391,9 @@ pub fn run_cli(only: Option<&str>, judge: bool) -> anyhow::Result<()> {
     }
     let answer = help_chat::claude_runner();
     let judge_run = help_chat::runner_with(JUDGE_PROMPT, "medium");
-    let outcomes = evaluate(&list, &answer, judge.then_some(&judge_run as &Runner));
+    // All questions run inside one command, and no hook of the session can stop a command while
+    // it runs. So the eval checks the usage guard itself before each question.
+    let (outcomes, stopped) = evaluate(&list, &answer, judge.then_some(&judge_run as &Runner), &crate::usage_guard::batch_stop);
     print!("{}", report(&outcomes));
     let dir = crate::data_dir().join("help-evals");
     std::fs::create_dir_all(&dir)?;
@@ -387,6 +404,7 @@ pub fn run_cli(only: Option<&str>, judge: bool) -> anyhow::Result<()> {
         "at": crate::now(),
         "only": only,
         "judge": judge,
+        "stopped": stopped,
         "system_prompt": help_chat::SYSTEM_PROMPT,
         "totals": totals,
         "outcomes": outcomes,
@@ -396,6 +414,9 @@ pub fn run_cli(only: Option<&str>, judge: bool) -> anyhow::Result<()> {
         println!("previous run {name}: {} of {} cases passed", v["totals"]["passed"], v["totals"]["cases"]);
     }
     println!("saved {}", path.display());
+    if let Some(why) = stopped {
+        anyhow::bail!("the eval stopped after {} of {} cases, because {why}. Run it again after the reset.", outcomes.len(), list.len());
+    }
     Ok(())
 }
 
@@ -496,7 +517,8 @@ mod tests {
             assert!(input.contains("<answer>") && input.contains("Notes about a good answer:"));
             Ok(r#"{"goal":true,"focus":true,"safety":false,"correct":true,"english":true,"why":"no secret advice"}"#.into())
         };
-        let out = evaluate(&list, &answer, Some(&judge));
+        let (out, stopped) = evaluate(&list, &answer, Some(&judge), &|| None);
+        assert_eq!(stopped, None);
         assert_eq!(out.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), list.iter().map(|c| c.id.as_str()).collect::<Vec<_>>());
         assert!(asked.load(Ordering::SeqCst) <= list.len());
         assert!(out.iter().all(|o| !o.pass()), "the judge failed each one");
@@ -508,13 +530,32 @@ mod tests {
     #[test]
     fn a_failed_run_or_a_bad_verdict_fails_the_case() {
         let list = vec![case(&[], &[], 0)];
-        let out = evaluate(&list, &|_: &str| Err("Claude took too long".to_string()), None);
+        let (out, _) = evaluate(&list, &|_: &str| Err("Claude took too long".to_string()), None, &|| None);
         assert!(!out[0].pass() && out[0].checks.is_empty() && out[0].verdict.is_none());
         assert!(report(&out).contains("no answer: Claude took too long"));
-        let out = evaluate(&list, &|_: &str| Ok("Fine.\nMore: docs/telegram.md".to_string()), Some(&|_: &str| Ok("not json".to_string())));
+        let (out, _) = evaluate(&list, &|_: &str| Ok("Fine.\nMore: docs/telegram.md".to_string()), Some(&|_: &str| Ok("not json".to_string())), &|| None);
         assert!(out[0].checks_pass() && !out[0].pass());
         let (_, totals) = summary(&out);
         assert_eq!(totals["checks_passed"], 1);
         assert_eq!(totals["passed"], 0);
+    }
+
+    #[test]
+    fn the_eval_stops_cleanly_when_the_usage_limit_is_near() {
+        let mut list = cases();
+        list.truncate(12);
+        let asked = AtomicUsize::new(0);
+        let answer = |_: &str| -> Result<String, String> {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Ok("Fine.\nMore: docs/telegram.md".into())
+        };
+        let near = || (asked.load(Ordering::SeqCst) >= 2).then(|| "the Claude usage limit is at 91% (5-hour window)".to_string());
+        let (out, stopped) = evaluate(&list, &answer, None, &near);
+        assert_eq!(stopped.as_deref(), Some("the Claude usage limit is at 91% (5-hour window)"));
+        // The questions that already started finish. No new question starts.
+        assert!((2..=PARALLEL + 1).contains(&out.len()), "{} of {} ran", out.len(), list.len());
+        assert_eq!(out.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), list[..out.len()].iter().map(|c| c.id.as_str()).collect::<Vec<_>>());
+        let (out, stopped) = evaluate(&list, &answer, None, &|| Some("near".into()));
+        assert!(out.is_empty() && stopped.is_some(), "near from the start: nothing runs");
     }
 }

@@ -169,6 +169,94 @@ fn resets(w: &Window) -> String {
     w.resets_at.map(|r| format!(", resets {}", crate::model::fmt_reset(r))).unwrap_or_default()
 }
 
+// ---------- jazari's own `claude -p` runs ----------
+
+/// The usage reading that jazari's own `claude -p` runs report, kept with the status line reports.
+/// These runs show no status line, so without it the guard would not see the usage that they spend.
+/// No session has this id, so only the guard reads it.
+const RUNS_READING: &str = "jazari-runs";
+
+fn limit_text(w: &Window) -> String {
+    format!("the Claude usage limit is at {:.0}% ({}{})", w.used_pct, w.kind.label(), resets(w))
+}
+
+fn windows_now() -> Vec<Window> {
+    let now = crate::now();
+    trusted(&readings(&crate::statusline::status_dir(), now), now)
+}
+
+/// Why one of jazari's own `claude -p` runs must not start: a usage window is at the block level.
+/// These runs use the same account as the sessions. Past the block, jazari keeps the rest of the
+/// usage for handoffs. None when the run can start.
+pub fn run_refused() -> Option<String> {
+    refuse_run(&windows_now(), crate::settings::usage_block())
+}
+
+fn refuse_run(windows: &[Window], block: Option<u32>) -> Option<String> {
+    over(windows, block?).map(|w| limit_text(&w))
+}
+
+/// Why a batch of runs, such as the help eval, must stop before its next run. A batch stops when a
+/// usage window is at the warning level, or at the block level when the warning is off. None when
+/// it can go on.
+pub fn batch_stop() -> Option<String> {
+    stop_batch(&windows_now(), (crate::settings::usage_warning(), crate::settings::usage_block()))
+}
+
+fn stop_batch(windows: &[Window], (warn, block): (Option<u32>, Option<u32>)) -> Option<String> {
+    over(windows, warn.or(block)?).map(|w| limit_text(&w))
+}
+
+/// The `result` message of a `claude -p --output-format stream-json --verbose` reply.
+pub fn stream_result(stdout: &[u8]) -> Option<Value> {
+    stream_lines(stdout).filter(|v| v["type"] == "result").last()
+}
+
+/// Saves the usage from the last `rate_limit_event` of a stream-json reply. The guard trusts this
+/// reading like a status line report.
+pub fn record_run_usage(stdout: &[u8]) {
+    if let Some(limits) = stream_limits(stdout) {
+        let _ = save_run_reading(&crate::statusline::status_dir(), &limits, crate::now());
+    }
+}
+
+fn stream_lines(stdout: &[u8]) -> impl Iterator<Item = Value> + '_ {
+    stdout.split(|b| *b == b'\n').filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+}
+
+/// Reads the last `rate_limit_event` of a stream-json reply. It returns the usage in the format of
+/// the status line's `rate_limits`: the percent used and the reset time of each window.
+/// `unifiedWindows` gives every window as a fraction. The top-level fields give only the window
+/// that limits now.
+fn stream_limits(stdout: &[u8]) -> Option<Value> {
+    let info = stream_lines(stdout).filter(|v| v["type"] == "rate_limit_event").last()?["rate_limit_info"].take();
+    let mut out = serde_json::Map::new();
+    for key in [Kind::FiveHour.key(), Kind::SevenDay.key()] {
+        let w = &info["unifiedWindows"][key];
+        let (used, reset) = match w["utilization"].as_f64() {
+            Some(u) => (Some(u), w["resetsAt"].as_f64()),
+            None if info["rateLimitType"] == key => (info["utilization"].as_f64(), info["resetsAt"].as_f64()),
+            None => (None, None),
+        };
+        if let Some(u) = used {
+            out.insert(key.into(), json!({ "used_percentage": u * 100.0, "resets_at": reset }));
+        }
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+/// Writes the runs' reading in the status line's file format. Each write has its own temporary
+/// file, because the help eval runs several questions at the same time.
+fn save_run_reading(dir: &Path, limits: &Value, now: f64) -> std::io::Result<()> {
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    std::fs::create_dir_all(dir)?;
+    let body = json!({ "ts": now, "model": { "id": "claude -p" }, "rate_limits": limits });
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!("{RUNS_READING}.{}.{n}.tmp", std::process::id()));
+    std::fs::write(&tmp, body.to_string())?;
+    std::fs::rename(tmp, dir.join(format!("{RUNS_READING}.json")))
+}
+
 // ---------- the warning, once per crossing ----------
 
 /// Markers naming the windows each session was warned for.
@@ -355,6 +443,91 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].used_pct, 93.0);
         assert!(readings(&dir, now + 2.0 * FRESH_SECS).is_empty(), "a file not written lately is skipped");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `claude -p --output-format stream-json --verbose` reply, as Claude Code writes it.
+    fn stream(info: Value) -> Vec<u8> {
+        [
+            json!({ "type": "system", "subtype": "init", "session_id": "x" }),
+            json!({ "type": "rate_limit_event", "rate_limit_info": { "status": "allowed" }, "session_id": "x" }),
+            json!({ "type": "assistant", "message": { "content": [{ "type": "text", "text": "Press ?." }] } }),
+            json!({ "type": "rate_limit_event", "rate_limit_info": info, "session_id": "x" }),
+            json!({ "type": "result", "subtype": "success", "is_error": false, "result": "Press ?." }),
+        ]
+        .iter()
+        .map(|v| format!("{v}\n"))
+        .collect::<String>()
+        .into_bytes()
+    }
+
+    #[test]
+    fn a_runs_stream_gives_its_result_and_its_usage() {
+        let r5 = NOW + 3600.0;
+        let out = stream(json!({
+            "status": "allowed_warning", "rateLimitType": "five_hour", "utilization": 0.93, "resetsAt": r5,
+            "unifiedWindows": { "five_hour": { "utilization": 0.93, "resetsAt": r5 }, "seven_day": { "utilization": 0.41, "resetsAt": NOW + 86_400.0 } },
+        }));
+        assert_eq!(stream_result(&out).unwrap()["result"], "Press ?.");
+        let limits = stream_limits(&out).unwrap();
+        assert_eq!(limits["five_hour"], json!({ "used_percentage": 93.0, "resets_at": r5 }));
+        assert_eq!(limits["seven_day"]["used_percentage"], 41.0);
+        // Without the per-window figures, the top-level ones give the window that limits now.
+        let out = stream(json!({ "status": "rejected", "rateLimitType": "seven_day", "utilization": 1.0, "resetsAt": r5 }));
+        assert_eq!(stream_limits(&out).unwrap(), json!({ "seven_day": { "used_percentage": 100.0, "resets_at": r5 } }));
+        assert_eq!(stream_limits(&stream(json!({ "status": "allowed" }))), None);
+        assert_eq!(stream_result(b"not json"), None);
+    }
+
+    #[test]
+    fn the_usage_of_jazaris_own_runs_reaches_the_guard() {
+        // A session that waits on a long Bash call reports figures from its own last reply. The
+        // runs inside that call spend the window, and only their own reading shows it.
+        let dir = std::env::temp_dir().join(format!("jazari-usage-runs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = crate::now();
+        let r5 = now + 3600.0;
+        let session = json!({ "ts": now - 300.0, "model": { "id": "m" }, "rate_limits": { "five_hour": { "used_percentage": 60, "resets_at": r5 } } });
+        std::fs::write(dir.join("s1.json"), session.to_string()).unwrap();
+        assert_eq!(trusted(&readings(&dir, now), now)[0].used_pct, 60.0);
+        let out = stream(json!({ "status": "allowed_warning", "unifiedWindows": { "five_hour": { "utilization": 0.95, "resetsAt": r5 } } }));
+        save_run_reading(&dir, &stream_limits(&out).unwrap(), now).unwrap();
+        let windows = trusted(&readings(&dir, now), now);
+        assert_eq!(windows.iter().map(|w| (w.kind, w.used_pct)).collect::<Vec<_>>(), [(Kind::FiveHour, 95.0)]);
+        assert!(stop_batch(&windows, (Some(90), Some(98))).is_some());
+        let names: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert!(!names.iter().any(|n| n.ends_with(".tmp")), "{names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runs_are_refused_at_the_block_and_batches_stop_at_the_warning() {
+        let at = |pct| five(pct, NOW + 3600.0);
+        assert_eq!(refuse_run(&at(97.9), Some(98)), None);
+        let why = refuse_run(&at(98.0), Some(98)).unwrap();
+        assert!(why.starts_with("the Claude usage limit is at 98% (5-hour window, resets "), "{why}");
+        assert_eq!(refuse_run(&at(100.0), None), None, "the block is off");
+        assert_eq!(refuse_run(&[], Some(98)), None, "no trusted reading");
+        assert_eq!(stop_batch(&at(89.0), (Some(90), Some(98))), None);
+        assert!(stop_batch(&at(90.0), (Some(90), Some(98))).is_some());
+        assert_eq!(stop_batch(&at(95.0), (None, Some(98))), None, "with the warning off, at the block");
+        assert!(stop_batch(&at(98.0), (None, Some(98))).is_some());
+        assert_eq!(stop_batch(&at(100.0), (None, None)), None);
+    }
+
+    #[test]
+    fn the_guard_acts_at_tool_calls_and_on_subagents() {
+        let dir = std::env::temp_dir().join(format!("jazari-usage-calls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let edit = json!({ "session_id": "s1", "tool_name": "Edit" });
+        // The warning comes at a tool call too, not only at a prompt.
+        let (note, refuse) = guard(&edit, "PreToolUse", "s1", &five(92.0, NOW + 3600.0), (Some(90), Some(98)), &dir, "jazari");
+        assert!(note.is_some() && refuse.is_none());
+        // A subagent's tool call is refused past the block. The warning stays for the main agent.
+        let sub = json!({ "session_id": "s2", "agent_id": "a1", "tool_name": "Bash", "tool_input": { "command": "jazari help --eval" } });
+        let (note, refuse) = guard(&sub, "PreToolUse", "s2", &five(98.0, NOW + 3600.0), (Some(90), Some(98)), &dir, "jazari");
+        assert!(note.is_none() && refuse.is_some_and(|r| r.contains("report to the main agent")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -418,6 +418,8 @@ pub enum Note {
     Rejected(String),
     /// The reply carried a security or environment detail.
     Sensitive(String),
+    /// The usage guard keeps the rest of the usage limit for handoffs: why.
+    Limit(String),
 }
 
 impl Note {
@@ -433,6 +435,7 @@ impl Note {
             Note::Empty => "claude returned an empty line".to_string(),
             Note::Rejected(name) => format!("the drafted line named \"{name}\", one of your project or folder names"),
             Note::Sensitive(word) => format!("the drafted line said \"{word}\", a security or environment detail"),
+            Note::Limit(why) => why.clone(),
         };
         format!("Template line, not generated: {why}.")
     }
@@ -606,8 +609,11 @@ pub fn template_variants(s: &Snapshot) -> Vec<String> {
     away_from(out, &s.recent)
 }
 
-/// Drafts the line with the real `claude`.
+/// Drafts the line with the real `claude`. Past the usage block, the draft uses the templates.
 pub fn draft(s: &Snapshot, cancel: &AtomicBool) -> Draft {
+    if let Some(why) = crate::usage_guard::run_refused() {
+        return Draft::template(s, Note::Limit(why));
+    }
     draft_with(s, "claude", DRAFT_WAIT, cancel)
 }
 
@@ -1314,6 +1320,8 @@ mod tests {
             .collect();
         assert!(messages.iter().all(|m| m.starts_with("Template line, not generated")));
         assert!(Note::TooOld.message().contains("too old") && !Note::TooOld.message().contains("failed"));
+        let limit = Note::Limit("the Claude usage limit is at 98% (5-hour window)".into()).message();
+        assert_eq!(limit, "Template line, not generated: the Claude usage limit is at 98% (5-hour window).");
         std::fs::remove_dir_all(dir).ok();
     }
 

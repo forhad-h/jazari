@@ -303,8 +303,11 @@ fn program() -> std::ffi::OsString {
     std::env::var_os(PROGRAM_ENV).filter(|p| !p.is_empty()).unwrap_or_else(|| "claude".into())
 }
 
-/// Writes a draft with the real `claude` and the configured model.
+/// Writes a draft with the real `claude` and the configured model. Past the usage block no run starts.
 pub fn generate(req: &Request, cancel: &AtomicBool) -> Result<Draft, String> {
+    if let Some(why) = crate::usage_guard::run_refused() {
+        return Err(format!("jazari didn't ask Claude: {why}"));
+    }
     generate_with(&program(), &crate::settings::generator_model(), &crate::data_dir(), req, WAIT, cancel)
 }
 

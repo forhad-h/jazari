@@ -166,10 +166,14 @@ pub fn candidates(items: &[Item]) -> Vec<&Item> {
     items.iter().filter(|i| i.tier == Tier::C && i.action != Action::None).collect()
 }
 
-/// Asks Claude about `items`, saves and returns the verdicts by item id.
+/// Asks Claude about `items`, saves and returns the verdicts by item id. Past the usage block no
+/// run starts.
 pub fn judge(items: &[&Item]) -> Result<Vec<(String, Verdict)>, String> {
     if items.is_empty() {
         return Ok(Vec::new());
+    }
+    if let Some(why) = crate::usage_guard::run_refused() {
+        return Err(format!("jazari didn't ask Claude: {why}"));
     }
     let program = std::env::var_os("JAZARI_CLAUDE").filter(|p| !p.is_empty()).unwrap_or_else(|| "claude".into());
     let home = dirs::home_dir().unwrap_or_default();

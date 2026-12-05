@@ -220,9 +220,13 @@ pub fn add_extras(pick: &mut Pick, handoff: &str, project: &str, lib: &[Rule], r
 }
 
 /// The real runner: one isolated `claude -p` run with the fast model, as `prompt_gen` runs its
-/// drafts (no user context, no transcript, hidden from the dashboard).
+/// drafts (no user context, no transcript, hidden from the dashboard). Past the usage block no run
+/// starts.
 pub fn claude_runner(data: &Path) -> impl Fn(&str, Duration) -> Result<Vec<u8>, String> + '_ {
     move |input: &str, wait: Duration| {
+        if let Some(why) = crate::usage_guard::run_refused() {
+            return Err(why);
+        }
         let dir = data.join("generator");
         std::fs::create_dir_all(&dir).map_err(|e| format!("couldn't create {}: {e}", dir.display()))?;
         let program = std::env::var_os("JAZARI_CLAUDE").filter(|p| !p.is_empty()).unwrap_or_else(|| "claude".into());

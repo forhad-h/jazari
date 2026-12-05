@@ -63,6 +63,20 @@ window and its reset time. It also says how to go on: wait for the reset, or swi
 with `/login`. Subagents are refused too, because they use the same account. The block never applies
 after the window resets.
 
+### jazari's own Claude runs
+
+jazari also runs `claude -p` itself. Examples are the Help chat, the help eval, share drafts, the
+clean judge and prompt drafts. These runs use the same account as your sessions, but they show no
+status line. So the Help chat and the help eval save the usage that each run reports. The guard
+reads this usage like a status line report. At the block level, none of these runs starts. Then
+the place that asked for the run says that the usage limit is near.
+
+The help eval (`jazari help --eval`) tests the Help chat with many questions inside one command.
+No hook can stop a command while it runs, so the eval checks the guard before each question. When
+a window reaches the warning level, the eval starts no new question. It saves the cases that ran
+and exits with an error that names the window. With `JAZARI_HOME` set, the eval reads the levels
+and the usage in that folder.
+
 ```sh
 jazari watch usage-guard              # the usage, when each window resets, and the two levels
 jazari watch usage-guard --format json
