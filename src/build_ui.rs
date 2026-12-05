@@ -108,7 +108,7 @@ pub fn draw(f: &mut Frame, area: Rect, v: &BuildView) {
         }
     }
     if let Some(r) = &v.reply {
-        draw_reply(f, panes, r);
+        draw_reply(f, panes, r, &crate::keys::ranked(v.keys()));
     }
     if v.conn_open {
         // Over Needs you and the panes, so that the three rows above it stay in view.
@@ -177,8 +177,9 @@ fn draw_connections_box(f: &mut Frame, area: Rect, v: &BuildView) {
     f.render_widget(Clear, area);
     let b = block("Connections · what jazari is connected to", true).padding(ratatui::widgets::Padding::horizontal(1));
     let inner = b.inner(area);
-    f.render_widget(b, area);
+    let keys = crate::keys::ranked(v.keys());
     let Some(c) = &v.conn else {
+        f.render_widget(b.title_bottom(crate::ui::window_keys(&keys, area.width)), area);
         f.render_widget(Paragraph::new(Line::from(dim("Reading the secret store and the service manager…"))), inner);
         return;
     };
@@ -188,10 +189,12 @@ fn draw_connections_box(f: &mut Frame, area: Rect, v: &BuildView) {
     let max = rows.saturating_sub(inner.height);
     v.conn_scroll_max.set(max);
     let scroll = v.conn_scroll.min(max);
+    // The place in the text sits at the right end of the bottom border; the keys take the rest.
+    let more = if max > 0 { format!(" lines {}–{} of {rows} ", scroll + 1, (scroll + inner.height).min(rows)) } else { String::new() };
+    let more_w = more.chars().count() as u16;
+    f.render_widget(b.title_bottom(crate::ui::window_keys(&keys, area.width.saturating_sub(more_w))), area);
     if max > 0 {
-        let last = (scroll + inner.height).min(rows);
-        let more = format!(" lines {}–{last} of {rows} · ↑↓ scroll ", scroll + 1);
-        let at = Rect { x: area.x + area.width.saturating_sub(more.chars().count() as u16 + 2), y: area.y + area.height - 1, width: more.chars().count() as u16, height: 1 };
+        let at = Rect { x: area.x + area.width.saturating_sub(more_w + 2), y: area.y + area.height - 1, width: more_w, height: 1 };
         f.render_widget(Paragraph::new(Line::from(dim(more))), at);
     }
     f.render_widget(text.scroll((scroll, 0)), inner);
@@ -390,9 +393,11 @@ fn draw_input(f: &mut Frame, area: Rect, input: &crate::build_view::Input) {
 }
 
 /// A command's reply over the panes, scrolled, with its buttons as numbered choices.
-fn draw_reply(f: &mut Frame, area: Rect, r: &crate::build_view::ReplyBox) {
+fn draw_reply(f: &mut Frame, area: Rect, r: &crate::build_view::ReplyBox, keys: &[crate::keys::Key]) {
     f.render_widget(Clear, area);
-    let b = block(&cut(&r.line, area.width.saturating_sub(6) as usize), true).padding(ratatui::widgets::Padding::horizontal(1));
+    let b = block(&cut(&r.line, area.width.saturating_sub(6) as usize), true)
+        .padding(ratatui::widgets::Padding::horizontal(1))
+        .title_bottom(crate::ui::window_keys(keys, area.width));
     let inner = b.inner(area);
     f.render_widget(b, area);
     let style = if r.failed { Style::new().fg(Color::Red) } else { Style::new() };
@@ -472,5 +477,36 @@ mod tests {
         assert_eq!(window(10, 5, 4), 2..6);
         assert_eq!(window(3, 2, 4), 0..3);
         assert_eq!(window(0, 0, 4), 0..0);
+    }
+
+    #[test]
+    fn the_connections_box_and_the_reply_box_show_their_keys_on_their_bottom_border() {
+        for (w, h) in [(182, 37), (110, 33)] {
+            let mut v = BuildView::for_render();
+            v.conn = Some(crate::jazari::connections::sample(true));
+            v.conn_open = true;
+            let screen = render(&v, w, h);
+            let border = |needle: &str| screen.lines().any(|r| r.contains('╰') && r.contains(needle));
+            for needle in ["↑↓ pgup pgdn scroll", "r read again", "S supervisor", "L/q/esc close"] {
+                assert!(border(needle), "{w}x{h}: {needle}\n{screen}");
+            }
+            // The place in the text keeps its end of the border, and the close key still shows.
+            v.conn_scroll = 1;
+            let screen = render(&v, w, 24);
+            assert!(screen.lines().any(|r| r.contains('╰') && r.contains("L/q/esc close") && r.contains(" of ")), "{w}x24\n{screen}");
+
+            let mut v = BuildView::for_render();
+            v.reply = Some(crate::build_view::ReplyBox {
+                line: "/products".into(),
+                text: "shop\nblog".into(),
+                buttons: vec![("Open".into(), "/open shop".into())],
+                failed: false,
+                scroll: 0,
+                width: Default::default(),
+            });
+            let screen = render(&v, w, h);
+            let border = |needle: &str| screen.lines().any(|r| r.contains('╰') && r.contains(needle));
+            assert!(border("1-9 choose") && border("q/esc close"), "{w}x{h}\n{screen}");
+        }
     }
 }

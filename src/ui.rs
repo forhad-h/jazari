@@ -266,7 +266,6 @@ pub fn draw(f: &mut Frame, app: &App) {
         }
         None => keys,
     };
-    let picker_digits = app.rules_picker.as_ref().map(|p| format!("space/1-{}", p.library.len().clamp(1, 9))).unwrap_or_default();
     let keys = match (&app.share, &app.prompt_view, &app.rules_picker) {
         (Some(share), ..) => {
             draw_share(f, body, share, app.badges.as_ref(), app.cell_aspect, app.tick);
@@ -278,44 +277,16 @@ pub fn draw(f: &mut Frame, app: &App) {
         }
         (None, None, Some(picker)) => {
             draw_rules_picker(f, body, picker);
-            if picker.deleting.is_some() {
-                ranked([("y", "delete"), ("any key", "keep")])
-            } else if picker.versions.is_some() && picker.mode.is_none() {
-                ranked([("↑↓", "move"), ("enter", "restore"), ("q/esc", "back")])
-            } else if picker.mode.is_some() {
-                let mut keys = vec![("↑↓", "move"), ("1-3", "pick"), ("enter", "copy"), ("c", "close"), ("q/esc", "back")];
-                if picker.project.is_some() {
-                    keys.insert(3, ("s", "save for project"));
-                }
-                ranked(keys)
-            } else {
-                let mut keys = vec![
-                    ("↑↓", "move"),
-                    (picker_digits.as_str(), "tick"),
-                    ("enter", "next"),
-                    ("n", if picker.library.get(picker.cursor).is_some_and(|r| r.kind == crate::rules::Kind::Skill) { "new skill" } else { "new prompt" }),
-                    ("e", "edit"),
-                    ("d", "delete"),
-                    ("v", "versions"),
-                    ("q/esc", "close"),
-                ];
-                if picker.restorable.is_some() {
-                    keys.insert(7, ("u", "undo delete"));
-                }
-                if picker.project.is_some() {
-                    keys.insert(3, ("s", "save for project"));
-                }
-                ranked(keys)
-            }
+            rules_picker_keys(picker)
         }
         (None, None, None) => keys,
     };
     let keys = if let Some(v) = &app.answer_view {
         ranked(v.keys())
     } else if app.compose.is_some() {
-        ranked([("enter", "send"), ("ctrl+v", "paste image"), ("esc", "cancel")])
+        compose_keys()
     } else if let Some(c) = &app.control {
-        ranked([("y", if c.interrupt { "interrupt now" } else { "stop" }), ("any key", "keep it running")])
+        control_keys(c)
     } else {
         keys
     };
@@ -363,6 +334,25 @@ pub fn draw(f: &mut Frame, app: &App) {
 fn key_hints(table: &[crate::keys::Key], width: usize, help: bool) -> Line<'static> {
     let (shown, _) = crate::keys::footer(table);
     let keys: Vec<(&str, &str)> = shown.iter().map(|k| (k.keys.as_str(), k.label.as_str())).collect();
+    fit_hints(&keys, width, help)
+}
+
+/// The keys of a popup window for its bottom border (`Block::title_bottom`): the whole table by
+/// rank, in the footer's style. A window `width` columns wide has `width - 2` columns between its
+/// corners; when the keys don't fit, the lowest-ranked go first and the leaving key stays last.
+pub(crate) fn window_keys(table: &[crate::keys::Key], width: u16) -> Line<'static> {
+    let mut sorted: Vec<&crate::keys::Key> = table.iter().collect();
+    sorted.sort_by_key(|k| k.rank);
+    if let Some(at) = sorted.iter().position(|k| k.rank == crate::keys::LEAVE) {
+        let leave = sorted.remove(at);
+        sorted.push(leave);
+    }
+    let keys: Vec<(&str, &str)> = sorted.iter().map(|k| (k.keys.as_str(), k.label.as_str())).collect();
+    fit_hints(&keys, width.saturating_sub(2) as usize, false)
+}
+
+/// `keys` as footer pairs cut to `width`: the pairs that fit, in order, and the last pair always.
+fn fit_hints(keys: &[(&str, &str)], width: usize, help: bool) -> Line<'static> {
     let pair = |(k, label): &(&str, &str)| [k.to_string().bold(), format!(" {label}  ").fg(MUTED)];
     let pair_width = |p: &(&str, &str)| p.0.chars().count() + p.1.chars().count() + 3;
     let more = ("?", "help");
@@ -850,6 +840,50 @@ fn next_steps() -> Vec<Line<'static>> {
 
 /// The launch command to copy by hand, drawn without borders so a mouse selection copies only the
 /// command. When it is wider than the terminal, the flag and the path go on separate lines.
+/// The keys of the message box.
+fn compose_keys() -> Vec<crate::keys::Key> {
+    crate::keys::ranked([("enter", "send"), ("ctrl+v", "paste image"), ("esc", "cancel")])
+}
+
+/// The keys of the question before stopping or interrupting a session.
+fn control_keys(c: &crate::app::Control) -> Vec<crate::keys::Key> {
+    crate::keys::ranked([("y", if c.interrupt { "interrupt now" } else { "stop" }), ("any key", "keep it running")])
+}
+
+/// The keys of the `c` picker, which depend on its screen.
+fn rules_picker_keys(picker: &crate::app::RulesPicker) -> Vec<crate::keys::Key> {
+    let digits = format!("space/1-{}", picker.library.len().clamp(1, 9));
+    if picker.deleting.is_some() {
+        crate::keys::ranked([("y", "delete"), ("any key", "keep")])
+    } else if picker.versions.is_some() && picker.mode.is_none() {
+        crate::keys::ranked([("↑↓", "move"), ("enter", "restore"), ("q/esc", "back")])
+    } else if picker.mode.is_some() {
+        let mut keys = vec![("↑↓", "move"), ("1-3", "pick"), ("enter", "copy"), ("c", "close"), ("q/esc", "back")];
+        if picker.project.is_some() {
+            keys.insert(3, ("s", "save for project"));
+        }
+        crate::keys::ranked(keys)
+    } else {
+        let mut keys = vec![
+            ("↑↓", "move"),
+            (digits.as_str(), "tick"),
+            ("enter", "next"),
+            ("n", if picker.library.get(picker.cursor).is_some_and(|r| r.kind == crate::rules::Kind::Skill) { "new skill" } else { "new prompt" }),
+            ("e", "edit"),
+            ("d", "delete"),
+            ("v", "versions"),
+            ("q/esc", "close"),
+        ];
+        if picker.restorable.is_some() {
+            keys.insert(7, ("u", "undo delete"));
+        }
+        if picker.project.is_some() {
+            keys.insert(3, ("s", "save for project"));
+        }
+        crate::keys::ranked(keys)
+    }
+}
+
 /// A small box over the list for typing a message to one session.
 fn draw_compose(f: &mut Frame, area: Rect, c: &crate::app::Compose, tick: u64) {
     let w = area.width.saturating_sub(8).min(100);
@@ -859,7 +893,8 @@ fn draw_compose(f: &mut Frame, area: Rect, c: &crate::app::Compose, tick: u64) {
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(ACCENT))
-        .title(Line::from(format!(" Message to {} ", c.name)).bold());
+        .title(Line::from(format!(" Message to {} ", c.name)).bold())
+        .title_bottom(window_keys(&compose_keys(), rect.width));
     let cursor = if tick % 4 < 2 { "▏" } else { " " };
     let mut text = compose_spans(&c.text, &c.images);
     text.push(Span::styled(cursor, Style::new().fg(ACCENT)));
@@ -900,11 +935,15 @@ fn draw_control(f: &mut Frame, area: Rect, c: &crate::app::Control) {
     };
     let w = (what.chars().count() as u16 + 4).min(area.width);
     let [_, rect, _] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(w), Constraint::Fill(1)]).areas(area);
-    let [_, rect, _] = Layout::vertical([Constraint::Fill(1), Constraint::Length(4), Constraint::Fill(1)]).areas(rect);
+    let rows = what.chars().count().div_ceil(w.saturating_sub(2).max(1) as usize) as u16;
+    let [_, rect, _] = Layout::vertical([Constraint::Fill(1), Constraint::Length(rows + 2), Constraint::Fill(1)]).areas(rect);
     f.render_widget(Clear, rect);
-    let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(Color::Yellow)).title(Line::from(title).bold());
-    let lines = vec![Line::from(what), hint(&[("y", " does it, any other key keeps it running")])];
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), rect);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(Color::Yellow))
+        .title(Line::from(title).bold())
+        .title_bottom(window_keys(&control_keys(c), rect.width));
+    f.render_widget(Paragraph::new(Line::from(what)).wrap(Wrap { trim: false }).block(block), rect);
 }
 
 fn draw_copy_note(f: &mut Frame, area: Rect, note: &crate::app::CopyNote) {
@@ -1028,7 +1067,11 @@ fn draw_rules_picker(f: &mut Frame, area: Rect, picker: &crate::app::RulesPicker
     let [_, rect, _] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(w), Constraint::Fill(1)]).areas(area);
     let [_, rect, _] = Layout::vertical([Constraint::Fill(1), Constraint::Length(h), Constraint::Fill(1)]).areas(rect);
     f.render_widget(Clear, rect);
-    let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(ACCENT)).title(title.bold());
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(ACCENT))
+        .title(title.bold())
+        .title_bottom(window_keys(&rules_picker_keys(picker), rect.width));
     let inner = block.inner(rect).inner(Margin { horizontal: 1, vertical: 0 });
     f.render_widget(block, rect);
     // A long library scrolls so the highlighted prompt and its summary stay in view.
@@ -1068,7 +1111,11 @@ fn home_relative(path: &std::path::Path) -> String {
 fn draw_prompt_view(f: &mut Frame, area: Rect, view: &crate::prompt_view::PromptView, tick: u64) {
     use crate::prompt_view::Screen as Prompt;
     f.render_widget(Clear, area);
-    let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(ACCENT)).title(view.title().bold());
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(ACCENT))
+        .title(view.title().bold())
+        .title_bottom(window_keys(&crate::keys::ranked(view.keys()), area.width));
     let inner = block.inner(area).inner(Margin { horizontal: 1, vertical: 0 });
     f.render_widget(block, area);
     let status: Vec<Line<'static>> = view
@@ -1515,7 +1562,11 @@ fn draw_share(f: &mut Frame, area: Rect, share: &ShareView, fallback: Option<&Ba
         Layout::vertical([Constraint::Length(rows), Constraint::Fill(1)]).areas(area)
     };
     draw_badges(f, badges, share.badges().or(fallback), cell_aspect);
-    let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(ACCENT)).title(" Share to LinkedIn ".bold());
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(ACCENT))
+        .title(" Share to LinkedIn ".bold())
+        .title_bottom(window_keys(&crate::keys::ranked(share.keys()), rect.width));
     let inner = block.inner(rect).inner(Margin { horizontal: 1, vertical: 0 });
     f.render_widget(block, rect);
     match share.screen() {
@@ -3182,5 +3233,90 @@ mod tests {
         // A narrow window wraps the message instead of cutting it.
         let narrow = screen(30, 6, |f| draw_too_small(f, f.area())).join(" ");
         assert!(narrow.contains("now") && narrow.contains("30×6"), "{narrow}");
+    }
+
+    #[test]
+    fn a_window_keys_line_drops_the_lowest_ranked_keys_and_keeps_the_leaving_key_last() {
+        let table = crate::keys::ranked([("↑↓", "move"), ("enter", "choose"), ("e", "edit"), ("q/esc", "close")]);
+        let text = |w| line_text(&window_keys(&table, w));
+        assert_eq!(text(60), " ↑↓ move  enter choose  e edit  q/esc close  ");
+        assert_eq!(text(40), " ↑↓ move  enter choose  q/esc close  ", "the lowest-ranked key goes first");
+        assert_eq!(text(10), " q/esc close  ", "the leaving key stays when nothing else fits");
+        assert_eq!(line_text(&window_keys(&[], 40)), " ");
+    }
+
+    /// The rows of a drawn frame, for the popup tests.
+    fn rows_of(w: u16, h: u16, draw: impl FnOnce(&mut Frame)) -> String {
+        screen(w, h, draw).join("\n")
+    }
+
+    fn on_border(rows: &str, needles: &[&str]) {
+        for needle in needles {
+            assert!(rows.lines().any(|r| r.contains('╰') && r.contains(needle)), "{needle} is not on a bottom border\n{rows}");
+        }
+    }
+
+    #[test]
+    fn the_message_and_stop_windows_show_their_keys_at_the_narrow_size() {
+        for (w, h) in [(182, 37), (110, 33)] {
+            let mut c = crate::app::Compose::open("s".into(), "api".into());
+            c.text = "hello".into();
+            let rows = rows_of(w, h, |f| draw_compose(f, f.area(), &c, 0));
+            on_border(&rows, &["enter send", "ctrl+v paste image", "esc cancel"]);
+            for interrupt in [false, true] {
+                let c = crate::app::Control { session: "s".into(), name: "api".into(), interrupt, worker: None };
+                let rows = rows_of(w, h, |f| draw_control(f, f.area(), &c));
+                on_border(&rows, &[if interrupt { "y interrupt now" } else { "y stop" }, "any key keep it running"]);
+            }
+        }
+    }
+
+    #[test]
+    fn the_launch_picker_shows_its_keys_on_each_screen_at_the_narrow_size() {
+        let r = |k: &str, kind| crate::rules::Rule::new(k.into(), format!("{k} title"), format!("{k} summary"), "b".into(), false, kind);
+        let library = vec![r("coordination", crate::rules::Kind::Prompt), r("easy-english", crate::rules::Kind::Skill)];
+        let mut picker = crate::app::RulesPicker { library, ticked: vec![true, false], cursor: 0, mode: None, deleting: None, versions: None, restorable: None, project: None };
+        for (w, h) in [(182, 37), (110, 33)] {
+            picker.mode = None;
+            picker.deleting = None;
+            let rows = rows_of(w, h, |f| draw_rules_picker(f, f.area(), &picker));
+            on_border(&rows, &["↑↓ move", "space/1-2 tick", "enter next", "q/esc close"]);
+            picker.deleting = Some(0);
+            let rows = rows_of(w, h, |f| draw_rules_picker(f, f.area(), &picker));
+            on_border(&rows, &["y delete", "any key keep"]);
+            picker.deleting = None;
+            picker.mode = Some(crate::rules::Choice::ALL[0]);
+            let rows = rows_of(w, h, |f| draw_rules_picker(f, f.area(), &picker));
+            on_border(&rows, &["enter copy", "q/esc back"]);
+        }
+    }
+
+    #[test]
+    fn the_prompt_writer_and_the_share_window_show_their_keys_at_the_narrow_size() {
+        let env = crate::prompt_view::Env {
+            generate: std::sync::Arc::new(|_, _| Err("none".into())),
+            save: std::sync::Arc::new(|_, _, _, _| Err("none".into())),
+            library: std::sync::Arc::new(Vec::new),
+            files: std::sync::Arc::new(|_| Vec::new()),
+            model: "sonnet".into(),
+            kind: crate::rules::Kind::Prompt,
+        };
+        let view = crate::prompt_view::PromptView::new(env);
+        let dir = crate::share_view::tests::scratch("popup-keys");
+        let (env, _) = crate::share_view::tests::env(&dir, "A line.", std::time::Duration::ZERO, crate::clipboard::Copied::Native("pbcopy"));
+        let mut share = ShareView::start(env);
+        for _ in 0..2000 {
+            if !matches!(share.screen(), Screen::Busy(_)) {
+                break;
+            }
+            share.tick();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        for (w, h) in [(182, 37), (110, 33)] {
+            let rows = rows_of(w, h, |f| draw_prompt_view(f, f.area(), &view, 0));
+            on_border(&rows, &["enter write it", "esc cancel"]);
+            let rows = rows_of(w, h, |f| draw_share(f, f.area(), &share, None, 2.0, 0));
+            on_border(&rows, &["enter share to LinkedIn", "q/esc cancel"]);
+        }
     }
 }
