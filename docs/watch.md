@@ -253,6 +253,13 @@ window, each session is told once to write a handoff. At 98%, only reading, sear
 handoff run until the window resets. `jazari watch usage-guard` shows the figures and sets both
 levels. The section "Usage limit guard" in [guards.md](guards.md) has the details.
 
+After the reset, jazari starts such a session again by itself. While the session waits, its `now`
+line says `waits for the usage reset at 2:10pm`. After the reset, if the usage is still too high,
+the line says `usage reset at 2:10pm · waits for the usage to drop`. When jazari has told the
+session to go on, the `jazari` line says `resumed after the usage reset at 2:10pm` until your next
+prompt. The background watcher does this, so it works while the dashboard is closed. The section
+"Going on after the reset" in [guards.md](guards.md) has the details.
+
 Auto-compact point: 967K on native 1M-context models, otherwise the full window, or your
 `autoCompactWindow` / `CLAUDE_CODE_AUTO_COMPACT_WINDOW` if set.
 

@@ -10,6 +10,11 @@ GitHub release. Keep each bullet to one short line.
 - Help answers give one clear path to your goal, with no extra options, and say how to handle a token or a deletion safely
 - Help answers questions about a single key, such as "what does S do?"
 - The Telegram docs show how to create a bot safely, replace a bot, and what to do when a token leaks
+- A session that stopped at the usage limit continues by itself after the reset, also with the dashboard closed
+- The dashboard shows such a session as waiting for the usage reset, then as resumed
+- "Resume after the reset" in Settings, or `jazari watch usage-guard --resume off`, turns it off
+- A worker run that the usage limit cuts off goes back in the queue without a failed attempt
+- A usage warning (`allowed_warning`) no longer counts as a refused run
 
 ## 1.1.18 - 2026-12-05
 

@@ -74,6 +74,56 @@ jazari watch usage-guard --block off  # never refuse tool calls; only warn
 A session that runs `--warn` or `--block` is asked for your yes first. In the Settings view, a
 later level or `off` asks for Touch ID or your password.
 
+### Going on after the reset
+
+A session that stopped at the usage limit continues by itself after the reset. jazari counts a
+session as stopped at the limit in these cases:
+
+1. The warning note reached the main agent, or the block refused one of its tool calls.
+2. After that, the turn ended with a Stop, and the session waits at its prompt.
+
+The background watcher (`jazari guard`) checks these sessions every 20 seconds. The first
+`SessionStart` hook starts the watcher, and every Stop hook starts it again if it is not running.
+It runs while any session runs. A session that waits at its prompt is still running, so the watcher
+runs while the dashboard is closed too. When the watcher starts, it reads the whole hook log. So it
+also finds a stop whose reset passed while no watcher ran. It skips a session that has ended since
+then, and a stop that the log shows as already handled. The watcher
+tells a session to go on when all of these are true:
+
+- The window that stopped the session has reset, at least 1 minute ago.
+- In the newest usage reading, every other window is under the warning level. When the warning is
+  off, the block level counts. A window whose reset time has passed counts as reset. So if the
+  7-day window is also near its limit, the session waits for that reset too.
+- The session still waits at its prompt. Claude Code's own list of sessions must say `idle`.
+
+Then jazari sends the session one short line through Claude Code's cross-session socket. This
+line starts a new turn and asks for any tool call. At that tool call, the guard hook adds jazari's
+note: "The usage limit has reset (5-hour window, 2:10pm). Go on with the work from where you
+stopped; your handoff note has the next step." The note is dropped if no tool call or prompt takes
+it within 1 hour.
+
+jazari sends one message per stop. If the session stops at the limit again, that is a new stop.
+jazari does not resume a session in these cases:
+
+- You typed a new prompt after the stop.
+- You stopped the session with Esc, or from jazari (`x`, `X`, `jazari watch tell --stop`). Claude
+  Code runs no hook for Esc, so the turn has no Stop, and the session does not count as waiting.
+- The session ended, or you started it again with `claude --resume`.
+- The session is a teammate of an agent team. Only the lead is told to go on, and the note asks
+  it to tell its teammates.
+- Claude Code's list of sessions has no idle entry with a socket for the session. Examples are a
+  teammate that runs inside the process of its lead, and every session on Windows. Then jazari
+  records that it could not wake the session, and you start it by hand.
+- jazari is paused (`jazari watch pause`).
+
+```sh
+jazari watch usage-guard --resume off   # never wake a session after the reset
+jazari watch usage-guard --resume on    # the default
+```
+
+The Settings view has the same switch: "Resume after the reset". In settings.json the key is
+`usage_resume`. Each wake-up is in the action log (`jazari watch actions`).
+
 `jazari build handoff` saves the prompt and opens a new terminal. The terminal starts `claude` with
 the prompt, in the session's folder. It tries these options in order:
 

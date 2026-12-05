@@ -764,7 +764,7 @@ fn draw_clean(f: &mut Frame, area: Rect, v: &crate::clean_view::CleanView, sys: 
 fn draw_list(f: &mut Frame, area: Rect, app: &App, listed: &[&Session]) {
     let selected = app.selected_session();
     // Session info on the left, the machine on the right; the taller side sets the height.
-    let session_rows = selected.map_or(0, |s| 5 + u16::from(s.flag.is_some()) + u16::from(s.said.is_some() || s.waiting > 0 || s.stop_requested));
+    let session_rows = selected.map_or(0, |s| 5 + u16::from(s.flag.is_some()) + u16::from(s.said.is_some() || s.waiting > 0 || s.stop_requested || s.limit_resumed.is_some()));
     let system_rows = app.system.as_ref().map_or(1, |s| 3 + u16::from(s.disk.is_some()) + u16::from(s.swap_total > 0));
     let [table, bottom] =
         Layout::vertical([Constraint::Min(4), Constraint::Length(2 + session_rows.max(system_rows))]).areas(area);
@@ -2098,7 +2098,9 @@ fn type_line(s: &Session) -> Line<'static> {
 
 /// What the session is doing now, cut to `width`.
 fn now_line(s: &Session, width: usize) -> Line<'static> {
-    let now = if !s.detail.is_empty() {
+    let now = if let Some(text) = limit_wait(s, crate::now()) {
+        Span::styled(text, Style::new().fg(Color::Yellow))
+    } else if !s.detail.is_empty() {
         Span::raw(s.detail.clone())
     } else {
         dim(match s.status {
@@ -2108,6 +2110,17 @@ fn now_line(s: &Session, width: usize) -> Line<'static> {
         })
     };
     Line::from(vec![label("now"), Span::styled(crate::hook::truncate(&now.content, width.saturating_sub(10)), now.style)])
+}
+
+/// What a session that stopped at the usage limit waits for: the reset, then the usage to drop.
+fn limit_wait(s: &Session, now: f64) -> Option<String> {
+    let stop = s.waits_for_reset()?;
+    let at = crate::model::fmt_reset(stop.resets_at);
+    Some(if now < stop.resets_at {
+        format!("waits for the usage reset at {at}")
+    } else {
+        format!("usage reset at {at} · waits for the usage to drop")
+    })
 }
 
 /// The first line of the session's last reply and how long ago it came, cut to `width`, with
@@ -2279,7 +2292,13 @@ fn run_lines(s: &Session, tick: u64, project: Option<&crate::app::ProjectSet>) -
 /// What the session last posted with `jazari watch say`, and what jazari has waiting for it.
 fn channel_line(s: &Session) -> Option<Line<'static>> {
     let mut spans = vec![label("jazari")];
+    if let Some(stop) = &s.limit_resumed {
+        spans.push(dim(format!("resumed after the usage reset at {}", crate::model::fmt_reset(stop.resets_at))));
+    }
     if let Some(said) = &s.said {
+        if spans.len() > 1 {
+            spans.push(dim("   ·   "));
+        }
         spans.push(Span::raw(format!("says: {said}")));
     }
     let mut waiting = Vec::new();
@@ -2976,6 +2995,20 @@ fn draw_drill(f: &mut Frame, area: Rect, u: &Usage) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_stopped_at_the_limit_says_what_it_waits_for_and_then_that_it_went_on() {
+        let mut s = Session::new("s1", 0.0);
+        s.limit_stop = Some(crate::usage_guard::LimitStop { kind: crate::usage_guard::Kind::FiveHour, resets_at: 1000.0, at: 10.0 });
+        (s.stopped, s.idle_cause, s.last_hook) = (true, crate::model::IdleCause::Finished, 20.0);
+        assert!(limit_wait(&s, 500.0).is_some_and(|t| t.contains("waits for the usage reset at")));
+        assert!(limit_wait(&s, 2000.0).is_some_and(|t| t.contains("waits for the usage to drop")));
+        s.stopped = false;
+        assert_eq!(limit_wait(&s, 500.0), None, "still in its turn");
+        s.limit_resumed = s.limit_stop.take();
+        let line: String = channel_line(&s).unwrap().spans.iter().map(|x| x.content.to_string()).collect();
+        assert!(line.starts_with("jazari") && line.contains("resumed after the usage reset at "), "{line}");
+    }
 
     /// A session in folder `/x/<project>`; a `role` makes it jazari's team row of that product,
     /// with that role working while the row is active.

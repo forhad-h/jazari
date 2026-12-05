@@ -143,7 +143,7 @@ pub fn set_mouse_wheel(on: bool) -> anyhow::Result<()> {
 }
 
 /// Preferences an export carries; anything else in the file stays on this machine.
-const PORTABLE: &[&str] = &["retention_days", "alerts", "context_warning_pct", "context_block_pct", "usage_warning_pct", "usage_block_pct", "rules", "launch_mode", "generator_model", "skill_check", "mouse_wheel"];
+const PORTABLE: &[&str] = &["retention_days", "alerts", "context_warning_pct", "context_block_pct", "usage_warning_pct", "usage_block_pct", "usage_resume", "rules", "launch_mode", "generator_model", "skill_check", "mouse_wheel"];
 
 /// Where versions before 0.4 kept the retention.
 fn legacy_retention_path() -> PathBuf {
@@ -248,6 +248,20 @@ pub fn usage_block() -> Option<u32> {
 
 pub fn set_usage_block(pct: Option<u32>) -> anyhow::Result<()> {
     save("usage_block_pct", pct.map_or(json!(false), |p| json!(p)))
+}
+
+fn usage_resume_at(path: &Path) -> bool {
+    load_at(path).get("usage_resume").and_then(Value::as_bool).unwrap_or(true)
+}
+
+/// Whether jazari wakes a session that stopped at the usage limit once the window has reset and
+/// the usage is low again. On by default.
+pub fn usage_resume() -> bool {
+    usage_resume_at(&path())
+}
+
+pub fn set_usage_resume(on: bool) -> anyhow::Result<()> {
+    save("usage_resume", json!(on))
 }
 
 /// Badge levels last announced on this machine (`badges_announced`), or None when never
@@ -409,6 +423,9 @@ mod tests {
         set_at(&file, "usage_block_pct", json!(false)).unwrap();
         set_at(&file, "usage_warning_pct", json!(85)).unwrap();
         assert_eq!(pct_at(&file, "usage_block_pct", DEFAULT_USAGE_BLOCK_PCT), None);
+        assert!(usage_resume_at(&file), "the resume after the reset is on by default");
+        set_at(&file, "usage_resume", json!(false)).unwrap();
+        assert!(!usage_resume_at(&file));
         assert_eq!(pct_at(&file, "usage_warning_pct", DEFAULT_USAGE_WARNING_PCT), Some(85));
         std::fs::remove_dir_all(file.parent().unwrap()).ok();
     }
