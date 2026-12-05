@@ -153,7 +153,9 @@ terminal. Each action runs the same code as the matching `jazari build claude` o
   - `a` opens the same form for a bot: a name and the token that @BotFather gave you. jazari asks
     Telegram if the token works before it saves it.
   - `enter` opens the list of saved bots. `enter` chooses the bot that jazari talks through. `p`
-    pairs a chat with the selected bot. A bot must be paired before you can choose it.
+    pairs a chat with the selected bot. A bot must be paired before you can choose it. `t` saves a
+    new token for the selected bot, for example after `/revoke` in @BotFather. The paired chat
+    stays. This is the same as `jazari build telegram token <name>`.
   - `p` on the row pairs a chat with the bot in use.
 - **Telegram bridge** row: `enter` pairs a chat with the bot in use.
 
