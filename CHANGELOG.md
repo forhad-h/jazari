@@ -3,7 +3,7 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## Unreleased
+## 1.1.18 - 2026-12-05
 
 - `?` opens a Help window: the keys of the view, and a chat that answers questions from jazari's docs
 - `jazari help "<question>"` answers a question about jazari in the terminal
