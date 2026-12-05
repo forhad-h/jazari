@@ -508,7 +508,8 @@ fn args(model: Option<&str>, system: &str, effort: &str) -> Vec<String> {
     if let Some(m) = model {
         args.extend(["--model".into(), m.into(), "--effort".into(), effort.into()]);
     }
-    args.extend(["--output-format".into(), "json".into(), "--system-prompt".into(), system.into()]);
+    // A stream, not one JSON reply: only the stream carries the usage that the run spent.
+    args.extend(["--output-format", "stream-json", "--verbose", "--system-prompt", system].map(String::from));
     args
 }
 
@@ -520,9 +521,9 @@ enum Failure {
     Other(String),
 }
 
-/// The answer in a `claude -p --output-format json` reply.
+/// The answer in a `claude -p --output-format stream-json` reply.
 fn reply(out: &Captured) -> Result<String, Failure> {
-    let json: Option<serde_json::Value> = serde_json::from_slice(&out.stdout).ok();
+    let json = crate::usage_guard::stream_result(&out.stdout);
     let result = json.as_ref().and_then(|v| v["result"].as_str()).unwrap_or("");
     let first = |s: &str| s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("no details").to_string();
     if let Some(v) = json.as_ref().filter(|v| v["is_error"].as_bool() == Some(true)) {
@@ -545,7 +546,8 @@ fn reply(out: &Captured) -> Result<String, Failure> {
 }
 
 /// The real runner: one isolated `claude -p` run in jazari's `generator/` folder. `MARKER_ENV`
-/// keeps the run off the dashboard, should a hook still fire.
+/// keeps the run off the dashboard, should a hook still fire. Past the usage block, no run starts.
+/// Each run saves the usage that it reports, so that the usage guard sees it.
 pub fn claude_runner() -> impl Fn(&str) -> Result<String, String> + Send + Sync + 'static {
     runner_with(SYSTEM_PROMPT, "low")
 }
@@ -553,6 +555,9 @@ pub fn claude_runner() -> impl Fn(&str) -> Result<String, String> + Send + Sync 
 /// The same isolated run with another system prompt and effort, as the help eval's judge uses.
 pub fn runner_with(system: &'static str, effort: &'static str) -> impl Fn(&str) -> Result<String, String> + Send + Sync + 'static {
     move |input: &str| {
+        if let Some(why) = crate::usage_guard::run_refused() {
+            return Err(format!("jazari didn't ask Claude: {why}. Ask again after the reset."));
+        }
         let dir = crate::data_dir().join("generator");
         std::fs::create_dir_all(&dir).map_err(|e| format!("jazari couldn't create {}: {e}", dir.display()))?;
         let program = std::env::var_os("JAZARI_CLAUDE").filter(|p| !p.is_empty()).unwrap_or_else(|| "claude".into());
@@ -566,6 +571,7 @@ pub fn runner_with(system: &'static str, effort: &'static str) -> impl Fn(&str) 
                 RunError::Timeout => format!("Claude took longer than {} seconds. Ask again, or ask a shorter question.", WAIT.as_secs()),
                 RunError::Cancelled => "The question was cancelled.".into(),
             })?;
+            crate::usage_guard::record_run_usage(&out.stdout);
             match reply(&out) {
                 Ok(text) => return Ok(text),
                 Err(Failure::ModelRejected) => continue,
@@ -738,15 +744,20 @@ mod tests {
         assert!(a.windows(2).any(|w| w == ["--model", "sonnet"]) && a.windows(2).any(|w| w == ["--system-prompt", SYSTEM_PROMPT]));
         assert!(a.windows(2).any(|w| w == ["--effort", "low"]));
         assert!(!args(None, SYSTEM_PROMPT, "low").iter().any(|x| x == "--model"), "no model: the default");
+        // The stream carries the usage that the run spent, for the usage guard.
+        assert!(a.windows(3).any(|w| w == ["--output-format", "stream-json", "--verbose"]), "{a:?}");
     }
 
     #[test]
     fn replies_are_read_or_explained() {
-        let cap = |s: &str| Captured { success: true, stdout: s.as_bytes().to_vec(), stderr: Vec::new() };
-        assert_eq!(reply(&cap(r#"{"result":"  Press `?`.\n"}"#)), Ok("Press `?`.".into()));
-        assert_eq!(reply(&cap(r#"{"is_error":true,"api_error_status":404,"result":"no such model"}"#)), Err(Failure::ModelRejected));
-        assert!(matches!(reply(&cap(r#"{"is_error":true,"result":"Credit balance is too low"}"#)), Err(Failure::Other(w)) if w.contains("Credit balance")));
-        assert!(matches!(reply(&cap(r#"{"result":"  "}"#)), Err(Failure::Other(_))));
+        let cap = |s: &str| {
+            let stream = format!("{{\"type\":\"system\",\"subtype\":\"init\"}}\n{{\"type\":\"rate_limit_event\",\"rate_limit_info\":{{\"status\":\"allowed\"}}}}\n{s}\n");
+            Captured { success: true, stdout: stream.into_bytes(), stderr: Vec::new() }
+        };
+        assert_eq!(reply(&cap(r#"{"type":"result","result":"  Press `?`.\n"}"#)), Ok("Press `?`.".into()));
+        assert_eq!(reply(&cap(r#"{"type":"result","is_error":true,"api_error_status":404,"result":"no such model"}"#)), Err(Failure::ModelRejected));
+        assert!(matches!(reply(&cap(r#"{"type":"result","is_error":true,"result":"Credit balance is too low"}"#)), Err(Failure::Other(w)) if w.contains("Credit balance")));
+        assert!(matches!(reply(&cap(r#"{"type":"result","result":"  "}"#)), Err(Failure::Other(_))));
         let old = Captured { success: false, stdout: Vec::new(), stderr: b"error: unknown option '--safe-mode'".to_vec() };
         assert!(matches!(reply(&old), Err(Failure::Other(w)) if w.contains("too old")));
     }

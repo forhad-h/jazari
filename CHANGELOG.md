@@ -12,6 +12,10 @@ GitHub release. Keep each bullet to one short line.
 - The Telegram docs show how to create a bot safely, replace a bot, and what to do when a token leaks
 - `jazari uninstall` also stops and removes the background services, and prints the command to finish if that fails
 - `jazari build telegram token <name>`, or `t` in the settings view's bot list, saves a new token for a bot after `/revoke` and keeps its pairing
+- The usage limit guard sees the usage of jazari's own Claude runs, such as the Help chat and the help eval
+- A session that shows older, lower usage figures no longer hides a higher figure from the usage limit guard
+- At the usage block level, jazari starts no Help chat, share draft, clean judge or prompt draft
+- The help eval stops at the usage warning level and saves the cases that ran
 
 ## 1.1.18 - 2026-12-05
 

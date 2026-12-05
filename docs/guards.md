@@ -41,16 +41,21 @@ a hook. Elsewhere, pass `--session`.
 ## Usage limit guard
 
 Claude's 5-hour and 7-day usage limits belong to the whole account, so all sessions use the same
-limits. The guard hook (`jazari guard --hook`) reads the newest usage figures that any session's
-status line reported. It trusts a reading only in these cases:
+limits. The guard hook (`jazari guard --hook`) reads the usage figures that the status lines of
+all sessions reported. For each kind of window, the newest reading names the current window by its
+reset time. Usage in one window only grows until the reset. So the guard takes the highest figure
+among the readings with that reset time. A session that draws its status line again shows the
+figures from its own last reply. So its new report can be lower than a figure that another session
+reported earlier. The guard trusts a reading only in these cases:
 
 - The reading is at most 15 minutes old. An older reading might come from before you switched to
   another Claude account.
 - The reset time of the window has not passed. After the reset, the old figure no longer counts.
 
 With no trusted reading, the guard does nothing. The status line feed has no account name, so a
-reading is linked to an account only by its time and its reset time. After you switch accounts,
-the next status line report of any session replaces the old figures.
+reading is linked to an account only by its time and its reset time. The guard combines readings
+only when their reset times are less than 1 minute apart. After you switch accounts, the next
+status line report of any session replaces the old figures.
 
 At **90%** of either window, jazari tells each session once to finish the current step and write a
 handoff with `jazari build handoff --no-launch`. This command saves the handoff and prints the
@@ -62,6 +67,20 @@ reading, searching, `git status|diff|log`, jazari's own read commands and the ha
 window and its reset time. It also says how to go on: wait for the reset, or switch to another account
 with `/login`. Subagents are refused too, because they use the same account. The block never applies
 after the window resets.
+
+### jazari's own Claude runs
+
+jazari also runs `claude -p` itself. Examples are the Help chat, the help eval, share drafts, the
+clean judge and prompt drafts. These runs use the same account as your sessions, but they show no
+status line. So each run saves the usage that it reports. The guard reads this usage like a
+status line report. At the block level, none of these runs starts. Then
+the place that asked for the run says that the usage limit is near.
+
+The help eval (`jazari help --eval`) tests the Help chat with many questions inside one command.
+No hook can stop a command while it runs, so the eval checks the guard before each question. When
+a window reaches the warning level, the eval starts no new question. It saves the cases that ran
+and exits with an error that names the window. With `JAZARI_HOME` set, the eval reads the levels
+and the usage in that folder.
 
 ```sh
 jazari watch usage-guard              # the usage, when each window resets, and the two levels
