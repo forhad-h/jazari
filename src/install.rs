@@ -1176,7 +1176,8 @@ mod tests {
         let edited = install_at(&path, "/x/jazari", Some(&original)).unwrap();
         assert_eq!(edited.value, (0, Some(Line::Wrapped)));
         let backup = path.with_extension("json.jazari-backup");
-        assert_eq!(edited.backup.as_deref(), Some(backup.as_path()));
+        // The edit follows links, so the temp folder comes back as its real path (/private/var on macOS).
+        assert_eq!(edited.backup.map(|b| std::fs::canonicalize(b).unwrap()), Some(std::fs::canonicalize(&backup).unwrap()));
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), serde_json::to_string_pretty(&user).unwrap(), "the backup is the user's file");
         let s = load_at(&path).unwrap();
         assert_eq!(users_part(&s), expected);
