@@ -1159,16 +1159,18 @@ pub fn draw(f: &mut Frame, area: Rect, v: &SettingsView) {
     let text = vec![Line::from(Span::styled(format!(" {}", row.help), Style::new().fg(MUTED))), Line::from(status)];
     f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(Block::new().borders(ratatui::widgets::Borders::TOP).border_style(FRAME)), detail);
 
+    let keys = crate::keys::ranked(v.keys());
     match &v.popup {
-        Some(Popup::Add(form)) => draw_form(f, area, form),
-        Some(Popup::Choose(choose)) => draw_choose(f, area, v, choose),
-        Some(Popup::Pair(pair)) => draw_pair(f, area, pair),
+        Some(Popup::Add(form)) => draw_form(f, area, form, &keys),
+        Some(Popup::Choose(choose)) => draw_choose(f, area, v, choose, &keys),
+        Some(Popup::Pair(pair)) => draw_pair(f, area, pair, &keys),
         None => {}
     }
 }
 
-/// A box of this size in the middle of `area`, cleared, with a title and a space on each side.
-fn popup(f: &mut Frame, area: Rect, width: u16, height: u16, title: &str) -> Rect {
+/// A box of this size in the middle of `area`, cleared, with a title and a space on each side, and
+/// the window's `keys` on its bottom border.
+fn popup(f: &mut Frame, area: Rect, width: u16, height: u16, title: &str, keys: &[crate::keys::Key]) -> Rect {
     let (w, h) = (width.min(area.width.saturating_sub(4)), height.min(area.height.saturating_sub(2)));
     let rect = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
     f.render_widget(Clear, rect);
@@ -1176,15 +1178,16 @@ fn popup(f: &mut Frame, area: Rect, width: u16, height: u16, title: &str) -> Rec
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(ACCENT))
         .padding(ratatui::widgets::Padding::horizontal(1))
-        .title(Span::styled(format!(" {title} "), Style::new().fg(ACCENT).bold()));
+        .title(Span::styled(format!(" {title} "), Style::new().fg(ACCENT).bold()))
+        .title_bottom(crate::ui::window_keys(keys, rect.width));
     let inner = block.inner(rect);
     f.render_widget(block, rect);
     inner
 }
 
-fn draw_form(f: &mut Frame, area: Rect, form: &Form) {
+fn draw_form(f: &mut Frame, area: Rect, form: &Form, keys: &[crate::keys::Key]) {
     let (title, height) = if form.kind == Kind::Token { ("Save a Claude token", 13) } else { ("Save a Telegram bot", 11) };
-    let inner = popup(f, area, 80, height, title);
+    let inner = popup(f, area, 80, height, title, keys);
     let dim = |t: &str| Span::styled(t.to_string(), Style::new().fg(MUTED));
     let cursor = |on: bool| Span::styled(if on { "▏" } else { "" }, Style::new().fg(ACCENT));
     let label = |field: Field, name: &str| {
@@ -1222,7 +1225,7 @@ fn draw_form(f: &mut Frame, area: Rect, form: &Form) {
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
-fn draw_choose(f: &mut Frame, area: Rect, v: &SettingsView, choose: &Choose) {
+fn draw_choose(f: &mut Frame, area: Rect, v: &SettingsView, choose: &Choose, keys: &[crate::keys::Key]) {
     let (title, rows): (&str, Vec<(String, &str)>) = match choose.kind {
         Kind::Token => {
             let first = v.snap.tokens.iter().position(|(_, on)| *on);
@@ -1233,7 +1236,7 @@ fn draw_choose(f: &mut Frame, area: Rect, v: &SettingsView, choose: &Choose) {
             v.snap.bots.iter().map(|(n, u)| (u.as_ref().map_or(n.clone(), |u| format!("{n} (@{u})")), if *n == v.snap.bot_in_use { "in use" } else { "" })).collect(),
         ),
     };
-    let inner = popup(f, area, 72, rows.len().max(1) as u16 + 7, title);
+    let inner = popup(f, area, 72, rows.len().max(1) as u16 + 7, title, keys);
     let mut lines = vec![Line::default()];
     if rows.is_empty() {
         lines.push(Line::from(Span::styled("None is saved yet. Press a to add one.", Style::new().fg(MUTED))));
@@ -1252,9 +1255,9 @@ fn draw_choose(f: &mut Frame, area: Rect, v: &SettingsView, choose: &Choose) {
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
-fn draw_pair(f: &mut Frame, area: Rect, pair: &Pair) {
+fn draw_pair(f: &mut Frame, area: Rect, pair: &Pair, keys: &[crate::keys::Key]) {
     let Some((username, code)) = &pair.code else {
-        let inner = popup(f, area, 96, 8, "Pair a Telegram chat");
+        let inner = popup(f, area, 96, 8, "Pair a Telegram chat", keys);
         let text = match &pair.result {
             None => format!("Asking Telegram about the bot {}…", pair.bot),
             Some(_) => format!("Pairing a chat with the bot {} has ended.", pair.bot),
@@ -1264,7 +1267,7 @@ fn draw_pair(f: &mut Frame, area: Rect, pair: &Pair) {
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
         return;
     };
-    let inner = popup(f, area, 96, 13 + 2 * pair.notes.len().min(3) as u16, "Pair a Telegram chat");
+    let inner = popup(f, area, 96, 13 + 2 * pair.notes.len().min(3) as u16, "Pair a Telegram chat", keys);
     let [top, code_area, rest] = Layout::vertical([Constraint::Length(3), Constraint::Length(3), Constraint::Min(1)]).areas(inner);
     let ask = format!("Send this code to @{username} in a private chat within 10 minutes: {code}");
     f.render_widget(Paragraph::new(vec![Line::default(), Line::from(ask)]).wrap(Wrap { trim: false }), top);
@@ -1822,5 +1825,26 @@ mod tests {
         assert!(v.keys().contains(&("←→", "plan")));
         v.on_key(KeyCode::Tab);
         assert!(v.keys().contains(&("enter", "save")));
+    }
+
+    #[test]
+    fn every_popup_shows_its_keys_on_its_bottom_border_at_the_narrow_size() {
+        let border = |text: &str, needle: &str| text.lines().any(|r| r.contains('╰') && r.contains(needle));
+        for (w, h) in [(182, 37), (110, 33)] {
+            let (mut v, _) = fake(safe(), true, true);
+            select(&mut v, Id::ClaudeTokens);
+            v.on_key(KeyCode::Char('a'));
+            let text = screen(&v, w, h);
+            assert!(border(&text, "tab/↑↓ next field") && border(&text, "esc cancel"), "{w}x{h}\n{text}");
+            v.on_key(KeyCode::Esc);
+            v.on_key(KeyCode::Enter);
+            let text = screen(&v, w, h);
+            assert!(border(&text, "↑↓ select") && border(&text, "enter use it") && border(&text, "esc back"), "{w}x{h}\n{text}");
+            v.on_key(KeyCode::Esc);
+            select(&mut v, Id::TelegramBot);
+            v.popup = Some(Popup::Pair(Pair { bot: "main".into(), code: None, code_at: None, notes: Vec::new(), result: None, stop: Default::default() }));
+            let text = screen(&v, w, h);
+            assert!(border(&text, "esc stop"), "{w}x{h}\n{text}");
+        }
     }
 }
