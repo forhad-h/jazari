@@ -812,11 +812,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let edit = json!({ "session_id": "s1", "tool_name": "Edit" });
         // The warning comes at a tool call too, not only at a prompt.
-        let (note, refuse) = guard(&edit, "PreToolUse", "s1", &five(92.0, NOW + 3600.0), (Some(90), Some(98)), &dir, "jazari");
+        let (note, refuse, _) = guard(&edit, "PreToolUse", "s1", &five(92.0, NOW + 3600.0), (Some(90), Some(98)), &dir, "jazari");
         assert!(note.is_some() && refuse.is_none());
         // A subagent's tool call is refused past the block. The warning stays for the main agent.
         let sub = json!({ "session_id": "s2", "agent_id": "a1", "tool_name": "Bash", "tool_input": { "command": "jazari help --eval" } });
-        let (note, refuse) = guard(&sub, "PreToolUse", "s2", &five(98.0, NOW + 3600.0), (Some(90), Some(98)), &dir, "jazari");
+        let (note, refuse, _) = guard(&sub, "PreToolUse", "s2", &five(98.0, NOW + 3600.0), (Some(90), Some(98)), &dir, "jazari");
         assert!(note.is_none() && refuse.is_some_and(|r| r.contains("report to the main agent")));
         let _ = std::fs::remove_dir_all(&dir);
     }
