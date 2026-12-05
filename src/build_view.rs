@@ -4,6 +4,7 @@
 //! thread. Both report through a channel read in `tick()`.
 
 use crate::jazari::commands::{self, About, Command, Ctx, Reply};
+use crate::jazari::connections::Connections;
 use crate::jazari::dashboard::{Action, Db, NO_CHECK, Presence, Snapshot, TaskRow};
 use crate::jazari::shell::{self, Editor, Key, Outcome, Pick};
 use crate::prompt_view::TextBox;
@@ -19,6 +20,9 @@ const REFRESH: Duration = Duration::from_secs(2);
 const SHORT_REPLY: usize = 100;
 /// The lines that PageUp and PageDown scroll the reply box.
 const PAGE: u16 = 10;
+/// How often the connections are read again when nothing changes. The read can start processes
+/// (the secret store, `systemctl`), so it runs on its own thread and not every frame.
+const CONNECTIONS_EVERY: Duration = Duration::from_secs(20);
 
 pub enum Msg {
     Snapshot(Result<Snapshot, String>),
@@ -212,6 +216,18 @@ pub struct BuildView {
     pub running: Option<String>,
     sent: Option<Sent>,
     pub reply: Option<ReplyBox>,
+    /// What jazari is connected to, as of the last read. None until the first read is done.
+    pub conn: Option<Connections>,
+    /// The connections box (`L`) is open over the panes.
+    pub conn_open: bool,
+    pub conn_scroll: u16,
+    /// The last row that scrolling can bring to the top of the box, set when it is drawn.
+    pub conn_scroll_max: std::cell::Cell<u16>,
+    conn_rx: Option<Receiver<Connections>>,
+    /// Asks the connections thread to read again now.
+    conn_poke: Option<Sender<()>>,
+    /// The supervisor's heartbeat as of the last tick: a change reads the connections again.
+    last_alive: bool,
     /// A start or stop of the supervisor in progress, and where its thread reports.
     pub job: Option<SupervisorJob>,
     job_rx: Option<Receiver<SupervisorMsg>>,
@@ -241,6 +257,10 @@ impl BuildView {
         });
         let mut v = Self::with(atx, mrx, reply_tx, run, crate::jazari::dashboard::presence_available());
         v.control = SupervisorControl::real();
+        let (ctx, crx) = channel();
+        let (poke, poked) = channel();
+        std::thread::spawn(move || connections_worker(poked, ctx, &crate::jazari::connections::gather));
+        (v.conn_rx, v.conn_poke) = (Some(crx), Some(poke));
         v.unpark();
         v
     }
@@ -269,6 +289,13 @@ impl BuildView {
             running: None,
             sent: None,
             reply: None,
+            conn: None,
+            conn_open: false,
+            conn_scroll: 0,
+            conn_scroll_max: std::cell::Cell::new(0),
+            conn_rx: None,
+            conn_poke: None,
+            last_alive: false,
             job: None,
             job_rx: None,
             control: SupervisorControl {
@@ -378,11 +405,53 @@ impl BuildView {
             }
         }
         self.tick_job();
+        self.tick_connections();
         // chat view: its replies, and the task's state from the lists.
         if let Some(chat) = self.chat.as_mut() {
             chat.tick(&self.snap);
         }
         self.after_chat();
+    }
+
+    /// Takes the last reading of the connections, and asks for a new one when the supervisor
+    /// started or stopped.
+    fn tick_connections(&mut self) {
+        if let Some(rx) = &self.conn_rx
+            && let Some(c) = rx.try_iter().last()
+        {
+            self.conn = Some(c);
+        }
+        if self.snap.supervisor != self.last_alive {
+            self.last_alive = self.snap.supervisor;
+            self.refresh_connections();
+        }
+    }
+
+    fn refresh_connections(&self) {
+        if let Some(poke) = &self.conn_poke {
+            let _ = poke.send(());
+        }
+    }
+
+    /// The keys of the open connections box. False passes the key on to the view.
+    fn on_connections_key(&mut self, code: KeyCode) -> bool {
+        let max = self.conn_scroll_max.get();
+        let by = |s: u16, d: i32| (i32::from(s) + d).clamp(0, i32::from(max)) as u16;
+        match code {
+            KeyCode::Esc | KeyCode::Char('q' | 'L') => (self.conn_open, self.conn_scroll) = (false, 0),
+            KeyCode::Down | KeyCode::Char('j') => self.conn_scroll = by(self.conn_scroll, 1),
+            KeyCode::Up | KeyCode::Char('k') => self.conn_scroll = by(self.conn_scroll, -1),
+            KeyCode::PageDown | KeyCode::Char(' ') => self.conn_scroll = by(self.conn_scroll, PAGE.into()),
+            KeyCode::PageUp => self.conn_scroll = by(self.conn_scroll, -i32::from(PAGE)),
+            KeyCode::Char('g') => self.conn_scroll = 0,
+            KeyCode::Char('G') => self.conn_scroll = max,
+            KeyCode::Char('r') => self.refresh_connections(),
+            // These work with the box open. `/` closes it first.
+            KeyCode::Char('/') => (self.conn_open, self.conn_scroll) = (false, 0),
+            KeyCode::Char('S') => return false,
+            _ => {}
+        }
+        code != KeyCode::Char('/')
     }
 
     // chat view: opens the discussion that `about` names. `current` is the product that
@@ -784,6 +853,9 @@ impl BuildView {
             }
             return true;
         }
+        if self.conn_open && self.on_connections_key(code) {
+            return true;
+        }
         if self.on_reply_key(code) {
             return true;
         }
@@ -837,6 +909,7 @@ impl BuildView {
             },
             _ if self.busy.is_some() || self.running.is_some() => {}
             KeyCode::Char('S') => self.on_supervisor_key(),
+            KeyCode::Char('L') => (self.conn_open, self.conn_scroll) = (true, 0),
             KeyCode::Char('a') => {
                 if let Some(t) = self.task().filter(|t| t.waits() && t.question.is_some()) {
                     let task = t.id;
@@ -931,6 +1004,9 @@ impl BuildView {
                 Confirm::StopSupervisor { .. } => vec![("y", "stop supervisor"), ("any key", "keep it running")],
             };
         }
+        if self.conn_open {
+            return vec![("↑↓ pgup pgdn", "scroll"), ("r", "read again"), ("S", "supervisor"), ("L/q/esc", "close")];
+        }
         if let Some(r) = &self.reply {
             let mut keys = vec![("↑↓ pgup pgdn", "scroll")];
             if !r.buttons.is_empty() {
@@ -970,8 +1046,16 @@ impl BuildView {
         if self.job.is_none() && state == SupervisorState::Running {
             keys.push(("S", "stop supervisor"));
         }
+        keys.push(("L", "connections"));
         keys.push(if self.details { ("q/esc", "back to the list") } else { ("q/esc", "back") });
         keys
+    }
+
+    /// A view with one product and a running supervisor, for the drawing tests.
+    #[cfg(test)]
+    pub(crate) fn for_render() -> Self {
+        let products = vec![crate::jazari::dashboard::ProductRow { name: "shop".into(), mode: "normal".into(), running: 0, blocked: 0, queued: 0 }];
+        Self::for_tests(Snapshot { products, supervisor: true, exists: true, ..Snapshot::default() }, true).0
     }
 
     #[cfg(test)]
@@ -1135,6 +1219,20 @@ impl BuildView {
     /// scroll shouldn't type into or confirm.
     pub fn asking(&self) -> bool {
         self.input.is_some() || self.pending.is_some() || self.line_open || self.chat.is_some()
+    }
+}
+
+/// Reads the connections now and then, and again each time `poke` gets a message. It ends when
+/// the Build view closes. `gather` can block, which is why this has its own thread.
+fn connections_worker(poke: Receiver<()>, out: Sender<Connections>, gather: &dyn Fn() -> Connections) {
+    loop {
+        if out.send(gather()).is_err() {
+            return;
+        }
+        match poke.recv_timeout(CONNECTIONS_EVERY) {
+            Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
     }
 }
 
@@ -2069,5 +2167,82 @@ mod tests {
         let (mut v, _, _) = BuildView::for_tests(snap(), true);
         v.on_key(code(KeyCode::Tab));
         assert!(footer_keys(&v).contains(&("S".to_string(), "stop supervisor".to_string())), "{:?}", footer_keys(&v));
+    }
+
+    #[test]
+    fn l_opens_the_connections_box_and_the_box_has_its_own_keys() {
+        let (mut v, rx, _) = BuildView::for_tests(snap(), true);
+        v.conn = Some(crate::jazari::connections::sample(true));
+        assert!(v.keys().contains(&("L", "connections")));
+        v.on_key(key('L'));
+        assert!(v.conn_open);
+        assert_eq!(v.keys()[0], ("↑↓ pgup pgdn", "scroll"));
+        // The box takes the keys that act on a task, and scrolls with the same keys as the others.
+        v.conn_scroll_max.set(5);
+        for k in ['1', 'a', 'y', 'n', 'c'] {
+            v.on_key(key(k));
+        }
+        assert!(v.input.is_none() && v.pending.is_none() && v.chat.is_none());
+        v.on_key(code(KeyCode::Down));
+        v.on_key(key('j'));
+        assert_eq!(v.conn_scroll, 2);
+        v.on_key(code(KeyCode::PageDown));
+        assert_eq!(v.conn_scroll, 5, "scrolling stops at the last row");
+        v.on_key(key('g'));
+        assert_eq!(v.conn_scroll, 0);
+        assert!(sent(&rx).is_empty());
+        // `q` closes the box and does not leave the view.
+        assert!(v.on_key(key('q')));
+        assert!(!v.conn_open && v.conn.is_some());
+        // `L` again closes it too, and `/` closes it and opens the command line.
+        v.on_key(key('L'));
+        v.on_key(key('L'));
+        assert!(!v.conn_open);
+        v.on_key(key('L'));
+        v.on_key(key('/'));
+        assert!(!v.conn_open && v.line_open);
+    }
+
+    #[test]
+    fn the_connections_are_read_again_when_the_supervisor_starts_or_stops() {
+        let (mut v, _, mtx) = BuildView::for_tests(snap(), true);
+        let (poke, poked) = channel();
+        let (ctx, crx) = channel();
+        (v.conn_poke, v.conn_rx) = (Some(poke), Some(crx));
+        // The supervisor ran at the first tick of the test view: a change is what pokes.
+        v.tick();
+        assert!(poked.try_recv().is_err(), "no change, no new read");
+        let mut s = snap();
+        s.supervisor = false;
+        mtx.send(Msg::Snapshot(Ok(s))).unwrap();
+        v.tick();
+        assert!(poked.try_recv().is_ok());
+        assert!(v.conn.is_none());
+        ctx.send(crate::jazari::connections::sample(false)).unwrap();
+        ctx.send(crate::jazari::connections::sample(true)).unwrap();
+        v.tick();
+        assert!(v.conn.as_ref().is_some_and(|c| c.background.supervisor.running), "the newest reading counts");
+        // `r` in the box asks for a new read.
+        v.on_key(key('L'));
+        v.on_key(key('r'));
+        assert!(poked.try_recv().is_ok());
+    }
+
+    #[test]
+    fn the_connections_thread_reads_at_once_and_again_on_a_poke() {
+        let (poke, poked) = channel();
+        let (out, rx) = channel();
+        let n = std::sync::atomic::AtomicUsize::new(0);
+        let t = std::thread::spawn(move || {
+            connections_worker(poked, out, &|| {
+                n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                crate::jazari::connections::sample(n.load(std::sync::atomic::Ordering::SeqCst) > 1)
+            })
+        });
+        assert!(!rx.recv_timeout(Duration::from_secs(5)).unwrap().background.supervisor.running);
+        poke.send(()).unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().background.supervisor.running);
+        drop(poke);
+        t.join().unwrap();
     }
 }

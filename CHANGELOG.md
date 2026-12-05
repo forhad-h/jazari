@@ -7,6 +7,9 @@ GitHub release. Keep each bullet to one short line.
 
 - `?` opens a Help window: the keys of the view, and a chat that answers questions from jazari's docs
 - `jazari help "<question>"` answers a question about jazari in the terminal
+- The Build view shows what jazari is connected to: the Claude Code account, Telegram and the background supervisor, each marked required or optional and OK or missing, with the fix
+- `L` in the Build view opens the Connections box: every saved token and bot, how the supervisor runs, its log, and where jazari keeps its data and hooks
+- `jazari build connections` prints the same facts, and `--format json` prints them for tools
 
 ## 1.1.16 - 2026-12-05
 

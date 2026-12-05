@@ -2,6 +2,7 @@
 //! details, the reply box, the input box or the command line, and the status lines. The footer keys come from `BuildView::keys()`.
 
 use crate::build_view::{BuildView, Pane, SupervisorState};
+use crate::jazari::connections::{Connections, Health, Tone};
 use crate::jazari::dashboard::TaskRow;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -17,6 +18,8 @@ const TITLE: Style = Style::new().fg(Color::Reset);
 const HIGHLIGHT: Style = Style::new().bg(Color::Indexed(236)).add_modifier(Modifier::BOLD);
 /// The most rows Needs you takes; more scroll.
 const NEEDS_ROWS: usize = 4;
+/// The Build view shows one row per connection from this height, and one summary row below it.
+const CONN_ROWS_MIN_HEIGHT: u16 = 22;
 
 fn dim(t: impl Into<String>) -> Span<'static> {
     Span::styled(t.into(), Style::new().fg(MUTED))
@@ -72,8 +75,15 @@ pub fn draw(f: &mut Frame, area: Rect, v: &BuildView) {
     let needs_h = if first.is_some() { 0 } else { needs.len().clamp(1, NEEDS_ROWS) as u16 + 1 };
     let now_h = if first.is_some() { 0 } else { 1 };
     let input_h = if v.input.is_some() || v.line_open { 3 } else { 0 };
-    let [now_area, needs_area, panes, input_area, status_area] = Layout::vertical([
+    // Three rows with the marks, or one row when the screen is short.
+    let conn_h = match (&v.conn, inner.height) {
+        (None, _) => 0,
+        (Some(_), h) if h >= CONN_ROWS_MIN_HEIGHT => 3,
+        _ => 1,
+    };
+    let [now_area, conn_area, needs_area, panes, input_area, status_area] = Layout::vertical([
         Constraint::Length(now_h),
+        Constraint::Length(conn_h),
         Constraint::Length(needs_h),
         Constraint::Min(3),
         Constraint::Length(input_h),
@@ -82,6 +92,9 @@ pub fn draw(f: &mut Frame, area: Rect, v: &BuildView) {
     ])
     .areas(inner);
 
+    if let Some(c) = &v.conn {
+        draw_connections(f, conn_area, c);
+    }
     if let Some(text) = first {
         f.render_widget(Paragraph::new(Line::from(dim(format!(" {text}")))).wrap(Wrap { trim: false }), panes);
     } else {
@@ -97,12 +110,91 @@ pub fn draw(f: &mut Frame, area: Rect, v: &BuildView) {
     if let Some(r) = &v.reply {
         draw_reply(f, panes, r);
     }
+    if v.conn_open {
+        // Over Needs you and the panes, so that the three rows above it stay in view.
+        let over = Rect { y: needs_area.y, height: panes.bottom().saturating_sub(needs_area.y), ..panes };
+        draw_connections_box(f, over, v);
+    }
     if v.line_open {
         draw_line(f, input_area, v);
     } else if let Some(input) = &v.input {
         draw_input(f, input_area, input);
     }
     draw_status(f, status_area, v);
+}
+
+fn health_style(h: Health) -> Style {
+    Style::new().fg(match h {
+        Health::Ok => Color::Green,
+        Health::Missing => Color::Red,
+        Health::Check => Color::Yellow,
+    })
+}
+
+fn tone_style(t: Tone) -> Style {
+    match t {
+        Tone::Head => Style::new().fg(ACCENT).bold(),
+        Tone::Plain => Style::new(),
+        Tone::Dim => Style::new().fg(MUTED),
+        Tone::Ok => Style::new().fg(Color::Green),
+        Tone::Warn => Style::new().fg(Color::Yellow),
+        Tone::Bad => Style::new().fg(Color::Red),
+    }
+}
+
+/// What jazari is connected to: one row each for the Claude Code account, Telegram and the
+/// background supervisor, marked required or optional and OK or missing. On a short screen, one
+/// row with the three marks.
+fn draw_connections(f: &mut Frame, area: Rect, c: &Connections) {
+    let width = area.width as usize;
+    let rows = c.rows();
+    if area.height < 3 {
+        let mut spans = vec![Span::styled(" Connections ", Style::new().fg(ACCENT).bold())];
+        for r in &rows {
+            spans.push(Span::raw(format!("{} ", r.name)));
+            spans.push(Span::styled(format!("{}  ", r.health.word()), health_style(r.health)));
+        }
+        spans.push(dim("L details"));
+        f.render_widget(Paragraph::new(Line::from(spans)), area);
+        return;
+    }
+    let lines: Vec<Line> = rows
+        .iter()
+        .map(|r| {
+            let lead = format!(" {:<11} {:<9}", r.name, r.need.word());
+            let word = format!("{:<8}", r.health.word());
+            let room = width.saturating_sub(lead.chars().count() + word.chars().count() + 1);
+            let text = cut(&r.compact(room), room);
+            let text_style = if r.health == Health::Ok { Style::new() } else { Style::new().fg(MUTED) };
+            Line::from(vec![dim(lead), Span::styled(word, health_style(r.health).bold()), Span::styled(text, text_style)])
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), area);
+}
+
+/// The connections box (`L`) over the panes: the same facts in full, with the exact fix.
+fn draw_connections_box(f: &mut Frame, area: Rect, v: &BuildView) {
+    f.render_widget(Clear, area);
+    let b = block("Connections · what jazari is connected to", true).padding(ratatui::widgets::Padding::horizontal(1));
+    let inner = b.inner(area);
+    f.render_widget(b, area);
+    let Some(c) = &v.conn else {
+        f.render_widget(Paragraph::new(Line::from(dim("Reading the secret store and the service manager…"))), inner);
+        return;
+    };
+    let lines: Vec<Line> = c.lines().into_iter().map(|l| Line::from(Span::styled(l.text, tone_style(l.tone)))).collect();
+    let text = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let rows = text.line_count(inner.width).min(u16::MAX.into()) as u16;
+    let max = rows.saturating_sub(inner.height);
+    v.conn_scroll_max.set(max);
+    let scroll = v.conn_scroll.min(max);
+    if max > 0 {
+        let last = (scroll + inner.height).min(rows);
+        let more = format!(" lines {}–{last} of {rows} · ↑↓ scroll ", scroll + 1);
+        let at = Rect { x: area.x + area.width.saturating_sub(more.chars().count() as u16 + 2), y: area.y + area.height - 1, width: more.chars().count() as u16, height: 1 };
+        f.render_widget(Paragraph::new(Line::from(dim(more))), at);
+    }
+    f.render_widget(text.scroll((scroll, 0)), inner);
 }
 
 /// One line: what the supervisor does now.
@@ -342,6 +434,37 @@ fn draw_status(f: &mut Frame, area: Rect, v: &BuildView) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn render(v: &BuildView, w: u16, h: u16) -> String {
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        t.draw(|f| draw(f, f.area(), v)).unwrap();
+        let b = t.backend().buffer().clone();
+        (0..h).map(|y| (0..w).map(|x| b[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn the_connections_show_as_three_marked_rows_and_in_a_box() {
+        for (w, h) in [(182, 37), (110, 33)] {
+            let mut v = BuildView::for_render();
+            v.conn = Some(crate::jazari::connections::sample(false));
+            let screen = render(&v, w, h);
+            assert!(screen.contains("Claude Code required Missing") && screen.contains("claude setup-token"), "{w}x{h}\n{screen}");
+            assert!(screen.contains("Telegram    optional Missing") && screen.contains("Background  required Missing"), "{w}x{h}\n{screen}");
+            v.conn = Some(crate::jazari::connections::sample(true));
+            let screen = render(&v, w, h);
+            assert!(screen.contains("Claude Code required OK") && screen.contains("next task: work (max20)"), "{w}x{h}\n{screen}");
+            assert!(screen.contains("Background  required OK") && screen.contains("systemd user unit"), "{w}x{h}\n{screen}");
+            v.conn_open = true;
+            let screen = render(&v, w, h);
+            assert!(screen.contains("Connections · what jazari is connected to") && screen.contains("Claude Code accounts · required · OK"), "{w}x{h}\n{screen}");
+            assert!(screen.contains("Claude Code required OK"), "the rows stay above the box");
+        }
+        // A short screen has one row with the three marks.
+        let mut v = BuildView::for_render();
+        v.conn = Some(crate::jazari::connections::sample(true));
+        let screen = render(&v, 110, 18);
+        assert!(screen.contains("Connections Claude Code OK  Telegram OK  Background OK"), "{screen}");
+    }
 
     #[test]
     fn the_window_keeps_the_selection_in_view() {
