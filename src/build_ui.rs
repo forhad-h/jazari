@@ -40,7 +40,14 @@ fn window(len: usize, selected: usize, height: usize) -> std::ops::Range<usize> 
     start..len.min(start + height)
 }
 
+#[cfg(test)]
 pub fn draw(f: &mut Frame, area: Rect, v: &BuildView) {
+    draw_with(f, area, v, &[]);
+}
+
+/// [`draw`] with what jazari will do for each session that stopped at the usage limit, after the
+/// reset ([`resume_lines`]).
+pub fn draw_with(f: &mut Frame, area: Rect, v: &BuildView, resumes: &[String]) {
     // chat view: it covers the whole view while it is open.
     if let Some(chat) = &v.chat {
         crate::chat_ui::draw(f, area, chat);
@@ -87,8 +94,9 @@ pub fn draw(f: &mut Frame, area: Rect, v: &BuildView) {
         Constraint::Length(needs_h),
         Constraint::Min(3),
         Constraint::Length(input_h),
-        // One line per Claude token when there are several (token wiring).
-        Constraint::Length(1 + v.snap.limits.lines().count().clamp(1, 4) as u16),
+        // One line per Claude token when there are several (token wiring), then the plans for
+        // after the usage reset.
+        Constraint::Length(1 + v.snap.limits.lines().count().clamp(1, 4) as u16 + resumes.len().min(MAX_RESUMES) as u16),
     ])
     .areas(inner);
 
@@ -108,7 +116,7 @@ pub fn draw(f: &mut Frame, area: Rect, v: &BuildView) {
         }
     }
     if let Some(r) = &v.reply {
-        draw_reply(f, panes, r);
+        draw_reply(f, panes, r, &crate::keys::ranked(v.keys()));
     }
     if v.conn_open {
         // Over Needs you and the panes, so that the three rows above it stay in view.
@@ -120,7 +128,19 @@ pub fn draw(f: &mut Frame, area: Rect, v: &BuildView) {
     } else if let Some(input) = &v.input {
         draw_input(f, input_area, input);
     }
-    draw_status(f, status_area, v);
+    draw_status(f, status_area, v, resumes);
+}
+
+/// The most plans for after the usage reset that the status area shows.
+const MAX_RESUMES: usize = 3;
+
+/// One line per session that waits for the usage reset with a plan: "After the reset, jazari
+/// continues api at 2:10pm". `C` on the session in the session list cancels it.
+/// None while "Resume after the reset" is off (`on`).
+pub fn resume_lines<'a>(sessions: impl Iterator<Item = &'a crate::model::Session>, on: bool) -> Vec<String> {
+    let mut plans: Vec<(f64, String)> = sessions.filter_map(|s| crate::after_reset::shown(s, on).map(|p| (p.stop.resets_at, p.describe(&s.project())))).collect();
+    plans.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    plans.into_iter().map(|(_, text)| format!("After the reset, jazari {text}")).collect()
 }
 
 fn health_style(h: Health) -> Style {
@@ -177,8 +197,9 @@ fn draw_connections_box(f: &mut Frame, area: Rect, v: &BuildView) {
     f.render_widget(Clear, area);
     let b = block("Connections · what jazari is connected to", true).padding(ratatui::widgets::Padding::horizontal(1));
     let inner = b.inner(area);
-    f.render_widget(b, area);
+    let keys = crate::keys::ranked(v.keys());
     let Some(c) = &v.conn else {
+        f.render_widget(b.title_bottom(crate::ui::window_keys(&keys, area.width)), area);
         f.render_widget(Paragraph::new(Line::from(dim("Reading the secret store and the service manager…"))), inner);
         return;
     };
@@ -188,10 +209,12 @@ fn draw_connections_box(f: &mut Frame, area: Rect, v: &BuildView) {
     let max = rows.saturating_sub(inner.height);
     v.conn_scroll_max.set(max);
     let scroll = v.conn_scroll.min(max);
+    // The place in the text sits at the right end of the bottom border; the keys take the rest.
+    let more = if max > 0 { format!(" lines {}–{} of {rows} ", scroll + 1, (scroll + inner.height).min(rows)) } else { String::new() };
+    let more_w = more.chars().count() as u16;
+    f.render_widget(b.title_bottom(crate::ui::window_keys(&keys, area.width.saturating_sub(more_w))), area);
     if max > 0 {
-        let last = (scroll + inner.height).min(rows);
-        let more = format!(" lines {}–{last} of {rows} · ↑↓ scroll ", scroll + 1);
-        let at = Rect { x: area.x + area.width.saturating_sub(more.chars().count() as u16 + 2), y: area.y + area.height - 1, width: more.chars().count() as u16, height: 1 };
+        let at = Rect { x: area.x + area.width.saturating_sub(more_w + 2), y: area.y + area.height - 1, width: more_w, height: 1 };
         f.render_widget(Paragraph::new(Line::from(dim(more))), at);
     }
     f.render_widget(text.scroll((scroll, 0)), inner);
@@ -390,9 +413,11 @@ fn draw_input(f: &mut Frame, area: Rect, input: &crate::build_view::Input) {
 }
 
 /// A command's reply over the panes, scrolled, with its buttons as numbered choices.
-fn draw_reply(f: &mut Frame, area: Rect, r: &crate::build_view::ReplyBox) {
+fn draw_reply(f: &mut Frame, area: Rect, r: &crate::build_view::ReplyBox, keys: &[crate::keys::Key]) {
     f.render_widget(Clear, area);
-    let b = block(&cut(&r.line, area.width.saturating_sub(6) as usize), true).padding(ratatui::widgets::Padding::horizontal(1));
+    let b = block(&cut(&r.line, area.width.saturating_sub(6) as usize), true)
+        .padding(ratatui::widgets::Padding::horizontal(1))
+        .title_bottom(crate::ui::window_keys(keys, area.width));
     let inner = b.inner(area);
     f.render_widget(b, area);
     let style = if r.failed { Style::new().fg(Color::Red) } else { Style::new() };
@@ -417,7 +442,7 @@ fn draw_line(f: &mut Frame, area: Rect, v: &BuildView) {
     f.render_widget(Paragraph::new(line), inner);
 }
 
-fn draw_status(f: &mut Frame, area: Rect, v: &BuildView) {
+fn draw_status(f: &mut Frame, area: Rect, v: &BuildView, resumes: &[String]) {
     let mut lines = Vec::new();
     lines.push(match v.status() {
         Some((t, true)) => Line::from(Span::styled(format!(" {t}"), Style::new().fg(Color::Red))),
@@ -427,6 +452,9 @@ fn draw_status(f: &mut Frame, area: Rect, v: &BuildView) {
     });
     for l in v.snap.limits.lines() {
         lines.push(Line::from(dim(format!(" {l}"))));
+    }
+    for l in resumes.iter().take(MAX_RESUMES) {
+        lines.push(Line::from(Span::styled(format!(" {}", cut(l, (area.width as usize).saturating_sub(2))), Style::new().fg(Color::Yellow))));
     }
     f.render_widget(Paragraph::new(lines), area);
 }
@@ -472,5 +500,36 @@ mod tests {
         assert_eq!(window(10, 5, 4), 2..6);
         assert_eq!(window(3, 2, 4), 0..3);
         assert_eq!(window(0, 0, 4), 0..0);
+    }
+
+    #[test]
+    fn the_connections_box_and_the_reply_box_show_their_keys_on_their_bottom_border() {
+        for (w, h) in [(182, 37), (110, 33)] {
+            let mut v = BuildView::for_render();
+            v.conn = Some(crate::jazari::connections::sample(true));
+            v.conn_open = true;
+            let screen = render(&v, w, h);
+            let border = |needle: &str| screen.lines().any(|r| r.contains('╰') && r.contains(needle));
+            for needle in ["↑↓ pgup pgdn scroll", "r read again", "S supervisor", "L/q/esc close"] {
+                assert!(border(needle), "{w}x{h}: {needle}\n{screen}");
+            }
+            // The place in the text keeps its end of the border, and the close key still shows.
+            v.conn_scroll = 1;
+            let screen = render(&v, w, 24);
+            assert!(screen.lines().any(|r| r.contains('╰') && r.contains("L/q/esc close") && r.contains(" of ")), "{w}x24\n{screen}");
+
+            let mut v = BuildView::for_render();
+            v.reply = Some(crate::build_view::ReplyBox {
+                line: "/products".into(),
+                text: "shop\nblog".into(),
+                buttons: vec![("Open".into(), "/open shop".into())],
+                failed: false,
+                scroll: 0,
+                width: Default::default(),
+            });
+            let screen = render(&v, w, h);
+            let border = |needle: &str| screen.lines().any(|r| r.contains('╰') && r.contains(needle));
+            assert!(border("1-9 choose") && border("q/esc close"), "{w}x{h}\n{screen}");
+        }
     }
 }

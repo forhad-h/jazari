@@ -252,7 +252,7 @@ impl Command {
             Command::Limits => "limits",
             Command::Messages(_) => "messages",
             Command::Plan(_) => "plan",
-            Command::Account(AccountCmd::Bots | AccountCmd::AddBot(_) | AccountCmd::PairBot(_) | AccountCmd::UseBot(_) | AccountCmd::RemoveBot(_)) => "telegram",
+            Command::Account(AccountCmd::Bots | AccountCmd::AddBot(_) | AccountCmd::BotToken(_) | AccountCmd::PairBot(_) | AccountCmd::UseBot(_) | AccountCmd::RemoveBot(_)) => "telegram",
             Command::Account(_) => "claude",
             Command::Report(_) => "report",
             Command::Reports(_) => "reports",

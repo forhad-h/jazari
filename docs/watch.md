@@ -9,7 +9,7 @@ jazari install     # registers hooks + status line in ~/.claude/settings.json (t
 jazari install --no-statusline   # hooks only; context size is then estimated from transcripts
 jazari             # open the dashboard
 jazari claude      # start Claude Code here with the project's prompts and skills (see "Prompts and skills per project")
-jazari uninstall   # removes only jazari's hooks, skill and generated prompt files (your own prompts stay)
+jazari uninstall   # removes jazari's hooks, skill and generated prompt files (your own prompts stay), and stops and removes the background services
 jazari update      # install the latest version (shows current → latest and what's new) and add the hooks it brings
 jazari watch status      # live sessions: status, activity, context left and usage limits ("No live Claude Code sessions." when none)
 jazari watch report      # token usage by day, session, skill, project, model and agent
@@ -40,6 +40,7 @@ Keys in the session list:
 - `t` sends the session a message. `ctrl+v` in the box pastes an image.
 - `x` stops it before its next tool call.
 - `X` interrupts it now.
+- `C` cancels what jazari would do for the session after the usage reset. The session then waits at its prompt until you write to it.
 - `r` answers the session's permission prompt, question or plan, with an option or your own text (`e`). Turn this on first with `jazari watch answering on`. A question opens full screen with its tabs, option descriptions and previews.
 - For a jazari team row (in the `jazari` group), `r` opens its oldest waiting question in the Build view. `x` stops the run that works now. See "jazari's teams in the session list".
 - `u` shows usage history.
@@ -69,12 +70,13 @@ The footer ends with `? help`. When the window is too narrow for every key hint,
 1. Type a question, for example "how do I connect a Telegram bot?", and press `enter`.
 2. jazari finds the parts of its own docs that match the question. Claude Code (`claude`) answers from those parts only, in short steps with the exact keys and commands.
 3. Ask a follow-up question in the same way. The answer takes the earlier questions into account.
+4. To start again on a new topic, press `ctrl+l` or type `/clear`. The window says "New chat. The earlier questions are gone." After that, the earlier questions do not change which docs jazari picks or what Claude reads. The title line of the chat shows `ctrl+l new chat`, so you can always find it.
 
-Keys in the Help window:
+Keys in the Help window. Its bottom border shows them too:
 
 - `enter` asks the question in the box.
 - `↑↓`, `pgup`/`pgdn` and the mouse wheel scroll the answers.
-- `ctrl+l` starts a new chat.
+- `ctrl+l` starts a new chat. You can also type `/clear` or `/new` and press `enter`. jazari does not send this text to Claude.
 - `esc` closes the window. Letters, `q` and `?` go into the box, so they do not close it.
 
 The chat stays until you quit the dashboard, so `?` opens it again where you left it. If an answer comes in after you closed the window, the footer says so. If `claude` is missing or fails, the window says why. Then the question goes back into the box, so `enter` asks it again. Each question is one `claude -p` run with no tools and no saved session. So the run does not show in the session list.
@@ -152,7 +154,9 @@ terminal. Each action runs the same code as the matching `jazari build claude` o
   - `a` opens the same form for a bot: a name and the token that @BotFather gave you. jazari asks
     Telegram if the token works before it saves it.
   - `enter` opens the list of saved bots. `enter` chooses the bot that jazari talks through. `p`
-    pairs a chat with the selected bot. A bot must be paired before you can choose it.
+    pairs a chat with the selected bot. A bot must be paired before you can choose it. `t` saves a
+    new token for the selected bot, for example after `/revoke` in @BotFather. The paired chat
+    stays. This is the same as `jazari build telegram token <name>`.
   - `p` on the row pairs a chat with the bot in use.
 - **Telegram bridge** row: `enter` pairs a chat with the bot in use.
 
@@ -252,6 +256,23 @@ window, each session is told once to write a handoff. At 98%, only reading, sear
 handoff run until the window resets. `jazari watch usage-guard` shows the figures and sets both
 levels. The section "Usage limit guard" in [guards.md](guards.md) has the details.
 
+After the reset, jazari starts such a session again by itself. While the session waits, its `now`
+line says what jazari will do at the reset:
+
+- `continues api at 2:10pm`: jazari tells the session to go on.
+- `starts a fresh session for api at 2:10pm (context 87%) from 20261205-101010-abcd1234`: the context is
+  at the handoff warning or higher. So a new session starts from the saved handoff, and the old
+  session ends.
+- `starts a fresh session for api now on Work (context 87%) from 20261205-101010-abcd1234`: the
+  same, but at once, on another saved Claude account that can take work now.
+
+`C` on the session cancels the plan. The Build view lists the same plans. After the reset, if the
+usage is still too high, the line says `usage reset at 2:10pm · waits for the usage to drop`.
+Afterwards the `jazari` line says `resumed after the usage reset at 2:10pm`, or that the work went
+on in a fresh session, until your next prompt. The background watcher does this, so it works while
+the dashboard is closed. The section "Going on after the reset" in [guards.md](guards.md) has the
+details.
+
 Auto-compact point: 967K on native 1M-context models, otherwise the full window, or your
 `autoCompactWindow` / `CLAUDE_CODE_AUTO_COMPACT_WINDOW` if set.
 
@@ -302,7 +323,8 @@ you through jazari.
 - **`X`** (`jazari watch tell <id> --interrupt`) interrupts it now, as Esc does, after checking the process is
   still that session's Claude Code. Both ask for `y` first.
 - **`r`** answers the selected session's permission prompt, question or plan from the dashboard. Turn it on
-  with `jazari watch answering on`. The answer feature works on macOS and Linux. `--wait <secs>` sets how long a
+  with `jazari watch answering on`, in a terminal outside Claude Code. A Claude Code session can't turn it on,
+  because then the dashboard can approve that session's tool calls. The answer feature works on macOS and Linux. `--wait <secs>` sets how long a
   prompt waits, 120 s by default. `jazari watch answering off` turns it off. `on` also adds jazari's PermissionRequest hook back
   to Claude Code's settings if it is missing. Without that hook, no prompt reaches the dashboard,
   and `r` says so. Only a prompt that opens after both are on can be answered from the dashboard.

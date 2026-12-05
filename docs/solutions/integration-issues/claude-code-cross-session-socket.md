@@ -99,6 +99,12 @@ Rules for the nudge:
   `--interrupt` stays SIGINT.
 - On Windows, do not nudge. Use the inbox only.
 
+The resume after the usage reset uses the same pattern. The background watcher writes a note file
+for the session (only the window and the reset time, no text), then sends a short wake-up line. At
+the next tool call, the guard hook builds jazari's note from that file. A session that the registry
+lists as `busy` or `shell` is not woken, and the watcher tries again at its next check. A session
+with no idle entry, or a failed send, is recorded as not reached. It is never recorded as woken.
+
 ## The peer token is Claude Code's internal credential
 
 `peerToken` in `~/.claude/sessions/<pid>.<hash>.key` is a secret that Claude Code uses between its

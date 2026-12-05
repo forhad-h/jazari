@@ -8,9 +8,9 @@ decide on it from your phone. Telegram never reaches the sessions that you start
 until you set it up, and nothing is sent anywhere before that.
 
 1. Create a bot with [@BotFather](https://t.me/BotFather) (`/newbot`), and send it `/setjoingroups`
-   → Disable so it can't be added to groups.
+   → Disable so it can't be added to groups. "Create the bot safely" has each step.
 2. Save the bot token where jazari reads it, without it passing through a command line or a chat.
-   - Run `jazari build telegram add default` and paste the token. jazari saves it in the macOS
+   - Run `jazari build telegram add default` and paste the token when it asks. jazari saves it in the macOS
      Keychain, or on Linux in the Secret Service (GNOME Keyring or KWallet). jazari reaches it
      over D-Bus, so no other program is needed.
    - Without a secret store, set `JAZARI_TELEGRAM_TOKEN` in the environment that runs jazari.
@@ -31,6 +31,45 @@ To check Telegram, press `L` in the Build view or run `jazari build connections`
 saved bots, the bot in use and whether each bot is paired. They also show whether the supervisor
 or a bridge takes your messages now. Telegram is optional there: jazari builds without it.
 
+### Create the bot safely
+
+The bot's token is like a password. Anyone who has the token can control the bot.
+
+1. In Telegram, open a chat with [@BotFather](https://t.me/BotFather) and send `/newbot`.
+2. Give the bot a name. Then give it a username that ends in `bot`, for example `my_jazari_bot`.
+3. BotFather sends you the token. Do not paste the token into a chat, a Claude Code session, a file
+   or a git repository. Paste it only when `jazari build telegram add <name>` asks for it. The
+   typing is hidden, and jazari saves the token in the Keychain, or in the Secret Service on Linux.
+4. Send `/setjoingroups` to @BotFather, choose the bot and choose Disable. Then nobody can add the
+   bot to a group.
+
+After you pair your chat, the bot obeys only that private chat. It ignores every other chat and
+sends it no reply.
+
+**If the token leaks:** give the bot a new token. The paired chat stays paired.
+
+1. Send `/revoke` to @BotFather and choose the bot. The leaked token stops working at once, and
+   BotFather gives you a new token for the same bot.
+2. Run `jazari build telegram token <name>` and paste the new token when it asks. `<name>` is the
+   saved bot, such as `default`. `jazari build telegram bots` lists the names. jazari checks with
+   Telegram that the new token is for the same bot before it saves the token.
+3. Stop the supervisor and start it again (`S` twice in the Build view). A supervisor or a bridge
+   that is running still has the old token.
+
+### Replace a bot
+
+To keep the same bot with a new token, use `jazari build telegram token <name>`, as "If the token
+leaks" shows. To move to a different bot, follow these steps. jazari can't remove the bot in use.
+So add the new bot first, switch to it, and then remove the old bot. The first bot's name is
+`default`.
+
+1. Create the new bot as "Create the bot safely" shows.
+2. Run `jazari build telegram add <new>` and paste the new token when it asks.
+3. Run `jazari build telegram pair <new>`. Send the code to the new bot in a private chat within
+   10 minutes.
+4. Run `jazari build telegram use <new>`. Cards that still wait for you move to the new bot.
+5. Run `jazari build telegram remove <old>`. This deletes the old bot's token and pairing.
+
 ### More than one bot
 
 jazari can keep several bots and talk through one of them. The first bot is saved as `default`. It
@@ -40,6 +79,7 @@ version keeps working with no change.
 ```sh
 jazari build telegram bots           # the saved bots, the one in use, and whether each is paired
 jazari build telegram add alerts     # save a bot: paste its token, which is not shown
+jazari build telegram token alerts   # a new token for a saved bot; the pairing stays (asks for Touch ID or your password)
 jazari build telegram pair alerts    # pair your chat with that bot
 jazari build telegram use alerts     # talk through that bot (asks for Touch ID or your password)
 jazari build telegram remove old     # remove a bot that is not in use, with its token and pairing
@@ -50,6 +90,11 @@ jazari build telegram remove old     # remove a bot that is not in use, with its
   `jazari-telegram-token.<id>`. Without a secret store, set `JAZARI_TELEGRAM_TOKEN_<ID>`, then
   run `add` and paste the same token: jazari saves the name and reads the token from the
   environment.
+- `token` reads the new token in the same way as `add`, and asks Telegram which bot the token is
+  for. If the token is for another bot, jazari changes nothing and tells you to save that bot with
+  `add`. If the token is for the same bot, jazari saves it in place of the old token. The paired
+  chat stays paired. A bot that was saved before jazari kept its Telegram id and @username can't be
+  compared. So jazari saves the new token and removes the pairing, and you run `pair` again.
 - `use` works only for a bot that is paired. It runs these steps:
   1. It saves the new bot as the bot in use.
   2. Through the old bot, it edits each card that still waits for you. The buttons go, and a new
@@ -62,7 +107,7 @@ jazari build telegram remove old     # remove a bot that is not in use, with its
   old bot's message 57. jazari stores the bot beside each message id. So a reply in the new chat
   never answers a card in the old chat.
 - Telegram can't list, add or switch bots. These commands work only at your computer. jazari asks
-  you before a Claude Code session runs `use`, `add`, `pair` or `remove`.
+  you before a Claude Code session runs `use`, `add`, `token`, `pair` or `remove`.
 
 ### Background services
 
@@ -77,6 +122,10 @@ jazari build service install               # only the Telegram bridge, without t
 jazari build service status                # installed? running? where is the log?
 jazari build service uninstall             # stop and remove both; the logs stay
 ```
+
+`jazari uninstall` does the same for each installed service, after it removes the hooks. When
+it cannot stop a service, it still removes the hooks. Then it prints
+`jazari build service uninstall`, so that you can finish removing the services.
 
 - On macOS, each service is a LaunchAgent in `~/Library/LaunchAgents` (`jazari.bridge.plist`,
   `jazari.supervisor.plist`). On Linux, each one is a systemd user unit in

@@ -30,7 +30,7 @@ pub fn draw(f: &mut Frame, area: Rect, v: &HelpView, keys: &[Key]) {
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(ACCENT))
         .title(Line::from(" Help ").bold())
-        .title_bottom(Line::from(" esc close ").fg(MUTED));
+        .title_bottom(own_keys(v, w.saturating_sub(4) as usize));
     let inner = outer.inner(rect);
     f.render_widget(outer, rect);
     // One column of space on each side, so the text doesn't touch the border.
@@ -49,11 +49,22 @@ pub fn draw(f: &mut Frame, area: Rect, v: &HelpView, keys: &[Key]) {
     .areas(inner);
     f.render_widget(Paragraph::new(Line::from(Span::styled("Keys in this view", Style::new().fg(ACCENT).bold()))), keys_title);
     f.render_widget(Paragraph::new(grid), keys_area);
-    let rule = Block::new().borders(Borders::TOP).border_style(FRAME).title(Span::styled(" Ask about jazari ", Style::new().fg(ACCENT).bold()));
+    let rule = Block::new().borders(Borders::TOP).border_style(FRAME).title(Line::from(vec![Span::styled(" Ask about jazari ", Style::new().fg(ACCENT).bold()), dim("· ctrl+l new chat ")]));
     f.render_widget(rule, chat_title);
     draw_transcript(f, transcript, v);
     draw_status(f, status, v);
     draw_input(f, input, v);
+}
+
+/// The window's own keys, for its bottom border, so they show where the user looks. When the
+/// width is too small for all of them, the first ones go, and `esc close` always stays.
+fn own_keys(v: &HelpView, width: usize) -> Line<'static> {
+    let mut keys: Vec<String> = v.keys().iter().map(|(k, label)| format!("{k} {label}")).collect();
+    let text = |keys: &[String]| format!(" {} ", keys.join(" · "));
+    while keys.len() > 1 && text(&keys).chars().count() > width {
+        keys.remove(0);
+    }
+    Line::from(text(&keys)).fg(MUTED)
 }
 
 /// The keys in as many columns as the width holds, at most `max_rows` rows. When the rows are too
@@ -112,6 +123,7 @@ fn lines(v: &HelpView) -> Vec<Line<'static>> {
     if v.turns.is_empty() {
         out.push(Line::from(dim("Ask any question about jazari. The answer comes from jazari's own docs.")));
         out.push(Line::from(dim("For example: how do I connect a Telegram bot?  How do I start a new product?")));
+        out.push(Line::from(dim("Type a question, or /clear to start again.")));
     }
     for (i, t) in v.turns.iter().enumerate() {
         if i > 0 {
@@ -196,11 +208,13 @@ mod tests {
         for (w, h) in [(180, 35), (108, 31)] {
             let rows = screen(w, h, &v, &keys);
             let all = rows.join("|");
-            assert!(all.contains("Help") && all.contains("esc close") && all.contains("Ask about jazari") && all.contains("enter asks"), "{w}x{h}: {all}");
+            let bottom = rows.iter().rev().find(|r| r.contains("esc close")).unwrap();
+            assert!(bottom.contains("enter ask · ↑↓ pgup/pgdn scroll · ctrl+l or /clear new chat · esc close"), "{w}x{h}: {bottom}");
+            assert!(all.contains("Help") && all.contains("esc close") && all.contains("Ask about jazari · ctrl+l new chat") && all.contains("enter asks"), "{w}x{h}: {all}");
             for Key { keys: k, label, .. } in &keys {
                 assert!(rows.iter().any(|r| r.contains(&format!("{k}  ")) && r.contains(label.as_str())), "{w}x{h}: {k} {label} missing");
             }
-            assert!(all.contains("Telegram bot"), "{w}x{h}: the empty chat says what to ask");
+            assert!(all.contains("Telegram bot") && all.contains("/clear to start again"), "{w}x{h}: the empty chat says what to ask");
         }
     }
 
@@ -210,6 +224,8 @@ mod tests {
         let rows = screen(100, 16, &view(), &keys);
         let all = rows.join("|");
         assert!(all.contains("more keys. Make the window taller") && all.contains("enter asks"), "{all}");
+        let tiny = screen(40, 16, &view(), &keys).join("|");
+        assert!(tiny.contains("esc close") && !tiny.contains("enter ask ·"), "{tiny}");
     }
 
     #[test]

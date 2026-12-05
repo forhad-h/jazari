@@ -7,6 +7,7 @@
 //! descriptions, the highlighted option's preview beside them, and a review step before sending.
 
 use crate::answer::{Answer, MAX_TYPED, Question, Request, clean};
+use crate::keys::ranked;
 use crate::ui::wrap_line;
 use ratatui::Frame;
 use ratatui::crossterm::event::KeyCode;
@@ -382,7 +383,11 @@ impl AnswerView {
         let [_, rect, _] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(w), Constraint::Fill(1)]).areas(area);
         let [_, rect, _] = Layout::vertical([Constraint::Fill(1), Constraint::Length(h), Constraint::Fill(1)]).areas(rect);
         f.render_widget(Clear, rect);
-        let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(Color::Yellow)).title(self.title());
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(Color::Yellow))
+            .title(self.title())
+            .title_bottom(crate::ui::window_keys(&ranked(self.keys()), rect.width));
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), rect);
     }
 
@@ -390,7 +395,11 @@ impl AnswerView {
     fn draw_questions(&self, f: &mut Frame, area: Rect, now: f64) {
         let muted = Style::new().fg(Color::DarkGray);
         f.render_widget(Clear, area);
-        let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(Color::Yellow)).title(self.title());
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(Color::Yellow))
+            .title(self.title())
+            .title_bottom(crate::ui::window_keys(&ranked(self.keys()), area.width));
         let inner = block.inner(area).inner(Margin { horizontal: 1, vertical: 0 });
         f.render_widget(block, area);
         let width = inner.width as usize;
@@ -865,5 +874,24 @@ mod tests {
         v.on_key(KeyCode::Left);
         assert_eq!(v.keys(), vec![("↑↓", "move".to_string()), ("←→", "questions".to_string()), ("q/esc", "leave it to the terminal".to_string())]);
         assert_eq!(v.on_key(KeyCode::Esc), Key::Close);
+    }
+
+    #[test]
+    fn each_window_shows_its_keys_on_its_bottom_border_down_to_the_narrow_size() {
+        let draw_rows = |v: &AnswerView, w: u16, h: u16| {
+            let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            t.draw(|f| v.draw(f, f.area(), 0.0)).unwrap();
+            let b = t.backend().buffer().clone();
+            (0..h).map(|y| (0..w).map(|x| b[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>()
+        };
+        let border = |rows: &[String], needle: &str| rows.iter().any(|r| r.contains('╰') && r.contains(needle));
+        for (w, h) in [(182, 37), (110, 33)] {
+            let prompt = AnswerView::open("s1", "app".into(), req(vec![], Some("Bash(mkdir:*)")), 1, true);
+            let rows = draw_rows(&prompt, w, h);
+            assert!(border(&rows, "y allow") && border(&rows, "A always allow") && border(&rows, "q/esc leave it to the terminal"), "{w}x{h}\n{}", rows.join("\n"));
+            let questions = open(vec![q("Which fruit?", &["Apple", "Pear"], false), q("Size?", &["Small", "Big"], false)]);
+            let rows = draw_rows(&questions, w, h);
+            assert!(border(&rows, "↑↓ move") && border(&rows, "q/esc leave it to the terminal"), "{w}x{h}\n{}", rows.join("\n"));
+        }
     }
 }
