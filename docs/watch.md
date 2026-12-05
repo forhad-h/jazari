@@ -69,12 +69,13 @@ The footer ends with `? help`. When the window is too narrow for every key hint,
 1. Type a question, for example "how do I connect a Telegram bot?", and press `enter`.
 2. jazari finds the parts of its own docs that match the question. Claude Code (`claude`) answers from those parts only, in short steps with the exact keys and commands.
 3. Ask a follow-up question in the same way. The answer takes the earlier questions into account.
+4. To start again on a new topic, press `ctrl+l` or type `/clear`. The window says "New chat. The earlier questions are gone." After that, the earlier questions do not change which docs jazari picks or what Claude reads. The title line of the chat shows `ctrl+l new chat`, so you can always find it.
 
-Keys in the Help window:
+Keys in the Help window. Its bottom border shows them too:
 
 - `enter` asks the question in the box.
 - `↑↓`, `pgup`/`pgdn` and the mouse wheel scroll the answers.
-- `ctrl+l` starts a new chat.
+- `ctrl+l` starts a new chat. You can also type `/clear` or `/new` and press `enter`. jazari does not send this text to Claude.
 - `esc` closes the window. Letters, `q` and `?` go into the box, so they do not close it.
 
 The chat stays until you quit the dashboard, so `?` opens it again where you left it. If an answer comes in after you closed the window, the footer says so. If `claude` is missing or fails, the window says why. Then the question goes back into the box, so `enter` asks it again. Each question is one `claude -p` run with no tools and no saved session. So the run does not show in the session list.

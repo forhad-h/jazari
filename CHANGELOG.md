@@ -3,6 +3,11 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- In the Help window, `ctrl+l`, `/clear` or `/new` starts a new chat, and the chat's title line shows how
+- The Help window shows its own keys in its bottom border
+
 ## 1.1.18 - 2026-12-05
 
 - `?` opens a Help window: the keys of the view, and a chat that answers questions from jazari's docs
