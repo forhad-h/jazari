@@ -13,6 +13,7 @@ mod card;
 mod ci;
 mod classify;
 pub mod commands;
+pub mod connections;
 pub mod dashboard;
 pub(crate) mod discuss;
 mod egress;
@@ -163,6 +164,13 @@ pub enum JazariCmd {
     Done {
         /// `settled` marks the discussion as decided.
         settled: Option<String>,
+    },
+    /// What jazari's build work is connected to: the Claude Code accounts (required), the Telegram
+    /// bots (optional) and the background supervisor, each with what is missing and how to fix it.
+    Connections {
+        /// table, or json for tools.
+        #[arg(long, value_enum, default_value = "table")]
+        format: crate::act::Format,
     },
     /// Products, tasks, the usage at the last run, and the machine's disk and memory.
     Status {
@@ -621,6 +629,14 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
         JazariCmd::Status { format: crate::act::Format::Table } => run_command(commands::Command::Status),
         JazariCmd::Status { format: crate::act::Format::Json } => {
             println!("{}", serde_json::to_string_pretty(&status_json(&open()?, crate::now())?)?);
+            Ok(())
+        }
+        JazariCmd::Connections { format } => {
+            let c = connections::gather();
+            match format {
+                crate::act::Format::Table => print!("{}", c.text()),
+                crate::act::Format::Json => println!("{}", serde_json::to_string_pretty(&c.json())?),
+            }
             Ok(())
         }
         JazariCmd::Pause { duration, for_ } => run_command(commands::Command::Pause(duration.or(for_))),
