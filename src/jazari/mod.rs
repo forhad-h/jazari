@@ -432,6 +432,11 @@ pub enum TelegramCmd {
         /// A name for the bot, such as `alerts`.
         name: String,
     },
+    /// Save a new token for a saved bot, such as after `/revoke` in @BotFather. The paired chat stays.
+    Token {
+        /// The saved bot's name.
+        name: String,
+    },
     /// Talk through another saved, paired bot. Open cards move to it.
     Use {
         /// The bot's name.
@@ -551,6 +556,7 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
         JazariCmd::Telegram(TelegramCmd::Pair { name }) => run_account_cli(accounts::AccountCmd::PairBot(name)),
         JazariCmd::Telegram(TelegramCmd::Bots) => run_account_cli(accounts::AccountCmd::Bots),
         JazariCmd::Telegram(TelegramCmd::Add { name }) => run_account_cli(accounts::AccountCmd::AddBot(name)),
+        JazariCmd::Telegram(TelegramCmd::Token { name }) => run_account_cli(accounts::AccountCmd::BotToken(name)),
         JazariCmd::Telegram(TelegramCmd::Use { name }) => run_account_cli(accounts::AccountCmd::UseBot(name)),
         JazariCmd::Telegram(TelegramCmd::Remove { name }) => run_account_cli(accounts::AccountCmd::RemoveBot(name)),
         JazariCmd::Claude(c) => {
@@ -919,7 +925,7 @@ fn run_named(cmd: commands::Command, named: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Runs `jazari build claude ...` or `jazari build telegram bots|add|pair|use|remove` at the
+/// Runs `jazari build claude ...` or `jazari build telegram bots|add|token|pair|use|remove` at the
 /// terminal. A change that can move jazari's work to another account or bot asks for Touch ID or
 /// the Mac password first where this computer can ask. Where it can't, the command runs as typed,
 /// and the command check asks the founder before a Claude Code session runs it.
@@ -980,7 +986,7 @@ pub(crate) type PairingHooks<'a> = (&'a mut dyn FnMut(bridge::Pairing), &'a dyn 
 /// the code, as `jazari build ...` does.
 #[derive(Default)]
 pub(crate) struct Given<'a> {
-    /// The pasted token of `claude add` or `telegram add`.
+    /// The pasted token of `claude add`, `telegram add` or `telegram token`.
     pub secret: Option<String>,
     /// Where `telegram pair` shows its steps, in place of printing them.
     pub pairing: Option<PairingHooks<'a>>,
@@ -1126,6 +1132,30 @@ pub(crate) fn run_account_given(cmd: &accounts::AccountCmd, mut given: Given) ->
             accounts::set_telegram_bots(&mut j, &bots);
             accounts::save(j)?;
             Ok(format!("Saved @{username} as {name}. Next: `jazari build telegram pair {name}`, then `jazari build telegram use {name}`."))
+        }
+        A::BotToken(name) => {
+            let mut bots = accounts::telegram_bots(&j);
+            let saved = accounts::find_bot(&bots, name)?;
+            let (id, shown) = (saved.id.clone(), saved.name.clone());
+            let secret = take_secret(given.secret.take(), &format!("Paste the new token that @BotFather gave for {shown} (it is not shown), then press Enter: "))?;
+            let new = accounts::replace_bot_token(&mut bots, name, &secret, |s| Bot::of(&id, Curl::new(s.to_string())).me(), |id, s| secrets::set(&secrets::telegram_token_service(id), s))?;
+            if !new.keeps_pairing {
+                secrets::delete(&secrets::telegram_chat_service(&new.id))?;
+            }
+            accounts::set_telegram_bots(&mut j, &bots);
+            accounts::save(j)?;
+            let mut out = vec![format!("Saved the new token for {} (@{}).", new.name, new.username)];
+            out.push(if new.keeps_pairing {
+                "The paired chat stays paired.".to_string()
+            } else {
+                format!("jazari couldn't check that it is the same bot, so it removed the pairing: run `{}`.", accounts::AccountCmd::PairBot(Some(new.name.clone())).cli())
+            });
+            let env = secrets::env_name(&secrets::telegram_token_service(&new.id));
+            if std::env::var(&env).is_ok_and(|v| !v.trim().is_empty() && v.trim() != secret) {
+                out.push(format!("{env} is set, so jazari still uses the token in it: change it or unset it in the environment that runs jazari."));
+            }
+            out.push("A supervisor or a bridge that is running still has the old token: stop it and start it again.".into());
+            Ok(out.join(" "))
         }
         A::PairBot(name) => {
             let bots = accounts::telegram_bots(&j);

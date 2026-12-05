@@ -531,15 +531,24 @@ pub struct Form {
     named: bool,
     /// Why the last try to save was refused.
     pub error: Option<String>,
+    /// A new token for the saved bot `name`, such as after `/revoke` in @BotFather. Only the token
+    /// field is asked.
+    pub replace: bool,
 }
 
 impl Form {
     pub fn new(kind: Kind) -> Self {
-        Form { kind, name: String::new(), plan: 0, secret: String::new(), field: Field::Name, named: false, error: None }
+        Form { kind, name: String::new(), plan: 0, secret: String::new(), field: Field::Name, named: false, error: None, replace: false }
+    }
+
+    /// The form that saves a new token for the saved bot `name`.
+    pub fn new_token(name: String) -> Self {
+        Form { name, field: Field::Secret, named: true, replace: true, ..Form::new(Kind::Bot) }
     }
 
     fn fields(&self) -> &'static [Field] {
         match self.kind {
+            _ if self.replace => &[Field::Secret],
             Kind::Token => &[Field::Name, Field::Plan, Field::Secret],
             Kind::Bot => &[Field::Name, Field::Secret],
         }
@@ -625,6 +634,7 @@ impl Form {
         }
         let cmd = match self.kind {
             Kind::Token => AccountCmd::AddToken { name, plan: Some(PLANS[self.plan]).filter(|p| !p.is_empty()).map(String::from), mine: false },
+            Kind::Bot if self.replace => AccountCmd::BotToken(name),
             Kind::Bot => AccountCmd::AddBot(name),
         };
         Ok((cmd, secret))
@@ -799,6 +809,21 @@ impl SettingsView {
         });
     }
 
+    /// Opens the form that saves a new token for the saved bot `name`. Where that needs Touch ID
+    /// and this computer can't ask for it, it shows the command instead.
+    fn open_token(&mut self, name: String) {
+        if self.pending.is_some() {
+            return;
+        }
+        let cmd = AccountCmd::BotToken(name.clone());
+        if cmd.needs_presence() && !self.env.presence {
+            self.note = Some(Self::no_presence(&cmd));
+            return;
+        }
+        self.popup = Some(Popup::Add(Form::new_token(name)));
+        self.note = None;
+    }
+
     fn open_choose(&mut self, kind: Kind) {
         let selected = match kind {
             Kind::Token => self.snap.tokens.iter().position(|(_, on)| *on).unwrap_or(0),
@@ -868,6 +893,10 @@ impl SettingsView {
             (KeyCode::Char('p'), Some(name)) if kind == Kind::Bot => {
                 self.popup = None;
                 self.start_pair(name);
+            }
+            (KeyCode::Char('t'), Some(name)) if kind == Kind::Bot => {
+                self.popup = None;
+                self.open_token(name);
             }
             (KeyCode::Enter, Some(name)) => {
                 self.popup = None;
@@ -981,7 +1010,7 @@ impl SettingsView {
     pub fn keys(&self) -> Vec<(&'static str, &'static str)> {
         match &self.popup {
             Some(Popup::Add(form)) => {
-                let mut keys = vec![("tab/↑↓", "next field")];
+                let mut keys = if form.replace { vec![] } else { vec![("tab/↑↓", "next field")] };
                 if form.field == Field::Plan {
                     keys.push(("←→", "plan"));
                 }
@@ -991,7 +1020,7 @@ impl SettingsView {
             Some(Popup::Choose(choose)) => {
                 let mut keys = vec![("↑↓", "select"), ("enter", "use it")];
                 if choose.kind == Kind::Bot {
-                    keys.push(("p", "pair"));
+                    keys.extend([("p", "pair"), ("t", "new token")]);
                 }
                 keys.extend([("a", "add"), ("esc", "back")]);
                 keys
@@ -1028,6 +1057,7 @@ fn doing(cmd: &AccountCmd) -> String {
         AccountCmd::AddToken { name, .. } => format!("Saving the Claude token {name}"),
         AccountCmd::UseToken(name) => format!("Choosing the Claude token {name}"),
         AccountCmd::AddBot(name) => format!("Checking the token with Telegram and saving the bot {name}"),
+        AccountCmd::BotToken(name) => format!("Checking the new token with Telegram and saving it for the bot {name}"),
         AccountCmd::UseBot(name) => format!("Choosing the Telegram bot {name}"),
         _ => cmd.cli(),
     }
@@ -1186,8 +1216,12 @@ fn popup(f: &mut Frame, area: Rect, width: u16, height: u16, title: &str, keys: 
 }
 
 fn draw_form(f: &mut Frame, area: Rect, form: &Form, keys: &[crate::keys::Key]) {
-    let (title, height) = if form.kind == Kind::Token { ("Save a Claude token", 13) } else { ("Save a Telegram bot", 11) };
-    let inner = popup(f, area, 80, height, title, keys);
+    let (title, height) = match form.kind {
+        _ if form.replace => (format!("New token for the bot {}", form.name), 11),
+        Kind::Token => ("Save a Claude token".to_string(), 13),
+        Kind::Bot => ("Save a Telegram bot".to_string(), 11),
+    };
+    let inner = popup(f, area, 80, height, &title, keys);
     let dim = |t: &str| Span::styled(t.to_string(), Style::new().fg(MUTED));
     let cursor = |on: bool| Span::styled(if on { "▏" } else { "" }, Style::new().fg(ACCENT));
     let label = |field: Field, name: &str| {
@@ -1214,6 +1248,7 @@ fn draw_form(f: &mut Frame, area: Rect, form: &Form, keys: &[crate::keys::Key]) 
     lines.push(Line::from(vec![label(Field::Secret, "Token"), secret, cursor(form.field == Field::Secret)]));
     lines.push(Line::default());
     let help = match form.kind {
+        _ if form.replace => "Send /revoke to @BotFather, choose the bot and copy the new token. jazari checks that the token is for the same bot, and the paired chat stays paired. Saving asks for Touch ID or your password.",
         Kind::Token => "Run `claude setup-token` in a terminal and copy the token it shows. Choose any name, such as work. Saving asks for Touch ID or your password.",
         Kind::Bot => "Make a bot with @BotFather in Telegram and copy the token it gives you. jazari checks the token with Telegram before it saves it.",
     };
@@ -1755,6 +1790,33 @@ mod tests {
     }
 
     #[test]
+    fn t_in_the_bot_list_saves_a_new_token_for_the_selected_bot() {
+        let (mut v, f) = fake(safe(), true, true);
+        select(&mut v, Id::TelegramBot);
+        v.on_key(KeyCode::Enter);
+        v.on_key(KeyCode::Down);
+        v.on_key(KeyCode::Char('t'));
+        assert!(matches!(&v.popup, Some(Popup::Add(form)) if form.replace && form.name == "spare" && form.field == Field::Secret));
+        assert_eq!(v.keys(), vec![("enter", "save"), ("esc", "cancel")], "the token is the only field");
+        v.on_key(KeyCode::Tab);
+        v.on_paste("123:NEW\n");
+        v.on_key(KeyCode::Enter);
+        assert!(!v.popup_open(), "the form and its token are gone");
+        settle(&mut v);
+        assert_eq!(f.accounts.lock().unwrap().clone(), vec![(AccountCmd::BotToken("spare".into()), Some("123:NEW".into()))]);
+        assert_eq!(*f.asked.lock().unwrap(), vec!["replace the token of the Telegram bot spare".to_string()], "the same reason as the CLI");
+
+        // Without Touch ID, no token is asked for, and the note gives the command.
+        let (mut v, f) = fake(safe(), false, true);
+        select(&mut v, Id::TelegramBot);
+        v.on_key(KeyCode::Enter);
+        v.on_key(KeyCode::Char('t'));
+        assert!(!v.popup_open());
+        assert!(v.note.as_deref().unwrap().contains("jazari build telegram token default"), "{:?}", v.note);
+        assert!(f.accounts.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn pairing_shows_the_code_the_notes_and_the_end() {
         let (mut v, f) = fake(safe(), false, false);
         select(&mut v, Id::TelegramBot);
@@ -1842,6 +1904,13 @@ mod tests {
             assert!(border(&text, "↑↓ select") && border(&text, "enter use it") && border(&text, "esc back"), "{w}x{h}\n{text}");
             v.on_key(KeyCode::Esc);
             select(&mut v, Id::TelegramBot);
+            v.on_key(KeyCode::Enter);
+            let text = screen(&v, w, h);
+            assert!(border(&text, "p pair") && border(&text, "t new token") && border(&text, "esc back"), "{w}x{h}\n{text}");
+            v.on_key(KeyCode::Char('t'));
+            let text = screen(&v, w, h);
+            assert!(text.contains("New token for the bot default") && border(&text, "enter save") && border(&text, "esc cancel"), "{w}x{h}\n{text}");
+            v.on_key(KeyCode::Esc);
             v.popup = Some(Popup::Pair(Pair { bot: "main".into(), code: None, code_at: None, notes: Vec::new(), result: None, stop: Default::default() }));
             let text = screen(&v, w, h);
             assert!(border(&text, "esc stop"), "{w}x{h}\n{text}");
