@@ -24,6 +24,7 @@ mod focus;
 mod handoff;
 mod handoff_pick;
 mod help_chat;
+mod help_eval;
 mod help_ui;
 mod help_view;
 mod hook;
@@ -153,6 +154,15 @@ enum Top {
         /// The question, or the command whose help to show. Alone: this list of commands.
         #[arg(trailing_var_arg = true)]
         words: Vec<String>,
+        /// For developers: run the Help chat's eval cases with the real model (needs JAZARI_HOME).
+        #[arg(long, hide = true)]
+        eval: bool,
+        /// With --eval: only these case ids, separated by commas.
+        #[arg(long, hide = true, requires = "eval")]
+        only: Option<String>,
+        /// With --eval: let a model judge each answer too.
+        #[arg(long, hide = true, requires = "eval")]
+        judge: bool,
     },
     /// List jazari's commands, roles and jobs (--format json for tools).
     Manifest(jazari::manifest::ManifestArgs),
@@ -180,7 +190,8 @@ impl Top {
             Top::Claude(a) => Some(Cmd::Claude(a)),
             Top::Install { no_statusline, refresh, exe } => Some(Cmd::Install { no_statusline, refresh, exe }),
             Top::Uninstall => Some(Cmd::Uninstall),
-            Top::Help { words } => Some(Cmd::Help(words)),
+            Top::Help { eval: true, only, judge, .. } => Some(Cmd::HelpEval { only, judge }),
+            Top::Help { words, .. } => Some(Cmd::Help(words)),
             Top::Manifest(a) => Some(Cmd::Manifest(a)),
             Top::Update(a) => Some(Cmd::Update(a)),
             Top::Hook => Some(Cmd::Hook),
@@ -298,6 +309,9 @@ enum Cmd {
     /// Never parsed: `jazari help` reaches it through [`Top::Help`] only.
     #[command(skip)]
     Help(Vec<String>),
+    /// Never parsed: `jazari help --eval` reaches it through [`Top::Help`] only.
+    #[command(skip)]
+    HelpEval { only: Option<String>, judge: bool },
 }
 
 /// An environment setting, `JAZARI_<name>`. An empty value counts as unset.
@@ -435,6 +449,7 @@ fn dispatch(cmd: Option<Cmd>) -> anyhow::Result<()> {
         Some(Cmd::Build(cmd)) => jazari::run(cmd),
         Some(Cmd::Claude(args)) => launch::run(args),
         Some(Cmd::Help(words)) => help(&words),
+        Some(Cmd::HelpEval { only, judge }) => help_eval::run_cli(only.as_deref(), judge),
         None => app::run(),
     }
 }
@@ -560,6 +575,16 @@ mod cli_tests {
         assert_eq!(help_target(&mut tree, &words(&["watch", "status"])).map(|c| c.get_name().to_string()).as_deref(), Some("status"));
         assert!(help_target(&mut tree, &words(&["how", "do", "I", "pair"])).is_none(), "a question");
         assert!(help_target(&mut tree, &words(&["watch", "how"])).is_none());
+        // The eval is hidden: only a flag at the start runs it, and a question can still say it.
+        let eval = |args: &[&str]| match Cli::try_parse_from(args).ok().and_then(|c| c.top).and_then(Top::into_cmd) {
+            Some(Cmd::HelpEval { only, judge }) => Some((only, judge)),
+            _ => None,
+        };
+        assert_eq!(eval(&["jazari", "help", "--eval", "--only", "a,b", "--judge"]), Some((Some("a,b".into()), true)));
+        assert_eq!(eval(&["jazari", "help", "--eval"]), Some((None, false)));
+        assert_eq!(parsed(&["jazari", "help", "what", "is", "--eval"]), ["what", "is", "--eval"]);
+        assert!(Cli::try_parse_from(["jazari", "help", "--judge"]).is_err(), "--judge needs --eval");
+        assert!(!help_of(&["help"]).contains("--eval"), "hidden from the help");
     }
 
     #[test]

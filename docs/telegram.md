@@ -8,9 +8,9 @@ decide on it from your phone. Telegram never reaches the sessions that you start
 until you set it up, and nothing is sent anywhere before that.
 
 1. Create a bot with [@BotFather](https://t.me/BotFather) (`/newbot`), and send it `/setjoingroups`
-   → Disable so it can't be added to groups.
+   → Disable so it can't be added to groups. "Create the bot safely" has each step.
 2. Save the bot token where jazari reads it, without it passing through a command line or a chat.
-   - Run `jazari build telegram add default` and paste the token. jazari saves it in the macOS
+   - Run `jazari build telegram add default` and paste the token when it asks. jazari saves it in the macOS
      Keychain, or on Linux in the Secret Service (GNOME Keyring or KWallet). jazari reaches it
      over D-Bus, so no other program is needed.
    - Without a secret store, set `JAZARI_TELEGRAM_TOKEN` in the environment that runs jazari.
@@ -30,6 +30,37 @@ until you set it up, and nothing is sent anywhere before that.
 To check Telegram, press `L` in the Build view or run `jazari build connections`. They show the
 saved bots, the bot in use and whether each bot is paired. They also show whether the supervisor
 or a bridge takes your messages now. Telegram is optional there: jazari builds without it.
+
+### Create the bot safely
+
+The bot's token is like a password. Anyone who has the token can control the bot.
+
+1. In Telegram, open a chat with [@BotFather](https://t.me/BotFather) and send `/newbot`.
+2. Give the bot a name. Then give it a username that ends in `bot`, for example `my_jazari_bot`.
+3. BotFather sends you the token. Do not paste the token into a chat, a Claude Code session, a file
+   or a git repository. Paste it only when `jazari build telegram add <name>` asks for it. The
+   typing is hidden, and jazari saves the token in the Keychain, or in the Secret Service on Linux.
+4. Send `/setjoingroups` to @BotFather, choose the bot and choose Disable. Then nobody can add the
+   bot to a group.
+
+After you pair your chat, the bot obeys only that private chat. It ignores every other chat and
+sends it no reply.
+
+**If the token leaks:** send `/revoke` to @BotFather and choose the bot. The leaked token stops
+working at once. jazari can't replace the token of the bot in use. So create a new bot and switch
+to it, as "Replace a bot" shows.
+
+### Replace a bot
+
+jazari can't remove the bot in use. So add the new bot first, switch to it, and then remove the old
+bot. The first bot's name is `default`.
+
+1. Create the new bot as "Create the bot safely" shows.
+2. Run `jazari build telegram add <new>` and paste the new token when it asks.
+3. Run `jazari build telegram pair <new>`. Send the code to the new bot in a private chat within
+   10 minutes.
+4. Run `jazari build telegram use <new>`. Cards that still wait for you move to the new bot.
+5. Run `jazari build telegram remove <old>`. This deletes the old bot's token and pairing.
 
 ### More than one bot
 

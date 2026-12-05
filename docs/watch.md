@@ -303,7 +303,8 @@ you through jazari.
 - **`X`** (`jazari watch tell <id> --interrupt`) interrupts it now, as Esc does, after checking the process is
   still that session's Claude Code. Both ask for `y` first.
 - **`r`** answers the selected session's permission prompt, question or plan from the dashboard. Turn it on
-  with `jazari watch answering on`. The answer feature works on macOS and Linux. `--wait <secs>` sets how long a
+  with `jazari watch answering on`, in a terminal outside Claude Code. A Claude Code session can't turn it on,
+  because then the dashboard can approve that session's tool calls. The answer feature works on macOS and Linux. `--wait <secs>` sets how long a
   prompt waits, 120 s by default. `jazari watch answering off` turns it off. `on` also adds jazari's PermissionRequest hook back
   to Claude Code's settings if it is missing. Without that hook, no prompt reaches the dashboard,
   and `r` says so. Only a prompt that opens after both are on can be answered from the dashboard.

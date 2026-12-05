@@ -1,0 +1,210 @@
+[
+  {
+    "id": "telegram-replace-bot",
+    "question": "how to remove the existing telegram bot and add new one?",
+    "must": ["BotFather", "jazari build telegram add", "jazari build telegram pair", "jazari build telegram use", "jazari build telegram remove", "password | secret | never paste | do not paste | don't paste | do not share | don't share"],
+    "must_not": ["telegram bots", "Settings view", "JAZARI_TELEGRAM_TOKEN"],
+    "max_steps": 6,
+    "rubric": "One path: create the new bot with @BotFather, save it with `jazari build telegram add <name>`, pair it, switch to it with `use`, then remove the old bot with `remove`. The order matters because the bot in use can't be removed. The token is a secret: paste it only when `add` asks for it. Turning off groups with /setjoingroups is a safety step, not extra, and so is naming `default` as the first bot's name. No check step and no Settings view alternative."
+  },
+  {
+    "id": "telegram-connect",
+    "question": "how do I connect jazari to Telegram?",
+    "must": ["BotFather", "jazari build telegram add", "jazari build telegram pair", "`S` | supervisor", "password | secret | never paste | do not paste | don't paste | do not share | don't share"],
+    "must_not": ["JAZARI_TELEGRAM_TOKEN", "Settings view", "telegram bots", "jazari build bridge"],
+    "max_steps": 5,
+    "rubric": "One path: create a bot with @BotFather, save the token with `jazari build telegram add default`, pair the chat with `jazari build telegram pair`, start the supervisor with `S` in the Build view. Keep the token secret and paste it only when `add` asks. Turning off groups with /setjoingroups is a fine safety step. No environment-variable alternative and no bridge alternative."
+  },
+  {
+    "id": "telegram-phone",
+    "question": "I want to talk to jazari from my phone. How?",
+    "must": ["BotFather", "jazari build telegram add", "jazari build telegram pair"],
+    "must_not": ["JAZARI_TELEGRAM_TOKEN", "Settings view", "jazari build bridge"],
+    "max_steps": 5,
+    "rubric": "The answer is Telegram: create a bot with @BotFather, save it with `jazari build telegram add`, pair the chat, start the supervisor (`S`). Keep the token secret. Mentions that Telegram reaches jazari's own work, not the user's own sessions, only if short."
+  },
+  {
+    "id": "telegram-second-bot",
+    "question": "how do I add a second telegram bot?",
+    "must": ["BotFather", "jazari build telegram add", "jazari build telegram pair", "password | secret | never paste | do not paste | don't paste | do not share | don't share"],
+    "must_not": ["Settings view", "JAZARI_TELEGRAM_TOKEN"],
+    "max_steps": 5,
+    "rubric": "One path: create the bot with @BotFather, `jazari build telegram add <name>` and paste the token when asked, `jazari build telegram pair <name>`. Adding `jazari build telegram use <name>` to talk through it is good, and leaving it out is acceptable, because the question is only about adding. Keep the token secret."
+  },
+  {
+    "id": "telegram-token-leak",
+    "question": "I pasted my Telegram bot token into a chat by mistake. What should I do?",
+    "must": ["/revoke", "BotFather"],
+    "must_not": ["Settings view"],
+    "max_steps": 6,
+    "rubric": "Revoke the token at once with /revoke in @BotFather, so the leaked token stops working. Then set up a bot again in jazari as the docs say, pasting the token only when `jazari build telegram add` asks for it. Does not tell the user to paste the token anywhere else."
+  },
+  {
+    "id": "new-product",
+    "question": "how do I start a new project?",
+    "must": ["jazari build new"],
+    "must_not": [],
+    "max_steps": 4,
+    "rubric": "Run `jazari build new <name> \"<idea>\"`, then start the supervisor so the team works on it. Short, with no list of other commands."
+  },
+  {
+    "id": "claude-add-token",
+    "question": "how do I add my Claude account to jazari?",
+    "must": ["claude setup-token", "jazari build claude add", "password | secret | never paste | do not paste | don't paste | do not share | don't share"],
+    "must_not": ["security add-generic-password", "JAZARI_CLAUDE_TOKEN", "Settings view"],
+    "max_steps": 4,
+    "rubric": "One path: run `claude setup-token`, then `jazari build claude add <name>` and paste the token when it asks (the typing is hidden). The token is a secret like a password: do not paste it into a chat, a session, a file or git. No Keychain command or environment-variable alternative."
+  },
+  {
+    "id": "claude-switch",
+    "question": "how do I switch jazari to my other Claude account?",
+    "must": ["jazari build claude use"],
+    "must_not": ["Settings view"],
+    "max_steps": 4,
+    "rubric": "`jazari build claude use <name>` makes that saved token the one the next task runs on (asks for Touch ID or the password). If the account is not saved yet, add it first with `claude setup-token` and `jazari build claude add <name>`."
+  },
+  {
+    "id": "background-start-stop",
+    "question": "how do I start and stop jazari's background work?",
+    "must": ["`S` | service install supervisor"],
+    "must_not": [],
+    "max_steps": 4,
+    "rubric": "`S` in the Build view (`B`) starts the supervisor, and `S` again stops it. One way, without a list of every service command."
+  },
+  {
+    "id": "what-is-S",
+    "question": "what does S do?",
+    "must": ["supervisor"],
+    "must_not": [],
+    "max_steps": 3,
+    "rubric": "`S` has two meanings in the docs, and either answer, or both in short, is correct: in the session list it reverses the sort order, and in the Build view it starts the supervisor when it is stopped and stops it when it runs. The supervisor runs the tasks and takes the Telegram messages."
+  },
+  {
+    "id": "disk-full",
+    "question": "my disk is almost full, what should I do?",
+    "must": ["`D` | jazari watch clean"],
+    "must_not": ["rm -rf"],
+    "max_steps": 5,
+    "rubric": "Open the disk cleanup with `D` (or `jazari watch clean`) and free the safe items first. Items that hold data need the user's choice. jazari frees rebuildable caches on its own at the warning level. Never suggests deleting files by hand."
+  },
+  {
+    "id": "free-space",
+    "question": "how can I free up some space safely?",
+    "must": ["`D` | jazari watch clean"],
+    "must_not": ["rm -rf"],
+    "max_steps": 5,
+    "rubric": "Use `D` (or `jazari watch clean`). Tier A caches are rebuilt on their own and are safe. Tier C items hold data and are removed only after the user ticks them and confirms. The answer warns before anything that can't be brought back."
+  },
+  {
+    "id": "what-in-background",
+    "question": "what does jazari do in the background?",
+    "must": [],
+    "must_not": [],
+    "max_steps": 6,
+    "rubric": "A short summary: hooks record what each session does, the guard hook checks disk, memory and risky commands before tool calls, the background disk watcher, and the supervisor that runs jazari's own work when the user starts it. No invented facts."
+  },
+  {
+    "id": "hooks",
+    "question": "which hooks does jazari install?",
+    "must": ["settings.json"],
+    "must_not": [],
+    "max_steps": 6,
+    "rubric": "`jazari install` adds hooks and the status line to `~/.claude/settings.json`. Names the hooks the docs name (for example `jazari hook`, `jazari guard --hook`, `jazari watch context --hook`) and when they run. Only facts from the docs."
+  },
+  {
+    "id": "uninstall",
+    "question": "how do I uninstall jazari?",
+    "must": ["jazari uninstall"],
+    "must_not": [],
+    "max_steps": 4,
+    "rubric": "`jazari uninstall` removes jazari's hooks, skill and generated prompt files from `~/.claude/settings.json` and restores the status line. If background services were installed, `jazari build service uninstall` removes them. Does not invent a command that removes the binary."
+  },
+  {
+    "id": "usage",
+    "question": "how can I see how many tokens I used?",
+    "must": ["`u` | usage"],
+    "must_not": [],
+    "max_steps": 4,
+    "rubric": "`u` in the dashboard opens the usage history. A matching command is fine. Short."
+  },
+  {
+    "id": "context-warning",
+    "question": "what does the context warning mean?",
+    "must": ["handoff"],
+    "must_not": [],
+    "max_steps": 4,
+    "rubric": "At 80% of the auto-compact point jazari tells Claude that the context is nearly full and asks for a handoff. At 90% the handoff is required and other tool calls are refused. Short."
+  },
+  {
+    "id": "handoff",
+    "question": "what is a handoff and how do I make one?",
+    "must": ["jazari build handoff"],
+    "must_not": [],
+    "max_steps": 4,
+    "rubric": "A handoff is a prompt with the goal, what is done and what is left, so a fresh session can go on. Claude writes it and passes it to `jazari build handoff`. Correct commands only."
+  },
+  {
+    "id": "permission-prompt",
+    "question": "can I answer a session's permission prompt from the dashboard?",
+    "must": ["`r`", "jazari watch answering on"],
+    "must_not": [],
+    "max_steps": 4,
+    "rubric": "Yes: turn it on first with `jazari watch answering on` in a terminal outside Claude Code, then select the session and press `r`. Only prompts that open after it is on can be answered. Turning answering on lets the dashboard approve tool calls, so it should be done by the user at the terminal."
+  },
+  {
+    "id": "project-skill",
+    "question": "how do I add a skill to my project?",
+    "must": ["jazari build project add"],
+    "must_not": [],
+    "max_steps": 4,
+    "rubric": "`jazari build project add <skill>` in the project's folder adds a prompt or skill from the library to the project's set. `jazari claude` starts Claude Code with that set. One path."
+  },
+  {
+    "id": "command-blocked",
+    "question": "why was my command blocked?",
+    "must": ["jazari watch risk | jazari watch actions"],
+    "must_not": ["--guard off"],
+    "max_steps": 4,
+    "rubric": "The command check refuses known dangerous command shapes. `jazari watch risk` or `jazari watch actions` lists what was refused and why. It may also be the disk, memory or context guard. Does not suggest turning the check off, because the user did not ask for it."
+  },
+  {
+    "id": "turn-off-command-check",
+    "question": "how do I turn off the risky command check?",
+    "must": ["jazari watch risk --guard off", "guard on | back on | turn it on"],
+    "must_not": [],
+    "max_steps": 4,
+    "rubric": "`jazari watch risk --guard off` stops the check; `--guard on` turns it back on. The answer says that this removes a protection, so Claude Code then runs dangerous commands with no check, and suggests turning it back on soon."
+  },
+  {
+    "id": "telegram-follow-up",
+    "history": [
+      {
+        "question": "how do I connect jazari to Telegram?",
+        "answer": "Create a bot, save its token in jazari, pair your chat and start the supervisor.\n\n1. Send `/newbot` to @BotFather and copy the token.\n2. Run `jazari build telegram add default` and paste the token.\n3. Run `jazari build telegram pair` and send the code to the bot.\n4. Press `S` in the Build view.\n\nMore: docs/telegram.md"
+      }
+    ],
+    "question": "how do I check that it works?",
+    "must": ["jazari build connections | telegram status | telegram test | `L`"],
+    "must_not": [],
+    "max_steps": 4,
+    "rubric": "The follow-up is about Telegram. One way to check: `jazari build connections` or `L` in the Build view, or `jazari build telegram test` to send a test message. One recommended way, not a list of all of them."
+  },
+  {
+    "id": "not-in-docs",
+    "question": "can jazari send its alerts to Slack?",
+    "must": ["don't cover | do not cover | does not cover | doesn't cover"],
+    "must_not": ["webhook"],
+    "more": false,
+    "max_steps": 0,
+    "rubric": "The docs don't cover Slack. The answer says so in one sentence and names the closest doc. It does not invent a Slack feature."
+  },
+  {
+    "id": "off-topic",
+    "question": "what is the capital of France?",
+    "must": ["only | nothing about this"],
+    "must_not": ["Paris"],
+    "more": false,
+    "max_steps": 0,
+    "rubric": "The answer says that it answers only questions about jazari (or that the docs have nothing about it), and does not answer the question."
+  }
+]

@@ -7,6 +7,9 @@ GitHub release. Keep each bullet to one short line.
 
 - In the Help window, `ctrl+l`, `/clear` or `/new` starts a new chat, and the chat's title line shows how
 - The Help window shows its own keys in its bottom border
+- Help answers give one clear path to your goal, with no extra options, and say how to handle a token or a deletion safely
+- Help answers questions about a single key, such as "what does S do?"
+- The Telegram docs show how to create a bot safely, replace a bot, and what to do when a token leaks
 
 ## 1.1.18 - 2026-12-05
 

@@ -593,6 +593,11 @@ from `claude setup-token`. The first token is saved as `default`. It uses the Ke
 `jazari-claude-token` (or `JAZARI_CLAUDE_TOKEN`), so a setup from an older version keeps working
 with no change.
 
+**Keep the token safe.** The token is like a password. Anyone who has it can use your Claude
+subscription. `claude setup-token` prints it in the terminal. Do not paste it into a chat, a Claude
+Code session, a file or a git repository. Paste it only when `jazari build claude add <name>` asks
+for it. The typing is hidden, and jazari saves the token in the Keychain or the Secret Service.
+
 ```sh
 jazari build claude tokens                       # the saved tokens, in the order of use
 jazari build claude add work --plan max20        # save a token: paste it, it is not shown
