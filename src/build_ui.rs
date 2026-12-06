@@ -428,11 +428,19 @@ fn draw_reply(f: &mut Frame, area: Rect, r: &crate::build_view::ReplyBox, keys: 
     f.render_widget(Paragraph::new(choices), choice_area);
 }
 
-/// The command line: the current product, then the text with the cursor.
+/// The command line: the current product, then the text with the cursor. Opened with `:`, it
+/// asks for a request in plain English, with examples while it is empty.
 fn draw_line(f: &mut Frame, area: Rect, v: &BuildView) {
-    let b = block("Command · /help lists them", true);
+    let title = if v.line_plain { "Ask jazari · say what you want done · enter sends · esc closes" } else { "Command · /help lists them" };
+    let b = block(title, true);
     let inner = b.inner(area);
     f.render_widget(b, area);
+    if v.line_plain && v.line.line().is_empty() {
+        let hint = "start a new product · add my project at ~/code/shop · free some disk space · retry task 12";
+        let line = Line::from(vec![Span::raw(format!(" {}", v.prompt())), Span::styled(" ", Style::new().add_modifier(Modifier::REVERSED)), dim(format!(" {hint}"))]);
+        f.render_widget(Paragraph::new(line), inner);
+        return;
+    }
     let (shown, col) = v.line.view_with(&format!(" {}", v.prompt()), inner.width as usize);
     let chars: Vec<char> = shown.chars().collect();
     let before: String = chars[..col.min(chars.len())].iter().collect();

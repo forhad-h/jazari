@@ -2203,6 +2203,85 @@ fn total_line(results: &[(String, u64, Outcome)]) -> String {
     format!("Total: removed {} {plural} ({}) · kept {kept} · failed {failed}", removed.len(), fmt_bytes(removed.iter().sum()))
 }
 
+// ---------- /clean in the build shell and the dashboard ----------
+
+/// What `/clean` says: how full the disk is and what can go. Returns the text and the bytes that
+/// [`free_safe`] would free.
+pub fn offer() -> (String, u64) {
+    let mut env = Env::real();
+    env.space_limit = Some(SPACE_LIMIT);
+    env.space_cache = Some(space_cache_path());
+    let items = plan(&env);
+    offer_text(crate::disk::measure(&env.home).map(|r| (r.used_pct(), r.free_gb())), &items)
+}
+
+/// The largest items of a list, by name: "Cargo cache 8.0 GB, npm cache 4.0 GB".
+fn largest(list: &[&Item], n: usize) -> String {
+    let mut list = list.to_vec();
+    list.sort_by_key(|i| std::cmp::Reverse(i.bytes));
+    let mut names: Vec<String> = list.iter().take(n).map(|i| format!("{} {}", i.what, fmt_bytes(i.bytes))).collect();
+    if list.len() > n {
+        names.push(format!("{} more", list.len() - n));
+    }
+    names.join(", ")
+}
+
+fn offer_text(disk: Option<(f64, f64)>, items: &[Item]) -> (String, u64) {
+    let mut out = Vec::new();
+    if let Some((pct, free)) = disk {
+        out.push(format!("The disk is {pct:.0}% full, with {free:.1} GB free."));
+    }
+    let a: Vec<&Item> = items.iter().filter(|i| i.tier == Tier::A).collect();
+    let b: Vec<&Item> = items.iter().filter(|i| i.tier == Tier::B).collect();
+    let a_bytes: u64 = a.iter().map(|i| i.bytes).sum();
+    let b_bytes: u64 = b.iter().map(|i| i.bytes).sum();
+    if a.is_empty() {
+        out.push("No cache that rebuilds itself is worth removing now.".into());
+    } else {
+        out.push(format!("{} can go now without losing anything, because it rebuilds itself: {}.", fmt_bytes(a_bytes), largest(&a, 3)));
+    }
+    if !b.is_empty() {
+        out.push(format!("{} more is safe to remove but slow to get back. The disk cleanup view (D in the dashboard) lists it.", fmt_bytes(b_bytes)));
+    }
+    (out.join(" "), a_bytes)
+}
+
+/// `/clean free`: removes every tier A item, the caches that rebuild themselves, as
+/// `jazari watch clean --tier-a` does.
+pub fn free_safe() -> anyhow::Result<String> {
+    let env = Env::real();
+    let items = plan(&env);
+    let chosen: Vec<&Item> = items.iter().filter(|i| i.tier == Tier::A).collect();
+    if chosen.is_empty() {
+        return Ok("There was nothing to free: no cache that rebuilds itself is worth removing now.".into());
+    }
+    let Some(_lock) = CleanLock::take() else { anyhow::bail!("another cleanup is running; try again when it finishes") };
+    let results = run_all(&chosen, &env, false);
+    let disk = crate::disk::measure(&env.home).map(|r| (r.used_pct(), r.free_gb()));
+    Ok(freed_text(&results, disk))
+}
+
+fn freed_text(results: &[(String, u64, Outcome)], disk: Option<(f64, f64)>) -> String {
+    let done: Vec<&(String, u64, Outcome)> = results.iter().filter(|(_, _, o)| matches!(o, Outcome::Done { .. })).collect();
+    let total: u64 = done.iter().map(|(_, b, _)| *b).sum();
+    let mut out = vec![if done.is_empty() {
+        "I couldn't free anything.".to_string()
+    } else {
+        format!("Done: I freed {} ({}).", fmt_bytes(total), done.iter().map(|(w, _, _)| w.as_str()).collect::<Vec<_>>().join(", "))
+    }];
+    for (what, _, o) in results {
+        match o {
+            Outcome::Kept(why) => out.push(format!("I kept {what}: {why}.")),
+            Outcome::Failed(e) => out.push(format!("{what} failed: {e}.")),
+            Outcome::Done { .. } => {}
+        }
+    }
+    if let Some((pct, free)) = disk {
+        out.push(format!("The disk is now {pct:.0}% full, with {free:.1} GB free."));
+    }
+    out.join(" ")
+}
+
 /// What tiers A and B hold together: what can go without looking inside.
 fn removable(items: &[Item]) -> u64 {
     items.iter().filter(|i| matches!(i.tier, Tier::A | Tier::B)).map(|i| i.bytes).sum()
@@ -2425,6 +2504,19 @@ mod tests {
     fn quick_item(id: &str, tier: Tier, gb: u64) -> Item {
         let action = Action::RemoveDir { path: "/nowhere/_cacache".into(), kind: DirKind::Cache { tools: &[] } };
         Item { id: id.into(), tier, what: id.into(), bytes: gb * 100_000_000, action, note: String::new() }
+    }
+
+    #[test]
+    fn slash_clean_offers_only_tier_a_and_says_what_it_freed_in_plain_words() {
+        let items = [quick_item("npm cache", Tier::A, 40), quick_item("cargo cache", Tier::A, 80), quick_item("docker images", Tier::B, 300), quick_item("notes", Tier::C, 500)];
+        let (text, bytes) = offer_text(Some((91.4, 20.0)), &items);
+        assert_eq!(bytes, 12_000_000_000, "only tier A is offered");
+        assert_eq!(text, "The disk is 91% full, with 20.0 GB free. 12.0 GB can go now without losing anything, because it rebuilds itself: cargo cache 8.0 GB, npm cache 4.0 GB. 30.0 GB more is safe to remove but slow to get back. The disk cleanup view (D in the dashboard) lists it.");
+        let (text, bytes) = offer_text(None, &items[2..]);
+        assert_eq!(bytes, 0);
+        assert!(text.starts_with("No cache that rebuilds itself"), "{text}");
+        let results = vec![("npm cache".to_string(), 4_000_000_000, Outcome::Done { freed: 4_000_000_000 }), ("cargo cache".to_string(), 8, Outcome::Kept("in use".into()))];
+        assert_eq!(freed_text(&results, Some((88.0, 24.0))), "Done: I freed 4.0 GB (npm cache). I kept cargo cache: in use. The disk is now 88% full, with 24.0 GB free.");
     }
 
     #[test]

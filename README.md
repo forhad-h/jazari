@@ -91,6 +91,7 @@ jazari build status                                                  # products,
 | `x` | stop the session before its next tool call |
 | `u` | usage history |
 | `B` | Build view: products, tasks and questions |
+| `:` | ask jazari in plain English, such as "add my project" or "free some disk space" |
 | `c` / `C` | in the Build view: chat about the selected task / the product |
 | `S` | in the Build view: start or stop the supervisor |
 | `L` | in the Build view: what jazari is connected to (Claude Code, Telegram, background work) |
