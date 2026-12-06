@@ -12,6 +12,7 @@ mod board;
 mod build_ui;
 mod build_view;
 mod card;
+mod carry;
 mod channel;
 mod chat_ui;
 mod chat_view;
@@ -283,6 +284,8 @@ enum Cmd {
     Say(channel::SayArgs),
     /// Free memory by closing apps the work does not need, after you agree (on Telegram or here).
     Focus(focus::FocusArgs),
+    /// Copy a session without its thinking and resume the copy, after a switch to another Claude account.
+    Carry(carry::CarryArgs),
     /// Ask about or refuse risky tool calls: check a command (--check), turn it on/off, list findings.
     Risk(risk::RiskArgs),
     /// Background disk watcher (started by the SessionStart hook), or with --hook the synchronous
@@ -432,6 +435,7 @@ fn dispatch(cmd: Option<Cmd>) -> anyhow::Result<()> {
         Some(Cmd::Clean(args)) => clean::run(args),
         Some(Cmd::Risk(args)) => risk::run(args),
         Some(Cmd::Focus(args)) => focus::run(args),
+        Some(Cmd::Carry(args)) => carry::run(args),
         Some(Cmd::Guard { hook }) => {
             if !hook {
                 return watch::run();
