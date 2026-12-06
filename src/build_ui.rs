@@ -82,10 +82,10 @@ pub fn draw_with(f: &mut Frame, area: Rect, v: &BuildView, resumes: &[String]) {
     let needs_h = if first.is_some() { 0 } else { needs.len().clamp(1, NEEDS_ROWS) as u16 + 1 };
     let now_h = if first.is_some() { 0 } else { 1 };
     let input_h = if v.input.is_some() || v.line_open { 3 } else { 0 };
-    // Three rows with the marks, or one row when the screen is short.
+    // One row per connection with its mark, or one row for all when the screen is short.
     let conn_h = match (&v.conn, inner.height) {
         (None, _) => 0,
-        (Some(_), h) if h >= CONN_ROWS_MIN_HEIGHT => 3,
+        (Some(c), h) if h >= CONN_ROWS_MIN_HEIGHT => c.rows().len() as u16,
         _ => 1,
     };
     let [now_area, conn_area, needs_area, panes, input_area, status_area] = Layout::vertical([
@@ -162,13 +162,13 @@ fn tone_style(t: Tone) -> Style {
     }
 }
 
-/// What jazari is connected to: one row each for the Claude Code account, Telegram and the
-/// background supervisor, marked required or optional and OK or missing. On a short screen, one
-/// row with the three marks.
+/// What jazari is connected to: one row each for the Claude Code account, Telegram, the
+/// background supervisor and Docker, marked required or optional and OK or missing. On a short
+/// screen, one row with all the marks.
 fn draw_connections(f: &mut Frame, area: Rect, c: &Connections) {
     let width = area.width as usize;
     let rows = c.rows();
-    if area.height < 3 {
+    if (area.height as usize) < rows.len() {
         let mut spans = vec![Span::styled(" Connections ", Style::new().fg(ACCENT).bold())];
         for r in &rows {
             spans.push(Span::raw(format!("{} ", r.name)));
@@ -471,13 +471,14 @@ mod tests {
     }
 
     #[test]
-    fn the_connections_show_as_three_marked_rows_and_in_a_box() {
+    fn the_connections_show_as_marked_rows_and_in_a_box() {
         for (w, h) in [(182, 37), (110, 33)] {
             let mut v = BuildView::for_render();
             v.conn = Some(crate::jazari::connections::sample(false));
             let screen = render(&v, w, h);
             assert!(screen.contains("Claude Code required Missing") && screen.contains("claude setup-token"), "{w}x{h}\n{screen}");
             assert!(screen.contains("Telegram    optional Missing") && screen.contains("Background  required Missing"), "{w}x{h}\n{screen}");
+            assert!(screen.contains("Docker      required Missing") && screen.contains("Install Docker"), "{w}x{h}\n{screen}");
             v.conn = Some(crate::jazari::connections::sample(true));
             let screen = render(&v, w, h);
             assert!(screen.contains("Claude Code required OK") && screen.contains("next task: work (max20)"), "{w}x{h}\n{screen}");
@@ -487,11 +488,11 @@ mod tests {
             assert!(screen.contains("Connections · what jazari is connected to") && screen.contains("Claude Code accounts · required · OK"), "{w}x{h}\n{screen}");
             assert!(screen.contains("Claude Code required OK"), "the rows stay above the box");
         }
-        // A short screen has one row with the three marks.
+        // A short screen has one row with all the marks.
         let mut v = BuildView::for_render();
         v.conn = Some(crate::jazari::connections::sample(true));
         let screen = render(&v, 110, 18);
-        assert!(screen.contains("Connections Claude Code OK  Telegram OK  Background OK"), "{screen}");
+        assert!(screen.contains("Connections Claude Code OK  Telegram OK  Background OK  Docker OK"), "{screen}");
     }
 
     #[test]

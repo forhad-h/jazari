@@ -12,6 +12,7 @@
 //!   discussions) use the token in use, and your own Claude Code login when no token is stored
 //!   (`accounts::host_token`).
 //! - The supervisor is required. No task starts without it.
+//! - Docker is required. Every task runs in its product's container.
 //! - Telegram is optional. It is off until a bot is saved and a chat is paired, and nothing is sent
 //!   before that.
 
@@ -171,6 +172,19 @@ pub struct BackgroundInfo {
     pub bridge_service: bool,
 }
 
+/// What `docker version` said.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DockerState {
+    /// The engine answers; its version.
+    Ready(String),
+    /// No `docker` program on the PATH.
+    Missing,
+    /// The program is there, but the engine doesn't answer.
+    Stopped,
+    /// The engine runs, but this user may not use its socket.
+    NoAccess,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DataInfo {
     pub dir: PathBuf,
@@ -189,6 +203,7 @@ pub struct Connections {
     pub claude: ClaudeInfo,
     pub telegram: TelegramInfo,
     pub background: BackgroundInfo,
+    pub docker: DockerState,
     pub data: DataInfo,
 }
 
@@ -210,6 +225,7 @@ pub struct Inputs<'a> {
     pub supervisor_service: Observed,
     pub supervisor_service_id: String,
     pub bridge_service: Observed,
+    pub docker: DockerState,
     pub data_dir: PathBuf,
     pub from_env: bool,
     pub secrets: &'static str,
@@ -260,7 +276,7 @@ pub fn build(i: &Inputs) -> Connections {
         hook_events: hooks,
         hook_events_of: i.hook_events.len(),
     };
-    Connections { claude, telegram, background, data }
+    Connections { claude, telegram, background, docker: i.docker.clone(), data }
 }
 
 /// Whether a hook command runs a file named `jazari` (`jazari.exe` on Windows), quoted or not.
@@ -301,9 +317,31 @@ impl Connections {
         self.rows().iter().all(|r| r.need == Need::Optional || r.health == Health::Ok)
     }
 
-    /// The three lines of the compact block.
+    /// The lines of the compact block.
     pub fn rows(&self) -> Vec<Row> {
-        vec![self.claude_row(), self.telegram_row(), self.background_row()]
+        vec![self.claude_row(), self.telegram_row(), self.background_row(), self.docker_row()]
+    }
+
+    fn docker_row(&self) -> Row {
+        let row = |health, summary: String, fix: Option<String>| Row { name: "Docker", need: Need::Required, health, summary, fix };
+        match &self.docker {
+            DockerState::Ready(v) => row(Health::Ok, format!("Running · engine {v}"), None),
+            DockerState::Missing => row(
+                Health::Missing,
+                "Not installed.".into(),
+                Some(format!("{}.", super::sandbox::docker_install_hint())),
+            ),
+            DockerState::Stopped => row(
+                Health::Missing,
+                "Installed, but not running.".into(),
+                Some(if cfg!(target_os = "linux") { "Run `sudo systemctl start docker`.".into() } else { "Open Docker Desktop.".into() }),
+            ),
+            DockerState::NoAccess => row(
+                Health::Missing,
+                "Running, but jazari may not use it.".into(),
+                Some("Run `sudo usermod -aG docker $USER`, then log out and back in.".into()),
+            ),
+        }
     }
 
     fn claude_row(&self) -> Row {
@@ -492,6 +530,15 @@ impl Connections {
             out.push(Line::new(Tone::Bad, format!("  Fix: {f}")));
         }
 
+        // Docker
+        out.push(Line::new(Tone::Plain, String::new()));
+        head(&mut out, "Docker", &rows[3]);
+        out.push(Line::new(tone(rows[3].health), format!("  {}", rows[3].summary)));
+        out.push(Line::new(Tone::Dim, "  Each product's tasks run in its own container, so no task starts without Docker.".into()));
+        if let Some(f) = &rows[3].fix {
+            out.push(Line::new(Tone::Bad, format!("  Fix: {f}")));
+        }
+
         // Where things are kept
         out.push(Line::new(Tone::Plain, String::new()));
         out.push(Line::new(Tone::Head, "Where jazari keeps things".into()));
@@ -553,11 +600,25 @@ impl Connections {
         });
         background["service_manager"] = b.manager.into();
         background["bridge_service_running"] = b.bridge_service.into();
+        let mut docker = row(&rows[3]);
+        docker["state"] = match &self.docker {
+            DockerState::Ready(_) => "ready",
+            DockerState::Missing => "missing",
+            DockerState::Stopped => "stopped",
+            DockerState::NoAccess => "no_access",
+        }
+        .into();
+        docker["version"] = match &self.docker {
+            DockerState::Ready(v) => Some(v.clone()),
+            _ => None,
+        }
+        .into();
         json!({
             "ready": self.ready(),
             "claude": claude,
             "telegram": telegram,
             "background": background,
+            "docker": docker,
             "data": {
                 "dir": self.data.dir,
                 "from_jazari_home": self.data.from_env,
@@ -629,6 +690,18 @@ pub fn secrets_place() -> &'static str {
     }
 }
 
+/// Asks the Docker engine for its version.
+pub fn docker_state() -> DockerState {
+    let out = std::process::Command::new("docker").args(["version", "--format", "{{.Server.Version}}"]).stdin(std::process::Stdio::null()).output();
+    match out {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => DockerState::Missing,
+        Err(_) => DockerState::Stopped,
+        Ok(o) if o.status.success() => DockerState::Ready(String::from_utf8_lossy(&o.stdout).trim().to_string()),
+        Ok(o) if String::from_utf8_lossy(&o.stderr).to_lowercase().contains("permission denied") => DockerState::NoAccess,
+        Ok(_) => DockerState::Stopped,
+    }
+}
+
 /// Collects the real inputs and builds the picture. It reads the secret store, the service manager
 /// and the store file, so it can block: call it on a thread.
 pub fn gather() -> Connections {
@@ -657,6 +730,7 @@ pub fn gather() -> Connections {
         supervisor_service: observe(service::Part::Supervisor),
         supervisor_service_id: service::service_id(service::Part::Supervisor),
         bridge_service: observe(service::Part::Bridge),
+        docker: docker_state(),
         data_dir: data.clone(),
         from_env: crate::home_override().is_some(),
         secrets: secrets_place(),
@@ -685,6 +759,7 @@ pub fn sample(ok: bool) -> Connections {
         supervisor_service: on,
         supervisor_service_id: "jazari-supervisor.service".into(),
         bridge_service: Observed::default(),
+        docker: if ok { DockerState::Ready("27.3.1".into()) } else { DockerState::Missing },
         data_dir: "/u/.jazari".into(),
         from_env: false,
         secrets: "the Secret Service",
@@ -718,6 +793,7 @@ mod tests {
         bridge_lock: bool,
         manager: Option<&'static str>,
         claude_settings: Option<Value>,
+        docker: DockerState,
     }
 
     impl Setup {
@@ -732,6 +808,7 @@ mod tests {
                 bridge_lock: false,
                 manager: Some("systemd"),
                 claude_settings: None,
+                docker: DockerState::Ready("27.3.1".into()),
             }
         }
 
@@ -749,6 +826,7 @@ mod tests {
                 supervisor_service: self.service.clone(),
                 supervisor_service_id: "jazari-supervisor.service".into(),
                 bridge_service: observed(false, false),
+                docker: self.docker.clone(),
                 data_dir: "/data/.jazari".into(),
                 from_env: false,
                 secrets: "the Secret Service",
@@ -899,6 +977,22 @@ mod tests {
         assert_eq!((c.data.hook_events, c.data.hook_events_of), (1, 2));
         assert!(c.lines().iter().any(|l| l.text.contains("installed for 1 of 2 events")));
         assert!(runs_jazari("jazari hook") && runs_jazari("C:\\bin\\jazari.exe hook") && !runs_jazari("echo jazari hook") && !runs_jazari("/bin/jazari-dev hook"));
+    }
+
+    #[test]
+    fn docker_is_required_and_names_the_fix() {
+        let mut s = Setup::new();
+        assert_eq!(s.build().rows()[3].health, Health::Ok);
+        s.docker = DockerState::Missing;
+        let c = s.build();
+        let r = &c.rows()[3];
+        assert_eq!((r.name, r.need, r.health), ("Docker", Need::Required, Health::Missing));
+        assert!(r.fix.as_deref().unwrap().starts_with("Install Docker"), "{r:?}");
+        assert!(!c.ready(), "no task starts without Docker");
+        assert!(c.text().contains("Docker · required · Missing"), "{}", c.text());
+        assert_eq!(c.json()["docker"]["state"], "missing");
+        s.docker = DockerState::NoAccess;
+        assert!(s.build().rows()[3].fix.as_deref().unwrap().contains("usermod -aG docker"));
     }
 
     #[test]

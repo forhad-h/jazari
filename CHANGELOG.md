@@ -3,6 +3,12 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- `jazari build status`, `/status`, `jazari build limits` and the Build view show the error that stops a product's work, such as a missing Docker
+- `jazari build connections` and the Build view have a required Docker row with the exact fix
+- When Docker is not installed, the error says so, in place of "is Docker Desktop running?"
+
 ## 1.1.19 - 2026-12-05
 
 - Every popup window lists its own keys on its bottom border, so you don't need to look at the footer
