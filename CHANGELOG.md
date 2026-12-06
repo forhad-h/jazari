@@ -3,6 +3,15 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- `:` in the dashboard: ask jazari in plain English, such as "start a new product" or "add my project"
+- jazari asks for each missing detail, such as the folder and the name, then shows the command with a Run it button
+- `/clean`: how full the disk is and what can go; "Free" removes only caches that rebuild themselves
+- Telegram: a plain message gets a plain chat reply, without the `M25 · message` line or command tips
+- A one-off note such as "I'll allow GitHub tomorrow" is no longer saved as a preference
+- `jazari build audit` and the supervisor no longer report a changed audit record when a timestamp reads back one bit off
+
 ## 1.1.20 - 2026-12-06
 
 - `jazari build status`, `/status`, `jazari build limits` and the Build view show the error that stops a product's work, such as a missing Docker

@@ -209,6 +209,8 @@ pub struct BuildView {
     /// The command line's text and the lines run before. They stay in memory only.
     pub line: Editor,
     pub line_open: bool,
+    /// The command line opened with `:`, for a request in plain English, so it starts empty.
+    pub line_plain: bool,
     /// The product selected when the command line opened. Commands that name no product use it
     /// in place of the stored current product, which only `/use` changes.
     pub line_product: Option<String>,
@@ -285,6 +287,7 @@ impl BuildView {
             checks,
             line: Editor::default(),
             line_open: false,
+            line_plain: false,
             line_product: None,
             running: None,
             sent: None,
@@ -693,7 +696,16 @@ impl BuildView {
         };
         self.line.reset(&start);
         self.line_open = true;
+        self.line_plain = false;
         self.note = None;
+    }
+
+    /// Opens the command line empty, for a request in plain English such as "add my project".
+    /// It runs like any line: plain text is read by one model call, and a slash command runs.
+    pub fn open_ask(&mut self) {
+        self.open_line();
+        self.line.reset("");
+        self.line_plain = true;
     }
 
     fn on_line_key(&mut self, key: KeyEvent) {
@@ -794,6 +806,11 @@ impl BuildView {
             if r.buttons.is_empty() {
                 r.buttons = buttons;
             }
+        }
+        // A request in plain English that asks for a detail: the line opens again, empty, for it.
+        if self.line_plain && !r.failed && r.text.trim_end().ends_with('?') {
+            self.line.reset("");
+            self.line_open = true;
         }
         if r.buttons.is_empty() && !r.text.contains('\n') && r.text.chars().count() <= SHORT_REPLY {
             self.reply = None;
@@ -896,6 +913,7 @@ impl BuildView {
             }
             KeyCode::Enter => self.open_details(),
             KeyCode::Char('/') => self.open_line(),
+            KeyCode::Char(':') => self.open_ask(),
             // chat view: c discusses the selected task, C the product.
             KeyCode::Char('c') => {
                 if let Some(t) = self.task() {
@@ -993,7 +1011,7 @@ impl BuildView {
             return chat.keys();
         }
         if self.line_open {
-            return vec![("enter", "run"), ("↑↓", "earlier lines"), ("esc", "close")];
+            return vec![("enter", if self.line_plain { "send" } else { "run" }), ("↑↓", "earlier lines"), ("esc", "close")];
         }
         if self.input.is_some() {
             return vec![("enter", "send"), ("esc", "cancel")];
@@ -1012,7 +1030,7 @@ impl BuildView {
             if !r.buttons.is_empty() {
                 keys.push(("1-9", "choose"));
             }
-            keys.extend([("/", "command"), ("q/esc", "close")]);
+            keys.extend([(":", "ask"), ("/", "command"), ("q/esc", "close")]);
             return keys;
         }
         // `S` comes first while the supervisor is stopped, because no task starts without it. Then
@@ -1035,13 +1053,13 @@ impl BuildView {
         }
         keys.push(("c/C", "discuss")); // chat view
         if self.details {
-            keys.extend([("↑↓", "select"), ("J/K", "scroll details"), ("g/G", "top/bottom"), ("/", "command")]);
+            keys.extend([("↑↓", "select"), ("J/K", "scroll details"), ("g/G", "top/bottom"), (":", "ask"), ("/", "command")]);
         } else {
             keys.extend([("↑↓", "select"), ("tab", "pane")]);
             if self.task().is_some() {
                 keys.push(("enter", "details"));
             }
-            keys.push(("/", "command"));
+            keys.extend([(":", "ask"), ("/", "command")]);
         }
         if self.job.is_none() && state == SupervisorState::Running {
             keys.push(("S", "stop supervisor"));
@@ -1629,6 +1647,29 @@ mod tests {
         v.on_key(key('/'));
         v.on_key(code(KeyCode::Enter));
         assert!(!v.line_open && v.running.is_none(), "a bare slash runs nothing and closes");
+    }
+
+    #[test]
+    fn colon_opens_an_empty_line_for_plain_english_and_a_question_opens_it_again() {
+        let (run, _) = fake_runner(Presence::Confirmed);
+        let (mut v, _, _) = BuildView::for_tests_with(snap(), true, run);
+        assert!(v.keys().contains(&(":", "ask")));
+        v.on_key(key(':'));
+        assert!(v.line_open && v.line_plain);
+        assert_eq!(v.line.line(), "", "no slash to delete first");
+        assert_eq!(v.keys()[0], ("enter", "send"));
+        let screen = screen(&v, 182, 37);
+        assert!(screen.contains("Ask jazari") && screen.contains("add my project at ~/code/shop"), "{screen}");
+        typed(&mut v, "hmm the colours");
+        v.on_key(code(KeyCode::Enter));
+        assert_eq!(v.status(), Some(("Reading your message. This can take up to 30 seconds…".into(), false)));
+        wait(&mut v);
+        // The model is not sure, so jazari asks, and the line is open for the reply.
+        assert!(v.reply.as_ref().is_some_and(|r| r.text.ends_with('?') && r.buttons.len() == 2));
+        assert!(v.line_open && v.line.line().is_empty());
+        v.on_key(code(KeyCode::Esc));
+        v.on_key(key('/'));
+        assert!(!v.line_plain && v.line.line() == "/", "/ still opens a command");
     }
 
     #[test]

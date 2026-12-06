@@ -708,6 +708,49 @@ So a discussion never approves a deploy, a spend or a contact. A button runs lik
 After the command works, jazari marks the discussion as settled. `/threads` lists the discussions,
 and `/done` closes the current one (`/done settled` marks it settled).
 
+## Requests in plain English
+
+You can ask jazari to do something in your own words, without the command. Type it after `:` in
+the dashboard, in the build shell, or in Telegram. Examples:
+
+- "start a new product: a private notes app"
+- "add my existing project"
+- "free some disk space"
+- "retry task 12", "pause for 2 hours", "how is it going?"
+
+jazari understands it like this:
+
+1. One small model call finds the command and the details that your message gives. It is the same
+   call that sorts a normal message, with Haiku at low effort. A small model is enough here, because it only
+   reads your words. The work itself uses the model that jazari picks for each task.
+2. jazari checks each detail:
+   - a product must exist.
+   - a product name must use lowercase letters, digits and dashes.
+   - a folder must exist, and a task must be a number.
+3. When a detail is missing or wrong, jazari asks for it, one question at a time. For example,
+   "add my existing project" gets "Where is the project?". Then it gets "What should jazari call
+   it?", with a button for the folder's name. Your next message is the answer, and it needs no model
+   call. In the dashboard the line opens again for it. "no" or "cancel" drops the request. jazari
+   also drops a request that gets no answer for 10 minutes.
+4. When every detail is there, jazari shows the command that it would run, for example
+   `Add the project in /home/me/code/shop as shop? (same as /add shop /home/me/code/shop)`.
+   Nothing runs until you choose "Run it". That choice asks for Touch ID or the password, like
+   the command itself. Requests that only read, such as `/status` and `/tasks`, run at once.
+
+These requests can:
+
+- start a new product, add a project, or choose the current product.
+- queue a task, run a scheduled job, or cancel, retry or move a task.
+- approve or deny a request, and pause or resume jazari.
+- show the status, the tasks, the products, the limits or a report.
+- free disk space.
+
+**Disk space.** "free some disk space" runs `/clean`. It says how full the disk is. It also says
+how much space can go without losing anything. That space is the caches that rebuild themselves
+(tier A in `jazari watch clean`). The "Free" button runs `/clean free`, which removes only those caches. The
+disk cleanup view (`D` in the dashboard) shows everything else. `/clean` and the request to add a
+project work only at your computer. In Telegram, jazari says so.
+
 ## jazari manifest
 
 `jazari manifest` prints a short description of jazari, in Markdown. It lists:
@@ -887,6 +930,10 @@ the build shell (`jazari build`) and Telegram. Examples are `/idea`, `/task`, `/
   again. The view uses the same code as the `jazari build` commands, and it sends
 nothing to Telegram. When build questions wait, the session list's footer shows their count next
 to `B`.
+
+**Requests in plain English.** `:` opens the same line, but empty, with the title "Ask jazari".
+`:` in the session list opens the Build view with this line. You can say what you want done in
+your own words. You do not need to know the command. See "Requests in plain English".
 
 **Chat view.** The chat view shows one discussion (see "Discussions") over the whole Build view.
 You can open it in three ways:

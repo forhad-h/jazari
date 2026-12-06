@@ -1947,6 +1947,13 @@ impl App {
             },
             (View::List, KeyCode::Char('C')) => self.cancel_resume(),
             (View::List, KeyCode::Char('B')) => self.open_build(),
+            // A request in plain English, typed in the Build view's command line.
+            (View::List, KeyCode::Char(':')) => {
+                self.open_build();
+                if let Some(b) = self.build.as_mut() {
+                    b.open_ask();
+                }
+            }
             (View::List, KeyCode::Char('D')) => {
                 // A view that still removes items is opened again, so its queue and progress stay.
                 if !self.clean.as_ref().is_some_and(|c| c.running) {
