@@ -41,16 +41,19 @@ fn save(raw: &Value) -> anyhow::Result<()> {
     };
     let dir = status_dir();
     std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{id}.json"));
+    let now = crate::now();
     let slim = json!({
-        "ts": crate::now(),
+        "ts": now,
         "model": raw["model"],
         "context_window": raw["context_window"],
         "rate_limits": raw["rate_limits"],
+        "limits_history": crate::usage_guard::limits_history(&path, &raw["rate_limits"], now),
     });
     // Write then rename so the dashboard never reads a half-written file.
     let tmp = dir.join(format!("{id}.json.tmp"));
     std::fs::write(&tmp, serde_json::to_vec(&slim)?)?;
-    std::fs::rename(tmp, dir.join(format!("{id}.json")))?;
+    std::fs::rename(tmp, path)?;
     Ok(())
 }
 
