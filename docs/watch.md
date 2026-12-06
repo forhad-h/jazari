@@ -251,6 +251,13 @@ status line keeps rendering exactly as before, and `jazari uninstall` restores i
 status line, jazari infers the window size from the model id. It marks this with `≈`. Usage limits
 are not shown.
 
+The usage limits belong to the Claude account that is signed in. When you switch accounts with
+`/login` in a running session, the dashboard sees it within a second. It reads the signed-in
+account from Claude Code's `~/.claude.json` (it never writes it), or from `$CLAUDE_CONFIG_DIR/.claude.json`.
+The status line saves the account with each report. The dashboard then drops the limits of the old
+account and shows the new ones with the next report, so a short gap with no limits is normal. The
+context figures and the token totals stay, because they don't depend on the account.
+
 Near the usage limit, jazari protects the work of every session. At 90% of the 5-hour or 7-day
 window, each session is told once to write a handoff. At 98%, only reading, searching and the
 handoff run until the window resets. `jazari watch usage-guard` shows the figures and sets both
