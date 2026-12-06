@@ -172,16 +172,22 @@ jazari dashboard. In the paired chat:
 
 You can also write a normal message. When a discussion is open and you used it in the last
 30 minutes, the message goes into that discussion (see "Discussions in Telegram"). Otherwise one
-small model call sorts it into one of five kinds. The call
+small model call sorts it into one of seven kinds. The call
 uses Haiku at low effort, with no tools, and stops after 30 seconds.
 
 | Kind | What jazari does |
 |---|---|
-| Feedback | Stores it as a preference signal, and names the product in the reply |
+| Feedback | A lasting rule for how you like the work. jazari stores it as a preference signal and replies "Got it. I'll keep that in mind for shop." |
 | Question | Answers it from the data that `/status`, `/tasks` and `/prefs` show, with task numbers. It does not read the task reports or your own sessions. When that data has no answer, the reply says so |
+| Chat | A note or a one-off instruction, such as "I'll allow GitHub tomorrow, continue with other tasks". jazari replies in one to three plain sentences and stores nothing |
+| Request | You ask jazari to do something that a command does, such as "start a new product". See "Requests in plain English" in [build.md](build.md#requests-in-plain-english) |
 | Answer to a waiting task | Asks "Is this your answer to task #39?" with the buttons Yes and No |
 | Idea | Asks "Queue this as an idea for shop?" with the buttons Queue it and No |
 | Unclear | Asks whether it is feedback or a question, with a button for each |
+
+A reply that answers the whole message, such as the answer to a question, reads like a normal chat
+message. It has no status line, such as `M25 · message`, and no tips about commands. `/messages`
+still lists the message.
 
 Only feedback is stored at once. An answer or an idea reaches the team only after your tap, and a
 button works once, for 10 minutes. The model reads your message as data, never as instructions, and

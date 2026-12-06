@@ -7,6 +7,7 @@
 
 use super::accounts::AccountCmd;
 use super::classify::{self, Held, Kind, Verdict};
+use super::intent::{self, Draft, Step};
 use super::{cadence, discuss, limits, store};
 
 /// Where a command can run.
@@ -81,6 +82,7 @@ pub const SPECS: &[Spec] = &[
     spec("ci", "[product] on|off", "run the product's GitHub CI on each task branch before it merges; on only at your computer", "/ci on", Scope::Both, "Settings"),
     spec("pause", "[30m|2h|1d]", "start no new task; a running task finishes", "/pause 2h", Scope::Both, "Settings"),
     spec("resume", "", "start tasks again after /pause", "/resume", Scope::Both, "Settings"),
+    spec("clean", "[free]", "what can be freed on this computer's disk; free removes only caches that rebuild themselves", "/clean", Scope::Terminal, "Settings"),
     spec("plan", "[pro|max5|max20]", "show your Claude plan; set it at your computer", "/plan", Scope::Both, "Settings"),
     spec("claude", "tokens|use|order|skip|remove|auto-switch", "the Claude tokens that jazari's work runs on, and their order", "/claude use work", Scope::Terminal, "Settings"),
     spec("telegram", "bots|use|remove", "the Telegram bots, and the one jazari talks through", "/telegram bots", Scope::Terminal, "Settings"),
@@ -197,6 +199,8 @@ pub enum Command {
     Plan(Option<String>),
     /// `/claude ...` or `/telegram ...`: the saved Claude tokens or Telegram bots.
     Account(AccountCmd),
+    /// `/clean`: what can be freed on the disk; `/clean free` frees the safe part.
+    Clean { free: bool },
     Report(i64),
     Reports(Option<String>),
     Team,
@@ -252,6 +256,7 @@ impl Command {
             Command::Limits => "limits",
             Command::Messages(_) => "messages",
             Command::Plan(_) => "plan",
+            Command::Clean { .. } => "clean",
             Command::Account(AccountCmd::Bots | AccountCmd::AddBot(_) | AccountCmd::BotToken(_) | AccountCmd::PairBot(_) | AccountCmd::UseBot(_) | AccountCmd::RemoveBot(_)) => "telegram",
             Command::Account(_) => "claude",
             Command::Report(_) => "report",
@@ -295,7 +300,7 @@ impl Command {
                 | Command::AutoAnswer { .. }
                 | Command::Ci { .. }
                 | Command::Manage { op: TaskOp::Retry, .. }
-        ) || matches!(self, Command::Confirm { choice, .. } if matches!(choice.as_str(), "answer" | "idea" | "task"))
+        ) || matches!(self, Command::Confirm { choice, .. } if matches!(choice.as_str(), "answer" | "idea" | "task" | "run"))
             || matches!(self, Command::Account(a) if a.needs_presence())
     }
 
@@ -349,6 +354,7 @@ impl Command {
             Command::Account(a) => a.reason(),
             Command::Confirm { choice, .. } if choice == "answer" => "send your answer to a build task".into(),
             Command::Confirm { choice, .. } if choice == "task" => "queue your task".into(),
+            Command::Confirm { choice, .. } if choice == "run" => "do what you asked".into(),
             Command::Confirm { .. } => "queue your idea".into(),
             _ => "run a build command".into(),
         }
@@ -383,7 +389,10 @@ fn number(s: &str) -> Option<i64> {
 /// `/idea@MyBot shop add search` → `Idea { product: "shop", text: "add search" }`.
 pub fn parse(text: &str, ctx: &Ctx) -> Command {
     let text = text.trim();
-    if !text.starts_with('/') {
+    // A path such as /home/me/code/shop is a message, not a command: it can be the folder that a
+    // request in plain English asks for.
+    let path = text.split_whitespace().next().and_then(|w| w.get(1..)).is_some_and(|w| w.contains('/'));
+    if !text.starts_with('/') || path {
         return if text.is_empty() { Command::Unknown("Send /help for the commands.".into()) } else { Command::Plain(text.into()) };
     }
     let (head, rest) = first_word(text);
@@ -465,6 +474,11 @@ pub fn parse(text: &str, ctx: &Ctx) -> Command {
             r => r.trim_start_matches(['M', 'm']).parse().map_or_else(|_| usage("messages"), |id| Command::Messages(Some(id))),
         },
         "plan" => Command::Plan(arg(rest).map(|p| p.to_ascii_lowercase())),
+        "clean" => match rest.to_ascii_lowercase().as_str() {
+            "" => Command::Clean { free: false },
+            "free" => Command::Clean { free: true },
+            _ => usage("clean"),
+        },
         "claude" => AccountCmd::parse_claude(rest).map_or_else(Command::Unknown, Command::Account),
         "telegram" => AccountCmd::parse_telegram(rest).map_or_else(Command::Unknown, Command::Account),
         "report" => number(rest).map_or_else(|| usage("report"), Command::Report),
@@ -580,6 +594,26 @@ pub trait Ops {
     fn accounts(&self, cmd: &AccountCmd) -> anyhow::Result<String> {
         anyhow::bail!("{} works only at your computer", cmd.cli())
     }
+    /// What can be freed on the disk, with the bytes that `free` would free; or with `free`,
+    /// frees the caches that rebuild themselves. Only the terminal runs it.
+    fn clean(&self, free: bool) -> anyhow::Result<(String, u64)> {
+        let _ = free;
+        anyhow::bail!("freeing disk space works only at your computer")
+    }
+    /// The request in plain English that waits for the founder's next detail on this surface.
+    fn draft(&self, surface: Surface) -> Option<Draft> {
+        let _ = surface;
+        None
+    }
+    /// Keeps or drops that request.
+    fn set_draft(&self, surface: Surface, draft: Option<&Draft>) -> anyhow::Result<()> {
+        let _ = (surface, draft);
+        Ok(())
+    }
+    /// Whether a folder exists, for a request to add a project.
+    fn is_dir(&self, path: &std::path::Path) -> bool {
+        path.is_dir()
+    }
     fn report(&self, task: i64) -> anyhow::Result<String>;
     fn reports(&self, product: Option<&str>) -> anyhow::Result<String>;
     fn team(&self) -> anyhow::Result<String>;
@@ -689,6 +723,7 @@ fn ask_product(g: Guess, ops: &dyn Ops) -> Reply {
 fn cli_name(name: &str) -> Option<&'static str> {
     Some(match name {
         "add" => "product add",
+        "clean" => return None,
         "autoanswer" => "auto-answer",
         "help" => "--help",
         "quit" | "team" => return None,
@@ -732,8 +767,8 @@ pub fn reply(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> Rep
         return ask_product(g, ops);
     }
     match cmd {
-        Command::Plain(text) => plain(&text, ops),
-        Command::Confirm { key, choice } => confirm(&key, &choice, ops),
+        Command::Plain(text) => plain(&text, surface, ops),
+        Command::Confirm { key, choice } => confirm(&key, &choice, surface, ops),
         // It runs everywhere (Scope::Both), so it needs no Telegram check from `run`.
         Command::Discuss { about, text } => discussion(&about, text.as_deref(), ops),
         cmd => run(cmd, surface, ops, tapped).into(),
@@ -828,6 +863,7 @@ fn run(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> Result<St
         Command::Messages(id) => done(ops.messages(id)),
         Command::Plan(p) => done(ops.plan(p.as_deref())),
         Command::Account(a) => done(ops.accounts(&a)),
+        Command::Clean { free } => done(ops.clean(free).map(|(text, _)| text)),
         Command::Report(task) => done(ops.report(task)),
         Command::Reports(p) => done(ops.reports(p.as_deref())),
         Command::Team => done(ops.team()),
@@ -880,13 +916,24 @@ fn about(p: &str, r: anyhow::Result<String>) -> Result<String, String> {
 /// A plain message: a command word without its slash gets a hint; everything else is sorted by
 /// one model call. Only feedback is stored at once. An answer or an idea waits for a tap, and so
 /// does a message that the model could not sort.
-fn plain(text: &str, ops: &dyn Ops) -> Reply {
+fn plain(text: &str, surface: Surface, ops: &dyn Ops) -> Reply {
+    // A request that waits for a detail takes this message as that detail.
+    let ctx = ops.context();
+    let is_dir = |p: &std::path::Path| ops.is_dir(p);
+    let env = intent::Env { ctx: &ctx, surface, is_dir: &is_dir };
+    if let Some(mut d) = ops.draft(surface).filter(|d| intent::fresh(d, crate::now())) {
+        let step = intent::answer(&mut d, text, &env, crate::now());
+        return request(d, step, surface, ops);
+    }
     if let Some(hint) = classify::bare_command(text) {
         return hint.into();
     }
     let v = ops.sort(text, false);
-    let current = ops.context().current;
-    let product = v.product.clone().or(current);
+    if let (Kind::Action, Some(a)) = (v.kind, &v.action) {
+        let (d, step) = intent::start(&a.command, &a.args, &env, crate::now());
+        return request(d, step, surface, ops);
+    }
+    let product = v.product.clone().or(ctx.current.clone());
     let held = |task: Option<i64>| ops.hold(&Held { text: text.into(), product: product.clone(), task, at: crate::now() });
     let ask = |question: String, buttons: [(&str, &str); 2]| match held(v.task) {
         Ok(key) => Reply { text: question, buttons: buttons.iter().map(|(label, choice)| (label.to_string(), format!("/confirm {key} {choice}"))).collect(), failed: false },
@@ -895,18 +942,60 @@ fn plain(text: &str, ops: &dyn Ops) -> Reply {
     match (v.kind, &product, v.task) {
         (Kind::Feedback, p, _) => {
             let p = p.clone().unwrap_or_else(|| "all".into());
-            about(&p, ops.feedback(&p, text)).into()
+            let whom = if p == "all" { "all products".to_string() } else { p.clone() };
+            done(ops.feedback(&p, text).map(|_| format!("Got it. I'll keep that in mind for {whom}."))).into()
         }
-        (Kind::Question, ..) => v.answer.into(),
+        (Kind::Question | Kind::Chat, ..) => v.answer.into(),
         (Kind::Answer, _, Some(task)) => ask(format!("Is this your answer to task #{task}?"), [("Yes, send it", "answer"), ("No", "no")]),
-        (Kind::Idea, Some(p), _) => ask(format!("[{p}] Queue this as an idea for {p}?"), [("Queue it", "idea"), ("No", "no")]),
+        (Kind::Idea, Some(p), _) => ask(format!("Queue this as an idea for {p}?"), [("Queue it", "idea"), ("No", "no")]),
         (Kind::Idea, None, _) => format!("This sounds like an idea. Send /idea <product> {text}").into(),
         _ => ask("I'm not sure what you mean. Is this feedback or a question?".into(), [("It is feedback", "feedback"), ("It is a question", "question")]),
     }
 }
 
+/// The reply to a request in plain English: a question for the next detail, or the command. A
+/// command that only reads runs at once. One that changes something waits for a tap on "Run it",
+/// which runs it like a typed command.
+fn request(d: Draft, step: Step, surface: Surface, ops: &dyn Ops) -> Reply {
+    let keep = matches!(step, Step::Ask { .. });
+    if let Err(e) = ops.set_draft(surface, keep.then_some(&d)) {
+        return Err::<String, String>(format!("Couldn't: {e}")).into();
+    }
+    match step {
+        Step::Ask { text, buttons } => Reply { text, buttons, failed: false },
+        Step::Stop(text) => text.into(),
+        // What can be freed, with a button that frees it.
+        Step::Ready { line, .. } if d.command == "clean" => match ops.clean(false) {
+            Ok((text, bytes)) if bytes > 0 => match ops.hold(&Held { text: "/clean free".into(), product: None, task: None, at: crate::now() }) {
+                Ok(key) => Reply {
+                    text: format!("{text} Shall I free it? (same as {line} free)"),
+                    buttons: vec![(format!("Free {}", crate::clean::fmt_bytes(bytes)), format!("/confirm {key} run")), ("No".into(), format!("/confirm {key} no"))],
+                    failed: false,
+                },
+                Err(e) => Err::<String, String>(format!("Couldn't: {e}")).into(),
+            },
+            r => done(r.map(|(text, _)| text)).into(),
+        },
+        Step::Ready { line, acts: false, .. } => run(parse(&line, &ops.context()), surface, ops, false).into(),
+        Step::Ready { line, what, acts: true } => {
+            let mut what = what;
+            if let Some(first) = what.get(..1) {
+                what = first.to_uppercase() + &what[1..];
+            }
+            match ops.hold(&Held { text: line.clone(), product: None, task: None, at: crate::now() }) {
+                Ok(key) => Reply {
+                    text: format!("{what}? (same as {line})"),
+                    buttons: vec![("Run it".into(), format!("/confirm {key} run")), ("No".into(), format!("/confirm {key} no"))],
+                    failed: false,
+                },
+                Err(e) => Err::<String, String>(format!("Couldn't: {e}")).into(),
+            }
+        }
+    }
+}
+
 /// A tap on a button under a plain message's reply.
-fn confirm(key: &str, choice: &str, ops: &dyn Ops) -> Reply {
+fn confirm(key: &str, choice: &str, surface: Surface, ops: &dyn Ops) -> Reply {
     let held = match ops.take(key) {
         Ok(Some(h)) => h,
         Ok(None) => return "That choice is too old or was already used. Send the message again.".to_string().into(),
@@ -923,6 +1012,11 @@ fn confirm(key: &str, choice: &str, ops: &dyn Ops) -> Reply {
             about(p, ops.feedback(p, &held.text)).into()
         }
         ("question", ..) => answer_of(ops.sort(&held.text, true)).into(),
+        // A request in plain English, after "Run it": its command line runs as if typed.
+        ("run", ..) => match parse(&held.text, &ops.context()) {
+            cmd @ (Command::Plain(_) | Command::Confirm { .. }) => Err::<String, String>(format!("Couldn't run {:?}.", cmd)).into(),
+            cmd => run(cmd, surface, ops, true).into(),
+        },
         _ => "That button is broken. Send the message again.".to_string().into(),
     }
 }
@@ -1062,6 +1156,15 @@ fn stop_worker(t: &store::Task) -> anyhow::Result<()> {
 
 /// The store key of the current product.
 pub(crate) const CURRENT: &str = "current_product";
+
+/// The store key of the request in plain English that waits for a detail. Each surface has its
+/// own, so a question in Telegram doesn't take a reply typed in the dashboard.
+fn draft_key(surface: Surface) -> &'static str {
+    match surface {
+        Surface::Telegram => "draft:telegram",
+        Surface::Terminal => "draft:terminal",
+    }
+}
 
 /// jazari's products and tasks, its pause, and the machine's health.
 #[derive(Default)]
@@ -1261,6 +1364,23 @@ impl Ops for Machine {
         super::report::list(&super::open()?, &super::dir(), product, 30)
     }
 
+    fn clean(&self, free: bool) -> anyhow::Result<(String, u64)> {
+        if free { crate::clean::free_safe().map(|t| (t, 0)) } else { Ok(crate::clean::offer()) }
+    }
+
+    fn draft(&self, surface: Surface) -> Option<Draft> {
+        let text = super::open().ok()?.get(draft_key(surface)).ok()??;
+        serde_json::from_str(&text).ok()
+    }
+
+    fn set_draft(&self, surface: Surface, draft: Option<&Draft>) -> anyhow::Result<()> {
+        let store = super::open()?;
+        match draft {
+            Some(d) => store.put(draft_key(surface), &serde_json::to_string(d)?),
+            None => store.delete(draft_key(surface)),
+        }
+    }
+
     fn sort(&self, text: &str, question: bool) -> Verdict {
         let Ok(store) = super::open() else { return Verdict::unclear() };
         let ctx = self.context();
@@ -1436,6 +1556,8 @@ pub(crate) mod tests {
         pub settled: RefCell<Option<i64>>,
         /// The supervisor's heartbeat is old.
         pub stopped: std::cell::Cell<bool>,
+        /// The request in plain English that waits for a detail.
+        pub draft: RefCell<Option<Draft>>,
     }
 
     impl FakeOps {
@@ -1446,6 +1568,20 @@ pub(crate) mod tests {
     }
 
     impl Ops for FakeOps {
+        fn clean(&self, free: bool) -> anyhow::Result<(String, u64)> {
+            self.note(format!("clean free={free}"))?;
+            Ok(if free { ("Done: I freed 2.0 GB.".into(), 0) } else { ("The disk is 91% full.".into(), 2_000_000_000) })
+        }
+        fn draft(&self, _: Surface) -> Option<Draft> {
+            self.draft.borrow().clone()
+        }
+        fn set_draft(&self, _: Surface, d: Option<&Draft>) -> anyhow::Result<()> {
+            *self.draft.borrow_mut() = d.cloned();
+            Ok(())
+        }
+        fn is_dir(&self, p: &std::path::Path) -> bool {
+            p.ends_with("code/shop")
+        }
         fn context(&self) -> Ctx {
             self.ctx.clone()
         }
@@ -1579,8 +1715,8 @@ pub(crate) mod tests {
         assert_eq!(*ops.log.borrow(), ["plan None", "report 3"]);
 
         assert_eq!(run("/idea Add search", Surface::Telegram), "[shop] ok\nNext: `/tasks` shows the queue.");
-        *ops.verdict.borrow_mut() = Some(Verdict { kind: Kind::Feedback, answer: String::new(), task: None, product: None });
-        assert_eq!(run("make the buttons green", Surface::Telegram), "[shop] ok");
+        *ops.verdict.borrow_mut() = Some(Verdict { kind: Kind::Feedback, answer: String::new(), task: None, product: None, action: None });
+        assert_eq!(run("make the buttons green", Surface::Telegram), "Got it. I'll keep that in mind for shop.");
         assert_eq!(ops.log.borrow()[4], "feedback shop make the buttons green");
         assert!(run("/resume", Surface::Telegram).starts_with("Couldn't: nothing to resume"));
         assert!(run("/answer 4 yes", Surface::Terminal).contains("ok"));
@@ -1622,7 +1758,7 @@ pub(crate) mod tests {
     }
 
     fn verdict(kind: Kind, answer: &str, task: Option<i64>, product: Option<&str>) -> Option<Verdict> {
-        Some(Verdict { kind, answer: answer.into(), task, product: product.map(String::from) })
+        Some(Verdict { kind, answer: answer.into(), task, product: product.map(String::from), action: None })
     }
 
     #[test]
@@ -1664,7 +1800,7 @@ pub(crate) mod tests {
         assert!(log().is_empty());
 
         *ops.verdict.borrow_mut() = verdict(Kind::Feedback, "", None, Some("notes"));
-        assert_eq!(send("keep the screen text short").text, "[notes] ok");
+        assert_eq!(send("keep the screen text short").text, "Got it. I'll keep that in mind for notes.");
         assert_eq!(log(), ["sort keep the screen text short question=false", "feedback notes keep the screen text short"]);
 
         *ops.verdict.borrow_mut() = verdict(Kind::Question, "#41 was merged at 14:02.", None, None);
@@ -1674,7 +1810,7 @@ pub(crate) mod tests {
         // An idea waits for a tap, and the tap queues it once.
         *ops.verdict.borrow_mut() = verdict(Kind::Idea, "", None, None);
         let r = send("add gift cards");
-        assert_eq!(r.text, "[shop] Queue this as an idea for shop?");
+        assert_eq!(r.text, "Queue this as an idea for shop?");
         assert_eq!(r.buttons, [("Queue it".to_string(), "/confirm k1 idea".to_string()), ("No".to_string(), "/confirm k1 no".to_string())]);
         assert_eq!(log().len(), 1, "nothing queued before the tap");
         assert_eq!(reply(parse("/confirm k1 idea", &ops.ctx), Surface::Telegram, &ops, true).text, "[shop] ok");
@@ -1707,6 +1843,56 @@ pub(crate) mod tests {
         assert_eq!(send("/ask anything for me?").text, "Nothing waits for you.");
         assert_eq!(log(), ["sort anything for me? question=true"]);
         assert!(parse("/confirm k1 answer", &ops.ctx).needs_presence() && !parse("/confirm k1 no", &ops.ctx).needs_presence());
+    }
+
+    fn action(command: &str, args: &[(&str, &str)]) -> Option<Verdict> {
+        let args = args.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        Some(Verdict { kind: Kind::Action, answer: String::new(), task: None, product: None, action: Some(classify::Action { command: command.into(), args }) })
+    }
+
+    #[test]
+    fn a_request_in_plain_english_asks_for_what_is_missing_then_runs_after_a_tap() {
+        let ops = FakeOps { ctx: ctx(&["notes"], None), ..Default::default() };
+        let send = |t: &str| reply(parse(t, &ops.ctx), Surface::Terminal, &ops, false);
+        let log = || std::mem::take(&mut *ops.log.borrow_mut());
+
+        *ops.verdict.borrow_mut() = action("add", &[]);
+        assert_eq!(send("add my existing project").text, "Where is the project? Type its folder, such as ~/code/shop.");
+        // The next messages are the details: no model call, and a wrong folder is asked again.
+        *ops.verdict.borrow_mut() = None;
+        assert!(send("/tmp/nowhere").text.starts_with("I can't find the folder /tmp/nowhere."));
+        let r = send("/home/me/code/shop");
+        assert_eq!(r.buttons, [("Call it shop".to_string(), "shop".to_string())]);
+        let r = send(&r.buttons[0].1);
+        assert_eq!(r.text, "Add the project in /home/me/code/shop as shop? (same as /add shop /home/me/code/shop)");
+        assert_eq!(log(), ["sort add my existing project question=false"], "nothing ran before the tap");
+        assert!(ops.draft.borrow().is_none(), "the request is complete");
+        let tap = parse(&r.buttons[0].1, &ops.ctx);
+        assert!(tap.needs_presence(), "Run it asks for Touch ID like the command");
+        reply(tap, Surface::Terminal, &ops, true);
+        assert_eq!(log(), ["add shop /home/me/code/shop"]);
+
+        // A request that only reads runs at once; "no" drops a request.
+        *ops.verdict.borrow_mut() = action("status", &[]);
+        assert!(send("how is it going overall").text.starts_with("status"));
+        *ops.verdict.borrow_mut() = action("new", &[("idea", "a habit tracker")]);
+        assert!(send("start a new project for a habit tracker").text.starts_with("What should the new product be called?"));
+        assert_eq!(send("no").text, "OK, I dropped that.");
+        assert!(ops.draft.borrow().is_none());
+        log();
+
+        // Clean: what can go, and a button that frees it.
+        *ops.verdict.borrow_mut() = action("clean", &[]);
+        let r = send("clean the disk");
+        assert_eq!(r.text, "The disk is 91% full. Shall I free it? (same as /clean free)");
+        assert_eq!(r.buttons[0].0, "Free 2.0 GB");
+        reply(parse(&r.buttons[0].1, &ops.ctx), Surface::Terminal, &ops, true);
+        assert_eq!(log(), ["sort clean the disk question=false", "clean free=false", "clean free=true"]);
+
+        // A one-off note gets a plain reply and stores nothing.
+        *ops.verdict.borrow_mut() = verdict(Kind::Chat, "OK. The team goes on with the other queued tasks.", None, None);
+        assert_eq!(send("I'll allow github tomorrow, continue with other tasks").text, "OK. The team goes on with the other queued tasks.");
+        assert_eq!(log(), ["sort I'll allow github tomorrow, continue with other tasks question=false"]);
     }
 
     #[test]

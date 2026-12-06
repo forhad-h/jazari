@@ -610,6 +610,10 @@ fn kind_of(cmd: &Command) -> (&'static str, Option<String>, Option<i64>) {
     }
 }
 
+/// The ledger's detail for a plain message that got its whole answer in the reply. Such a reply
+/// reads like a chat message: it shows no status line, because the status adds nothing to it.
+const REPLIED: &str = "replied in chat";
+
 /// Records what came of a message, from the command and its reply.
 fn settle(store: &Store, id: i64, cmd: &Command, kind: &str, task: Option<i64>, reply: &commands::Reply, now: f64) -> anyhow::Result<()> {
     if reply.failed {
@@ -622,7 +626,7 @@ fn settle(store: &Store, id: i64, cmd: &Command, kind: &str, task: Option<i64>, 
         (Command::Unknown(_), _) => ledger::failed(store, id, "not a command that jazari knows", now),
         // An answer or an idea that waits for the founder's tap on the reply's buttons.
         (Command::Plain(_), _) if !reply.buttons.is_empty() => ledger::result(store, id, "recorded", "held for 10 minutes until you choose", now),
-        (Command::Plain(_), _) => ledger::result(store, id, "recorded", first, now),
+        (Command::Plain(_), _) => ledger::result(store, id, "recorded", REPLIED, now),
         (Command::Decide { approve: false, .. }, _) => {
             ledger::answered(store, id, task.unwrap_or_default(), now)?;
             ledger::result(store, id, "changed", "denied", now)
@@ -645,7 +649,12 @@ fn settle(store: &Store, id: i64, cmd: &Command, kind: &str, task: Option<i64>, 
 fn acknowledge<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, id: i64, target: Option<i64>, body: &str, buttons: &[(String, String)], discussion: Option<i64>) -> anyhow::Result<()> {
     let m = ledger::message(store, id)?.ok_or_else(|| anyhow::anyhow!("no message M{id}"))?;
     let line = ledger::ack_text(&m);
-    let text = if body.trim().is_empty() { line.clone() } else { format!("{line}\n\n{}", body.trim()) };
+    let chat_reply = m.status == "result" && m.detail == REPLIED && !body.trim().is_empty();
+    let text = match (body.trim(), chat_reply) {
+        ("", _) => line.clone(),
+        (body, true) => body.to_string(),
+        (body, false) => format!("{line}\n\n{body}"),
+    };
     let ack = match target {
         Some(to) => bot.reply(chat, to, &text, buttons)?, // push: a reply to the founder's own message
         None => bot.send_card(chat, &text, buttons)?, // push: a reply to the founder's command
@@ -867,7 +876,7 @@ mod tests {
         match cmd {
             Command::Help(_) | Command::HostOnly | Command::Unknown(_) | Command::Quit => Reach::Reply,
             // Refused in Telegram: they run only at the computer.
-            Command::Add { .. } | Command::Report(_) | Command::Reports(_) | Command::Team => Reach::Reply,
+            Command::Add { .. } | Command::Report(_) | Command::Reports(_) | Command::Team | Command::Clean { .. } => Reach::Reply,
             // Telegram can never switch Claude tokens or Telegram bots.
             Command::Account(_) => Reach::Reply,
             Command::Status
@@ -1179,7 +1188,7 @@ mod tests {
     fn a_plain_message_shows_typing_and_its_reply_has_buttons() {
         use crate::jazari::classify::{Kind, Verdict};
         let ops = FakeOps { ctx: crate::jazari::commands::tests::ctx(&["shop"], Some("shop")), ..FakeOps::default() };
-        *ops.verdict.borrow_mut() = Some(Verdict { kind: Kind::Idea, answer: String::new(), task: None, product: None });
+        *ops.verdict.borrow_mut() = Some(Verdict { kind: Kind::Idea, answer: String::new(), task: None, product: None, action: None });
         let fake = Fake::default();
         fake.replies.borrow_mut().push(json!([msg(1, 42, "private", "add gift cards")]));
         let bot = Bot::new(fake);
@@ -1188,7 +1197,7 @@ mod tests {
         let calls = bot.transport.calls.borrow();
         assert_eq!(calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["getUpdates", "sendChatAction", "sendMessage"]);
         let (text, data) = card_of(&calls[2]);
-        assert_eq!(text, "M1 · message · held for 10 minutes until you choose\n\n[shop] Queue this as an idea for shop?");
+        assert_eq!(text, "M1 · message · held for 10 minutes until you choose\n\nQueue this as an idea for shop?");
         assert_eq!(data, ["/confirm k1 idea", "/confirm k1 no"]);
         assert!(!ops.log.borrow().iter().any(|l| l.starts_with("idea")), "nothing is queued before the tap");
     }
@@ -1220,6 +1229,25 @@ mod tests {
         assert!(calls.iter().any(|c| c.0 == "setMessageReaction" && c.1.contains(&("message_id".into(), "300".into()))));
         let m = ledger::message(&store, 1).unwrap().unwrap();
         assert_eq!((m.kind.as_str(), m.task, m.ack_message_id, m.status.as_str()), ("approval", Some(3), Some(900), "acted"));
+    }
+
+    #[test]
+    fn a_plain_message_gets_a_chat_reply_without_the_status_line() {
+        let store = Store::memory();
+        let ops = FakeOps::default();
+        *ops.verdict.borrow_mut() = Some(crate::jazari::classify::Verdict {
+            kind: crate::jazari::classify::Kind::Chat,
+            answer: "OK. The team goes on with the other queued tasks.".into(),
+            task: None,
+            product: None,
+            action: None,
+        });
+        let bot = Bot::new(Fake::default());
+        bot.transport.replies.borrow_mut().extend([json!([own(20, 300, "I'll allow github tomorrow, continue with other tasks")]), json!({"message_id": 900})]);
+        serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
+        assert_eq!(texts(&bot), ["OK. The team goes on with the other queued tasks."]);
+        let m = ledger::message(&store, 1).unwrap().unwrap();
+        assert_eq!((m.status.as_str(), m.detail.as_str()), ("result", REPLIED), "the ledger still records it");
     }
 
     #[test]
@@ -1261,7 +1289,7 @@ mod tests {
         bot.transport.replies.borrow_mut().push(json!([
             {"update_id": 1, "message": {"message_id": 12, "chat": {"id": 42, "type": "private"}, "text": "Image", "reply_to_message": {"message_id": 500}}},
         ]));
-        *ops.verdict.borrow_mut() = Some(crate::jazari::classify::Verdict { kind: crate::jazari::classify::Kind::Feedback, answer: String::new(), task: None, product: None });
+        *ops.verdict.borrow_mut() = Some(crate::jazari::classify::Verdict { kind: crate::jazari::classify::Kind::Feedback, answer: String::new(), task: None, product: None, action: None });
         serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
         assert!(!ops.log.borrow().iter().any(|l| l.starts_with(&format!("answer {t}"))), "{:?}", ops.log.borrow());
         assert!(store.task(t).unwrap().unwrap().status == "blocked", "the task still waits");
@@ -1527,7 +1555,7 @@ mod tests {
         let store = Store::memory();
         let (t, _) = asked(&store);
         let ops = FakeOps { ctx: crate::jazari::commands::tests::ctx(&["shop"], Some("shop")), ..FakeOps::default() };
-        *ops.verdict.borrow_mut() = Some(Verdict { kind: Kind::Feedback, answer: String::new(), task: None, product: None });
+        *ops.verdict.borrow_mut() = Some(Verdict { kind: Kind::Feedback, answer: String::new(), task: None, product: None, action: None });
         let bot = Bot::new(Chat::default());
         // No discussion: the model sorts it, as before.
         send_round(&bot, &ops, &store, json!([own(1, 10, "shorter replies please")]));
