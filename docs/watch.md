@@ -259,8 +259,8 @@ account and shows the new ones with the next report, so a short gap with no limi
 context figures and the token totals stay, because they don't depend on the account.
 
 Near the usage limit, jazari protects the work of every session. At 90% of the 5-hour or 7-day
-window, each session is told once to write a handoff. At 98%, only reading, searching and the
-handoff run until the window resets. `jazari watch usage-guard` shows the figures and sets both
+window, each session is told once to write a handoff. At 98%, heavy work is refused and small
+steps go on; close to 100%, only reading, searching and the handoff run until the window resets. `jazari watch usage-guard` shows the figures and sets both
 levels. The section "Usage limit guard" in [guards.md](guards.md) has the details.
 
 After the reset, jazari starts such a session again by itself. While the session waits, its `now`
@@ -282,6 +282,24 @@ details.
 
 Auto-compact point: 967K on native 1M-context models, otherwise the full window, or your
 `autoCompactWindow` / `CLAUDE_CODE_AUTO_COMPACT_WINDOW` if set.
+
+## After a switch to another account
+
+Thinking belongs to the account that wrote it. After `/login` moves a running session to another
+account, Claude Code shows "Claude can't use thinking from another organization". It then drops the
+old thinking from every request. jazari shows a note on that session, and the `note` field of
+`jazari watch status --format json` has the same note.
+
+`jazari watch carry <session>` copies the session without its thinking and opens the copy in a new
+terminal. With `--no-launch` it prints the `claude --resume` command instead.
+
+- The copy has a new id and sits beside the original in the same project folder.
+- The copy has no thinking, no warning and no failed replies at its end.
+- The original does not change.
+- The copy starts with no token usage, so the history does not count the old turns twice. The
+  context gauge can read low until the first reply.
+- jazari removes a copy 7 days after it made it. It does this only when no session uses the copy
+  and the copy has not changed for an hour. It never removes other transcripts.
 
 ## Talking to sessions
 

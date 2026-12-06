@@ -58,8 +58,10 @@ The guard trusts a reading only in these cases:
   another Claude account.
 - The reset time of the window has not passed. After the reset, the old figure no longer counts.
 
-With no trusted reading, the guard does nothing. The status line feed has no account name, so a
-reading is linked to an account only by its time and its reset time. The guard combines readings
+With no trusted reading, the guard does nothing. Each status line report names the account that
+was signed in when it was written. After `/login`, reports from another Claude account do not
+count, so the old account's usage does not hold the new account. A report with no account name
+(from an older jazari, or from jazari's own runs) still counts. The guard also combines readings
 only when their reset times are less than 1 minute apart. After you switch accounts, the next
 status line report of any session replaces the old figures.
 
