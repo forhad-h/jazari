@@ -322,12 +322,15 @@ fn limits_line(s: &store::Store, tokens: &super::schedule::Tokens, now: f64) -> 
         limits::Decision::Sleep { reason, .. } => format!("jazari would wait: {reason}"),
     };
     parts.push(go);
+    // What stops a product's work, under the usage line, so the Build view shows it.
+    let holds = super::supervisor::hold_lines(s, now)?;
     if !o.named {
-        return Ok(parts.join(" · "));
+        return Ok(std::iter::once(parts.join(" · ")).chain(holds).collect::<Vec<_>>().join("\n"));
     }
     let mut lines = vec![format!("Claude {}{} · {}", t.name, if o.chosen.auto { " (switched automatically)" } else { "" }, parts.join(" · "))];
     let i = o.chosen.token;
     lines.extend(o.on.iter().enumerate().filter(|(k, _)| Some(*k) != i).map(|(_, on)| super::schedule::token_line(s, on, false, now)));
+    lines.extend(holds);
     Ok(lines.join("\n"))
 }
 

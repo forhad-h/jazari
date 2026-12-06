@@ -106,7 +106,7 @@ jazari build · shop (normal) · supervisor running · #42 qa-engineer: Test the
 **Before the first run:** save a long-lived Claude login token for the workers. Run `claude setup-token`,
 then on macOS save the token with `security add-generic-password -a "$USER" -s jazari-claude-token -w`.
 Elsewhere, set `JAZARI_CLAUDE_TOKEN`. You can also save it with `jazari build claude add <name>`
-(see Claude tokens). `jazari build connections` checks the token, Telegram and the supervisor. Docker must be running. New products' repos go in
+(see Claude tokens). `jazari build connections` checks the token, Telegram, the supervisor and Docker. New products' repos go in
 `~/.jazari/build/products/`. When `JAZARI_HOME` is set, they go under it. You can also use the folder set by
 `jazari.products_dir` in `settings.json`.
 
@@ -547,6 +547,16 @@ what the task will cost. Then it starts only work that fits in the tokens that a
 - a task that keeps failing, or that waits until you say how to go on.
 - a proposal to add a check, or a role that got worse after a change.
 - a product on hold, or a supervisor that won't start or keeps failing.
+
+**When a product can't start work.** If jazari can't prepare a product's container or its copy of
+the repo, the product is on hold for 10 minutes. Then jazari tries again. Other products keep
+working. The error is shown in these places, with the time of the next try:
+- `jazari build status` and `/status` on Telegram
+- `jazari build limits`, under "jazari would start a task now"
+- the usage lines at the bottom of the Build view
+- the `holds` field of `jazari build status --format json`
+
+For example, if Docker is not installed, the line says so and names the fix.
 - an audit record that was changed.
 
 When a task fails 3 times in a row, jazari stops it and asks you how to go on. The question has three
@@ -789,6 +799,7 @@ Three rows under the Now line each have a mark, `required` or `optional`, and a 
 | Claude Code | required | a saved token is not skipped and has its secret stored | `claude setup-token`, then `jazari build claude add <name>` |
 | Telegram | optional | the bot in use has its token stored and a paired chat | `jazari build telegram add <name>`, then `jazari build telegram pair` |
 | Background | required | the supervisor runs | `S`, or `jazari build service install supervisor` |
+| Docker | required | `docker version` gets an answer from the Docker engine | install Docker, start it, or add yourself to the `docker` group |
 
 - **Claude Code.** A task runs on a saved Claude token. Without one, no task starts. The row
   shows how many tokens are saved. It names the token that the next task runs on, which is the
@@ -801,6 +812,9 @@ Three rows under the Now line each have a mark, `required` or `optional`, and a 
 - **Background.** The supervisor runs the tasks and takes your Telegram messages. The row says
   how it runs: as a systemd user unit, as a launchd agent, or as a plain process. It also shows
   the process id and the log file.
+- **Docker.** Each product's tasks run in the product's own container. So without Docker, no
+  task starts. The row says whether Docker is not installed, is not running, or does not let
+  jazari use it. When Docker works, the row shows the version of the Docker engine.
 
 `L` opens the Connections box over Needs you and the panes. The box lists every saved token and
 bot with its state, and the fix for each problem. It also shows these facts:
@@ -812,7 +826,7 @@ bot with its state, and the fix for each problem. It also shows these facts:
 
 The box changes no setting. `↑↓`, `pgup` and `pgdn` scroll. `r` reads again. `S` starts or stops
 the supervisor. `L`, `q` or `esc` close the box. A screen with fewer than 22 rows shows one row
-with the three states instead of three rows.
+with all the states instead of one row for each.
 
 jazari reads the secret store and the service manager on its own thread. It reads every 20
 seconds, and again each time the supervisor starts or stops. So the screen never waits for them.

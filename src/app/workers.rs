@@ -321,7 +321,7 @@ pub fn docker_restart(name: &str) -> anyhow::Result<()> {
         .args(["restart", "--time", "2", name])
         .stdin(std::process::Stdio::null())
         .output()
-        .map_err(|e| anyhow::anyhow!("docker couldn't run ({e}); is Docker Desktop running?"))?;
+        .map_err(crate::jazari::sandbox::docker_error)?;
     anyhow::ensure!(out.status.success(), "couldn't restart the container {name}: {}", String::from_utf8_lossy(&out.stderr).trim());
     Ok(())
 }

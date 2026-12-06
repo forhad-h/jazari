@@ -29,7 +29,7 @@ mod profile;
 mod report;
 mod retro;
 mod routine;
-mod sandbox;
+pub(crate) mod sandbox;
 mod schedule;
 pub mod secrets;
 pub(crate) mod service;
@@ -1587,6 +1587,8 @@ pub(crate) fn sandbox_status(store: &store::Store) -> anyhow::Result<String> {
     if !counts.is_empty() {
         out.push(format!("Tasks: {}", counts.join(" · ")));
     }
+    // What stops a product's work, such as Docker missing.
+    out.extend(supervisor::hold_lines(store, crate::now())?);
     let tokens = schedule::saved();
     // With several tokens, the scheduler's lines show each token's usage.
     if !tokens.named() {
@@ -1672,6 +1674,9 @@ fn limits_report(store: &store::Store, tokens: &schedule::Tokens, now: f64) -> a
         limits::Decision::Go => out.push_str(&format!("jazari would start a task now{on}.\n")),
         limits::Decision::Sleep { reason, .. } => out.push_str(&format!("jazari would wait: {reason}.\n")),
     }
+    for line in supervisor::hold_lines(store, now)? {
+        out.push_str(&format!("{line}\n"));
+    }
     Ok(out)
 }
 
@@ -1752,6 +1757,7 @@ fn status_json(store: &store::Store, now: f64) -> anyhow::Result<serde_json::Val
         "usage_at_last_run": { "five_hour_pct": l.five_hour.map(|w| w.used_pct), "seven_day_pct": l.seven_day.map(|w| w.used_pct) },
         "paused": supervisor_paused(),
         "supervisor_running": supervisor_running(store, now),
+        "holds": supervisor::holds(store, now)?.into_iter().map(|h| serde_json::json!({ "product": h.product, "until": h.until, "why": h.why })).collect::<Vec<_>>(),
     }))
 }
 
@@ -2188,6 +2194,10 @@ mod tests {
         assert_eq!(lines[1], "Tasks: 1 queued");
         assert_eq!(lines[2], "Usage at the last run: 5h no reading yet · 7d no reading yet");
         assert!(lines.last().unwrap().contains("Memory"), "{text}");
+        store.put("hold:shop", "1e12").unwrap();
+        store.put("hold_why:shop", "Docker is not installed").unwrap();
+        let text = super::sandbox_status(&store).unwrap();
+        assert!(text.lines().nth(2).unwrap().starts_with("shop can't start work (next try ") && text.contains(": Docker is not installed"), "{text}");
         assert!(!text.to_lowercase().contains("session"), "no word about the founder's own sessions: {text}");
     }
 

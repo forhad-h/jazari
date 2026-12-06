@@ -127,7 +127,7 @@ fn config_dir(product: &str) -> PathBuf {
 }
 
 fn docker(args: &[&str]) -> anyhow::Result<std::process::Output> {
-    Command::new("docker").args(args).stdin(Stdio::null()).output().map_err(|e| anyhow::anyhow!("docker couldn't run ({e}); is Docker Desktop running?"))
+    Command::new("docker").args(args).stdin(Stdio::null()).output().map_err(super::sandbox::docker_error)
 }
 
 /// Writes `text` to `path` when it differs; returns whether it changed.

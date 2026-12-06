@@ -1009,6 +1009,31 @@ fn held(d: &Deps, now: f64) -> anyhow::Result<Vec<String>> {
     Ok(out)
 }
 
+/// A product passed over for now, and why.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hold {
+    pub product: String,
+    pub until: f64,
+    pub why: String,
+}
+
+/// The products on hold now, with the error that stopped their last task from starting.
+pub fn holds(store: &super::store::Store, now: f64) -> anyhow::Result<Vec<Hold>> {
+    let mut out = Vec::new();
+    for p in store.products()? {
+        let Some(until) = store.get(&format!("hold:{}", p.name))?.and_then(|t| t.parse::<f64>().ok()).filter(|t| *t > now) else { continue };
+        let why = store.get(&format!("hold_why:{}", p.name))?.unwrap_or_else(|| "Its container or its copy of the repo couldn't be prepared.".into());
+        out.push(Hold { product: p.name, until, why });
+    }
+    Ok(out)
+}
+
+/// One line per product on hold, for the status texts: what stops the work, and when jazari
+/// tries again.
+pub fn hold_lines(store: &super::store::Store, now: f64) -> anyhow::Result<Vec<String>> {
+    Ok(holds(store, now)?.into_iter().map(|h| format!("{} can't start work (next try {}): {}", h.product, clock(h.until), h.why)).collect())
+}
+
 pub fn tick(d: &Deps) -> anyhow::Result<Tick> {
     audit_replies(d)?;
     audit_messages(d)?;
@@ -1105,6 +1130,7 @@ pub fn tick(d: &Deps) -> anyhow::Result<Tick> {
             Err(e) => {
                 d.store.set_status(task.id, "queued", None, None, now)?;
                 d.store.put(&format!("hold:{}", task.product), &(now + HOLD_SECS).to_string())?;
+                d.store.put(&format!("hold_why:{}", task.product), &capital(&e.to_string()))?;
                 (d.audit)("product.held", json!({ "product": task.product, "task": task.id, "why": e.to_string() }));
                 let card = Card::new("⚠️", format!("{} is on hold for 10 minutes", task.product), "jazari couldn't prepare its container or its copy of the repo.")
                     .why(capital(&e.to_string()))
@@ -2879,6 +2905,10 @@ mod tests {
         assert_eq!(w.tick(), Tick::Ran { task: fine, kind: Kind::Done });
         assert_eq!(w.store.task(broken).unwrap().unwrap().status, "queued");
         assert!(w.said("⚠️ shop is on hold for 10 minutes") && w.said("Why: Clone failed") && w.said("Other products keep working."));
+        let holds = holds(&w.store, w.now.get()).unwrap();
+        assert_eq!(holds.len(), 1);
+        assert!(holds[0].product == "shop" && holds[0].why.starts_with("Clone failed"), "{holds:?}");
+        assert!(hold_lines(&w.store, w.now.get()).unwrap()[0].starts_with("shop can't start work (next try "));
         assert_eq!(w.tick(), Tick::Idle, "still held");
         w.now.set(1000.0 + HOLD_SECS + 1.0);
         w.repo.broken.borrow_mut().clear();

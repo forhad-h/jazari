@@ -65,7 +65,26 @@ pub fn run_args(product: &str, repo: &str, image: &str) -> Vec<String> {
 }
 
 fn docker(args: &[&str]) -> anyhow::Result<std::process::Output> {
-    Command::new("docker").args(args).stdin(Stdio::null()).output().map_err(|e| anyhow::anyhow!("docker couldn't run ({e}); is Docker Desktop running?"))
+    Command::new("docker").args(args).stdin(Stdio::null()).output().map_err(docker_error)
+}
+
+/// Why the `docker` command couldn't start, with the fix. A missing program is told apart from
+/// one that fails, because on Linux Docker is often simply not installed.
+pub fn docker_error(e: std::io::Error) -> anyhow::Error {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        anyhow::anyhow!("Docker is not installed, or `docker` is not on the PATH. {}.", docker_install_hint())
+    } else {
+        anyhow::anyhow!("docker couldn't run ({e}). Check that Docker is running: `docker info`")
+    }
+}
+
+/// How to install Docker on this system.
+pub fn docker_install_hint() -> &'static str {
+    if cfg!(target_os = "linux") {
+        "Install Docker Engine (https://docs.docker.com/engine/install/) and add yourself to the docker group"
+    } else {
+        "Install Docker Desktop (https://docs.docker.com/get-docker/) and start it"
+    }
 }
 
 fn exists(image: &str) -> anyhow::Result<bool> {
