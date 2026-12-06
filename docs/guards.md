@@ -42,11 +42,17 @@ a hook. Elsewhere, pass `--session`.
 
 Claude's 5-hour and 7-day usage limits belong to the whole account, so all sessions use the same
 limits. The guard hook (`jazari guard --hook`) reads the usage figures that the status lines of
-all sessions reported. For each kind of window, the newest reading names the current window by its
-reset time. Usage in one window only grows until the reset. So the guard takes the highest figure
-among the readings with that reset time. A session that draws its status line again shows the
-figures from its own last reply. So its new report can be lower than a figure that another session
-reported earlier. The guard trusts a reading only in these cases:
+all sessions reported. A session that draws its status line again shows the figures from its own
+last reply. So each status report also keeps a short history: the figures that the session showed
+in the last 20 minutes, and the time when each figure was first shown. This time is when the
+figure was taken.
+
+For each kind of window, the figure that was taken last names the current window by its reset
+time. Usage in one window only grows until the reset. So the guard takes the highest figure among
+the figures with that reset time. A report that shows old figures again can be lower than a
+figure that another session reported earlier, and it does not change the result.
+
+The guard trusts a reading only in these cases:
 
 - The reading is at most 15 minutes old. An older reading might come from before you switched to
   another Claude account.
@@ -62,11 +68,49 @@ handoff with `jazari build handoff --no-launch`. This command saves the handoff 
 `jazari build handoff resume <id>` command, so the work can go on after the reset or on another
 account. A session is warned again only for a new window, or after the usage dropped below the level.
 
-At **98%**, jazari refuses every tool call except the ones that the context block allows. These are
-reading, searching, `git status|diff|log`, jazari's own read commands and the handoff. The refusal names the
-window and its reset time. It also says how to go on: wait for the reset, or switch to another account
-with `/login`. Subagents are refused too, because they use the same account. The block never applies
-after the window resets.
+At **98%** (the block level), jazari refuses only heavy work. So a session can finish the step that
+it is on, and it does not stop with the work half done. Heavy work is:
+
+- builds and test runs: `cargo build|test|check|clippy|run`, `npm|pnpm|yarn|bun build|test`,
+  `make`, `gradle`, `mvn`, `go build|test`, `pytest`, `jest`, `vitest`, `tsc` and similar
+- package installs: `npm install`, `pip install`, `cargo install`, `brew install` and similar
+- containers: `docker build|pull|run|compose`
+- `claude` runs, new subagents and teammates (the Agent tool), and web research (WebSearch,
+  WebFetch)
+- every Bash call that runs in the background
+
+Every other call is a small step and still runs: reading, searching, editing files, git and short
+shell commands. An unknown command counts as a small step. Text in quotes and in here-documents
+does not count, so `git commit -m "make the tests pass"` is a small step. The refusal names the
+window and its reset time. It says that small steps can go on, and then asks for the handoff.
+
+When only the **handoff reserve** is left, jazari refuses every tool call except the ones that the
+context block allows. These are reading, searching, `git status|diff|log`, jazari's own read
+commands and the handoff. By default the reserve is 1 point of the window. The guard adds the
+points that the account uses in 3 minutes at the current rate. The guard measures the rate from
+the figures of the last 10 minutes of the window. For example, at 0.1 points a minute the reserve
+starts at 98.7%. At 1 point a minute it starts at once at the block level. When the guard cannot
+measure the rate, the reserve starts at 99%. For example, the rate is unknown right after the
+first reading of a window. The reserve never starts before the block level.
+
+The refusal in the reserve names the window and its reset time. It also says how to go on: wait for
+the reset, or switch to another account with `/login`. Subagents are refused in both stages,
+because they use the same account. At the block level, a subagent is told to finish with small
+steps and report to the main agent. In the reserve, it is told to stop at once. The block never
+applies after the window resets.
+
+### A reset on claude.ai
+
+On claude.ai, Settings > Usage can reset a limit at once ("Limit resets"). After such a reset, the
+usage is near 0% before the reset time. Usage in one window only grows until its reset. So the
+guard counts a reset when a figure is at least 20 points lower than the highest figure, and the
+lower figure was taken after the highest one. From then on, only the figures taken after the
+reset count. The lower figure can come from any session, or from jazari's own runs. So the block
+ends at the first status report after the reset.
+
+A report that only shows old figures again cannot end the block. Its figures keep the time when
+they were first taken. Some reports were written by a jazari version without the history. These
+reports cannot end the block either, because they do not say when their figures were taken.
 
 ### jazari's own Claude runs
 
@@ -83,14 +127,19 @@ and exits with an error that names the window. With `JAZARI_HOME` set, the eval 
 and the usage in that folder.
 
 ```sh
-jazari watch usage-guard              # the usage, when each window resets, and the two levels
+jazari watch usage-guard              # the usage, the rate, when each window resets, and the levels
 jazari watch usage-guard --format json
 jazari watch usage-guard --warn 85    # warn at 85% instead of 90%
-jazari watch usage-guard --block 95   # refuse work at 95% instead of 98%
+jazari watch usage-guard --block 95   # refuse heavy work at 95% instead of 98%
 jazari watch usage-guard --block off  # never refuse tool calls; only warn
+jazari watch usage-guard --reserve 3  # keep 3 points instead of 1 for the handoff
 ```
 
-A session that runs `--warn` or `--block` is asked for your yes first. In the Settings view, a
+The table output says which stage is on now. The JSON output has `stage` (`open`,
+`no_heavy_work` or `handoff_only`), `reserve_points`, and `pct_per_min` for each window (`null`
+when the rate is unknown).
+
+A session that runs `--warn`, `--block` or `--reserve` is asked for your yes first. In the Settings view, a
 later level or `off` asks for Touch ID or your password.
 
 ### Going on after the reset
@@ -98,8 +147,13 @@ later level or `off` asks for Touch ID or your password.
 A session that stopped at the usage limit continues by itself after the reset. jazari counts a
 session as stopped at the limit in these cases:
 
-1. The warning note reached the main agent, or the block refused one of its tool calls.
+1. The warning note reached the main agent, or the block refused one of its tool calls in the
+   handoff reserve.
 2. After that, the turn ended with a Stop, and the session waits at its prompt.
+
+A heavy call that the block refused before the reserve does not count. The session can go on with
+small steps, and it can finish its work before the reset. If jazari counted that refusal, it could
+wake a session after the reset that did not wait for the reset.
 
 The background watcher (`jazari guard`) checks these sessions every 20 seconds. The first
 `SessionStart` hook starts the watcher, and every Stop hook starts it again if it is not running.
@@ -109,7 +163,9 @@ also finds a stop whose reset passed while no watcher ran. It skips a session th
 then, and a stop that the log shows as already handled. The watcher
 tells a session to go on when all of these are true:
 
-- The window that stopped the session has reset, at least 1 minute ago.
+- The window that stopped the session has reset, at least 1 minute ago. A reset on claude.ai
+  counts at once: the newest usage figure was taken after the stop, and the same kind of window
+  is at least 20 points under the warning level.
 - In the newest usage reading, every other window is under the warning level. When the warning is
   off, the block level counts. A window whose reset time has passed counts as reset. So if the
   7-day window is also near its limit, the session waits for that reset too.

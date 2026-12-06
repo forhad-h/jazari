@@ -1,13 +1,15 @@
 //! The usage limit guard, and `jazari watch usage-guard`. Claude's 5-hour and 7-day usage limits
 //! belong to the account, not to one session, so the guard hook reads the newest limits that any
-//! session's status line reported. Near the limit it tells each session once to write a handoff, and
-//! closer to it refuses tool calls other than reading, searching and the handoff, as the context
-//! block does.
+//! session's status line reported. Near the limit it tells each session once to write a handoff.
+//! At the block level it refuses heavy work (builds, test runs, installs, containers, new subagents,
+//! web research, background jobs) and lets small steps go on. When only the handoff reserve is left,
+//! it refuses every tool call except reading, searching and the handoff, as the context block does.
 //!
-//! A session that the warning or the block stopped is logged as stopped at the limit
+//! A session that the warning or the final refusal stopped is logged as stopped at the limit
 //! ([`STOP_EVENT`]). Once that window has reset and the usage is low again, the background watcher
 //! wakes the session if it still waits at its prompt, and the guard hook hands it a note to go on
-//! (see [`resume_note`]).
+//! (see [`resume_note`]). A reset that the user starts on claude.ai counts as soon as a newer
+//! reading shows the drop.
 
 use crate::model::{RateWindow, StatusSnapshot};
 use crate::report::Format;
@@ -21,10 +23,15 @@ pub struct UsageGuardArgs {
     /// percent, or `off`.
     #[arg(long)]
     warn: Option<String>,
-    /// Refuse tool calls other than reading, searching and the handoff when a usage window reaches
-    /// this percent. A percent, or `off`.
+    /// Refuse heavy work (builds, test runs, installs, containers, new subagents, web research)
+    /// when a usage window reaches this percent. A percent, or `off`.
     #[arg(long)]
     block: Option<String>,
+    /// Points of the usage window kept for the handoff. Past the block, when the rest of the window
+    /// is this many points plus what the account uses in a few minutes at the current rate, every
+    /// tool call except reading, searching and the handoff is refused.
+    #[arg(long, value_name = "POINTS")]
+    reserve: Option<u32>,
     /// Wake a session that stopped at the usage limit once the window has reset and the usage is
     /// low again: `on` or `off`.
     #[arg(long, value_parser = ["on", "off"])]
@@ -42,7 +49,7 @@ pub fn run(a: UsageGuardArgs) -> anyhow::Result<()> {
         println!("{}", crate::after_reset::cancel(&session)?);
         return Ok(());
     }
-    if a.warn.is_some() || a.block.is_some() || a.resume.is_some() {
+    if a.warn.is_some() || a.block.is_some() || a.reserve.is_some() || a.resume.is_some() {
         if let Some(warn) = a.warn {
             let pct = parse_pct(&warn)?;
             crate::settings::set_usage_warning(pct)?;
@@ -52,6 +59,11 @@ pub fn run(a: UsageGuardArgs) -> anyhow::Result<()> {
             let pct = parse_pct(&block)?;
             crate::settings::set_usage_block(pct)?;
             println!("{}", block_label(pct));
+        }
+        if let Some(points) = a.reserve {
+            anyhow::ensure!(points <= 50, "expected a reserve from 0 to 50 points, got {points}");
+            crate::settings::set_usage_reserve(points)?;
+            println!("{}", reserve_label(points));
         }
         if let Some(resume) = a.resume {
             let on = resume == "on";
@@ -64,13 +76,22 @@ pub fn run(a: UsageGuardArgs) -> anyhow::Result<()> {
     let now = crate::now();
     let windows = trusted(&readings(&crate::statusline::status_dir(), now), now);
     let (warn, block, resume) = (crate::settings::usage_warning(), crate::settings::usage_block(), crate::settings::usage_resume());
+    let reserve = crate::settings::usage_reserve();
+    let stage = block.and_then(|b| stage(&windows, b, reserve));
     match a.format {
         Format::Json => {
             let list: Vec<Value> = windows
                 .iter()
-                .map(|w| json!({ "window": w.kind.key(), "used_pct": w.used_pct, "resets_at": w.resets_at, "reported_at": w.at }))
+                .map(|w| {
+                    json!({ "window": w.kind.key(), "used_pct": w.used_pct, "resets_at": w.resets_at, "reported_at": w.at, "pct_per_min": w.rate })
+                })
                 .collect();
-            let out = json!({ "windows": list, "warn_pct": warn, "block_pct": block, "resume": resume });
+            let stage = match stage {
+                Some(Stage::Final(_)) => "handoff_only",
+                Some(Stage::Hold(_)) => "no_heavy_work",
+                None => "open",
+            };
+            let out = json!({ "windows": list, "warn_pct": warn, "block_pct": block, "reserve_points": reserve, "stage": stage, "resume": resume });
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
         _ => {
@@ -79,10 +100,17 @@ pub fn run(a: UsageGuardArgs) -> anyhow::Result<()> {
             }
             for w in &windows {
                 let age = ((now - w.at).max(0.0) / 60.0).round();
-                println!("{}: {:.0}% used{}, reported {age:.0} min ago", w.kind.label(), w.used_pct, resets(w));
+                let rate = w.rate.map(|r| format!(", filling {r:.1} points a minute")).unwrap_or_default();
+                println!("{}: {:.0}% used{}, reported {age:.0} min ago{rate}", w.kind.label(), w.used_pct, resets(w));
+            }
+            match stage {
+                Some(Stage::Final(w)) => println!("Now: only reading, searching and the handoff run ({} is in the handoff reserve).", w.kind.label()),
+                Some(Stage::Hold(w)) => println!("Now: heavy work is refused ({} is past the block); small steps go on.", w.kind.label()),
+                None => {}
             }
             println!("{}", warning_label(warn));
             println!("{}", block_label(block));
+            println!("{}", reserve_label(reserve));
             println!("{}", resume_label(resume));
         }
     }
@@ -107,9 +135,17 @@ fn warning_label(pct: Option<u32>) -> String {
 
 fn block_label(pct: Option<u32>) -> String {
     match pct {
-        Some(p) => format!("Usage limit block at {p}%: tool calls other than reading, searching and the handoff are refused (`jazari watch usage-guard --block <pct|off>`)."),
+        Some(p) => format!("Usage limit block at {p}%: heavy work (builds, test runs, installs, containers, new subagents, web research, background jobs) is refused, and small steps go on until the handoff reserve (`jazari watch usage-guard --block <pct|off>`)."),
         None => "Usage limit block is off (`jazari watch usage-guard --block 98` turns it on).".into(),
     }
+}
+
+fn reserve_label(points: u32) -> String {
+    format!(
+        "Handoff reserve: {points} point{} of the window, plus what the account uses in {HANDOFF_MINUTES:.0} minutes at the current rate (from {:.0}% when the rate is unknown). Within it only reading, searching and the handoff run (`jazari watch usage-guard --reserve <points>`).",
+        if points == 1 { "" } else { "s" },
+        (100.0 - points as f64).min(FINAL_PCT),
+    )
 }
 
 fn resume_label(on: bool) -> String {
@@ -159,6 +195,9 @@ pub struct Window {
     pub resets_at: Option<f64>,
     /// When the status line reported it.
     pub at: f64,
+    /// How fast the window fills, in points a minute, from the recent figures of this window. None
+    /// when they are too few or too close together.
+    pub rate: Option<f64>,
 }
 
 /// A reading older than this is not trusted. The status line reports after every reply, so a
@@ -166,9 +205,73 @@ pub struct Window {
 /// another account.
 const FRESH_SECS: f64 = 15.0 * 60.0;
 
+/// One status line report: the figures it shows now, and the earlier figures of the same session
+/// with the time each was first shown.
+#[derive(Clone, Debug, Default)]
+pub struct Reading {
+    /// When the status line rendered it.
+    pub ts: f64,
+    pub five_hour: Option<RateWindow>,
+    pub seven_day: Option<RateWindow>,
+    /// Oldest first; the last one is the current figures. Empty in a report written before jazari
+    /// kept the history.
+    pub history: Vec<Sample>,
+}
+
+/// Figures that a session showed, and when it first showed them: the time of the reply that
+/// brought them. A render of the status line that shows the same figures again keeps this time.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Sample {
+    /// 0 when unknown: the figures were shown before jazari kept the history.
+    pub taken: f64,
+    pub five_hour: Option<RateWindow>,
+    pub seven_day: Option<RateWindow>,
+}
+
+impl Reading {
+    /// When the current figures were first shown, when the history says so.
+    fn taken(&self) -> Option<f64> {
+        let same = |a: Option<RateWindow>, b: Option<RateWindow>| match (a, b) {
+            (Some(a), Some(b)) => a.used_pct == b.used_pct && a.resets_at == b.resets_at,
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        let last = self.history.last()?;
+        (same(last.five_hour, self.five_hour) && same(last.seven_day, self.seven_day) && last.taken > 0.0).then_some(last.taken)
+    }
+}
+
+fn rate_window(v: &Value) -> Option<RateWindow> {
+    v["used_percentage"].as_f64().map(|p| RateWindow { used_pct: p, resets_at: v["resets_at"].as_f64() })
+}
+
+/// A window of a history entry: `[percent, reset time]`.
+fn history_window(v: &Value) -> Option<RateWindow> {
+    v[0].as_f64().map(|p| RateWindow { used_pct: p, resets_at: v[1].as_f64() })
+}
+
+/// A status line report, or the reading of jazari's own runs, in the status line's file format.
+fn parse_reading(v: &Value) -> Reading {
+    let history = v["limits_history"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            let limits = &e["limits"];
+            Some(Sample { taken: e["ts"].as_f64()?, five_hour: history_window(&limits["five_hour"]), seven_day: history_window(&limits["seven_day"]) })
+        })
+        .collect();
+    let limits = &v["rate_limits"];
+    Reading { ts: v["ts"].as_f64().unwrap_or(0.0), five_hour: rate_window(&limits["five_hour"]), seven_day: rate_window(&limits["seven_day"]), history }
+}
+
+fn load_reading(path: &Path) -> Option<Reading> {
+    let v: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    Some(parse_reading(&v))
+}
+
 /// The status line reports written in the last [`FRESH_SECS`]. Older files are skipped by their
 /// modified time, so the hook doesn't parse hundreds of old reports.
-fn readings(dir: &Path, now: f64) -> Vec<StatusSnapshot> {
+fn readings(dir: &Path, now: f64) -> Vec<Reading> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     entries
         .flatten()
@@ -178,37 +281,166 @@ fn readings(dir: &Path, now: f64) -> Vec<StatusSnapshot> {
             let secs = modified.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs_f64());
             secs.is_some_and(|t| now - t <= FRESH_SECS)
         })
-        .filter_map(|e| crate::statusline::load(&e.path()))
+        .filter_map(|e| load_reading(&e.path()))
         .collect()
 }
 
+// ---------- the history of a session's figures ----------
+
+/// How long a status file keeps the figures that its session showed before.
+const HISTORY_SECS: f64 = 20.0 * 60.0;
+/// The most figures a status file keeps.
+const HISTORY_MAX: usize = 30;
+
+/// The windows of a status line's `rate_limits`, as the history keeps them: `[percent, reset time]`
+/// for each window. None when it shows no window.
+fn history_limits(limits: &Value) -> Option<Value> {
+    let mut out = serde_json::Map::new();
+    for key in [Kind::FiveHour.key(), Kind::SevenDay.key()] {
+        if let Some(w) = rate_window(&limits[key]) {
+            out.insert(key.into(), json!([w.used_pct, w.resets_at]));
+        }
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+/// The `limits_history` to write into the status file at `path`, which now shows `limits` (the
+/// status line's `rate_limits`). A render shows the figures of the session's last reply, so the
+/// render's own time says nothing about when the figures were taken. For each change of the
+/// figures, the history keeps the time that they were first shown, for the last [`HISTORY_SECS`].
+/// The guard uses it to tell a newer, lower figure (a reset) from an old one shown again, and to
+/// see how fast a window fills.
+///
+/// It never fails: a missing or unreadable file starts a new history. A file written before jazari
+/// kept the history that already shows the same figures gives them the unknown time 0, because
+/// they may be old.
+pub fn limits_history(path: &Path, limits: &Value, now: f64) -> Value {
+    let prev = std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).filter(Value::is_object);
+    let mut list: Vec<Value> = match prev.as_ref().map(|p| &p["limits_history"]) {
+        Some(Value::Array(a)) => a.iter().filter(|e| e["ts"].as_f64().is_some() && e["limits"].is_object()).cloned().collect(),
+        _ => Vec::new(),
+    };
+    if let Some(shown) = history_limits(limits) {
+        let first_shown = match (list.last(), &prev) {
+            (Some(last), _) if last["limits"] == shown => None,
+            (None, Some(p)) if history_limits(&p["rate_limits"]).as_ref() == Some(&shown) => Some(0.0),
+            _ => Some(now),
+        };
+        if let Some(ts) = first_shown {
+            list.push(json!({ "ts": ts, "limits": shown }));
+        }
+    }
+    let last = list.len().saturating_sub(1);
+    let kept: Vec<Value> =
+        list.into_iter().enumerate().filter(|(i, e)| *i == last || now - e["ts"].as_f64().unwrap_or(0.0) <= HISTORY_SECS).map(|(_, e)| e).collect();
+    let skip = kept.len().saturating_sub(HISTORY_MAX);
+    Value::Array(kept.into_iter().skip(skip).collect())
+}
+
+// ---------- the trusted usage ----------
+
+/// One figure of one window, from a report or from its history.
+#[derive(Clone, Copy, Debug)]
+struct Point {
+    used_pct: f64,
+    resets_at: Option<f64>,
+    /// When it was reported: the render for a report's current figure, the first showing for an
+    /// earlier one.
+    at: f64,
+    /// When the figure was first shown, when the report says so.
+    taken: Option<f64>,
+}
+
+impl Point {
+    /// When the figure was taken, at the latest.
+    fn time(&self) -> f64 {
+        self.taken.unwrap_or(self.at)
+    }
+}
+
+/// A figure this many points lower than an earlier figure of the same window, and taken after it,
+/// means the usage was reset (claude.ai offers "Limit resets"), because usage in one window only
+/// grows until its reset. A reset brings the usage near 0, so the margin can be wide. It keeps
+/// small differences in how two readings round apart from a reset.
+const RESET_DROP_PTS: f64 = 20.0;
+/// The rate is measured over the figures of the last this many seconds...
+const RATE_SPAN_SECS: f64 = 10.0 * 60.0;
+/// ...and only when they are at least this far apart, because the figures move in whole percents.
+const RATE_MIN_SPAN_SECS: f64 = 2.0 * 60.0;
+
+/// Every figure of one kind of window in the readings of the last [`FRESH_SECS`], with their
+/// history entries of that time.
+fn points(readings: &[Reading], kind: Kind, now: f64) -> Vec<Point> {
+    let pick = |five: Option<RateWindow>, seven: Option<RateWindow>| if kind == Kind::FiveHour { five } else { seven };
+    let mut out = Vec::new();
+    for r in readings.iter().filter(|r| now - r.ts <= FRESH_SECS && r.ts - now <= 60.0) {
+        let Some(current) = pick(r.five_hour, r.seven_day) else { continue };
+        let taken = r.taken();
+        out.push(Point { used_pct: current.used_pct, resets_at: current.resets_at, at: r.ts, taken });
+        let earlier = &r.history[..r.history.len() - usize::from(taken.is_some())];
+        for s in earlier.iter().filter(|s| s.taken > 0.0 && now - s.taken <= FRESH_SECS) {
+            if let Some(w) = pick(s.five_hour, s.seven_day) {
+                out.push(Point { used_pct: w.used_pct, resets_at: w.resets_at, at: s.taken, taken: Some(s.taken) });
+            }
+        }
+    }
+    out
+}
+
+/// The figure that counts among the figures of one window, sorted oldest first, and the figures
+/// since the last reset. Usage in one window only grows until its reset, so the highest figure
+/// counts: a session that renders its status line again shows the figures from its own last reply,
+/// and these can be lower than a newer figure from another session. But a figure
+/// [`RESET_DROP_PTS`] lower than the highest one so far, and taken after it, means a reset: from
+/// there on, only the figures taken since count. A figure whose taking time is unknown never
+/// starts a reset, because it may be an old one shown again.
+fn since_reset(sorted: &[Point]) -> (Point, &[Point]) {
+    let mut start = 0;
+    let mut high = sorted[0];
+    for (i, p) in sorted.iter().enumerate().skip(1) {
+        if p.taken.is_some() && p.used_pct <= high.used_pct - RESET_DROP_PTS && p.time() > high.time() {
+            start = i;
+            high = *p;
+        } else if p.used_pct >= high.used_pct {
+            high = *p;
+        }
+    }
+    (high, &sorted[start..])
+}
+
+/// Points a minute, from the figures with a known taking time: from the oldest one in the
+/// [`RATE_SPAN_SECS`] before the highest one, to the highest. None when they are less than
+/// [`RATE_MIN_SPAN_SECS`] apart.
+fn fill_rate(points: &[Point]) -> Option<f64> {
+    let known: Vec<&Point> = points.iter().filter(|p| p.taken.is_some()).collect();
+    let high = known.iter().copied().reduce(|a, b| if b.used_pct >= a.used_pct { b } else { a })?;
+    let first = known.iter().copied().filter(|p| high.time() - p.time() <= RATE_SPAN_SECS).min_by(|a, b| a.time().total_cmp(&b.time()))?;
+    let span = high.time() - first.time();
+    (span >= RATE_MIN_SPAN_SECS).then(|| ((high.used_pct - first.used_pct) / span * 60.0).max(0.0))
+}
+
 /// The usage the guard acts on, for each kind of window. The limits belong to the account, so the
-/// readings of every session count. The newest reading of a kind names the current window, by its
-/// reset time. Usage in one window only grows until its reset. So the window's figure is the
-/// highest one among the readings with that reset time. A session that renders its status line
-/// again shows the figures from its own last reply, and these can be lower than a newer figure
-/// from another session. A reading older than [`FRESH_SECS`] counts for nothing, and so does a
-/// window whose reset time has passed.
-pub fn trusted(snaps: &[StatusSnapshot], now: f64) -> Vec<Window> {
+/// readings of every session count. The newest figure of a kind, by the time it was taken, names
+/// the current window by its reset time. Among the figures with that reset time, the highest one
+/// since the last reset counts (see [`since_reset`]). A reading older than [`FRESH_SECS`] counts
+/// for nothing, and so does a window whose reset time has passed.
+pub fn trusted(readings: &[Reading], now: f64) -> Vec<Window> {
     // The status line names no account. A tight match on the reset time keeps the readings of two
     // accounts apart, unless their windows reset in the same minute.
     const SAME_RESET_SECS: f64 = 60.0;
-    let fresh: Vec<&StatusSnapshot> = snaps.iter().filter(|s| now - s.ts <= FRESH_SECS && s.ts - now <= 60.0).collect();
-    let window = |kind: Kind, get: fn(&StatusSnapshot) -> Option<RateWindow>| -> Option<Window> {
-        let all: Vec<(f64, RateWindow)> = fresh.iter().filter_map(|s| get(s).map(|w| (s.ts, w))).collect();
-        let reset = all.iter().max_by(|a, b| a.0.total_cmp(&b.0))?.1.resets_at;
+    let window = |kind: Kind| -> Option<Window> {
+        let all = points(readings, kind, now);
+        let reset = all.iter().max_by(|a, b| a.time().total_cmp(&b.time()))?.resets_at;
         let same = |r: Option<f64>| match (r, reset) {
             (Some(a), Some(b)) => (a - b).abs() < SAME_RESET_SECS,
             (a, b) => a.is_none() && b.is_none(),
         };
-        let (at, w) = all.iter().filter(|(_, w)| same(w.resets_at)).max_by(|a, b| a.1.used_pct.total_cmp(&b.1.used_pct))?;
-        Some(Window { kind, used_pct: w.used_pct, resets_at: w.resets_at, at: *at })
+        let mut mine: Vec<Point> = all.into_iter().filter(|p| same(p.resets_at)).collect();
+        mine.sort_by(|a, b| a.time().total_cmp(&b.time()));
+        let (high, since) = since_reset(&mine);
+        Some(Window { kind, used_pct: high.used_pct, resets_at: high.resets_at, at: high.at, rate: fill_rate(since) })
     };
-    [window(Kind::FiveHour, |s| s.five_hour), window(Kind::SevenDay, |s| s.seven_day)]
-        .into_iter()
-        .flatten()
-        .filter(|w| w.resets_at.is_none_or(|r| r > now))
-        .collect()
+    [window(Kind::FiveHour), window(Kind::SevenDay)].into_iter().flatten().filter(|w| w.resets_at.is_none_or(|r| r > now)).collect()
 }
 
 /// The window at or past `level` that ends last, so the message names the reset that matters.
@@ -305,7 +537,8 @@ fn stream_limits(stdout: &[u8]) -> Option<Value> {
 fn save_run_reading(dir: &Path, limits: &Value, now: f64) -> std::io::Result<()> {
     static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     std::fs::create_dir_all(dir)?;
-    let body = json!({ "ts": now, "model": { "id": "claude -p" }, "rate_limits": limits });
+    let history = limits_history(&dir.join(format!("{RUNS_READING}.json")), limits, now);
+    let body = json!({ "ts": now, "model": { "id": "claude -p" }, "rate_limits": limits, "limits_history": history });
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = dir.join(format!("{RUNS_READING}.{}.{n}.tmp", std::process::id()));
     std::fs::write(&tmp, body.to_string())?;
@@ -352,7 +585,10 @@ fn decide_warn(windows: &[Window], level: u32, marker: &str) -> (Option<Window>,
 fn warn_note(w: &Window, exe: &str, block: Option<u32>) -> String {
     let jazari = crate::terminal::sh_quote(exe);
     let blocks = match block {
-        Some(b) => format!(" At {b}% jazari refuses every tool call except reading, searching and the handoff."),
+        Some(b) => format!(
+            " At {b}% jazari refuses heavy work ({HEAVY_WORK}), and close to 100% every tool call except reading, \
+             searching and the handoff."
+        ),
         None => String::new(),
     };
     format!(
@@ -370,14 +606,164 @@ fn warn_note(w: &Window, exe: &str, block: Option<u32>) -> String {
 
 // ---------- the block ----------
 
-fn block_reason(w: &Window, exe: &str, subagent: bool) -> String {
+/// What the block refuses, as the notes name it.
+const HEAVY_WORK: &str = "builds, test runs, installs, containers, new subagents, web research and background jobs";
+
+/// The minutes that the handoff reserve covers at the current rate: the guard acts only at the next
+/// status line report, and writing a handoff takes a few minutes, while every session of the
+/// account goes on spending.
+const HANDOFF_MINUTES: f64 = 3.0;
+/// The final level when the rate is unknown, for example right after the first reading of a
+/// window. Then the reserve is the setting alone, and never below 1 point.
+const FINAL_PCT: f64 = 99.0;
+
+/// The stage of the block. Below the block level there is none.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stage {
+    /// Past the block level: heavy work is refused, small steps go on.
+    Hold(Window),
+    /// In the handoff reserve: only reading, searching and the handoff run.
+    Final(Window),
+}
+
+/// The level from which a window is in the handoff reserve: `reserve` points, plus what the
+/// window fills in [`HANDOFF_MINUTES`] at its rate. With no rate, [`FINAL_PCT`] or the reserve
+/// alone, whichever is lower.
+fn final_level(w: &Window, reserve: u32) -> f64 {
+    match w.rate {
+        Some(rate) => 100.0 - reserve as f64 - rate * HANDOFF_MINUTES,
+        None => (100.0 - reserve as f64).min(FINAL_PCT),
+    }
+}
+
+/// The stage of the block for these windows. A window in the reserve but below the block level is
+/// only at the block level, so the final stage never starts before the hold. Each stage names the
+/// window that ends last.
+fn stage(windows: &[Window], block: u32, reserve: u32) -> Option<Stage> {
+    let finals: Vec<Window> = windows.iter().filter(|w| w.used_pct >= (block as f64).max(final_level(w, reserve))).copied().collect();
+    match over(&finals, block) {
+        Some(w) => Some(Stage::Final(w)),
+        None => over(windows, block).map(Stage::Hold),
+    }
+}
+
+/// Tools that start heavy work by themselves: new subagents and teammates, and web research.
+const HEAVY_TOOLS: &[&str] = &["Agent", "Task", "WebSearch", "WebFetch"];
+
+/// Whether a tool call starts heavy work: a tool from [`HEAVY_TOOLS`], a Bash call in the
+/// background, or a heavy command. Anything else is a small step: reading, searching, editing,
+/// git and short shell commands.
+fn heavy_call(raw: &Value) -> bool {
+    let tool = raw["tool_name"].as_str().unwrap_or("");
+    if HEAVY_TOOLS.contains(&tool) {
+        return true;
+    }
+    let input = &raw["tool_input"];
+    tool == "Bash" && (input["run_in_background"].as_bool() == Some(true) || input["command"].as_str().is_some_and(heavy_command))
+}
+
+/// A build, a test run, an install or a container ([`crate::pressure::heavy`]), or a `claude` run.
+/// Quoted text and here-document bodies are skipped, so `git commit -m "make the tests pass"` is
+/// a small step. A command that `sh -c` or `eval` runs counts with its quoted text.
+fn heavy_command(cmd: &str) -> bool {
+    let cmd = without_heredocs(cmd);
+    let bare = unquoted(&cmd);
+    let words: Vec<&str> = bare.split_whitespace().collect();
+    let wraps = words.windows(2).any(|w| matches!(base(w[0]), "sh" | "bash" | "zsh") && w[1] == "-c") || words.contains(&"eval");
+    crate::pressure::heavy(&bare) || runs_claude(&bare) || (wraps && crate::pressure::heavy(&cmd.replace(['\'', '"'], " ")))
+}
+
+fn base(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
+}
+
+/// Whether one of the commands starts `claude`, which runs the model.
+fn runs_claude(cmd: &str) -> bool {
+    cmd.split([';', '&', '|', '(', ')', '\n']).any(|part| part.split_whitespace().find(|w| !w.contains('=')).is_some_and(|w| base(w) == "claude"))
+}
+
+/// The command without the bodies of its here-documents.
+fn without_heredocs(cmd: &str) -> String {
+    let mut out = Vec::new();
+    let mut lines = cmd.lines();
+    while let Some(line) = lines.next() {
+        out.push(line);
+        let Some((_, rest)) = line.split_once("<<") else { continue };
+        let word: String = rest.trim_start_matches('-').trim_start().trim_start_matches(['\'', '"']).chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+        if !word.is_empty() {
+            for body in lines.by_ref() {
+                if body.trim() == word {
+                    break;
+                }
+            }
+        }
+    }
+    out.join("\n")
+}
+
+/// The command with the text inside quotes left out.
+fn unquoted(cmd: &str) -> String {
+    let mut out = String::new();
+    let mut quote = None;
+    for c in cmd.chars() {
+        match quote {
+            None if c == '\'' || c == '"' => {
+                quote = Some(c);
+                out.push(' ');
+            }
+            None => out.push(c),
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+        }
+    }
+    out
+}
+
+/// The handoff steps that the refusals give to the main agent.
+fn handoff_steps(w: &Window, exe: &str) -> String {
+    let jazari = crate::terminal::sh_quote(exe);
     let when = match w.resets_at {
         Some(r) => format!("wait for the reset at {}", crate::model::fmt_reset(r)),
         None => "wait for the reset".into(),
     };
+    format!(
+        "1. Write a handoff prompt that a fresh session can start from with no other context: the goal; what is \
+         done; what is left, with the next step first; decisions and why; files changed; dead ends; how to check \
+         the work.\n\
+         2. Run it as one Bash call: `{jazari} build handoff --no-launch <<'EOF'`, then the prompt, then a line \
+         with only `EOF`. It saves the handoff and prints the command that starts it.\n\
+         3. Tell the user the work is saved. To go on, {when}, or switch to another Claude account (`/login`). \
+         The block ends by itself when a new reading shows the usage below the limit, also after a reset on \
+         claude.ai."
+    )
+}
+
+/// The refusal of a heavy call past the block level, while small steps may go on.
+fn hold_reason(w: &Window, reserve: u32, block: u32, exe: &str, subagent: bool) -> String {
+    let head = format!(
+        "[jazari] Refused: the Claude usage limit is at {:.0}% ({}{}). From {block}% jazari refuses heavy work: \
+         {HEAVY_WORK}. Don't retry this call. Small steps still work: reading, searching, editing files, git and \
+         short shell commands.",
+        w.used_pct,
+        w.kind.label(),
+        resets(w),
+    );
+    if subagent {
+        return format!("{head} Finish the step you are on with small steps, then stop and report to the main agent what is done and what is left.");
+    }
+    let last = (block as f64).max(final_level(w, reserve));
+    format!(
+        "{head} Finish the step you are on with small steps, then write the handoff. From about {last:.0}% only \
+         reading, searching and the handoff work.\n{}",
+        handoff_steps(w, exe),
+    )
+}
+
+/// The refusal in the handoff reserve: only reading, searching and the handoff run.
+fn final_reason(w: &Window, exe: &str, subagent: bool) -> String {
     let head = format!(
         "[jazari] Refused: the Claude usage limit is at {:.0}% ({}{}), and jazari keeps the rest for writing a \
-         handoff. Don't retry this call.",
+         handoff. Only reading, searching and the handoff still work. Don't retry this call.",
         w.used_pct,
         w.kind.label(),
         resets(w),
@@ -385,64 +771,72 @@ fn block_reason(w: &Window, exe: &str, subagent: bool) -> String {
     if subagent {
         return format!("{head} Stop now and report to the main agent what is done and what is left.");
     }
-    let jazari = crate::terminal::sh_quote(exe);
     format!(
-        "{head} Do this next:\n\
-         1. Write a handoff prompt that a fresh session can start from with no other context: the goal; what is \
-         done; what is left, with the next step first; decisions and why; files changed; dead ends; how to check \
-         the work.\n\
-         2. Run it as one Bash call: `{jazari} build handoff --no-launch <<'EOF'`, then the prompt, then a line \
-         with only `EOF`. It saves the handoff and prints the command that starts it.\n\
-         3. Tell the user the work is saved. To go on, {when}, or switch to another Claude account (`/login`). \
-         The block ends by itself when a new reading shows the usage below the limit.\n\
-         Reading and searching files, `git status`, `git diff`, `git log` and `jazari watch status` still work."
+        "{head} Do this next:\n{}\n\
+         Reading and searching files, `git status`, `git diff`, `git log` and `jazari watch status` still work.",
+        handoff_steps(w, exe),
     )
 }
 
-fn block_decision(raw: &Value, windows: &[Window], level: u32, exe: &str) -> Option<String> {
-    let w = over(windows, level)?;
-    if crate::context::allowed_while_blocked(raw, exe) {
-        return None;
+/// The levels of the guard from the settings.
+#[derive(Clone, Copy, Debug)]
+struct Levels {
+    warn: Option<u32>,
+    block: Option<u32>,
+    reserve: u32,
+}
+
+/// The refusal for one tool call at this stage of the block, if any.
+fn refusal(raw: &Value, stage: Stage, levels: Levels, exe: &str) -> Option<String> {
+    let subagent = crate::context::from_subagent(raw);
+    match stage {
+        Stage::Final(w) => (!crate::context::allowed_while_blocked(raw, exe)).then(|| final_reason(&w, exe, subagent)),
+        Stage::Hold(w) => heavy_call(raw).then(|| hold_reason(&w, levels.reserve, levels.block.unwrap_or(0), exe, subagent)),
     }
-    Some(block_reason(&w, exe, crate::context::from_subagent(raw)))
 }
 
 /// The usage part of the guard hook: (note, refusal). A subagent never takes the warning, which is
 /// for the main agent, but its tool calls are refused past the block too, because the usage limit
 /// is the whole account's. Every failure means neither.
 pub fn hook(raw: &Value, event: &str, session: &str) -> (Option<String>, Option<String>) {
-    let (warn, block) = (crate::settings::usage_warning(), crate::settings::usage_block());
-    if warn.is_none() && block.is_none() {
+    let levels = Levels { warn: crate::settings::usage_warning(), block: crate::settings::usage_block(), reserve: crate::settings::usage_reserve() };
+    if levels.warn.is_none() && levels.block.is_none() {
         return (None, None);
     }
     let now = crate::now();
     let windows = trusted(&readings(&crate::statusline::status_dir(), now), now);
     let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "jazari".into());
-    let (note, refuse, stop) = guard(raw, event, session, &windows, (warn, block), &warned_dir(), &exe);
+    let (note, refuse, stop) = guard(raw, event, session, &windows, levels, &warned_dir(), &exe);
     if let Some(ev) = stop.and_then(|w| stop_once(&stopped_dir(), session, &w, now)) {
         log_event(ev);
     }
     (note, refuse)
 }
 
-/// [`hook`] with the trusted windows, the (warn, block) levels, the marker folder and the jazari
-/// binary given: (note, refusal, the window that stopped the main agent). A subagent's refusal
-/// stops no session: the main agent goes on and is warned or refused itself.
-fn guard(raw: &Value, event: &str, session: &str, windows: &[Window], (warn, block): (Option<u32>, Option<u32>), dir: &Path, exe: &str) -> (Option<String>, Option<String>, Option<Window>) {
+/// [`hook`] with the trusted windows, the levels, the marker folder and the jazari binary given:
+/// (note, refusal, the window that stopped the main agent).
+///
+/// The warning stops the main agent: it is told to write a handoff. So does a refusal in the
+/// handoff reserve, where nothing but the handoff can run. A heavy call refused past the block
+/// level stops nothing: small steps go on, and the session may finish its work before the reset.
+/// It would be wrong to wake it after the reset as if it waited for it. A subagent's refusal stops
+/// no session either: the main agent goes on and is warned or refused itself.
+fn guard(raw: &Value, event: &str, session: &str, windows: &[Window], levels: Levels, dir: &Path, exe: &str) -> (Option<String>, Option<String>, Option<Window>) {
     let subagent = crate::context::from_subagent(raw);
-    let refuse = match block {
-        Some(b) if event == "PreToolUse" => block_decision(raw, windows, b, exe),
+    let stage = levels.block.and_then(|b| stage(windows, b, levels.reserve));
+    let refuse = match stage {
+        Some(s) if event == "PreToolUse" => refusal(raw, s, levels, exe),
         _ => None,
     };
-    let warned = match warn {
+    let warned = match levels.warn {
         Some(level) if !subagent => warn_once(dir, session, windows, level),
         _ => None,
     };
-    let stop = match (&refuse, block) {
-        (Some(_), Some(b)) if !subagent => over(windows, b),
+    let stop = match stage {
+        Some(Stage::Final(w)) if refuse.is_some() && !subagent => Some(w),
         _ => warned,
     };
-    (warned.map(|w| warn_note(&w, exe, block)), refuse, stop)
+    (warned.map(|w| warn_note(&w, exe, levels.block)), refuse, stop)
 }
 
 /// [`decide_warn`] with the session's marker file in `dir`.
@@ -559,8 +953,17 @@ pub fn resume_level() -> Option<u32> {
 /// guard: a window whose reset time has passed counts as reset, and any other window keeps its
 /// last reported usage. So a 7-day window that is also near its limit holds the resume until it
 /// resets too. With no reading at all, only the stop's own reset counts.
+///
+/// A reset on claude.ai comes before the reset time. It counts when the newest reading was taken
+/// after the stop (`snap.ts`, see [`newest_reading`]) and shows the stop's kind of window at least
+/// [`RESET_DROP_PTS`] below `level`. The stop came at `level` or above, and usage in one window
+/// only grows until its reset.
 pub fn may_resume(stop: &LimitStop, snap: Option<&StatusSnapshot>, level: u32, now: f64) -> bool {
-    if now < stop.resets_at + RESUME_SLACK_SECS {
+    let reset_early = snap.is_some_and(|s| {
+        let w = if stop.kind == Kind::FiveHour { s.five_hour } else { s.seven_day };
+        s.ts > stop.at && w.is_some_and(|w| w.used_pct + RESET_DROP_PTS <= level as f64)
+    });
+    if now < stop.resets_at + RESUME_SLACK_SECS && !reset_early {
         return false;
     }
     let Some(snap) = snap else { return true };
@@ -570,8 +973,10 @@ pub fn may_resume(stop: &LimitStop, snap: Option<&StatusSnapshot>, level: u32, n
     })
 }
 
-/// The newest status line report that has usage limits, of any age. Only the newest files are
-/// read.
+/// The status line report with the newest usage figures, of any age, by the time the figures were
+/// taken: a render that shows old figures again doesn't make them new. Only the newest files are
+/// read. Its `ts` is when its figures were first shown, or 0 when the report doesn't say (it was
+/// written before jazari kept the history).
 pub fn newest_reading(dir: &Path) -> Option<StatusSnapshot> {
     let mut files: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
         .ok()?
@@ -580,7 +985,17 @@ pub fn newest_reading(dir: &Path) -> Option<StatusSnapshot> {
         .filter_map(|e| Some((e.metadata().and_then(|m| m.modified()).ok()?, e.path())))
         .collect();
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
-    files.iter().take(20).filter_map(|(_, p)| crate::statusline::load(p)).filter(|s| s.five_hour.is_some() || s.seven_day.is_some()).max_by(|a, b| a.ts.total_cmp(&b.ts))
+    files
+        .iter()
+        .take(20)
+        .filter_map(|(_, p)| load_reading(p))
+        .filter(|r| r.five_hour.is_some() || r.seven_day.is_some())
+        .map(|r| {
+            let taken = r.taken();
+            (taken.unwrap_or(r.ts), StatusSnapshot { ts: taken.unwrap_or(0.0), five_hour: r.five_hour, seven_day: r.seven_day, ..Default::default() })
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, s)| s)
 }
 
 /// What the woken session reads. It only asks for a tool call: the note itself comes from the guard
@@ -666,13 +1081,31 @@ mod tests {
 
     const NOW: f64 = 1_800_000_000.0;
 
-    fn snap(ts: f64, five: Option<(f64, f64)>, seven: Option<(f64, f64)>) -> StatusSnapshot {
+    /// A report rendered at `ts`, written before jazari kept the history.
+    fn snap(ts: f64, five: Option<(f64, f64)>, seven: Option<(f64, f64)>) -> Reading {
         let w = |(p, r): (f64, f64)| RateWindow { used_pct: p, resets_at: Some(r) };
-        StatusSnapshot { ts, five_hour: five.map(w), seven_day: seven.map(w), ..Default::default() }
+        Reading { ts, five_hour: five.map(w), seven_day: seven.map(w), history: Vec::new() }
+    }
+
+    /// A report rendered at `ts` with the 5-hour figures that its session showed, each with the time
+    /// it was first shown, oldest first. The last one is the current figure.
+    fn shown(ts: f64, figures: &[(f64, f64, f64)]) -> Reading {
+        let w = |p: f64, r: f64| Some(RateWindow { used_pct: p, resets_at: Some(r) });
+        let history: Vec<Sample> = figures.iter().map(|&(taken, p, r)| Sample { taken, five_hour: w(p, r), seven_day: None }).collect();
+        let &(_, p, r) = figures.last().unwrap();
+        Reading { ts, five_hour: w(p, r), seven_day: None, history }
+    }
+
+    fn status(r: &Reading) -> StatusSnapshot {
+        StatusSnapshot { ts: r.ts, five_hour: r.five_hour, seven_day: r.seven_day, ..Default::default() }
     }
 
     fn five(pct: f64, resets_at: f64) -> Vec<Window> {
-        vec![Window { kind: Kind::FiveHour, used_pct: pct, resets_at: Some(resets_at), at: NOW }]
+        vec![Window { kind: Kind::FiveHour, used_pct: pct, resets_at: Some(resets_at), at: NOW, rate: None }]
+    }
+
+    fn levels(warn: Option<u32>, block: Option<u32>) -> Levels {
+        Levels { warn, block, reserve: 1 }
     }
 
     fn pcts(windows: &[Window]) -> Vec<(Kind, f64)> {
@@ -685,7 +1118,7 @@ mod tests {
         // counts for nothing, even with a higher figure.
         let old = snap(NOW - 120.0, Some((99.0, NOW + 600.0)), None);
         let new = snap(NOW - 10.0, Some((4.0, NOW + 18_000.0)), Some((60.0, NOW + 86_400.0)));
-        let got = trusted(&[old, new, StatusSnapshot { ts: NOW, ..Default::default() }], NOW);
+        let got = trusted(&[old, new, Reading { ts: NOW, ..Default::default() }], NOW);
         assert_eq!(pcts(&got), [(Kind::FiveHour, 4.0), (Kind::SevenDay, 60.0)], "a report without limits is skipped");
     }
 
@@ -718,6 +1151,113 @@ mod tests {
         let before = snap(NOW - 300.0, Some((99.0, NOW - 1.0)), None);
         let after = snap(NOW - 30.0, Some((97.0, NOW - 1.0)), None);
         assert!(trusted(&[before, after], NOW).is_empty());
+    }
+
+    #[test]
+    fn a_reset_on_claude_ai_lifts_the_hold_at_the_next_report() {
+        let r = NOW + 3600.0;
+        // Session A hit 97% and was refused; the user reset the limit on claude.ai, and A's next
+        // reply shows 2% for the same window. The old 97% of session B, shown again by a render
+        // after the reset, keeps the time it was first shown.
+        let a = shown(NOW - 20.0, &[(NOW - 600.0, 95.0, r), (NOW - 300.0, 97.0, r), (NOW - 30.0, 2.0, r)]);
+        let b = shown(NOW - 5.0, &[(NOW - 400.0, 96.0, r)]);
+        assert_eq!(pcts(&trusted(&[a.clone(), b.clone()], NOW)), [(Kind::FiveHour, 2.0)]);
+        // The drop comes from another session, or from jazari's own runs: the same.
+        let c = shown(NOW - 10.0, &[(NOW - 10.0, 3.0, r)]);
+        let a_before = shown(NOW - 200.0, &[(NOW - 300.0, 97.0, r)]);
+        assert_eq!(pcts(&trusted(&[a_before.clone(), b.clone(), c.clone()], NOW)), [(Kind::FiveHour, 3.0)]);
+        // After the reset, the highest figure taken since counts again.
+        let d = shown(NOW, &[(NOW - 5.0, 6.0, r)]);
+        assert_eq!(pcts(&trusted(&[a_before.clone(), c.clone(), d], NOW)), [(Kind::FiveHour, 6.0)]);
+        // The reset moved the reset time: the newest figure names the new window.
+        let moved = shown(NOW - 10.0, &[(NOW - 10.0, 1.0, NOW + 18_000.0)]);
+        assert_eq!(pcts(&trusted(&[a_before, b, moved], NOW)), [(Kind::FiveHour, 1.0)]);
+    }
+
+    #[test]
+    fn an_old_figure_shown_again_cannot_fake_a_reset() {
+        let r = NOW + 3600.0;
+        let high = shown(NOW - 60.0, &[(NOW - 60.0, 97.0, r)]);
+        // A session that last replied before the high figure renders again just now: its 40% was
+        // taken earlier, so it is no drop.
+        let rerender = shown(NOW, &[(NOW - 500.0, 40.0, r)]);
+        assert_eq!(pcts(&trusted(&[high.clone(), rerender], NOW)), [(Kind::FiveHour, 97.0)]);
+        // A report written before jazari kept the history can't say when its figure was taken.
+        let legacy = snap(NOW, Some((40.0, r)), None);
+        assert_eq!(pcts(&trusted(&[high.clone(), legacy], NOW)), [(Kind::FiveHour, 97.0)]);
+        // Nor can the first figure of a history that began from such a report.
+        let unknown = shown(NOW, &[(0.0, 40.0, r)]);
+        assert_eq!(pcts(&trusted(&[high.clone(), unknown], NOW)), [(Kind::FiveHour, 97.0)]);
+        // A small drop is no reset: the figures of two readings may round apart.
+        let close = shown(NOW, &[(NOW - 10.0, 90.0, r)]);
+        assert_eq!(pcts(&trusted(&[high, close], NOW)), [(Kind::FiveHour, 97.0)]);
+    }
+
+    #[test]
+    fn the_fill_rate_comes_from_the_figures_taken_lately() {
+        let r = NOW + 3600.0;
+        // 92% eight minutes ago, 96% now: half a point a minute.
+        let s = shown(NOW, &[(NOW - 900.0, 80.0, r), (NOW - 480.0, 92.0, r), (NOW - 240.0, 94.0, r), (NOW - 10.0, 96.0, r)]);
+        let got = trusted(&[s], NOW);
+        let rate = got[0].rate.unwrap();
+        assert!((rate - 4.0 / 7.83).abs() < 0.01, "{rate}");
+        // Figures of two sessions count together: the usage is the account's.
+        let a = shown(NOW, &[(NOW - 300.0, 90.0, r)]);
+        let b = shown(NOW, &[(NOW - 60.0, 94.0, r)]);
+        let rate = trusted(&[a, b], NOW)[0].rate.unwrap();
+        assert!((rate - 1.0).abs() < 1e-9, "{rate}");
+        // Too close together, a single figure, or no taking time: unknown.
+        assert_eq!(trusted(&[shown(NOW, &[(NOW - 60.0, 95.0, r), (NOW - 10.0, 96.0, r)])], NOW)[0].rate, None);
+        assert_eq!(trusted(&[shown(NOW, &[(NOW - 10.0, 96.0, r)])], NOW)[0].rate, None);
+        assert_eq!(trusted(&[snap(NOW - 400.0, Some((90.0, r)), None), snap(NOW, Some((96.0, r)), None)], NOW)[0].rate, None);
+        // Only the figures since a reset count.
+        let reset = shown(NOW, &[(NOW - 600.0, 97.0, r), (NOW - 300.0, 1.0, r), (NOW - 10.0, 3.0, r)]);
+        let rate = trusted(&[reset], NOW)[0].rate.unwrap();
+        assert!((rate - 2.0 / 4.83).abs() < 0.01, "{rate}");
+    }
+
+    #[test]
+    fn the_history_keeps_when_each_figure_was_first_shown() {
+        let dir = std::env::temp_dir().join(format!("jazari-usage-history-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s1.json");
+        let limits = |p: f64| json!({ "five_hour": { "used_percentage": p, "resets_at": NOW + 3600.0 }, "seven_day": { "used_percentage": 40, "resets_at": NOW + 86_400.0 } });
+        let write = |ts: f64, l: &Value| {
+            let body = json!({ "ts": ts, "rate_limits": l, "limits_history": limits_history(&path, l, ts) });
+            std::fs::write(&path, body.to_string()).unwrap();
+            parse_reading(&body)
+        };
+        // A new session starts a history; a render with the same figures keeps their time.
+        write(NOW - 300.0, &limits(90.0));
+        let r = write(NOW - 200.0, &limits(90.0));
+        assert_eq!((r.history.len(), r.taken()), (1, Some(NOW - 300.0)));
+        let r = write(NOW - 100.0, &limits(93.0));
+        assert_eq!((r.history.len(), r.taken()), (2, Some(NOW - 100.0)));
+        // A render without limits keeps the history.
+        let kept = limits_history(&path, &Value::Null, NOW);
+        assert_eq!(kept.as_array().unwrap().len(), 2);
+        // Old figures go, but the current one stays.
+        let r = write(NOW + HISTORY_SECS, &limits(93.0));
+        assert_eq!((r.history.len(), r.taken()), (1, Some(NOW - 100.0)));
+        // An unreadable or odd file starts a new history.
+        for bad in ["{", "[]", "\"x\"", "{\"limits_history\": 5}", "{\"limits_history\": [{\"ts\": \"x\"}, 7]}"] {
+            std::fs::write(&path, bad).unwrap();
+            let h = limits_history(&path, &limits(95.0), NOW);
+            assert_eq!(h, json!([{ "ts": NOW, "limits": { "five_hour": [95.0, NOW + 3600.0], "seven_day": [40.0, NOW + 86_400.0] } }]), "{bad}");
+        }
+        assert_eq!(limits_history(&dir.join("none.json"), &limits(95.0), NOW).as_array().unwrap().len(), 1);
+        // A report from before the history with the same figures: their time is unknown.
+        std::fs::write(&path, json!({ "ts": NOW - 50.0, "rate_limits": limits(95.0) }).to_string()).unwrap();
+        assert_eq!(limits_history(&path, &limits(95.0), NOW)[0]["ts"], json!(0.0));
+        // At most HISTORY_MAX figures.
+        std::fs::remove_file(&path).unwrap();
+        for i in 0..40 {
+            write(NOW + i as f64, &limits(i as f64));
+        }
+        let r = load_reading(&path).unwrap();
+        assert_eq!((r.history.len(), r.taken()), (HISTORY_MAX, Some(NOW + 39.0)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -812,12 +1352,120 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let edit = json!({ "session_id": "s1", "tool_name": "Edit" });
         // The warning comes at a tool call too, not only at a prompt.
-        let (note, refuse, _) = guard(&edit, "PreToolUse", "s1", &five(92.0, NOW + 3600.0), (Some(90), Some(98)), &dir, "jazari");
+        let (note, refuse, _) = guard(&edit, "PreToolUse", "s1", &five(92.0, NOW + 3600.0), levels(Some(90), Some(98)), &dir, "jazari");
         assert!(note.is_some() && refuse.is_none());
-        // A subagent's tool call is refused past the block. The warning stays for the main agent.
-        let sub = json!({ "session_id": "s2", "agent_id": "a1", "tool_name": "Bash", "tool_input": { "command": "jazari help --eval" } });
-        let (note, refuse, _) = guard(&sub, "PreToolUse", "s2", &five(98.0, NOW + 3600.0), (Some(90), Some(98)), &dir, "jazari");
-        assert!(note.is_none() && refuse.is_some_and(|r| r.contains("report to the main agent")));
+        // A subagent's heavy call is refused past the block, and in the reserve every call but
+        // reading. The warning stays for the main agent.
+        let sub = |cmd: &str| json!({ "session_id": "s2", "agent_id": "a1", "tool_name": "Bash", "tool_input": { "command": cmd } });
+        let (note, refuse, stop) = guard(&sub("cargo test"), "PreToolUse", "s2", &five(98.0, NOW + 3600.0), levels(Some(90), Some(98)), &dir, "jazari");
+        assert!(note.is_none() && stop.is_none() && refuse.is_some_and(|r| r.contains("report to the main agent") && r.contains("Small steps still work")));
+        let (_, refuse, _) = guard(&sub("jazari help --eval"), "PreToolUse", "s2", &five(98.0, NOW + 3600.0), levels(Some(90), Some(98)), &dir, "jazari");
+        assert_eq!(refuse, None, "a small step of a subagent goes on past the block");
+        let (_, refuse, _) = guard(&sub("jazari help --eval"), "PreToolUse", "s2", &five(99.0, NOW + 3600.0), levels(Some(90), Some(98)), &dir, "jazari");
+        assert!(refuse.is_some_and(|r| r.contains("Stop now and report to the main agent")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn rated(pct: f64, rate: Option<f64>) -> Window {
+        Window { kind: Kind::FiveHour, used_pct: pct, resets_at: Some(NOW + 3600.0), at: NOW, rate }
+    }
+
+    #[test]
+    fn past_the_block_heavy_work_stops_and_the_reserve_follows_the_rate() {
+        let stage_of = |w: Window| stage(&[w], 98, 1);
+        assert_eq!(stage_of(rated(97.9, None)), None, "below the block");
+        assert!(matches!(stage_of(rated(98.0, None)), Some(Stage::Hold(_))));
+        // No rate: the final level is 99%.
+        assert!(matches!(stage_of(rated(98.9, None)), Some(Stage::Hold(_))));
+        assert!(matches!(stage_of(rated(99.0, None)), Some(Stage::Final(_))));
+        // A slow rate leaves room for small steps: 100 - 1 - 0.1 * 3 = 98.7.
+        assert!(matches!(stage_of(rated(98.5, Some(0.1))), Some(Stage::Hold(_))));
+        assert!(matches!(stage_of(rated(98.7, Some(0.1))), Some(Stage::Final(_))));
+        // A fast rate needs the rest for the handoff at once: the final stage starts at the block.
+        assert!(matches!(stage_of(rated(98.0, Some(1.0))), Some(Stage::Final(_))));
+        assert_eq!(stage(&[rated(96.0, Some(5.0))], 98, 1), None, "never before the block");
+        // A larger reserve, or a lower block, moves the levels.
+        assert!(matches!(stage(&[rated(97.0, None)], 95, 3), Some(Stage::Final(_))));
+        assert!(matches!(stage(&[rated(96.0, None)], 95, 3), Some(Stage::Hold(_))));
+        assert_eq!(final_level(&rated(0.0, Some(0.0)), 0), 100.0);
+        assert_eq!(final_level(&rated(0.0, None), 0), 99.0, "never past 99% without a rate");
+    }
+
+    #[test]
+    fn heavy_work_is_told_apart_from_small_steps() {
+        let tool = |name: &str, input: Value| json!({ "tool_name": name, "tool_input": input });
+        for name in ["Agent", "Task", "WebSearch", "WebFetch"] {
+            assert!(heavy_call(&tool(name, json!({}))), "{name}");
+        }
+        for name in ["Read", "Grep", "Glob", "Edit", "Write", "TodoWrite", "mcp__x__y"] {
+            assert!(!heavy_call(&tool(name, json!({}))), "{name}");
+        }
+        assert!(heavy_call(&tool("Bash", json!({ "command": "sleep 600", "run_in_background": true }))), "a background job");
+        let heavy = [
+            "cargo build --release",
+            "cargo test usage_guard",
+            "CARGO_TARGET_DIR=/t cargo test 2>&1 | tail -20",
+            "npm install",
+            "pnpm run build",
+            "yarn test",
+            "make",
+            "./gradlew assemble",
+            "go test ./...",
+            "python -m pytest -q",
+            "docker build -t x .",
+            "docker compose up -d",
+            "pip install requests",
+            "cd /w && cargo clippy --all-targets",
+            "claude -p 'summarize'",
+            "bash -c 'cargo build'",
+        ];
+        for cmd in heavy {
+            assert!(heavy_command(cmd), "{cmd}");
+        }
+        let small = [
+            "ls -la",
+            "cat src/main.rs",
+            "sed -n 1,20p src/a.rs",
+            "grep -rn foo src",
+            "git status",
+            "git diff --stat",
+            "git commit -m \"make the tests pass with cargo test\" -- src/a.rs",
+            "git commit -F - <<'EOF'\nfix: make docker build faster\n\nnpm install is cached.\nEOF",
+            "jazari watch status",
+            "jazari build handoff --no-launch <<'EOF'\nnext: cargo test\nEOF",
+            "echo 'npm install'",
+            "rg claude src",
+            "unknown-tool --flag",
+        ];
+        for cmd in small {
+            assert!(!heavy_command(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn the_hold_refuses_heavy_calls_and_lets_small_steps_go_on() {
+        let dir = std::env::temp_dir().join(format!("jazari-usage-hold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let w = five(98.0, NOW + 3600.0);
+        let lv = levels(Some(90), Some(98));
+        let edit = json!({ "session_id": "s1", "tool_name": "Edit", "tool_input": { "file_path": "/w/a.rs" } });
+        let (note, refuse, stop) = guard(&edit, "PreToolUse", "s1", &w, lv, &dir, "/opt/jazari");
+        assert_eq!(refuse, None, "an edit is a small step");
+        assert!(note.is_some() && stop.is_some(), "the warning comes once and logs the stop, as before");
+        assert_eq!(guard(&bash("git commit -m x"), "PreToolUse", "s1", &w, lv, &dir, "jazari").1, None);
+        let (_, refuse, stop) = guard(&bash("cargo build"), "PreToolUse", "s1", &w, lv, &dir, "/opt/jazari");
+        let reason = refuse.unwrap();
+        assert!(reason.starts_with("[jazari] Refused: the Claude usage limit is at 98% (5-hour window, resets "), "{reason}");
+        assert!(reason.contains("From 98% jazari refuses heavy work: builds, test runs") && reason.contains("Don't retry this call"), "{reason}");
+        assert!(reason.contains("Small steps still work") && reason.contains("then write the handoff"), "{reason}");
+        assert!(reason.contains("From about 99% only reading, searching and the handoff work"), "{reason}");
+        assert!(reason.contains("`/opt/jazari build handoff --no-launch <<'EOF'`"), "{reason}");
+        assert_eq!(stop, None, "a refused heavy call is no stop");
+        let (_, refuse, stop) = guard(&bash("cargo build"), "PreToolUse", "s7", &w, levels(None, Some(98)), &dir, "jazari");
+        assert!(refuse.is_some() && stop.is_none(), "with the warning off, the hold stops nothing");
+        // In the reserve, the refusal is a stop.
+        let (_, refuse, stop) = guard(&edit, "PreToolUse", "s7", &five(99.0, NOW + 3600.0), levels(None, Some(98)), &dir, "jazari");
+        assert!(refuse.is_some_and(|r| r.contains("Only reading, searching and the handoff still work")) && stop.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -872,13 +1520,18 @@ mod tests {
         json!({ "session_id": "s1", "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": { "command": cmd } })
     }
 
+    /// The refusal for one call at block level `block`, with the default reserve.
+    fn block_decision(raw: &Value, windows: &[Window], block: u32, exe: &str) -> Option<String> {
+        stage(windows, block, 1).and_then(|s| refusal(raw, s, levels(None, Some(block)), exe))
+    }
+
     #[test]
-    fn past_the_block_only_reading_and_the_handoff_run() {
+    fn in_the_reserve_only_reading_and_the_handoff_run() {
         let edit = json!({ "tool_name": "Edit", "tool_input": { "file_path": "/w/a.rs" } });
         let read = json!({ "tool_name": "Read", "tool_input": { "file_path": "/w/a.rs" } });
-        let w = five(98.5, NOW + 3600.0);
+        let w = five(99.4, NOW + 3600.0);
         let reason = block_decision(&edit, &w, 98, "/opt/jazari").unwrap();
-        assert!(reason.contains("at 98% (5-hour window, resets") && reason.contains("Don't retry this call"), "{reason}");
+        assert!(reason.contains("at 99% (5-hour window, resets") && reason.contains("Don't retry this call"), "{reason}");
         assert!(reason.contains("`/opt/jazari build handoff --no-launch <<'EOF'`") && reason.contains("wait for the reset at"), "{reason}");
         assert!(reason.contains("another Claude account"), "{reason}");
         assert_eq!(block_decision(&edit, &five(97.9, NOW + 3600.0), 98, "jazari"), None, "below the block");
@@ -902,8 +1555,8 @@ mod tests {
     #[test]
     fn the_block_names_the_window_that_ends_last() {
         let windows = vec![
-            Window { kind: Kind::FiveHour, used_pct: 99.0, resets_at: Some(NOW + 3600.0), at: NOW },
-            Window { kind: Kind::SevenDay, used_pct: 98.0, resets_at: Some(NOW + 86_400.0), at: NOW },
+            Window { kind: Kind::FiveHour, used_pct: 99.0, resets_at: Some(NOW + 3600.0), at: NOW, rate: None },
+            Window { kind: Kind::SevenDay, used_pct: 98.0, resets_at: Some(NOW + 86_400.0), at: NOW, rate: None },
         ];
         assert_eq!(over(&windows, 98).unwrap().kind, Kind::SevenDay);
         assert_eq!(over(&windows, 99).unwrap().kind, Kind::FiveHour);
@@ -916,12 +1569,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let edit = json!({ "session_id": "s1", "tool_name": "Edit" });
         let w = five(99.5, NOW + 3600.0);
-        assert_eq!(guard(&edit, "PreToolUse", "s1", &w, (None, None), &dir, "jazari"), (None, None, None));
-        let (note, refuse, stop) = guard(&edit, "PreToolUse", "s1", &w, (Some(90), None), &dir, "jazari");
+        assert_eq!(guard(&edit, "PreToolUse", "s1", &w, levels(None, None), &dir, "jazari"), (None, None, None));
+        let (note, refuse, stop) = guard(&edit, "PreToolUse", "s1", &w, levels(Some(90), None), &dir, "jazari");
         assert!(note.is_some() && refuse.is_none() && stop.is_some(), "only the warning");
-        let (note, refuse, stop) = guard(&edit, "PreToolUse", "s2", &w, (None, Some(98)), &dir, "jazari");
+        let (note, refuse, stop) = guard(&edit, "PreToolUse", "s2", &w, levels(None, Some(98)), &dir, "jazari");
         assert!(note.is_none() && refuse.is_some() && stop.is_some(), "only the block");
-        let (note, refuse, _) = guard(&edit, "UserPromptSubmit", "s3", &w, (Some(90), Some(98)), &dir, "jazari");
+        let (note, refuse, _) = guard(&edit, "UserPromptSubmit", "s3", &w, levels(Some(90), Some(98)), &dir, "jazari");
         assert!(note.is_some() && refuse.is_none(), "a prompt is never refused");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -940,16 +1593,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let edit = json!({ "session_id": "s1", "tool_name": "Edit" });
         let w = five(99.0, NOW + 3600.0);
-        let (_, _, stop) = guard(&edit, "PreToolUse", "s1", &w, (Some(90), Some(98)), &dir, "jazari");
+        let (_, _, stop) = guard(&edit, "PreToolUse", "s1", &w, levels(Some(90), Some(98)), &dir, "jazari");
         assert_eq!(stop.map(|s| s.kind), Some(Kind::FiveHour));
         // Warned already: the refusal still names the stop.
-        let (note, refuse, stop) = guard(&edit, "PreToolUse", "s1", &w, (Some(90), Some(98)), &dir, "jazari");
+        let (note, refuse, stop) = guard(&edit, "PreToolUse", "s1", &w, levels(Some(90), Some(98)), &dir, "jazari");
         assert!(note.is_none() && refuse.is_some() && stop.is_some());
         let sub = json!({ "session_id": "s1", "agent_id": "a1", "tool_name": "Edit" });
-        let (_, refuse, stop) = guard(&sub, "PreToolUse", "s9", &w, (Some(90), Some(98)), &dir, "jazari");
+        let (_, refuse, stop) = guard(&sub, "PreToolUse", "s9", &w, levels(Some(90), Some(98)), &dir, "jazari");
         assert!(refuse.is_some() && stop.is_none(), "a subagent is refused but its session is not stopped");
         // Below the levels nothing stops.
-        assert_eq!(guard(&edit, "PreToolUse", "s2", &five(50.0, NOW + 3600.0), (Some(90), Some(98)), &dir, "jazari").2, None);
+        assert_eq!(guard(&edit, "PreToolUse", "s2", &five(50.0, NOW + 3600.0), levels(Some(90), Some(98)), &dir, "jazari").2, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -980,18 +1633,56 @@ mod tests {
         let after = reset + RESUME_SLACK_SECS + 1.0;
         // The reading taken at the stop: the 5-hour window full, the 7-day one fine.
         let at_stop = snap(NOW - 600.0, Some((99.0, reset)), Some((60.0, NOW + 5.0 * 86_400.0)));
-        assert!(!may_resume(&stop, Some(&at_stop), 90, NOW), "before the reset");
-        assert!(!may_resume(&stop, Some(&at_stop), 90, reset + 10.0), "the reset time may be rounded");
-        assert!(may_resume(&stop, Some(&at_stop), 90, after), "the stale 5-hour reading counts as reset");
+        assert!(!may_resume(&stop, Some(&status(&at_stop)), 90, NOW), "before the reset");
+        assert!(!may_resume(&stop, Some(&status(&at_stop)), 90, reset + 10.0), "the reset time may be rounded");
+        assert!(may_resume(&stop, Some(&status(&at_stop)), 90, after), "the stale 5-hour reading counts as reset");
         assert!(may_resume(&stop, None, 90, after), "no reading: only the reset counts");
         // The 7-day window is near its limit too: wait for its reset.
         let week = NOW + 2.0 * 86_400.0;
         let both = snap(NOW - 600.0, Some((99.0, reset)), Some((95.0, week)));
-        assert!(!may_resume(&stop, Some(&both), 90, after));
-        assert!(may_resume(&stop, Some(&both), 90, week + 1.0));
+        assert!(!may_resume(&stop, Some(&status(&both)), 90, after));
+        assert!(may_resume(&stop, Some(&status(&both)), 90, week + 1.0));
         // A new reading after the reset that is high again holds it.
         let high = snap(after, Some((93.0, reset + 18_000.0)), None);
-        assert!(!may_resume(&stop, Some(&high), 90, after + 60.0));
+        assert!(!may_resume(&stop, Some(&status(&high)), 90, after + 60.0));
+    }
+
+    #[test]
+    fn a_reset_on_claude_ai_resumes_before_the_reset_time() {
+        let reset = NOW + 3600.0;
+        let stop = stop5(reset);
+        let taken = |ts: f64, five: f64, seven: f64| StatusSnapshot {
+            ts,
+            five_hour: Some(RateWindow { used_pct: five, resets_at: Some(reset) }),
+            seven_day: Some(RateWindow { used_pct: seven, resets_at: Some(NOW + 5.0 * 86_400.0) }),
+            ..Default::default()
+        };
+        // Taken after the stop, and far below the level: the window was reset.
+        assert!(may_resume(&stop, Some(&taken(NOW - 60.0, 2.0, 60.0)), 90, NOW));
+        // An old figure, taken before the stop, says nothing about a reset (`ts` 0: unknown).
+        assert!(!may_resume(&stop, Some(&taken(NOW - 900.0, 2.0, 60.0)), 90, NOW));
+        assert!(!may_resume(&stop, Some(&taken(0.0, 2.0, 60.0)), 90, NOW));
+        // A figure just below the level is no proof of a reset.
+        assert!(!may_resume(&stop, Some(&taken(NOW - 60.0, 85.0, 60.0)), 90, NOW));
+        // The other window still holds it.
+        assert!(!may_resume(&stop, Some(&taken(NOW - 60.0, 2.0, 95.0)), 90, NOW));
+    }
+
+    #[test]
+    fn the_newest_reading_is_the_one_taken_last() {
+        let dir = std::env::temp_dir().join(format!("jazari-usage-taken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |pct: f64, ts: f64, taken: f64| {
+            let five = json!({ "used_percentage": pct, "resets_at": 9000.0 });
+            json!({ "ts": ts, "rate_limits": { "five_hour": five }, "limits_history": [{ "ts": taken, "limits": { "five_hour": [pct, 9000.0] } }] })
+        };
+        // b renders last, but its figure is older than a's.
+        std::fs::write(dir.join("a.json"), file(3.0, 1000.0, 990.0).to_string()).unwrap();
+        std::fs::write(dir.join("b.json"), file(97.0, 1500.0, 800.0).to_string()).unwrap();
+        let got = newest_reading(&dir).unwrap();
+        assert_eq!((got.ts, got.five_hour.map(|w| w.used_pct)), (990.0, Some(3.0)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1028,7 +1719,9 @@ mod tests {
         std::fs::write(dir.join("b.json"), newer.to_string()).unwrap();
         std::fs::write(dir.join("c.json"), json!({ "ts": 1800.0, "model": { "id": "m" } }).to_string()).unwrap();
         let got = newest_reading(&dir).unwrap();
-        assert_eq!((got.ts, got.seven_day.map(|w| w.used_pct)), (1500.0, Some(40.0)), "a report without limits is skipped");
+        // Without the history, the newest render counts, and the time its figures were taken is
+        // unknown.
+        assert_eq!((got.ts, got.seven_day.map(|w| w.used_pct)), (0.0, Some(40.0)), "a report without limits is skipped");
         assert!(newest_reading(&dir.join("none")).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
