@@ -709,7 +709,9 @@ pub fn run() -> anyhow::Result<()> {
     let Some(_lock) = acquire(&crate::claude_data_dir()) else { return Ok(()) };
     let mut env = Env::real();
     let mut w = Watcher::default();
+    let mut carry = crate::carry::Watch::default();
     while w.tick(&mut env) {
+        carry.tick(crate::now());
         std::thread::sleep(EVERY);
     }
     Ok(())

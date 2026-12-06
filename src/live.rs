@@ -93,7 +93,12 @@ pub fn status(a: StatusArgs) -> anyhow::Result<()> {
             let rows: Vec<Value> = table
                 .rows
                 .iter()
-                .map(|r| Value::Object(table.columns.iter().cloned().zip(r.iter().cloned()).collect()))
+                .zip(&list)
+                .map(|(r, s)| {
+                    let mut row: serde_json::Map<String, Value> = table.columns.iter().cloned().zip(r.iter().cloned()).collect();
+                    row.insert("note".into(), json!(crate::carry::note(s)));
+                    Value::Object(row)
+                })
                 .collect();
             let out = json!({
                 "sessions": rows,
