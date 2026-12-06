@@ -74,7 +74,7 @@ pub fn run(a: UsageGuardArgs) -> anyhow::Result<()> {
         return Ok(());
     }
     let now = crate::now();
-    let windows = trusted(&readings(&crate::statusline::status_dir(), now), now);
+    let windows = trusted(&readings(&crate::statusline::status_dir(), now, &crate::account::Filter::now()), now);
     let (warn, block, resume) = (crate::settings::usage_warning(), crate::settings::usage_block(), crate::settings::usage_resume());
     let reserve = crate::settings::usage_reserve();
     let stage = block.and_then(|b| stage(&windows, b, reserve));
@@ -216,6 +216,9 @@ pub struct Reading {
     /// Oldest first; the last one is the current figures. Empty in a report written before jazari
     /// kept the history.
     pub history: Vec<Sample>,
+    /// The account the status line named, as `account::current` gives it. None in a report from
+    /// before jazari recorded it, and in the reading of jazari's own runs.
+    pub account: Option<String>,
 }
 
 /// Figures that a session showed, and when it first showed them: the time of the reply that
@@ -261,7 +264,7 @@ fn parse_reading(v: &Value) -> Reading {
         })
         .collect();
     let limits = &v["rate_limits"];
-    Reading { ts: v["ts"].as_f64().unwrap_or(0.0), five_hour: rate_window(&limits["five_hour"]), seven_day: rate_window(&limits["seven_day"]), history }
+    Reading { ts: v["ts"].as_f64().unwrap_or(0.0), five_hour: rate_window(&limits["five_hour"]), seven_day: rate_window(&limits["seven_day"]), history, account: v["account"].as_str().map(str::to_string) }
 }
 
 fn load_reading(path: &Path) -> Option<Reading> {
@@ -270,8 +273,9 @@ fn load_reading(path: &Path) -> Option<Reading> {
 }
 
 /// The status line reports written in the last [`FRESH_SECS`]. Older files are skipped by their
-/// modified time, so the hook doesn't parse hundreds of old reports.
-fn readings(dir: &Path, now: f64) -> Vec<Reading> {
+/// modified time, so the hook doesn't parse hundreds of old reports. A report that names another
+/// account than the one signed in (`filter`) is skipped: its limits are not this account's.
+fn readings(dir: &Path, now: f64, filter: &crate::account::Filter) -> Vec<Reading> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     entries
         .flatten()
@@ -282,6 +286,7 @@ fn readings(dir: &Path, now: f64) -> Vec<Reading> {
             secs.is_some_and(|t| now - t <= FRESH_SECS)
         })
         .filter_map(|e| load_reading(&e.path()))
+        .filter(|r| filter.accepts(r.account.as_deref(), r.ts))
         .collect()
 }
 
@@ -465,7 +470,7 @@ fn limit_text(w: &Window) -> String {
 
 fn windows_now() -> Vec<Window> {
     let now = crate::now();
-    trusted(&readings(&crate::statusline::status_dir(), now), now)
+    trusted(&readings(&crate::statusline::status_dir(), now, &crate::account::Filter::now()), now)
 }
 
 /// Why one of jazari's own `claude -p` runs must not start: a usage window is at the block level.
@@ -804,7 +809,7 @@ pub fn hook(raw: &Value, event: &str, session: &str) -> (Option<String>, Option<
         return (None, None);
     }
     let now = crate::now();
-    let windows = trusted(&readings(&crate::statusline::status_dir(), now), now);
+    let windows = trusted(&readings(&crate::statusline::status_dir(), now, &crate::account::Filter::now()), now);
     let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "jazari".into());
     let (note, refuse, stop) = guard(raw, event, session, &windows, levels, &warned_dir(), &exe);
     if let Some(ev) = stop.and_then(|w| stop_once(&stopped_dir(), session, &w, now)) {
@@ -978,6 +983,11 @@ pub fn may_resume(stop: &LimitStop, snap: Option<&StatusSnapshot>, level: u32, n
 /// read. Its `ts` is when its figures were first shown, or 0 when the report doesn't say (it was
 /// written before jazari kept the history).
 pub fn newest_reading(dir: &Path) -> Option<StatusSnapshot> {
+    newest_reading_for(dir, &crate::account::Filter::now())
+}
+
+/// [`newest_reading`] for the account that `filter` names: a report from another account is skipped.
+fn newest_reading_for(dir: &Path, filter: &crate::account::Filter) -> Option<StatusSnapshot> {
     let mut files: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
         .ok()?
         .flatten()
@@ -989,6 +999,7 @@ pub fn newest_reading(dir: &Path) -> Option<StatusSnapshot> {
         .iter()
         .take(20)
         .filter_map(|(_, p)| load_reading(p))
+        .filter(|r| filter.accepts(r.account.as_deref(), r.ts))
         .filter(|r| r.five_hour.is_some() || r.seven_day.is_some())
         .map(|r| {
             let taken = r.taken();
@@ -1078,13 +1089,14 @@ pub fn handoff_first_note(stop: &LimitStop, pct: f64, exe: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::account::Filter;
 
     const NOW: f64 = 1_800_000_000.0;
 
     /// A report rendered at `ts`, written before jazari kept the history.
     fn snap(ts: f64, five: Option<(f64, f64)>, seven: Option<(f64, f64)>) -> Reading {
         let w = |(p, r): (f64, f64)| RateWindow { used_pct: p, resets_at: Some(r) };
-        Reading { ts, five_hour: five.map(w), seven_day: seven.map(w), history: Vec::new() }
+        Reading { ts, five_hour: five.map(w), seven_day: seven.map(w), history: Vec::new(), account: None }
     }
 
     /// A report rendered at `ts` with the 5-hour figures that its session showed, each with the time
@@ -1093,7 +1105,7 @@ mod tests {
         let w = |p: f64, r: f64| Some(RateWindow { used_pct: p, resets_at: Some(r) });
         let history: Vec<Sample> = figures.iter().map(|&(taken, p, r)| Sample { taken, five_hour: w(p, r), seven_day: None }).collect();
         let &(_, p, r) = figures.last().unwrap();
-        Reading { ts, five_hour: w(p, r), seven_day: None, history }
+        Reading { ts, five_hour: w(p, r), seven_day: None, history, account: None }
     }
 
     fn status(r: &Reading) -> StatusSnapshot {
@@ -1269,10 +1281,10 @@ mod tests {
         std::fs::write(dir.join("s1.json"), body.to_string()).unwrap();
         std::fs::write(dir.join("s1.json.tmp"), "half").unwrap();
         let now = crate::now();
-        let got = trusted(&readings(&dir, now), now);
+        let got = trusted(&readings(&dir, now, &Filter::default()), now);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].used_pct, 93.0);
-        assert!(readings(&dir, now + 2.0 * FRESH_SECS).is_empty(), "a file not written lately is skipped");
+        assert!(readings(&dir, now + 2.0 * FRESH_SECS, &Filter::default()).is_empty(), "a file not written lately is skipped");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1320,10 +1332,10 @@ mod tests {
         let r5 = now + 3600.0;
         let session = json!({ "ts": now - 300.0, "model": { "id": "m" }, "rate_limits": { "five_hour": { "used_percentage": 60, "resets_at": r5 } } });
         std::fs::write(dir.join("s1.json"), session.to_string()).unwrap();
-        assert_eq!(trusted(&readings(&dir, now), now)[0].used_pct, 60.0);
+        assert_eq!(trusted(&readings(&dir, now, &Filter::default()), now)[0].used_pct, 60.0);
         let out = stream(json!({ "status": "allowed_warning", "unifiedWindows": { "five_hour": { "utilization": 0.95, "resetsAt": r5 } } }));
         save_run_reading(&dir, &stream_limits(&out).unwrap(), now).unwrap();
-        let windows = trusted(&readings(&dir, now), now);
+        let windows = trusted(&readings(&dir, now, &Filter::default()), now);
         assert_eq!(windows.iter().map(|w| (w.kind, w.used_pct)).collect::<Vec<_>>(), [(Kind::FiveHour, 95.0)]);
         assert!(stop_batch(&windows, (Some(90), Some(98))).is_some());
         let names: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
@@ -1723,6 +1735,36 @@ mod tests {
         // unknown.
         assert_eq!((got.ts, got.seven_day.map(|w| w.used_pct)), (0.0, Some(40.0)), "a report without limits is skipped");
         assert!(newest_reading(&dir.join("none")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_report_from_another_account_does_not_count() {
+        let dir = std::env::temp_dir().join(format!("jazari-usage-account-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = crate::now();
+        let report = |pct: u32, ts: f64, account: Option<&str>| {
+            let mut v = json!({ "ts": ts, "rate_limits": { "five_hour": { "used_percentage": pct, "resets_at": now + 600.0 } } });
+            if let Some(a) = account {
+                v["account"] = json!(a);
+            }
+            v.to_string()
+        };
+        let signed_in = Filter { current: Some("new/org".into()), changed_at: None };
+        std::fs::write(dir.join("old.json"), report(99, now, Some("old/org"))).unwrap();
+        assert!(trusted(&readings(&dir, now, &signed_in), now).is_empty(), "the old account's 99% does not hold the new one");
+        assert!(newest_reading_for(&dir, &signed_in).is_none(), "nor does it wake the resume watcher");
+        assert_eq!(trusted(&readings(&dir, now, &Filter { current: Some("old/org".into()), changed_at: None }), now)[0].used_pct, 99.0);
+        // The new account's own report counts.
+        std::fs::write(dir.join("new.json"), report(12, now, Some("new/org"))).unwrap();
+        assert_eq!(trusted(&readings(&dir, now, &signed_in), now)[0].used_pct, 12.0);
+        assert_eq!(newest_reading_for(&dir, &signed_in).unwrap().five_hour.map(|w| w.used_pct), Some(12.0));
+        // A report with no account (an older jazari, or jazari's own runs) still counts.
+        std::fs::remove_file(dir.join("new.json")).unwrap();
+        std::fs::write(dir.join("runs.json"), report(97, now, None)).unwrap();
+        assert_eq!(trusted(&readings(&dir, now, &signed_in), now)[0].used_pct, 97.0);
+        assert_eq!(newest_reading_for(&dir, &signed_in).unwrap().five_hour.map(|w| w.used_pct), Some(97.0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
