@@ -3,7 +3,7 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## Unreleased
+## 1.1.21 - 2026-12-06
 
 - `:` in the dashboard: ask jazari in plain English, such as "start a new product" or "add my project"
 - jazari asks for each missing detail, such as the folder and the name, then shows the command with a Run it button
