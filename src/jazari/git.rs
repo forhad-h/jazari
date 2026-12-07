@@ -129,6 +129,47 @@ pub fn import_bundle(repo: &Path, bundle: &Path, branch: &str) -> anyhow::Result
     Ok(())
 }
 
+/// The scratch ref that [`fetch_bundle`] fetches a branch into.
+fn fetched_ref(branch: &str) -> String {
+    format!("refs/jazari/fetched/{branch}")
+}
+
+/// Fetches a worker's branch from the bundle it wrote into a scratch ref, and returns the
+/// fetched commit. No branch moves: the caller checks the commits first, then moves the branch
+/// with [`set_branch`] and drops the scratch ref with [`forget_fetched`].
+pub fn fetch_bundle(repo: &Path, bundle: &Path, branch: &str) -> anyhow::Result<String> {
+    anyhow::ensure!(valid_branch(branch), "refusing to fetch {branch:?}: not a jazari task branch");
+    let scratch = fetched_ref(branch);
+    run(repo, &["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", &bundle.to_string_lossy(), &format!("+refs/heads/{branch}:{scratch}")])?;
+    head(repo, &scratch).ok_or_else(|| anyhow::anyhow!("the bundle has no {branch}"))
+}
+
+/// Removes the scratch ref of [`fetch_bundle`].
+pub fn forget_fetched(repo: &Path, branch: &str) {
+    if valid_branch(branch) {
+        let _ = run(repo, &["update-ref", "-d", &fetched_ref(branch)]);
+    }
+}
+
+/// The commits from `base` to `rev` that follow the first parent, oldest first, one
+/// `<sha> <subject>` line each.
+pub fn chain(repo: &Path, base: &str, rev: &str) -> Vec<String> {
+    run(repo, &["log", "--first-parent", "--reverse", "--format=%H %s", "--no-decorate", &format!("{base}..{rev}")]).map(|o| o.lines().map(String::from).collect()).unwrap_or_default()
+}
+
+/// Points a task branch at `new`, but only while it points at `old`. With `old` None, only while
+/// the branch does not exist. Git checks this in the same step as the move, so a branch that
+/// moved meanwhile is never overwritten. Only `jazari/task-<n>` branches move this way, and only
+/// when no folder has the branch checked out.
+pub fn set_branch(repo: &Path, branch: &str, new: &str, old: Option<&str>, why: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(valid_branch(branch), "refusing to move {branch:?}: not a jazari task branch");
+    if let Some(dir) = checked_out(repo, branch) {
+        anyhow::bail!("{branch} is checked out in {}, so jazari doesn't move it", dir.display());
+    }
+    // An empty old value makes git refuse when the branch exists.
+    run(repo, &["update-ref", "-m", why, &format!("refs/heads/{branch}"), new, old.unwrap_or("")]).map(|_| ())
+}
+
 pub fn commits_ahead(repo: &Path, base: &str, rev: &str) -> usize {
     run(repo, &["rev-list", "--count", &format!("{base}..{rev}")]).ok().and_then(|n| n.parse().ok()).unwrap_or(0)
 }
@@ -215,11 +256,7 @@ pub fn commit_tree(repo: &Path, tree: &str, parents: &[&str], message: &str) -> 
 /// another commit than `old`. Only `jazari/task-<n>` branches move this way, and only when no
 /// folder has the branch checked out.
 pub fn move_branch(repo: &Path, branch: &str, new: &str, old: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(valid_branch(branch), "refusing to move {branch:?}: not a jazari task branch");
-    if let Some(dir) = checked_out(repo, branch) {
-        anyhow::bail!("{branch} is checked out in {}, so jazari doesn't move it", dir.display());
-    }
-    run(repo, &["update-ref", "-m", "jazari: update from the base branch", &format!("refs/heads/{branch}"), new, old]).map(|_| ())
+    set_branch(repo, branch, new, Some(old), "jazari: update from the base branch")
 }
 
 /// A file's text at a revision, if it is there.
@@ -448,6 +485,32 @@ pub mod tests {
         assert!(again.join("app.rs").exists());
         assert!(import_bundle(&r, &bundle, "main").is_err(), "a bundle can't write the base branch");
         assert!(valid_branch("jazari/task-12") && !valid_branch("jazari/task-") && !valid_branch("refs/heads/main"));
+        std::fs::remove_dir_all(r.with_extension("work")).ok();
+        std::fs::remove_dir_all(r).ok();
+    }
+
+    #[test]
+    fn a_fetched_bundle_moves_no_branch_until_it_is_set_from_the_expected_commit() {
+        let r = repo("fetch");
+        let base = head(&r, "main").unwrap();
+        let clone = r.with_extension("work").join("task-8");
+        clone_for_task(&r, &clone, "jazari/task-8", "main").unwrap();
+        commit(&clone, "a.txt", "a\n");
+        let bundle = work(&clone, "jazari/task-8", &base, "b.txt", "b\n");
+        let fetched = fetch_bundle(&r, &bundle, "jazari/task-8").unwrap();
+        assert_eq!(head(&r, "refs/heads/jazari/task-8"), None, "fetching moves no branch");
+        let subjects: Vec<String> = chain(&r, &base, &fetched).iter().map(|l| l.split_once(' ').unwrap().1.to_string()).collect();
+        assert_eq!(subjects, ["a.txt", "b.txt"], "oldest first");
+        let first = chain(&r, &base, &fetched)[0].split(' ').next().unwrap().to_string();
+        assert!(set_branch(&r, "jazari/task-8", &first, Some(&base), "t").is_err(), "a missing branch is not at that commit");
+        set_branch(&r, "jazari/task-8", &first, None, "t").unwrap();
+        assert!(set_branch(&r, "jazari/task-8", &fetched, None, "t").is_err(), "an existing branch is never created over");
+        assert!(set_branch(&r, "jazari/task-8", &fetched, Some(&base), "t").is_err(), "a branch that moved is never overwritten");
+        set_branch(&r, "jazari/task-8", &fetched, Some(&first), "t").unwrap();
+        assert_eq!(head(&r, "refs/heads/jazari/task-8").as_deref(), Some(fetched.as_str()));
+        assert!(fetch_bundle(&r, &bundle, "main").is_err() && set_branch(&r, "main", &fetched, None, "t").is_err(), "only task branches");
+        forget_fetched(&r, "jazari/task-8");
+        assert_eq!(head(&r, &fetched_ref("jazari/task-8")), None);
         std::fs::remove_dir_all(r.with_extension("work")).ok();
         std::fs::remove_dir_all(r).ok();
     }

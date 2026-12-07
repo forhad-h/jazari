@@ -686,6 +686,26 @@ recommended. If the last run ended without a clear error, it recommends trying a
 recommends smaller steps. A worker's own background agents can wake it after its report. jazari then keeps
 that report, so the run does not count as failed.
 
+**A run that stops before it finishes keeps its commits.** A run can reach its turn limit, crash, time out
+or fail. When the worker made commits before that, jazari keeps them on the task branch:
+1. jazari fetches the commits aside. The task branch does not move yet.
+2. jazari keeps the oldest commits up to the first commit that it can't keep. It can't keep a commit that
+   adds a credential or does not build on the branch.
+   - The kept commits can change `team/checks.sh` or `team/EGRESS`, like the commits of a run that finished.
+     Then the branch gets the full code review and security review, and the checks still come from `main`.
+   - The audit record, the task report and the next run's prompt name each of those two files that the kept
+     commits change.
+3. The branch moves to the last kept commit, but only if it still points where the run started. So jazari
+   never overwrites a branch that moved during the run.
+
+The next run of the task starts on top of these commits. Its prompt lists them and any commits that jazari
+did not keep. It also lists the open steps of the earlier run's to-do list, or the earlier run's last words.
+So the next run does not read the whole project again. A run with no commits changes nothing.
+
+A run can reach its turn limit. Then the next run of the task gets half as many turns again, at most 75.
+For example, it gets 45 turns instead of 30 on Max 5x. A task gets these extra turns only once, and no other
+failure gives extra turns. The task report shows the kept commits and the extra turns.
+
 **What jazari tries first.** When a task becomes blocked or fails, the supervisor first tries to
 help on its own. The supervisor does this when the dashboard is closed too. It runs only while the
 chat's automatic fixes are on (`chat_auto`, on by default):

@@ -127,6 +127,11 @@ pub struct Outcome {
     pub rejected: Option<Rejected>,
     /// The worker reported that it failed. A crash, a timeout or an error is not such a report.
     pub reported_failure: bool,
+    /// The run stopped because it reached its turn limit (`error_max_turns`).
+    pub turn_limit: bool,
+    /// What the run had not done yet when it stopped without its report: the open steps of its
+    /// own to-do list, else its last words. Worker text, cut short.
+    pub left: Option<String>,
 }
 
 /// What Claude Code refused before a run started.
@@ -184,6 +189,8 @@ impl Outcome {
             refused: Vec::new(),
             rejected: None,
             reported_failure: false,
+            turn_limit: false,
+            left: None,
         }
     }
 }
@@ -466,12 +473,18 @@ pub struct Reader {
     /// cached reads). Only the final `result` line adds up the run, so these count a run that
     /// stops before it.
     usage: std::collections::HashMap<String, (i64, i64, i64)>,
+    /// The steps of the run's latest to-do list (`TodoWrite`) that were not completed.
+    open_steps: Option<Vec<String>>,
+    /// The run's last text to the reader.
+    last_text: Option<String>,
 }
 
 /// The most refusals a run records.
 const MAX_REFUSED: usize = 20;
 /// The most lines of plain output a run keeps.
 const MAX_PLAIN: usize = 20;
+/// The most open to-do steps a run keeps.
+const MAX_OPEN_STEPS: usize = 10;
 
 impl Reader {
     pub fn new(workdir: &str) -> Reader {
@@ -528,6 +541,15 @@ impl Reader {
                 if let (Some(id), Some(tool)) = (b["id"].as_str(), b["name"].as_str()) {
                     self.calls.insert(id.to_string(), (tool.to_string(), b["input"].clone()));
                 }
+                if b["name"] == "TodoWrite"
+                    && let Some(todos) = b["input"]["todos"].as_array()
+                {
+                    let open = todos.iter().filter(|t| t["status"] != "completed").filter_map(|t| t["content"].as_str()).map(|t| crate::hook::truncate(t, 160));
+                    self.open_steps = Some(open.take(MAX_OPEN_STEPS).collect());
+                }
+            }
+            if let Some(text) = blocks.iter().rev().find(|b| b["type"] == "text").and_then(|b| b["text"].as_str()).filter(|t| !t.trim().is_empty()) {
+                self.last_text = Some(crate::hook::truncate(text.trim(), 400));
             }
         }
         if v["type"] == "user" && self.refused.len() < MAX_REFUSED {
@@ -557,6 +579,7 @@ impl Reader {
                 let kind = if is_limit(why, r["api_error_status"].as_u64()) { Kind::Limited } else { Kind::Failed };
                 let mut o = Outcome::new(kind, crate::hook::truncate(why, 300));
                 o.rejected = rejected(why, r["api_error_status"].as_u64()).filter(|_| kind == Kind::Failed);
+                o.turn_limit = r["subtype"] == "error_max_turns";
                 o
             }
             // A run cut off by the limit in the middle of its work can end as a plain reply that
@@ -618,6 +641,12 @@ impl Reader {
             } else if self.result.is_none() && out.kind != Kind::Limited {
                 out.counted = Some(ESTIMATED);
             }
+        }
+        if out.kind != Kind::Done && out.kind != Kind::Blocked {
+            out.left = match self.open_steps {
+                Some(steps) if !steps.is_empty() => Some(format!("The open steps of its to-do list:\n{}", steps.iter().map(|s| format!("- {s}")).collect::<Vec<_>>().join("\n"))),
+                _ => self.last_text.map(|t| format!("Its last words before it stopped: {t}")),
+            };
         }
         out.limits = self.limits;
         out.session = self.session;
@@ -946,8 +975,18 @@ pub mod tests {
         let about = json!({"type": "result", "subtype": "success", "is_error": false, "result": "Added the login rate limit."}).to_string();
         assert_eq!(read(&[about]).kind, Kind::Failed, "a reply about a rate limit is not a stop at the limit");
         let err = json!({"type": "result", "subtype": "error_max_turns", "is_error": false}).to_string();
-        let o = read(&[err]);
-        assert_eq!((o.kind, o.summary.as_str()), (Kind::Failed, "error_max_turns"));
+        let o = read(std::slice::from_ref(&err));
+        assert_eq!((o.kind, o.summary.as_str(), o.turn_limit), (Kind::Failed, "error_max_turns", true));
+        assert!(!read(&[]).turn_limit && !read(&[json!({"type": "result", "subtype": "success", "is_error": true, "result": "boom"}).to_string()]).turn_limit);
+        // What the run had left: the open steps of its latest to-do list, else its last words.
+        let said = |content: Value| json!({"type": "assistant", "message": {"role": "assistant", "content": content}}).to_string();
+        let todos = said(json!([{"type": "tool_use", "id": "t1", "name": "TodoWrite", "input": {"todos": [
+            {"content": "Add the e2e hook", "status": "completed"}, {"content": "Write the README", "status": "in_progress"}, {"content": "Run the checks", "status": "pending"}]}}]));
+        let words = said(json!([{"type": "text", "text": "Now I'll read the README."}]));
+        let o = read(&[todos.clone(), words.clone(), err.clone()]);
+        assert_eq!(o.left.as_deref(), Some("The open steps of its to-do list:\n- Write the README\n- Run the checks"));
+        assert_eq!(read(&[words.clone(), err]).left.as_deref(), Some("Its last words before it stopped: Now I'll read the README."));
+        assert_eq!(read(&[todos, words, result_line(json!({"status": "done", "summary": "Done."}))]).left, None, "a finished run has nothing left");
         assert_eq!(read(&[]).kind, Kind::Failed);
         let blocked = read(&[result_line(json!({"status": "blocked", "summary": "Need a key.", "needs_founder": "Which SMS provider?"}))]);
         assert_eq!((blocked.kind, blocked.needs_founder.map(|a| a.question)), (Kind::Blocked, Some("Which SMS provider?".to_string())));

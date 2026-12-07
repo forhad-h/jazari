@@ -69,6 +69,15 @@ impl Plan {
     }
 }
 
+/// The most turns that a retry after the turn limit can get, on any plan.
+pub const MAX_RETRY_TURNS: u32 = 75;
+
+/// The turns of the one retry that a task gets after a run that reached its turn limit: half as
+/// many again as `max_turns`, up to [`MAX_RETRY_TURNS`], and never fewer than `max_turns`.
+pub fn retry_turns(max_turns: u32) -> u32 {
+    max_turns.saturating_add(max_turns / 2).min(MAX_RETRY_TURNS).max(max_turns)
+}
+
 /// The plan from `settings.json` (`jazari.plan`); Pro, the most careful, until one is set.
 pub fn plan() -> Plan {
     crate::settings::get("jazari").and_then(|j| j["plan"].as_str().and_then(Plan::parse)).unwrap_or(Plan::Pro)
@@ -681,6 +690,9 @@ mod tests {
             assert_eq!((p.reserve_5h, p.reserve_7d), (30.0, 25.0), "{plan:?}");
         }
         assert!(Plan::Pro.profile().max_turns < Plan::Max20.profile().max_turns);
+        let retry: Vec<u32> = Plan::ALL.iter().map(|p| retry_turns(p.profile().max_turns)).collect();
+        assert_eq!(retry, [22, 45, 75], "half as many again, up to the hard maximum");
+        assert_eq!((retry_turns(100), retry_turns(0)), (100, 0), "never fewer than the plan's own turns");
     }
 
     fn limits(five: f64, seven: f64, seven_resets: f64) -> Limits {

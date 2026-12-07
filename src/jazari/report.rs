@@ -275,6 +275,13 @@ fn meaning(e: &Entry) -> String {
         "card.dropped" => format!("card C{} was not sent, because the task was answered first", short("card")),
         k if k.starts_with("message.") => format!("message M{}: {} ({})", short("message"), short("status"), short("detail")),
         "stage.skipped" => "stage skipped: the branch moved after it was queued".into(),
+        "task.kept" => {
+            let protected: Vec<String> = d["protected"].as_array().map(Vec::as_slice).unwrap_or_default().iter().filter_map(|f| f.as_str()).map(|f| one_line(f, 40)).collect();
+            let files = if protected.is_empty() { String::new() } else { format!("; they change the protected file(s) {}, so the branch gets the full review", protected.join(", ")) };
+            format!("kept {} commit(s) of a run that did not finish on {}, at {}{files}", short("commits"), short("branch"), short("new"))
+        }
+        "task.kept_refused" => format!("did not keep commits of a run that did not finish: {}", short("why")),
+        "task.more_turns" => format!("this run got {} turns instead of {}, once, because the run before it reached its turn limit", short("turns"), short("usual")),
         other => one_line(other, 40),
     }
 }
@@ -766,6 +773,15 @@ mod tests {
         log("task.auto_answer", json!({ "task": 1, "question": "Which store?", "answer": "Redis" }));
         log("task.end", json!({ "task": 1, "outcome": "done", "summary": summary }));
         s
+    }
+
+    #[test]
+    fn kept_commits_name_the_protected_files_they_change() {
+        let e = |data: Value| Entry { n: 1, ts: 0.0, kind: "task.kept".into(), data, hash: String::new() };
+        let plain = meaning(&e(json!({"task": 1, "branch": "jazari/task-1", "new": "c2", "commits": 2, "protected": []})));
+        assert_eq!(plain, "kept 2 commit(s) of a run that did not finish on jazari/task-1, at c2");
+        let named = meaning(&e(json!({"task": 1, "branch": "jazari/task-1", "new": "c2", "commits": 2, "protected": ["team/checks.sh", "team/EGRESS"]})));
+        assert!(named.ends_with("they change the protected file(s) team/checks.sh, team/EGRESS, so the branch gets the full review"), "{named}");
     }
 
     #[test]
