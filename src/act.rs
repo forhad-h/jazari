@@ -1016,7 +1016,7 @@ fn acting(sub: &str, args: &[&str]) -> Option<&'static str> {
         "context" if has("--warn") => Some("changes the handoff warning"),
         "context" if has("--block") => Some("changes when a session must hand off"),
         "context" if has("--allow") => Some("lets a session keep working past the context block"),
-        "usage-guard" if has("--warn") || has("--block") || has("--reserve") => Some("changes the usage limit guard"),
+        "usage-guard" if !crate::usage_guard::reads_only(args) => Some("changes the usage limit guard"),
         "retention" if args.iter().any(|a| !a.starts_with('-')) => Some("changes how long usage history is kept"),
         "handoff" if has("--close") || has("--auto-close") => Some("ends a session after the handoff"),
         "handoff" if has("--session") => Some("hands off a session other than this one"),
@@ -1206,6 +1206,14 @@ mod tests {
             assert!(asks(cmd), "{cmd}");
         }
         assert!(!asks("jazari build desk"), "showing the setting only reads");
+    }
+
+    #[test]
+    fn every_change_of_the_usage_guard_is_asked_about() {
+        for cmd in ["jazari watch usage-guard --handoff-left 2000000", "jazari watch usage-guard --cancel 1fe6aa00", "jazari watch usage-guard --resume off"] {
+            assert!(asks(cmd), "{cmd}");
+        }
+        assert!(!asks("jazari watch usage-guard --format json"), "a read");
     }
 
     #[test]

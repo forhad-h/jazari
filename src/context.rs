@@ -368,7 +368,8 @@ fn is_jazari_read(cmd: &str, me: &Me) -> bool {
         other => other,
     };
     match sub {
-        Some("context" | "usage-guard") => !cmd.contains("--warn") && !cmd.contains("--block") && !cmd.contains("--reserve"),
+        Some("usage-guard") => crate::usage_guard::reads_only(&words.collect::<Vec<_>>()),
+        Some("context") => !cmd.contains("--warn") && !cmd.contains("--block") && !cmd.contains("--reserve"),
         Some("status" | "system" | "say") => true,
         _ => false,
     }
@@ -691,6 +692,17 @@ mod tests {
         assert_eq!(block_decision(&bash("jazari watch context --allow s1"), "s1", 95.0, 90, &dir, "jazari"), None);
         assert!(block_decision(&bash("./jazari.sh watch context"), "s1", 95.0, 90, &dir, "jazari").is_some());
         for no in ["cargo build", "jazari watch context --block off", "jazari watch usage-guard --reserve 0", "git commit -m x", "git diff --output=x", "git status; rm x", "jazari watch clean --run"] {
+            assert!(block_decision(&bash(no), "s1", 95.0, 90, &dir, "jazari").is_some(), "{no}");
+        }
+    }
+
+    #[test]
+    fn only_a_read_of_the_usage_guard_runs_past_the_block() {
+        let dir = std::env::temp_dir().join(format!("jazari-allowed-guard-{}", std::process::id()));
+        for ok in ["jazari watch usage-guard", "jazari watch usage-guard --format json"] {
+            assert_eq!(block_decision(&bash(ok), "s1", 95.0, 90, &dir, "jazari"), None, "{ok}");
+        }
+        for no in ["jazari watch usage-guard --handoff-left 2000000", "jazari watch usage-guard --cancel 1fe6aa00", "jazari watch usage-guard --resume off", "jazari watch usage-guard --format json --handoff-left=1"] {
             assert!(block_decision(&bash(no), "s1", 95.0, 90, &dir, "jazari").is_some(), "{no}");
         }
     }

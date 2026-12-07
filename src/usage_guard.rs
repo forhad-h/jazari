@@ -53,6 +53,17 @@ pub struct UsageGuardArgs {
     format: Format,
 }
 
+/// Whether `jazari watch usage-guard` with these arguments only shows the setting: no argument, or
+/// only `--format` and its value. Every other argument changes something.
+pub fn reads_only(args: &[&str]) -> bool {
+    let mut after_format = false;
+    args.iter().all(|a| {
+        let ok = after_format || *a == "--format" || a.starts_with("--format=");
+        after_format = *a == "--format";
+        ok
+    })
+}
+
 pub fn run(a: UsageGuardArgs) -> anyhow::Result<()> {
     if let Some(session) = a.cancel {
         println!("{}", crate::after_reset::cancel(&session)?);
