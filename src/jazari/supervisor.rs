@@ -27,6 +27,7 @@
 //! Every judgment is recorded per role and prompt version. A role that keeps failing evaluation
 //! moves up to the plan's lead model.
 
+use super::asks;
 use super::card::Card;
 use super::ci::{self, GitHub};
 use super::desk;
@@ -383,12 +384,31 @@ fn allowed(d: &Deps, repo: &Path, base: &str) -> Vec<String> {
 /// Records each host the proxy refused during the run, and asks the founder once per product and
 /// host whether to allow it.
 fn refused_hosts(d: &Deps, task: &Task, since: f64) {
-    for host in (d.denied)(&task.product, since) {
+    let hosts = (d.denied)(&task.product, since);
+    for host in &hosts {
         (d.audit)("egress.denied", json!({ "task": task.id, "product": task.product, "role": task.role, "host": host }));
-        let card = Card::new("🌐", format!("Task #{} tried to reach {host}", task.id), format!("The proxy refused it. To allow it for {}, add `{host}` to `{}`.", task.product, super::egress::FILE))
-            .why("Each allowed host is a way for code and data to leave the container, so only you add one.");
+        let card = Card::new("🌐", format!("Allow `{host}` for {}?", task.product), format!("Task #{} tried to reach it, and the proxy refused it.", task.id))
+            .why("Each allowed host is a way for code and data to leave the container, so only you add one.")
+            .detail(format!("To allow it, add `{host}` to `{}` on the base branch. Until then it stays blocked, and the task can fail again.", super::egress::FILE));
         once(d, &format!("egress:{}:{host}", task.product), &card); // push: a worker needs a host that only the founder can allow
     }
+    if !hosts.is_empty() {
+        // A fix that keeps failing offers to allow these hosts.
+        let _ = d.store.put(&refused_key(&task.product, &worker::branch(task)), &hosts.join("\n"));
+    }
+}
+
+fn refused_key(product: &str, branch: &str) -> String {
+    format!("refused-hosts:{product}:{branch}")
+}
+
+/// The hosts that the proxy refused during the runs of a branch and that are still not allowed.
+fn refused_now(d: &Deps, task: &Task, branch: &str) -> Vec<String> {
+    let Some(list) = d.store.get(&refused_key(&task.product, branch)).ok().flatten() else { return Vec::new() };
+    let Some(repo) = d.store.product(&task.product).ok().flatten().map(|p| PathBuf::from(p.repo)) else { return Vec::new() };
+    let Ok(base) = d.repo.default_branch(&repo) else { return Vec::new() };
+    let allowed = allowed(d, &repo, &base);
+    list.lines().filter(|h| !h.is_empty() && !allowed.iter().any(|a| a == h)).map(String::from).collect()
 }
 
 // ---------- the harness's own checks ----------
@@ -1399,11 +1419,10 @@ fn fix(d: &Deps, task: &Task, branch: &str, title: &str, findings: &str) -> anyh
     // The branch's evaluated result counts each fix round as rework.
     d.store.add_rework(branch)?;
     if round >= MAX_ROUNDS {
-        let q = format!("`{branch}` failed its checks or reviews {round} times. Latest: {}", crate::hook::truncate(findings, 500));
-        d.store.wait_for_founder(id, Some(&q), None, (d.now)())?;
-        let card = Card::new("❓", format!("#{id} {}: still failing", feature(title)), format!("It failed its checks or reviews {round} times. The team needs your guidance."))
-            .why(crate::hook::truncate(findings, 400))
-            .reply(format!("/answer {id} <what to do>"));
+        // The full findings stay in the task's brief. The question shows what failed in a few lines.
+        let ask = asks::fix_question(id, round, findings, &refused_now(d, task, branch));
+        d.store.wait_for_founder(id, Some(&ask.stored()), None, (d.now)())?;
+        let card = ask.card("❓", id, &format!("Task: {}", feature(title)), format!("tap a button, or /answer {id} <hint for the team>"));
         say(d, &card); // push: a task keeps failing, and the team needs the founder's guidance
     }
     Ok(id)
@@ -1578,7 +1597,7 @@ fn effect_of(o: &Outcome, run: i64, asked_before: Option<&str>) -> Option<(&'sta
         Kind::Done => Some(("changed", format!("run {run} finished the work"))),
         Kind::Blocked if !hollow(o) && o.approval.is_some() => Some(("changed", format!("run {run} went on, and now asks for an approval"))),
         Kind::Blocked if !hollow(o) => {
-            let now_asked = o.needs_founder.as_ref().map(|a| a.stored()).unwrap_or_else(|| o.summary.clone());
+            let now_asked = o.needs_founder.as_ref().map(|a| asks::Question::from_worker(a).stored()).unwrap_or_else(|| o.summary.clone());
             Some(match asked_before {
                 Some(q) if ledger::same_question(q, &now_asked) => ("no_effect", format!("run {run} asked the same question again and changed nothing")),
                 _ => ("changed", format!("run {run} went on, and asks a new question")),
@@ -1727,12 +1746,8 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
             s.set_status(task.id, "blocked", Some(&o.summary), None, now)?;
             if let Some((kind, detail)) = &o.approval {
                 s.wait_for_founder(task.id, None, Some(&format!("{kind}: {detail}")), now)?;
-                let card = Card::new("🔐", format!("#{} needs your approval", task.id), format!("It wants to {kind}: {detail}"))
-                    .why(o.summary.clone())
-                    .detail(format!("Task: {}", task.title))
-                    .task(task.id)
-                    .question(format!("{kind}: {detail}"))
-                    .actions(vec![("✅ Approve".into(), format!("/approve {}", task.id)), ("❌ Deny".into(), format!("/deny {}", task.id))]);
+                let stored = format!("{kind}: {detail}");
+                let card = asks::approval(&stored, &o.summary).card(task.id, &stored).detail(format!("Task #{}: {}", task.id, task.title));
                 say(d, &card); // push: a deploy, spend or contact waits for the founder's approval
             } else {
                 let ask = o.needs_founder.clone().unwrap_or_else(|| worker::Ask { question: o.summary.clone(), ..Default::default() });
@@ -1746,7 +1761,8 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
                     summary: &o.summary,
                     answered: task.auto_answers,
                 });
-                s.wait_for_founder_on(task.id, Some(&ask.stored()), None, ask.hard_line, now)?;
+                let question = asks::Question::from_worker(&ask);
+                s.wait_for_founder_on(task.id, Some(&question.stored()), None, ask.hard_line, now)?;
                 if let routine::Verdict::Answer(label) = &routine {
                     // No push: the founder sees it on the dashboard and can change it with /answer.
                     s.auto_answer(task.id, label, now)?;
@@ -1755,18 +1771,13 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
                 }
                 if answers.len() >= STUCK_AFTER {
                     (d.audit)("task.stuck", json!({ "task": task.id, "answers": answers.len(), "summary": o.summary }));
-                    say(d, &stuck_card(task, o, &ask, &answers).question(ask.stored())); // push: the founder's answers did not unblock the task
+                    say(d, &stuck_card(task, o, &ask, &answers).question(question.stored())); // push: the founder's answers did not unblock the task
                     return end(d, task, o, branch);
                 }
                 if let routine::Verdict::Founder(r) = &routine {
                     (d.audit)("task.ask_founder", json!({ "task": task.id, "why": r.text() }));
                 }
-                let mut card = Card::new("❓", format!("#{} {}", task.id, task.title), ask.question.clone())
-                    .why(ask.why.clone())
-                    .choices(ask.options.clone(), ask.recommend.clone())
-                    .task(task.id)
-                    .question(ask.stored())
-                    .reply(if ask.options.is_empty() { format!("/answer {} <your answer>", task.id) } else { format!("tap a button, or /answer {} <your answer>", task.id) });
+                let mut card = question.card("❓", task.id, &format!("Task #{}: {}", task.id, task.title), if ask.options.is_empty() { format!("/answer {} <your answer>", task.id) } else { format!("tap a button, or /answer {} <your answer>", task.id) });
                 if let Some(last) = answers.last() {
                     let text = crate::hook::truncate(last, 120);
                     card = card.detail(match &effect {
@@ -1793,14 +1804,9 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
             let why = o.summary.clone();
             let attempts = s.bump_attempts(task.id)?;
             if attempts >= MAX_ATTEMPTS {
-                let ask = failed_ask(attempts, &why);
+                let ask = failed_ask(task.id, attempts, &why);
                 s.wait_for_founder(task.id, Some(&ask.stored()), None, now)?;
-                let card = Card::new("⛔", format!("#{} {}: failed {attempts} times", task.id, task.title), ask.question.clone())
-                    .why(ask.why.clone())
-                    .choices(ask.options.clone(), ask.recommend.clone())
-                    .task(task.id)
-                    .question(ask.stored())
-                    .reply(format!("tap a button, or /answer {} <what the team should do next>", task.id));
+                let card = ask.card("⛔", task.id, &format!("Task: {}", task.title), format!("tap a button, or /answer {} <what the team should do next>", task.id));
                 say(d, &card); // push: a task is set aside until the founder says how to go on
             } else {
                 s.set_status(task.id, "queued", Some(&why), None, now)?;
@@ -1826,7 +1832,7 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
 /// The question for a task that failed [`MAX_ATTEMPTS`] times: what happened, and three ways to
 /// go on. A run that ended without a clear error is often a one-off, so trying again comes first.
 /// Otherwise smaller steps come first, because the same work failed every time.
-fn failed_ask(attempts: i64, why: &str) -> worker::Ask {
+fn failed_ask(id: i64, attempts: i64, why: &str) -> asks::Question {
     let choice = |label: &str, effect: &str| super::card::Choice { label: label.into(), effect: effect.into() };
     let options = vec![
         choice("Try again", "The team runs the task again as it is."),
@@ -1840,13 +1846,21 @@ fn failed_ask(attempts: i64, why: &str) -> worker::Ask {
     } else {
         ("Smaller steps".to_string(), format!("The same work failed {attempts} times, so a smaller step is more likely to pass."))
     };
-    worker::Ask {
-        question: format!("This task failed {attempts} times in a row, and jazari stopped retrying it. How should the team go on?"),
-        why: format!("The last run ended like this: {why}"),
-        options,
+    // The full reason stays in the task's summary.
+    let last = why.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let mut q = asks::Question {
+        decision: format!("Task #{id} failed {attempts} times in a row, and jazari stopped retrying it. How should the team go on?"),
+        why: format!("The last run ended like this: {}", crate::hook::truncate(last, 160)),
+        failed: Vec::new(),
+        choices: options,
         recommend: Some(recommend),
-        hard_line: false,
+    };
+    // Recommended first.
+    if let Some(i) = q.recommend.as_ref().and_then(|(r, _)| q.choices.iter().position(|c| c.label == *r)) {
+        let first = q.choices.remove(i);
+        q.choices.insert(0, first);
     }
+    q
 }
 
 /// Copies the founder's replies into the audit record. The CLI, the bridge and the dashboard store
@@ -2564,6 +2578,55 @@ mod tests {
         assert!(w.runner.of("claude").iter().all(|e| !e.command.contains(&"--allowedTools".to_string())), "no evaluator ran");
     }
 
+    fn failing_log(n: i32) -> (i32, String) {
+        (1, format!("exit code 1\nTAP version 13\nok 1 - lint\n  ---\n  duration_ms: 4.2\n  ...\nnot ok {n} - the k6 download is allowed\n  ---\n  duration_ms: 3.1\n  ...\nnot ok {n} - the k6 download is allowed\n"))
+    }
+
+    #[test]
+    fn a_fix_that_keeps_failing_asks_one_short_question_and_keeps_the_log_in_its_brief() {
+        let w = World::new(vec![done(json!({})), done(json!({})), done(json!({})), done(json!({}))]);
+        w.runner.checks.borrow_mut().extend((1..=3).map(failing_log));
+        w.add("Build login");
+        for _ in 0..3 {
+            w.tick();
+        }
+        let blocked = w.store.tasks(None, 50).unwrap().into_iter().find(|t| t.status == "blocked").expect("the third fix waits");
+        assert_eq!(blocked.round, MAX_ROUNDS);
+        let q = blocked.question.unwrap();
+        assert!(q.starts_with(&format!("Task #{} keeps failing its checks (3 tries). How should the team go on?\nWhy: ", blocked.id)), "{q}");
+        assert!(q.contains("\nFailed:\n- not ok 3 - the k6 download is allowed\n- `team/checks.sh` exited with code 1\n1. Try again: "), "{q}");
+        assert!(!q.contains("duration_ms") && !q.contains("TAP version") && q.lines().count() <= 8, "{q}");
+        assert!(blocked.brief.contains("duration_ms"), "the full log stays in the brief");
+        let text = w.last();
+        assert!(text.starts_with(&format!("❓ Task #{} keeps failing its checks (3 tries)", blocked.id)) && text.contains("What failed:\n- not ok 3") && text.contains("Options:\n  1. Try again"), "{text}");
+        assert!(text.contains(&format!("/answer {} <hint for the team>", blocked.id)) && !text.contains("duration_ms"), "{text}");
+    }
+
+    #[test]
+    fn a_refused_host_that_is_not_allowed_yet_is_offered_first_when_a_fix_keeps_failing() {
+        let w = World::new(vec![done(json!({})), done(json!({})), done(json!({})), done(json!({}))]);
+        *w.refused.borrow_mut() = vec!["dl.k6.io".into()];
+        w.runner.checks.borrow_mut().extend((1..=3).map(failing_log));
+        w.add("Build login");
+        for _ in 0..3 {
+            w.tick();
+        }
+        let q = w.store.tasks(None, 50).unwrap().into_iter().find(|t| t.status == "blocked").and_then(|t| t.question).unwrap();
+        assert!(q.contains("\nWhy: The team cannot fix it alone: the proxy refused `dl.k6.io`"), "{q}");
+        assert!(q.contains("\n1. Allow `dl.k6.io`: ") && q.contains("\n2. Try again: ") && q.ends_with("Recommended: Allow `dl.k6.io`"), "{q}");
+        // Once the host is allowed on the base branch, it is not offered again.
+        let w = World::new(vec![done(json!({})), done(json!({})), done(json!({})), done(json!({}))]);
+        w.repo.shown.borrow_mut().insert("main:team/EGRESS".into(), "dl.k6.io\n".into());
+        *w.refused.borrow_mut() = vec!["dl.k6.io".into()];
+        w.runner.checks.borrow_mut().extend((1..=3).map(failing_log));
+        w.add("Build login");
+        for _ in 0..3 {
+            w.tick();
+        }
+        let q = w.store.tasks(None, 50).unwrap().into_iter().find(|t| t.status == "blocked").and_then(|t| t.question).unwrap();
+        assert!(!q.contains("Allow `dl.k6.io`") && q.contains("1. Try again"), "{q}");
+    }
+
     #[test]
     fn a_missing_checks_script_is_required_for_code_but_not_for_docs_and_no_commits_means_nothing_to_judge() {
         let w = World::new(vec![done(json!({}))]);
@@ -2999,7 +3062,7 @@ mod tests {
         w.tick();
         assert_eq!(w.store.task(a).unwrap().unwrap().approval.as_deref(), Some("deploy: Deploy v1 to fly.io"));
         let (text, buttons) = w.sent.borrow().last().unwrap().clone();
-        assert!(text.starts_with(&format!("🔐 #{a} needs your approval\nIt wants to deploy: Deploy v1 to fly.io")) && buttons == 3, "{text}");
+        assert!(text.starts_with("🔐 The team wants to deploy: Deploy v1 to fly.io. Approve it?") && text.contains(&format!("Task #{a}: Ship v1")) && buttons == 3, "{text}");
         assert_eq!(w.tick(), Tick::Idle);
     }
 
@@ -3063,9 +3126,9 @@ mod tests {
         let first = w.add("Pay");
         w.tick();
         assert!(w.allowed.borrow()[0].contains(&"api.stripe.com".to_string()), "the base branch's EGRESS reaches the proxy");
-        let pushes = |w: &World| w.sent.borrow().iter().filter(|(t, _)| t.contains("tried to reach paste.ee")).count();
+        let pushes = |w: &World| w.sent.borrow().iter().filter(|(t, _)| t.contains("Allow `paste.ee` for")).count();
         assert_eq!(pushes(&w), 1);
-        assert!(w.sent.borrow().iter().any(|(t, _)| t.starts_with(&format!("🌐 Task #{first} tried to reach paste.ee"))));
+        assert!(w.sent.borrow().iter().any(|(t, _)| t.starts_with("🌐 Allow `paste.ee` for shop?") && t.contains(&format!("Task #{first} tried to reach it"))));
         w.add("Pay again");
         w.tick();
         assert_eq!(pushes(&w), 1, "the same host is pushed once per product");
@@ -3100,13 +3163,13 @@ mod tests {
         w.tick();
         let t = w.store.task(risky).unwrap().unwrap();
         assert_eq!((t.status.as_str(), t.answered_by), ("blocked", None));
-        assert!(w.last().starts_with(&format!("❓ #{risky} Helpers")), "{}", w.last());
+        assert!(w.last().starts_with("❓ Which name for the helper module?") && w.last().contains(&format!("Task #{risky}: Helpers")), "{}", w.last());
         assert!(w.audit.borrow().iter().any(|k| k == "task.ask_founder"));
         w.store.set_auto_answers("shop", false).unwrap();
         let off = w.add("More helpers");
         w.tick();
         assert_eq!(w.store.task(off).unwrap().unwrap().status, "blocked");
-        assert!(w.last().starts_with(&format!("❓ #{off} More helpers")), "{}", w.last());
+        assert!(w.last().starts_with("❓ Which name for the helper module?") && w.last().contains(&format!("Task #{off}: More helpers")), "{}", w.last());
     }
 
     #[test]
@@ -3120,7 +3183,7 @@ mod tests {
         }
         w.tick();
         assert_eq!(w.store.task(id).unwrap().unwrap().status, "blocked");
-        assert!(w.last().starts_with(&format!("❓ #{id} Helpers")), "{}", w.last());
+        assert!(w.last().starts_with("❓ Which name for the helper module?") && w.last().contains(&format!("Task #{id}: Helpers")), "{}", w.last());
     }
 
     #[test]
@@ -3138,7 +3201,7 @@ mod tests {
         let q = w.store.task(id).unwrap().unwrap().question.unwrap();
         assert!(q.contains("\n1. Try again: ") && q.contains("\n2. Smaller steps: ") && q.contains("\n3. Explain the blocker: "), "{q}");
         assert!(q.ends_with("Recommended: Try again"), "a run without a result is likely a one-off: {q}");
-        assert!(failed_ask(3, "cargo test failed: 2 tests").stored().ends_with("Recommended: Smaller steps"));
+        assert!(failed_ask(1, 3, "cargo test failed: 2 tests").stored().ends_with("Recommended: Smaller steps"));
         w.paused.set(true);
         assert_eq!(w.tick(), Tick::Paused);
     }
@@ -3213,7 +3276,7 @@ mod tests {
         assert!(!w.last().contains("reached the task"), "{}", w.last());
         answer("EU");
         w.tick();
-        assert!(w.last().starts_with(&format!("❓ #{id}")), "{}", w.last());
+        assert!(w.last().starts_with("❓ ") && w.last().contains(&format!("Task #{id}:")), "{}", w.last());
         assert!(!w.audit.borrow().iter().any(|k| k == "task.stuck"));
     }
 
@@ -3564,7 +3627,7 @@ mod tests {
         w.now.set(w.now.get() + 60.0);
         w.tick();
         assert_eq!(w.sent.borrow().len(), 1);
-        assert!(w.last().starts_with(&format!("❓ #{id} SMS login")));
+        assert!(w.last().starts_with("❓ Twilio or MessageBird?") && w.last().contains(&format!("Task #{id}: SMS login")), "{}", w.last());
         let card = ledger::card(&w.store, waiting[0].id).unwrap().unwrap();
         assert_eq!((card.chat_message_id, card.tries), (Some(501), 2), "the message id is kept for edits");
         w.now.set(w.now.get() + 3600.0);
@@ -3581,7 +3644,7 @@ mod tests {
         w.down.set(true);
         w.add("Pay");
         w.tick();
-        let pushes = |w: &World| w.sent.borrow().iter().filter(|(t, _)| t.contains("tried to reach paste.ee")).count();
+        let pushes = |w: &World| w.sent.borrow().iter().filter(|(t, _)| t.contains("Allow `paste.ee` for")).count();
         assert_eq!(pushes(&w), 0);
         w.down.set(false);
         w.now.set(w.now.get() + 60.0);
