@@ -107,6 +107,7 @@ pub const NOT_CONFIRMED: &str = "Not done: Touch ID or the password was not conf
 pub fn floor(spec: &ActionSpec, args: &Args) -> Tier {
     let autonomous = spec.name == "mode" && args.get("mode").is_some_and(|m| m == "autonomous");
     let line_autonomous = spec.name == "mode" && args.get("line").is_some_and(|l| l.to_ascii_lowercase().split_whitespace().last() == Some("autonomous"));
+    // Stopping the supervisor is tier 2 even with no task waiting: the gate can't see the queue.
     if autonomous || line_autonomous || matches!(spec.name, "close" | "supervisor.stop") {
         return Tier::Two;
     }

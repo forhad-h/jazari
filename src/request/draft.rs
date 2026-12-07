@@ -173,6 +173,7 @@ fn question(d: &Draft, slot: Slot, env: &Env) -> (String, Vec<(String, String)>)
         (_, Slot::Mode) => ("Which mode: normal stops after your tasks, autonomous keeps improving the product?".into(), choices(Slot::Mode.choices())),
         (_, Slot::Plan) => ("Which plan?".into(), choices(Slot::Plan.choices())),
         (_, Slot::Sort) => ("Sort by what?".into(), choices(Slot::Sort.choices())),
+        (_, Slot::Period) => ("Which period?".into(), choices(Slot::Period.choices())),
         (_, Slot::Reply) => ("What is your answer: yes, always or no?".into(), choices(&["yes", "always", "no"])),
         _ => (format!("What is the {}?", slot.key()), Vec::new()),
     }
@@ -239,6 +240,7 @@ fn check(slot: Slot, value: &str, env: &Env) -> Result<String, String> {
         Slot::Mode => one_of("a mode"),
         Slot::Plan => one_of("a plan"),
         Slot::Sort => one_of("a way to sort"),
+        Slot::Period => one_of("a period"),
         Slot::Duration => {
             let ok = value.len() > 1 && matches!(value.chars().last(), Some('m' | 'h' | 'd')) && value[..value.len() - 1].chars().all(|c| c.is_ascii_digit());
             if ok { Ok(lower) } else { Err(format!("'{value}' is not a time such as 30m, 2h or 1d.")) }

@@ -547,6 +547,29 @@ impl BuildView {
         }
     }
 
+    /// Starts the stopped supervisor, which asks for Touch ID, or stops the running one at once.
+    /// The dashboard's gate asked before a stop. False when the supervisor is busy starting or
+    /// stopping, or is already in the state asked for.
+    pub(crate) fn set_supervisor(&mut self, on: bool) -> bool {
+        if self.job.is_some() {
+            return false;
+        }
+        match (self.supervisor(), on) {
+            (SupervisorState::Stopped, true) => self.start_supervisor(),
+            (SupervisorState::Running, false) => {
+                let tasks: Vec<i64> = self.snap.tasks.iter().filter(|t| t.status == "running").map(|t| t.id).collect();
+                self.stop_supervisor(tasks);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Whether the supervisor runs, so `S` asks to stop it.
+    pub(crate) fn supervisor_running(&self) -> bool {
+        self.supervisor() == SupervisorState::Running
+    }
+
     /// `S`: starts the stopped supervisor, or asks before it stops the running one.
     fn on_supervisor_key(&mut self) {
         if self.job.is_some() {
@@ -1677,8 +1700,11 @@ mod tests {
         let (run, _) = fake_runner(Presence::Confirmed);
         let (mut v, _, _) = BuildView::for_tests_with(snap(), true, run);
         assert_eq!(v.task().map(|t| t.id), Some(3), "an approval is selected");
+        assert!(!v.owns_keys(), "the dashboard's input field has the keys");
+        assert_eq!(v.selected_task(), Some(3));
         v.on_key(key('/'));
         assert!(v.line_open && v.asking());
+        assert!(v.owns_keys(), "the command line hides the dashboard's input field, so one text box shows");
         assert_eq!(v.line.line(), "/");
         assert_eq!(v.prompt(), "[shop] ");
         assert_eq!(v.keys()[0], ("enter", "run"));

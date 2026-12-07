@@ -54,7 +54,9 @@ impl App {
             (View::Build, Some(b)) => (b.selected_product(), b.selected_task()),
             _ => (None, None),
         };
-        Place { view: Some(self.request_view()), session: self.selected_session().map(|s| s.id.clone()), product, task }
+        // "this" is a session only where a session is selected or open.
+        let session = matches!(self.view, View::List | View::History).then(|| self.selected_session().map(|s| s.id.clone())).flatten();
+        Place { view: Some(self.request_view()), session, product, task }
     }
 
     /// The place for a request: the sessions in the list, and jazari's products and the real
@@ -413,9 +415,69 @@ impl App {
             }
             ("alerts.on" | "alerts.off", Some(_)) => {
                 self.alerts_on = action == "alerts.on";
-                match crate::settings::set_alerts(self.alerts_on) {
+                let saved = crate::settings::set_alerts(self.alerts_on);
+                // The settings view shows the new value.
+                if self.view == View::Settings {
+                    self.settings = Some(crate::settings_view::SettingsView::open());
+                }
+                match saved {
                     Ok(()) => Some(format!("Alerts are {}.", if self.alerts_on { "on" } else { "off" })),
                     Err(e) => Some(format!("Couldn't save the alerts setting: {e}")),
+                }
+            }
+            ("usage.period", _) => {
+                if self.view != View::Usage {
+                    self.view = View::Usage;
+                    self.usage.reload();
+                }
+                match args.get("period").and_then(|p| crate::usage::Period::named(p)) {
+                    Some(p) => {
+                        self.usage.set_period(p);
+                        Some(format!("The usage of the {}.", p.label()))
+                    }
+                    None => Some("Which period: week, month, quarter, year or all?".into()),
+                }
+            }
+            ("usage.resync", _) => {
+                if self.view != View::Usage {
+                    self.view = View::Usage;
+                    self.usage.reload();
+                }
+                self.usage.start_sync();
+                Some("Reading new transcripts into the usage history.".into())
+            }
+            ("disk.caches" | "disk.rescan", _) | ("disk.auto", Some(_)) => {
+                if self.view != View::Clean {
+                    let _ = self.run_window("view.disk", args, None);
+                }
+                let key = match action {
+                    "disk.caches" => KeyCode::Char('A'),
+                    "disk.rescan" => KeyCode::Char('R'),
+                    _ => KeyCode::Char('o'),
+                };
+                let auto_now = self.clean.as_ref().is_some_and(|c| c.auto);
+                let wanted = args.get("switch").map(|s| s == "on");
+                if (action != "disk.auto" || wanted != Some(auto_now))
+                    && let Some(c) = self.clean.as_mut()
+                {
+                    c.on_key(key);
+                }
+                match action {
+                    "disk.caches" if self.clean.as_ref().is_some_and(|c| c.confirm.is_some()) => Some("The caches are ticked. Press y to remove them, or any other key to keep them.".into()),
+                    "disk.caches" => Some("There is nothing to free yet: the scan may still run. Ask again in a moment.".into()),
+                    "disk.rescan" => Some("Scanning the disk again.".into()),
+                    _ => Some(format!("Automatic cleanup is {}.", if self.clean.as_ref().is_some_and(|c| c.auto) { "on" } else { "off" })),
+                }
+            }
+            ("supervisor.start" | "supervisor.stop", Some(_)) => {
+                if self.view != View::Build {
+                    self.open_build();
+                }
+                let on = action == "supervisor.start";
+                match self.build.as_mut().map(|b| b.set_supervisor(on)) {
+                    Some(true) if on => Some("Starting the supervisor. Confirm it with Touch ID or your password.".into()),
+                    Some(true) => Some("Stopping the supervisor after the running tasks.".into()),
+                    _ => Some(format!("The supervisor is already {}, or busy.", if on { "running" } else { "stopped" })),
                 }
             }
             ("mouse.toggle", Some(_)) => {

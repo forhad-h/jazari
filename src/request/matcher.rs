@@ -331,8 +331,10 @@ fn score(spec: &'static ActionSpec, toks: &[Token], d: &Details, left: &[String]
         }
     }
     let mut best = (0.0_f64, false);
+    let fixed: Vec<&str> = spec.slots.iter().chain(spec.extra).flat_map(|s| s.choices().iter().copied()).collect();
     for phrase in spec.phrases {
-        let p = words(phrase);
+        // A phrase word that is a slot's value ("all" in "all time") is a detail, as in the text.
+        let p: Vec<String> = words(phrase).into_iter().filter(|w| !fixed.contains(&w.as_str())).collect();
         if p.is_empty() {
             continue;
         }
@@ -495,6 +497,15 @@ mod tests {
             ("free disk space", View::List, "view.disk"),
             ("help", View::List, "help"),
             ("open build", View::List, "view.build"),
+            ("last week", View::Usage, "usage.period"),
+            ("all time", View::Usage, "usage.period"),
+            ("resync", View::Usage, "usage.resync"),
+            ("free the caches", View::Disk, "disk.caches"),
+            ("turn auto-clean off", View::Disk, "disk.auto"),
+            ("stop the supervisor", View::Build, "supervisor.stop"),
+            ("start the supervisor", View::Build, "supervisor.start"),
+            ("turn alerts on", View::Settings, "alerts.on"),
+            ("plan max20", View::Settings, "plan"),
         ];
         for (text, view, want) in cases {
             assert_eq!(one(text, *view).0, *want, "{text:?}");

@@ -38,6 +38,8 @@ pub enum Slot {
     Sort,
     /// An answer to a session's waiting prompt: yes, always, no, or an option's number.
     Reply,
+    /// How far back the usage history looks.
+    Period,
 }
 
 impl Slot {
@@ -58,6 +60,7 @@ impl Slot {
             Slot::Plan => "plan",
             Slot::Sort => "sort",
             Slot::Reply => "reply",
+            Slot::Period => "period",
         }
     }
 
@@ -68,6 +71,7 @@ impl Slot {
             Slot::Mode => &["normal", "autonomous"],
             Slot::Plan => &["pro", "max5", "max20"],
             Slot::Sort => &["status", "project", "context", "time", "tokens"],
+            Slot::Period => &["week", "month", "quarter", "year", "all"],
             _ => &[],
         }
     }
@@ -263,6 +267,13 @@ const OWN: &[ActionSpec] = &[
     w("list.jazari", "show or hide jazari's own rows", &["hide jazari", "show jazari", "jazari rows", "show workers", "hide workers"], &[View::List], &[], &[], Change, Reach::Window),
     w("list.sort", "sort the session list", &["sort", "sort by", "sort list"], &[View::List], &[], &[Sort], Change, Reach::Window),
     w("list.reverse", "reverse the sort", &["reverse sort", "reverse the sort", "reverse"], &[View::List], &[], &[], Change, Reach::Window),
+    w("usage.period", "show the usage of the last week, month, quarter or year, or of all time", &["usage last", "show last", "last", "period", "usage for", "all time"], &[View::Usage], &[], &[Period], Read, Reach::Window),
+    w("usage.resync", "read new transcripts into the usage history now", &["resync", "sync usage", "refresh usage", "resync usage"], &[View::Usage], &[], &[], Read, Reach::Window),
+    w("disk.caches", "tick the caches that rebuild themselves, then ask before removing them", &["free caches", "clean caches", "remove caches", "tier a"], &[View::Disk], &[], &[], Read, Reach::Window),
+    w("disk.rescan", "scan the disk again", &["rescan", "rescan disk", "scan disk"], &[View::Disk], &[], &[], Read, Reach::Window),
+    w("disk.auto", "turn automatic cleanup on or off", &["auto clean", "auto-clean", "automatic cleanup"], &[View::Disk], &[], &[Switch], Change, Reach::Window),
+    w("supervisor.start", "start the supervisor, which starts the queued tasks", &["start supervisor", "run supervisor", "supervisor on"], &[View::Build], &[], &[], Act, Reach::Window),
+    w("supervisor.stop", "stop the supervisor after the running tasks", &["stop supervisor", "supervisor off", "halt supervisor"], &[View::Build], &[], &[], Destroy, Reach::Window),
     w("aliases.forget", "forget the phrases jazari learned", &["forget my phrases", "forget phrases", "clear phrases"], &[], &[], &[], Change, Reach::Computer),
     w("app.quit", "quit the dashboard", &["quit", "exit", "close jazari"], &[View::List], &[], &[], Read, Reach::Window),
 ];

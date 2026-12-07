@@ -59,6 +59,18 @@ impl Period {
         }
     }
 
+    /// The period that a request names: week, month, quarter, year or all.
+    pub fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "week" => Period::Week,
+            "month" => Period::Month,
+            "quarter" => Period::Quarter,
+            "year" => Period::Year,
+            "all" => Period::All,
+            _ => return None,
+        })
+    }
+
     /// Every period has per-day totals, since the day counter outlives the retention.
     fn shift(self, delta: isize) -> Self {
         let i = Self::ORDER.iter().position(|p| *p == self).unwrap_or(0) as isize;
@@ -221,7 +233,7 @@ impl Usage {
         self.period.label()
     }
 
-    fn set_period(&mut self, period: Period) {
+    pub(crate) fn set_period(&mut self, period: Period) {
         self.period = period;
         self.day = None;
         self.session_idx = 0;

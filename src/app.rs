@@ -1903,6 +1903,15 @@ impl App {
     /// A key for the open window itself: its own keys in window focus, or every key while its own
     /// text box or question is open.
     fn view_key(&mut self, key: KeyEvent) -> Action {
+        // `S` starts or stops the supervisor through the gate, which asks first.
+        if self.view == View::Build
+            && key.code == KeyCode::Char('S')
+            && self.build.as_ref().is_some_and(|b| !b.owns_keys())
+        {
+            let running = self.build.as_ref().is_some_and(|b| b.supervisor_running());
+            self.send_request(if running { "stop the supervisor" } else { "start the supervisor" });
+            return Action::None;
+        }
         // The Build view gets every key first, so its input box can take `q` and the other letters.
         if self.view == View::Build
             && let Some(build) = self.build.as_mut()
