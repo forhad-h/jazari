@@ -6,6 +6,14 @@ GitHub release. Keep each bullet to one short line.
 ## Unreleased
 
 - Every key works on a laptop keyboard without PgUp, PgDn, Home, End, Delete or F keys: `J`/`K` scroll boxes, `g`/`G` jump to the top or the bottom, `shift+↑↓` scrolls while you type, and `ctrl+a`, `ctrl+e` and `ctrl+d` edit a text box
+- Desk hours (`jazari build desk`, Settings): on your own account, jazari starts only urgent work while you work at the desk
+- Outside desk hours, jazari works up to 95% of each usage window, and it times its night work so that a fresh 5-hour window starts at desk start
+- jazari keeps 7-day room for the office days left before the window resets, from your own measured use per office day (15% until it knows)
+- `--override today|on` lets jazari work in desk hours too; `/limits` says when the override is on
+
+
+## Unreleased
+
 - At the usage block, jazari now refuses only heavy work: builds, test runs, installs, containers, new subagents and web research. Small steps go on until the handoff reserve; then only reading, searching and the handoff run
 - `jazari watch usage-guard --reserve <points>` sets the handoff reserve (default 1 point, plus 3 minutes of use at the current rate); also in Settings
 - A limit reset on claude.ai ends the usage block at the next status line report, and sessions that stopped at the limit go on without waiting for the old reset time
