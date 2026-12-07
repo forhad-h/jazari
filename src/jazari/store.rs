@@ -229,6 +229,11 @@ CREATE TABLE IF NOT EXISTS gate_events (
     at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS gate_events_of ON gate_events(session, kind, at);
+CREATE TABLE IF NOT EXISTS totp_used (
+    step INTEGER PRIMARY KEY,
+    request TEXT NOT NULL,
+    at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS chat_links (
     bot TEXT NOT NULL DEFAULT 'default',
     chat_message_id INTEGER NOT NULL,

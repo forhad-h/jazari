@@ -64,6 +64,7 @@ mod store;
 mod system;
 mod term;
 mod terminal;
+mod totp;
 mod transcript;
 mod ui;
 mod update;

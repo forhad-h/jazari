@@ -802,6 +802,27 @@ pub fn gate_event_once(store: &Store, session: &str, kind: &str, since: f64, now
     )? == 1)
 }
 
+/// Marks the authenticator step `step` as used for `request` (see `totp::verify`). Returns None
+/// when it marked it now, or the request that used this step or a newer one already. One
+/// statement, so two processes can't both use the same code.
+pub fn claim_totp_step(store: &Store, step: u64, request: &str, now: f64) -> anyhow::Result<Option<String>> {
+    let c = store.conn();
+    let n = c.execute(
+        "INSERT INTO totp_used (step, request, at) SELECT ?1, ?2, ?3 WHERE NOT EXISTS (SELECT 1 FROM totp_used WHERE step >= ?1)",
+        params![step as i64, request, now],
+    )?;
+    if n == 1 {
+        return Ok(None);
+    }
+    Ok(Some(c.query_row("SELECT request FROM totp_used WHERE step >= ?1 ORDER BY step DESC LIMIT 1", [step as i64], |r| r.get(0))?))
+}
+
+/// Forgets the used authenticator steps, after a new secret replaces the old one.
+pub fn forget_totp_steps(store: &Store) -> anyhow::Result<()> {
+    store.conn().execute("DELETE FROM totp_used", [])?;
+    Ok(())
+}
+
 // ---------- cards: the outbox ----------
 
 /// A card jazari sends the founder, stored before it goes out.
@@ -1556,6 +1577,12 @@ mod tests {
         gate_event(&s, "s1", "dialog", 5.0).unwrap();
         assert_eq!(last_gate_event(&s, "s1", "dialog").unwrap(), Some(5.0));
         assert_eq!(last_gate_event(&s, "s1", "none").unwrap(), None);
+        assert_eq!(claim_totp_step(&s, 100, "M1", 1.0).unwrap(), None);
+        assert_eq!(claim_totp_step(&s, 100, "M2", 2.0).unwrap().as_deref(), Some("M1"), "a used step");
+        assert_eq!(claim_totp_step(&s, 99, "M2", 2.0).unwrap().as_deref(), Some("M1"), "an older step");
+        assert_eq!(claim_totp_step(&s, 101, "M2", 31.0).unwrap(), None, "the next step");
+        forget_totp_steps(&s).unwrap();
+        assert_eq!(claim_totp_step(&s, 50, "M3", 40.0).unwrap(), None, "after a reset");
         assert_eq!(text_hash("A  b"), text_hash("a b"));
         assert_eq!(short("3f2a91c0-aaaa"), "3f2a91c0");
         assert_eq!(short("abc"), "abc");
