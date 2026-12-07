@@ -80,7 +80,7 @@ Keys while you type (the default):
 - `↑↓` move the selection in the window. The field has one line, so it needs no arrows.
 - `→` with an empty field opens the selected session's details. `←` with an empty field goes back
   to the session list.
-- `ctrl+o` reads the selected session's last reply on the whole screen.
+- `ctrl+o` reads the selected session's last reply, as `o` does in the list.
 - `ctrl+y` copies the session name in quotes and its id, such as `"fix login" (1234…)`.
 - `ctrl+x` stops the selected session before its next tool call. It asks first, in the field,
   because one key is easy to press by mistake. The typed request `stop this` runs at once.
@@ -95,8 +95,9 @@ Single keys, after `esc` on an empty field (the field turns dim and says "type :
 
 - `↑↓`/`jk` select, and `g`/`G` jump to the first or the last session.
 - `enter` or `l` opens the selected session's screen, and `i` or `→` opens its details.
-- `o` reads the last reply, `y` copies the name and id, `x` stops the session, and `X` interrupts
-  it now. Both ask first.
+- `o` reads the last reply. In the list, the session box grows upward and shows all of it.
+  Then `J`/`K` scroll it, `y` copies it and `esc` closes it. `y` otherwise copies the name and id,
+  `x` stops the session, and `X` interrupts it now. Both ask first.
 - `r` answers the session's permission prompt, question or plan. For a jazari team row, `r`
   opens its oldest waiting question in the Build view.
 - `t` sends the session a message. `ctrl+v` in the message box pastes an image.

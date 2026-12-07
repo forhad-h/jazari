@@ -327,7 +327,10 @@ pub fn draw(f: &mut Frame, app: &App) {
     };
     let keys = match &app.reply {
         Some(reply) => {
-            crate::reply_view::draw(f, body, reply);
+            // In the list, the reply is already drawn in the session box.
+            if !reply_in_list(app) {
+                crate::reply_view::draw(f, body, reply, None);
+            }
             ranked(reply.keys())
         }
         None => keys,
@@ -866,25 +869,55 @@ fn draw_clean(f: &mut Frame, area: Rect, v: &crate::clean_view::CleanView, sys: 
     f.render_widget(Paragraph::new(out).wrap(Wrap { trim: false }), status);
 }
 
+/// Whether the open reply is drawn inside the list's session box.
+fn reply_in_list(app: &App) -> bool {
+    app.view == View::List && app.reply.is_some() && app.selected_session().is_some()
+}
+
 fn draw_list(f: &mut Frame, area: Rect, app: &App, listed: &[&Session]) {
-    let selected = app.selected_session();
+    let reply = app.reply.as_ref().filter(|_| reply_in_list(app));
+    let table = |f: &mut Frame, rect: Rect| {
+        if listed.is_empty() {
+            draw_empty(f, rect, app);
+        } else {
+            draw_table(f, rect, app, listed);
+        }
+    };
+    draw_list_parts(f, area, app.selected_session(), reply, app.system.as_ref(), table);
+}
+
+/// The list's three parts: the table, then below it the selected session's box and the machine's.
+/// The open `reply` replaces the session box and grows it upward, so it takes rows from the table
+/// and nothing is drawn over the table's header.
+fn draw_list_parts(
+    f: &mut Frame,
+    area: Rect,
+    selected: Option<&Session>,
+    reply: Option<&crate::reply_view::ReplyView>,
+    system: Option<&crate::system::Snapshot>,
+    table: impl FnOnce(&mut Frame, Rect),
+) {
     // Session info on the left, the machine on the right; the taller side sets the height.
     let session_rows = selected.map_or(0, |s| 5 + u16::from(s.flag.is_some()) + u16::from(s.said.is_some() || s.waiting > 0 || s.stop_requested || s.limit_resumed.is_some()));
-    let system_rows = app.system.as_ref().map_or(1, |s| 3 + u16::from(s.disk.is_some()) + u16::from(s.swap_total > 0));
-    let [table, bottom] =
-        Layout::vertical([Constraint::Min(4), Constraint::Length(2 + session_rows.max(system_rows))]).areas(area);
-    if listed.is_empty() {
-        draw_empty(f, table, app);
-    } else {
-        draw_table(f, table, app, listed);
-    }
+    let system_rows = system.map_or(1, |s| 3 + u16::from(s.disk.is_some()) + u16::from(s.swap_total > 0));
+    let natural = 2 + session_rows.max(system_rows);
+    // The open reply grows the session box to two thirds of the screen.
+    let height = if reply.is_some() { (area.height * 2 / 3).max(natural) } else { natural };
+    let [top, bottom] = Layout::vertical([Constraint::Min(4), Constraint::Length(height)]).areas(area);
+    table(f, top);
     match selected {
         Some(s) => {
-            let [details, system] = Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(bottom);
-            draw_details(f, details, s);
-            draw_system(f, system, app.system.as_ref());
+            let [details, machine] = Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(bottom);
+            match reply {
+                // The block above the reply is for a note on why the session stopped.
+                Some(reply) => crate::reply_view::draw(f, details, reply, None),
+                None => draw_details(f, details, s),
+            }
+            // The machine's box keeps its height at the bottom edge.
+            let rows = natural.min(machine.height);
+            draw_system(f, Rect { y: machine.y + machine.height - rows, height: rows, ..machine }, system);
         }
-        None => draw_system(f, bottom, app.system.as_ref()),
+        None => draw_system(f, bottom, system),
     }
 }
 
@@ -3322,6 +3355,44 @@ mod tests {
         assert!(row(MAIN_AGENT) < row("plan the cache"), "the main agent comes first");
         assert!(row("plan the cache") < row("map the store"), "newest subagent next");
         assert!(rows[row("Plan")].contains("running") && rows[row("Explore")].contains("done"));
+    }
+
+    #[test]
+    fn the_open_reply_grows_the_session_box_and_leaves_the_table_header_alone() {
+        use crate::model::{Event, EventKind, TokenUsage};
+        let mut s = Session::new("s1", 0.0);
+        s.cwd = "/work/shop".into();
+        let body: Vec<String> = (1..=60).map(|i| format!("Reply line {i}")).collect();
+        s.stats.timeline = vec![
+            Event { at: Some("2026-11-29T10:00:00Z".into()), kind: EventKind::Prompt("go".into()), tokens: TokenUsage::default() },
+            Event { at: Some("2026-11-29T10:09:00Z".into()), kind: EventKind::Response(format!("## Report\n{}", body.join("\n"))), tokens: TokenUsage::default() },
+        ];
+        let view = crate::reply_view::ReplyView::open(&s).unwrap();
+        for (w, h) in [(182, 37), (110, 33)] {
+            let draw_with = |reply: Option<&crate::reply_view::ReplyView>| {
+                screen(w, h, |f| {
+                    let table = |f: &mut Frame, rect: Rect| {
+                        f.render_widget(Block::bordered().title(" sessions ").title_bottom(" end of table "), rect);
+                        f.render_widget(Paragraph::new("NAME  STATUS  CONTEXT"), Rect { x: rect.x + 1, y: rect.y + 1, width: rect.width - 2, height: 1 });
+                    };
+                    draw_list_parts(f, f.area(), Some(&s), reply, None, table);
+                })
+            };
+            let closed = draw_with(None);
+            let open = draw_with(Some(&view));
+            assert!(open[0].contains("sessions") && open[1].contains("NAME  STATUS  CONTEXT"), "{w}x{h}: the table header is intact: {:?}", &open[..2]);
+            let left = |row: &String| row.chars().take(w as usize / 2).collect::<String>();
+            let right = |row: &String| row.chars().skip(w as usize / 2).collect::<String>();
+            let title = open.iter().position(|r| left(r).contains("Last reply")).expect("the box has the reply's title");
+            assert!(left(&open[title]).contains("esc") && left(&open[title]).contains("close"), "{w}x{h}: the title says how to close");
+            assert!(open[title - 1].contains("end of table"), "{w}x{h}: the box sits right under the table: {:?}", open[title - 1]);
+            assert!(left(&open[title + 1]).contains("Report"), "{w}x{h}: the reply starts in the box: {:?}", open[title + 1]);
+            assert!(open.iter().all(|r| !right(r).contains("Reply line") && !right(r).contains("Report")), "{w}x{h}: the reply stays in the left box");
+            assert!(title <= h as usize / 2, "{w}x{h}: the box grew upward to about two thirds of the screen");
+            assert!(view.max_scroll.get() > 0, "{w}x{h}: a long reply scrolls");
+            assert!(open.iter().any(|r| r.chars().nth(w as usize / 2 - 1) == Some('█')), "{w}x{h}: the scrollbar sits on the box's right edge");
+            assert!(open.len() == closed.len() && closed.iter().all(|r| !r.contains("Last reply")), "{w}x{h}: closed, the box is the session box");
+        }
     }
 
     fn list_keys() -> Vec<crate::keys::Key> {

@@ -1,4 +1,5 @@
-//! The selected session's last reply on the whole screen (`o`): what it wrote when its last turn
+//! The selected session's last reply (`o`), in the session box of the list grown upward, or on the
+//! whole screen from a session's own screens: what it wrote when its last turn
 //! ended, usually its report. It scrolls, `y` copies it and `t` opens the message box, so the next
 //! step can be sent from here. The text is taken when the view opens, so a newer reply doesn't
 //! move the page while it is read.
@@ -95,16 +96,29 @@ fn wrapped_rows(lines: &[Line], width: u16) -> usize {
     lines.iter().map(|l| l.width().div_ceil(room).max(1)).sum()
 }
 
-pub fn draw(f: &mut Frame, area: Rect, v: &ReplyView) {
+/// Draws the reply in `area`, a bordered box: the whole body of a screen, or the session box of
+/// the list grown upward. `why` is an optional block of lines above the reply, such as a note on
+/// why the session stopped; it scrolls with the reply.
+pub fn draw(f: &mut Frame, area: Rect, v: &ReplyView, why: Option<Vec<Line<'static>>>) {
     let when = v.at.as_deref().and_then(crate::ui::ago).map(|a| format!("· {a} ")).unwrap_or_default();
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(Color::Indexed(240)))
         .padding(Padding::horizontal(1))
-        .title(Line::from(vec![Span::raw(" Last reply ").fg(ACCENT).bold(), Span::styled(format!("· {} {when}", v.name), Style::new().fg(MUTED))]))
-        .title_bottom(Line::from(Span::styled(" y copy · t message · esc back ", Style::new().fg(MUTED))).alignment(Alignment::Right));
+        .title(Line::from(vec![
+            Span::raw(" Last reply ").fg(ACCENT).bold(),
+            Span::styled(format!("· {} {when}", v.name), Style::new().fg(MUTED)),
+            Span::styled("· J/K scroll · ", Style::new().fg(MUTED)),
+            Span::raw("esc").bold(),
+            Span::styled(" close ", Style::new().fg(MUTED)),
+        ]))
+        .title_bottom(Line::from(Span::styled(" y copy · t message ", Style::new().fg(MUTED))).alignment(Alignment::Right));
     let inner = block.inner(area);
-    let lines = crate::ui::markdown_lines(&v.text);
+    let mut lines = why.unwrap_or_default();
+    if !lines.is_empty() {
+        lines.push(Line::default());
+    }
+    lines.extend(crate::ui::markdown_lines(&v.text));
     let rows = wrapped_rows(&lines, inner.width);
     let max = rows.saturating_sub(inner.height as usize).min(u16::MAX as usize) as u16;
     v.max_scroll.set(max);
