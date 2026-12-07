@@ -1795,12 +1795,9 @@ fn explain_section(task: &Task) -> String {
     )
 }
 
-/// What a run found before it stopped without its report. That is its last words, or else the
-/// open steps of its to-do list.
+/// What a run found before it stopped without its report: its last words.
 fn finding(o: &Outcome) -> Option<String> {
-    let left = o.left.as_deref()?;
-    let words = left.strip_prefix("Its last words before it stopped: ").unwrap_or(left).trim();
-    (!words.is_empty()).then(|| words.to_string())
+    o.last_words.as_deref().map(str::trim).filter(|w| !w.is_empty()).map(String::from)
 }
 
 /// The question for a task whose "Explain the blocker" run reached its turn limit before its
@@ -5252,8 +5249,10 @@ mod tests {
 
     #[test]
     fn an_explain_the_blocker_run_is_told_to_report_at_once_and_its_last_words_reach_the_founder() {
+        // The run kept a to-do list, so its open steps are not its finding.
         let words = vec![
             limit_line(0.1, "allowed"),
+            json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "TodoWrite", "input": {"todos": [{"content": "Polish the note", "status": "pending"}]}}]}}).to_string(),
             json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Found it: main already adds the Node project, so the branch conflicts."}]}}).to_string(),
             json!({"type": "result", "subtype": "error_max_turns", "is_error": true, "session_id": "s-1"}).to_string(),
         ];
@@ -5267,7 +5266,8 @@ mod tests {
         assert!(!prompt.contains("# Smaller steps"));
         let t = w.store.task(id).unwrap().unwrap();
         assert_eq!((t.status.as_str(), t.attempts), ("blocked", 0));
-        assert!(t.question.unwrap().contains("Its last words: Found it: main already adds the Node project"));
+        let q = t.question.unwrap();
+        assert!(q.contains("Its last words: Found it: main already adds the Node project") && !q.contains("Polish the note"), "{q}");
         assert!(w.sent.borrow().iter().any(|(text, _)| text.contains("Found it")));
         assert!(w.records.borrow().iter().any(|(k, _)| k == "task.blocker_found"));
         // Another answer ends the section, and a written answer picks no option.

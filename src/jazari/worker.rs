@@ -132,6 +132,9 @@ pub struct Outcome {
     /// What the run had not done yet when it stopped without its report: the open steps of its
     /// own to-do list, else its last words. Worker text, cut short.
     pub left: Option<String>,
+    /// The run's last words when it stopped without its report, even when it kept a to-do list.
+    /// Worker text, cut short.
+    pub last_words: Option<String>,
 }
 
 /// What Claude Code refused before a run started.
@@ -191,6 +194,7 @@ impl Outcome {
             reported_failure: false,
             turn_limit: false,
             left: None,
+            last_words: None,
         }
     }
 }
@@ -643,6 +647,7 @@ impl Reader {
             }
         }
         if out.kind != Kind::Done && out.kind != Kind::Blocked {
+            out.last_words = self.last_text.clone();
             out.left = match self.open_steps {
                 Some(steps) if !steps.is_empty() => Some(format!("The open steps of its to-do list:\n{}", steps.iter().map(|s| format!("- {s}")).collect::<Vec<_>>().join("\n"))),
                 _ => self.last_text.map(|t| format!("Its last words before it stopped: {t}")),
@@ -985,6 +990,7 @@ pub mod tests {
         let words = said(json!([{"type": "text", "text": "Now I'll read the README."}]));
         let o = read(&[todos.clone(), words.clone(), err.clone()]);
         assert_eq!(o.left.as_deref(), Some("The open steps of its to-do list:\n- Write the README\n- Run the checks"));
+        assert_eq!(o.last_words.as_deref(), Some("Now I'll read the README."), "the last words are kept next to the open steps");
         assert_eq!(read(&[words.clone(), err]).left.as_deref(), Some("Its last words before it stopped: Now I'll read the README."));
         assert_eq!(read(&[todos, words, result_line(json!({"status": "done", "summary": "Done."}))]).left, None, "a finished run has nothing left");
         assert_eq!(read(&[]).kind, Kind::Failed);
