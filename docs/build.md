@@ -17,6 +17,7 @@ jazari build task "Add rate limiting to login" --role backend-engineer --priorit
 jazari build job red-team shop                                       # run a scheduled job now, as a normal task (alone: list the jobs)
 jazari build plan max5                                               # pro, max5 or max20: how hard it works
 jazari build limits --max-5h 40 --max-7d 30                          # cap jazari's share of the usage windows
+jazari build desk on                                                 # desk hours: no new work on your account 09:00–18:00 (UTC+6), Sun–Thu
 jazari build supervisor                                              # the supervisor; --once runs at most one task
 jazari build service install supervisor                              # macOS: run it in the background, from login
 jazari build status                                                  # products, tasks, usage, disk and memory (--format json)
@@ -464,6 +465,7 @@ and jazari says so when it builds that image.
 - When the next task would eat into the share kept for you, jazari sleeps until that window resets. On every plan, jazari keeps 30% of the 5-hour window for your own sessions.
   It also keeps 25% of the 7-day window for them.
   So it stops at 70% and 75% of the account's use. Bigger plans get more turns per task, not a smaller share.
+  Desk hours change these stops on your own account (see Desk hours).
 - It also sleeps if a window refused the run.
 - It sleeps when it is ahead of an even pace through the week. This weekly pace applies only when the work
   can't move to another token. That is the case with one token, or with automatic switching off (see Claude tokens).
@@ -511,6 +513,56 @@ jazari build limits --clear                    # remove all caps
   can go past a token cap, and the next task waits. The audit record gets `budget.overshoot` with the numbers.
 - When a cap stops work, the sleep reason names that cap. For example: "5-hour usage is 41%, and your 5-hour cap
   is 40%".
+
+**Desk hours.** Desk hours keep your own Claude account free for you while you work at the desk. They
+are off until you turn them on.
+
+```sh
+jazari build desk                                       # show the setting and what it does now
+jazari build desk on                                    # turn on: 09:00–18:00 at UTC+6, Sunday to Thursday
+jazari build desk --hours 09:00-18:00 --utc +6 --days sun-thu
+jazari build desk --override today                      # jazari works in desk hours until today's desk hours end
+jazari build desk --override on                         # jazari works in desk hours until you turn the override off
+jazari build desk --override off
+jazari build desk off
+```
+
+The rules count only on the account that your own sessions use. That account is the `default` token,
+or a token that you saved with `--mine`. Other accounts keep their own rules. With automatic switching on, jazari's work moves to
+them in desk hours.
+
+- In desk hours on an office day, jazari starts no new task on your account. A running task is never
+  stopped. Urgent work can still start. Urgent work is a fix that a branch needs before jazari can merge
+  it, and a task that you answered. Urgent work stays inside the plan's reserve. So it stops at 70% of
+  the 5-hour window and at 75% of the 7-day window. A task that waits shows the reason, for example
+  `#12 desk hours 09:00–18:00 (UTC+6): new work starts after 18:00`.
+- Outside desk hours, and all day on days off, jazari works up to 95% of each window. The plan's reserve
+  does not count then. The last 5% stays for help chat, Telegram replies and jazari's own model calls.
+  Your caps from `jazari build limits` still count when they are lower.
+- jazari times its night work so that a fresh 5-hour window starts at about desk start. A 5-hour window
+  starts at the first use after a reset, and it lasts 5 hours. So jazari starts no task in a window that
+  would still be open 15 minutes after desk start. When no window is open, it starts no task if the new
+  window would still be open then. A task can also open the next window. So in the last 30 minutes of a
+  window, jazari starts no task if the next window would be open at desk start. For example, take desk
+  hours from 09:00. A window that began at 04:00 resets at 09:00, so a task can start in it. A window
+  that began at 04:30 gets no new task.
+- jazari keeps part of the 7-day window for the office days that are left before that window resets. For
+  each of these days it keeps your use of one office day. A day that is only partly left counts as that
+  part. For example, with 2 office days left and 15% per day, jazari stops at 70% of the 7-day window.
+  The weekly pace does not count on your account then, because this share already spreads the week.
+- jazari learns your use per office day. In desk hours it reads the 7-day window from your sessions'
+  status line and from its own runs. Your use in one office day is how much the window grew in that day's
+  desk hours. jazari takes the 90th percentile of your last 30 office days and adds 3 points. So it also
+  covers a busy day. Until jazari has measured 5 office days, it keeps 15% per office day. jazari does not
+  measure a day without new use, or a day with the override on.
+- The override lets jazari work in desk hours too, for example while you watch its work. Then only the
+  95% stop and your caps count. New work does not wait for the end of desk hours. jazari does not time the
+  5-hour window, and it keeps no 7-day share. `--override today` ends when today's desk hours end. On a day off, it ends when the
+  next desk hours end. `--override 15:00` ends at 15:00 in the desk hours' time zone.
+- `/limits` and `jazari build limits` show what desk hours do now, and your use per office day.
+- The Settings view (`,`) has a Desk hours row. Enter steps through off, on, an override until today's
+  desk hours end, and an override with no end. Turning desk hours off or adding an override asks for
+  Touch ID or your password.
 
 **Scheduling by the token budget.** The token caps are jazari's budget. Before a task starts, jazari estimates
 what the task will cost. Then it starts only work that fits in the tokens that are left.
