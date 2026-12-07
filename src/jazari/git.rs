@@ -121,7 +121,13 @@ pub fn commits_ahead(repo: &Path, base: &str, rev: &str) -> usize {
 }
 
 pub fn changed_files(repo: &Path, base: &str, rev: &str) -> Vec<String> {
-    run(repo, &["diff", "--name-only", &format!("{base}...{rev}")]).map(|o| o.lines().map(String::from).collect()).unwrap_or_default()
+    try_changed_files(repo, base, rev).unwrap_or_default()
+}
+
+/// The files that `rev` changes from `base`. A rename lists both the old and the new path
+/// (`--no-renames`), so a check for a protected file also sees a file that was moved away.
+pub fn try_changed_files(repo: &Path, base: &str, rev: &str) -> anyhow::Result<Vec<String>> {
+    run(repo, &["diff", "--name-only", "--no-renames", &format!("{base}...{rev}")]).map(|o| o.lines().map(String::from).collect())
 }
 
 /// The lines added and removed from `base` to `rev`; binary files count none.

@@ -438,7 +438,7 @@ fn try_fix(h: &dyn Hands, trigger: &Trigger, task: i64, question: &str) -> anyho
         return Ok(Report::note(format!("Task #{id} of {} runs now, and the checks would restart its container. jazari leaves the branch of #{task} until it ends.", t.product)));
     }
     let base_head = git::head(&p.repo, &format!("refs/heads/{}", p.base)).ok_or_else(|| anyhow::anyhow!("{} isn't a branch", p.base))?;
-    let touched: Vec<String> = git::changed_files(&p.repo, &base_head, &head).into_iter().filter(|f| branch::PROTECTED.contains(&f.as_str())).collect();
+    let touched: Vec<String> = git::try_changed_files(&p.repo, &base_head, &head)?.into_iter().filter(|f| branch::PROTECTED.contains(&f.as_str())).collect();
     if !touched.is_empty() {
         return Ok(Report::note(format!("The branch of #{task} changes {}, so only you decide what happens to it.", touched.join(", "))));
     }

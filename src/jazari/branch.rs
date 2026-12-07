@@ -197,7 +197,7 @@ pub fn update(d: &Deps, task: i64, expected: &str) -> anyhow::Result<Update> {
         return Ok(Update::Changed { found: Some(now) });
     }
     let base_head = git::head(&p.repo, &format!("refs/heads/{}", p.base)).ok_or_else(|| anyhow::anyhow!("{} isn't a branch", p.base))?;
-    let touched: Vec<String> = git::changed_files(&p.repo, &base_head, expected).into_iter().filter(|f| PROTECTED.contains(&f.as_str())).collect();
+    let touched: Vec<String> = git::try_changed_files(&p.repo, &base_head, expected)?.into_iter().filter(|f| PROTECTED.contains(&f.as_str())).collect();
     if !touched.is_empty() {
         return Ok(Update::Protected(touched));
     }
@@ -436,6 +436,21 @@ pub(crate) mod tests {
             assert_eq!(w.with(|d| update(d, 1, &old)).unwrap(), Update::Protected(vec![file.to_string()]));
             assert_eq!(w.head("jazari/task-1"), old);
         }
+    }
+
+    #[test]
+    fn an_update_refuses_a_rename_of_the_checks_and_a_git_failure() {
+        let w = World::new("rename");
+        git(&w.repo, &["switch", "-q", "jazari/task-1"]);
+        git(&w.repo, &["mv", "team/checks.sh", "team/checks.old"]);
+        git(&w.repo, &["commit", "-qm", "move the checks"]);
+        git(&w.repo, &["switch", "-q", "main"]);
+        commit(&w.repo, "main.txt", "main\n");
+        let old = w.head("jazari/task-1");
+        assert_eq!(w.with(|d| update(d, 1, &old)).unwrap(), Update::Protected(vec![CHECKS.to_string()]), "a rename names the old path too");
+        assert_eq!(w.head("jazari/task-1"), old);
+        // When git can't list the changed files, nothing moves.
+        assert!(git::try_changed_files(&w.repo, "main", "no-such-rev").is_err());
     }
 
     #[test]
