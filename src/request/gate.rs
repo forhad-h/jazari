@@ -76,7 +76,7 @@ pub enum Group {
 }
 
 /// Mechanical work that can be undone, which the chat runs on its own while `chat_auto` is on.
-const AUTO_LIST: &[&str] = &["checks.run", "branch.update", "supervisor.wake", "service.restart"];
+const AUTO_LIST: &[&str] = &["checks", "branch.update", "supervisor.wake", "service.restart"];
 const SMALL: &[&str] = &["use", "ignore", "done", "feedback", "prefer", "forget", "top", "priority", "pause_task", "pause", "resume", "discuss"];
 const WORK: &[&str] = &["idea", "task", "job", "answer", "deny", "retry", "resume_task", "autoanswer", "ci", "mode", "supervisor.start", "new"];
 const STOPS: &[&str] = &["cancel", "supervisor.stop"];
@@ -478,13 +478,20 @@ mod tests {
 
     #[test]
     fn row_auto_runs_with_no_tap_only_while_the_list_is_on_and_only_at_the_computer() {
-        for name in ["checks.run", "branch.update", "supervisor.wake", "service.restart"] {
+        for name in ["checks", "branch.update", "supervisor.wake", "service.restart"] {
             let a = M { spec: spec_of(name, Risk::Act, Reach::Computer), ..m(name) };
             assert_eq!(asks(M { auto: true, ..a }.rule()), Ask::Nothing, "{name}");
             let a = M { spec: spec_of(name, Risk::Act, Reach::Computer), ..m(name) };
             assert_eq!(asks(a.rule()), Ask::Button, "{name}: with chat_auto off it asks");
             let a = M { spec: spec_of(name, Risk::Act, Reach::Computer), auto: true, ..m(name) }.from(From::Telegram);
             assert!(matches!(a.rule(), Ruling::Refuse(_)), "{name}: never from Telegram");
+        }
+        // The real rows of the registry are on the list: the `checks` command and `branch.update`.
+        for name in ["checks", "branch.update"] {
+            let spec = registry::find(name).unwrap_or_else(|| panic!("{name} has a registry row"));
+            assert_eq!(group(spec, &args(&[("task", "119")]), floor(spec, &Args::new(), true)), Some(Group::Auto), "{name}");
+            let p = M { spec, auto: true, ..m(name) }.with("task", "119");
+            assert_eq!(asks(p.rule()), Ask::Nothing, "{name} runs with no tap while chat_auto is on");
         }
         // A retry is auto only when the caller says it follows the chat's own branch update; it
         // runs with no tap then, even though a typed retry asks for Touch ID.
