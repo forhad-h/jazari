@@ -202,7 +202,7 @@ fn offers_try_again(question: &str) -> bool {
 
 /// A task that an auto retry can queue again: it failed, or it waits on a question that offers
 /// to try again. A task that waits for an approval, or that the founder cancelled, never is.
-fn stuck(t: &Task) -> bool {
+pub fn stuck(t: &Task) -> bool {
     match t.status.as_str() {
         "failed" => true,
         "blocked" => t.approval.is_none() && t.question.as_deref().is_some_and(offers_try_again),

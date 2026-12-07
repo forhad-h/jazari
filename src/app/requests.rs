@@ -232,11 +232,18 @@ impl App {
             self.take_turn(Turn::answer(if d.yes { format!("Added the standing rule: {rule}") } else { "OK. No rule was added.".to_string() }));
             return;
         }
-        match d.ask.held {
+        match d.ask.held.clone() {
             Some(key) => self.confirm_request(key, d.yes),
-            None => {
-                self.take_turn(Turn::answer("That question has nothing to run."));
+            // A diagnosis opens its asks with nothing held: the yes holds the action now.
+            None if !d.yes => {
+                self.take_turn(Turn::answer("OK. Nothing was done."));
             }
+            None => match crate::control::diagnose::hold_at_yes(&d.ask, &From::Dashboard, &self.request_env()) {
+                Ok(key) => self.confirm_request(key, true),
+                Err(why) => {
+                    self.take_turn(Turn::Refused { why });
+                }
+            },
         }
     }
 

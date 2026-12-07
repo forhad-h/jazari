@@ -595,7 +595,19 @@ fn decided(ops: &dyn Ops, decisions: &[crate::control::memory::Decision]) -> com
                 let _ = ops.take(key);
                 "OK. Nothing was done.".to_string().into()
             }
-            (None, true) => "Done.".to_string().into(),
+            // A yes to a standing rule added it already.
+            (None, true) if d.ask.action == crate::control::memory::RULE_ADD => "Done.".to_string().into(),
+            // A diagnosis opens its asks with nothing held: the yes holds the action now.
+            (None, true) => {
+                let remote = crate::request::paths::Remote::new(ops, crate::request::From::Telegram);
+                match crate::control::diagnose::hold_at_yes(&d.ask, &crate::request::From::Telegram, &remote) {
+                    Ok(key) => match ops.take(&key) {
+                        Ok(Some(h)) => crate::request::paths::confirmed(&h.text, Surface::Telegram, ops, None),
+                        _ => "That choice is too old or was already used. Ask again.".to_string().into(),
+                    },
+                    Err(why) => Err::<String, String>(why).into(),
+                }
+            }
             (None, false) => "OK. Nothing was done.".to_string().into(),
         };
         failed += usize::from(r.failed);
