@@ -104,6 +104,25 @@ fn checks_at(d: &Deps, p: &Place, task: i64, commit: &str) -> anyhow::Result<Che
     Ok(checks)
 }
 
+/// The result of a check as the founder reads it: passed or failed, and the end of the log.
+pub fn checked_text(c: &Checked) -> String {
+    let on = match &c.merged_with {
+        Some(base) => format!("{} ({}) with {} merged in", c.branch, git_short(&c.rev), git_short(base)),
+        None => format!("{} ({})", c.branch, git_short(&c.rev)),
+    };
+    let verdict = match (c.checks.passed, c.checks.missing) {
+        (_, true) => "No team/checks.sh on main or on the branch, so nothing ran".to_string(),
+        (true, _) => "The checks passed".to_string(),
+        (false, _) => "The checks failed".to_string(),
+    };
+    let tail: Vec<&str> = c.checks.log.lines().rev().take(20).collect::<Vec<_>>().into_iter().rev().collect();
+    if tail.is_empty() { format!("{verdict} on {on}.") } else { format!("{verdict} on {on}. The last lines:\n{}", tail.join("\n")) }
+}
+
+fn git_short(rev: &str) -> &str {
+    &rev[..rev.len().min(9)]
+}
+
 /// What [`check_branch`] found.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Checked {
@@ -118,7 +137,6 @@ pub struct Checked {
 /// Runs the base branch's `team/checks.sh` on a task's branch in the product's container, the
 /// same way as the supervisor does. With `merged`, the checks run on the merge of the base branch
 /// into the branch. Nothing is written to the branch.
-#[allow(dead_code)] // for `jazari build checks` and the chat's `checks` tool
 pub fn check_branch(d: &Deps, task: i64, merged: bool) -> anyhow::Result<Checked> {
     let (_, p) = place(d, task)?;
     if let Some(id) = running(d, &p.product)? {
@@ -162,7 +180,6 @@ pub enum Update {
 
 /// Merges the base branch into a task's branch and moves the branch, but only from `expected`.
 /// See the module notes for every condition. A refusal writes nothing.
-#[allow(dead_code)] // for the chat's automatic `branch.update`
 pub fn update(d: &Deps, task: i64, expected: &str) -> anyhow::Result<Update> {
     let (t, p) = place(d, task)?;
     anyhow::ensure!(git::valid_branch(&p.branch), "refusing to update {:?}: not a jazari task branch", p.branch);

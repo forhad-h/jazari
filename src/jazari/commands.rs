@@ -73,6 +73,9 @@ pub const SPECS: &[Spec] = &[
     spec("messages", "[id]", "your recent messages and what came of each; with an id, its full trail", "/messages 41", Scope::Both, "Follow"),
     spec("limits", "", "the usage, your caps, and whether jazari would start a task now", "/limits", Scope::Both, "Follow"),
     spec("report", "<task>", "what jazari did for a task, and why", "/report 12", Scope::Terminal, "Follow"),
+    spec("events", "[since]", "what changed in the team's work, newest last; with an id, the events after it", "/events", Scope::Terminal, "Follow"),
+    spec("checks", "<task> [merged]", "run main's checks on a task's branch in its container; merged: on main merged into it first", "/checks 119", Scope::Terminal, "Follow"),
+    spec("priority", "<task> <n>", "set a task's priority; a higher number starts first", "/priority 12 50", Scope::Terminal, "Queue"),
     spec("reports", "[product]", "the task reports, newest first", "/reports", Scope::Terminal, "Follow"),
     spec("team", "", "the roles, how their work fares, and the team retro", "/team", Scope::Terminal, "Follow"),
     spec("feedback", "[product|all] <text>", "tell the team how you like the work", "/feedback Keep the screen text short", Scope::Both, "Preferences"),
@@ -217,6 +220,12 @@ pub enum Command {
     Clean { free: bool },
     Report(i64),
     Reports(Option<String>),
+    /// `/events [since]`: the build events.
+    Events(Option<i64>),
+    /// `/checks <task> [merged]`: main's checks on a task's branch.
+    Checks { task: i64, merged: bool },
+    /// `/priority <task> <n>`.
+    Priority { task: i64, priority: i64 },
     Team,
     Ask(String),
     /// `/discuss [product|#task] [text]`: start or go on with a discussion.
@@ -276,6 +285,9 @@ impl Command {
             Command::Account(AccountCmd::Bots | AccountCmd::AddBot(_) | AccountCmd::BotToken(_) | AccountCmd::PairBot(_) | AccountCmd::UseBot(_) | AccountCmd::RemoveBot(_)) => "telegram",
             Command::Account(_) => "claude",
             Command::Report(_) => "report",
+            Command::Events(_) => "events",
+            Command::Checks { .. } => "checks",
+            Command::Priority { .. } => "priority",
             Command::Reports(_) => "reports",
             Command::Team => "team",
             Command::Ask(_) => "ask",
@@ -510,6 +522,21 @@ pub fn parse(text: &str, ctx: &Ctx) -> Command {
         "claude" => AccountCmd::parse_claude(rest).map_or_else(Command::Unknown, Command::Account),
         "telegram" => AccountCmd::parse_telegram(rest).map_or_else(Command::Unknown, Command::Account),
         "report" => number(rest).map_or_else(|| usage("report"), Command::Report),
+        "events" => match rest.trim().trim_start_matches("--since").trim() {
+            "" => Command::Events(None),
+            n => number(n).map_or_else(|| usage("events"), |id| Command::Events(Some(id))),
+        },
+        "checks" => match first_word(rest) {
+            (id, more) if number(id).is_some() && matches!(more.trim().trim_start_matches("--"), "" | "merged") => Command::Checks { task: number(id).unwrap_or_default(), merged: !more.trim().is_empty() },
+            _ => usage("checks"),
+        },
+        "priority" => {
+            let (id, n) = first_word(rest);
+            match (number(id), n.trim().parse::<i64>()) {
+                (Some(task), Ok(priority)) => Command::Priority { task, priority },
+                _ => usage("priority"),
+            }
+        }
         "reports" => Command::Reports(arg(rest)),
         "team" => Command::Team,
         "ask" if !rest.is_empty() => Command::Ask(rest.into()),
@@ -649,6 +676,22 @@ pub trait Ops {
         path.is_dir()
     }
     fn report(&self, task: i64) -> anyhow::Result<String>;
+    /// The build events after the event `since`, or the newest ones.
+    fn events(&self, since: Option<i64>) -> anyhow::Result<String> {
+        let _ = since;
+        anyhow::bail!("/events works only at your computer")
+    }
+    /// Runs the base branch's checks on a task's branch; with `merged`, on the base branch merged
+    /// into it. Nothing is written to the branch.
+    fn checks(&self, task: i64, merged: bool) -> anyhow::Result<String> {
+        let _ = (task, merged);
+        anyhow::bail!("/checks works only at your computer")
+    }
+    /// Sets a task's priority, with an entry for the audit record.
+    fn priority(&self, task: i64, priority: i64) -> anyhow::Result<String> {
+        let _ = (task, priority);
+        anyhow::bail!("/priority works only at your computer")
+    }
     fn reports(&self, product: Option<&str>) -> anyhow::Result<String>;
     fn team(&self) -> anyhow::Result<String>;
     /// Sorts a plain message with one model call; `question` forces a question (`/ask`).
@@ -921,6 +964,9 @@ fn run(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> Result<St
         Command::Account(a) => done(ops.accounts(&a)),
         Command::Clean { free } => done(ops.clean(free).map(|(text, _)| text)),
         Command::Report(task) => done(ops.report(task)),
+        Command::Events(since) => done(ops.events(since)),
+        Command::Checks { task, merged } => done(ops.checks(task, merged)),
+        Command::Priority { task, priority } => done(ops.priority(task, priority)),
         Command::Reports(p) => done(ops.reports(p.as_deref())),
         Command::Team => done(ops.team()),
         Command::Ask(q) => Ok(answer_of(ops.sort(&q, true))),
@@ -1252,6 +1298,12 @@ fn stop_worker(t: &store::Task) -> anyhow::Result<()> {
     workers::stop(&logs, &w, &run.session, &run.path, &workers::docker_restart, workers::STOP_WAIT)
 }
 
+/// A warning after a new task's reply when an open task of the same product looks like it
+/// (`dupes.rs`), on its own line; empty when none does.
+fn duplicate_note(store: &store::Store, product: &str, title: &str, id: i64) -> String {
+    super::dupes::open_like(store, product, title, Some(id)).ok().and_then(|like| super::dupes::warning(&like)).map_or_else(String::new, |w| format!("\n{w}"))
+}
+
 /// The store key of the current product.
 pub(crate) const CURRENT: &str = "current_product";
 
@@ -1329,8 +1381,9 @@ impl Ops for Machine {
     }
 
     fn idea(&self, product: &str, text: &str) -> anyhow::Result<String> {
-        let id = super::queue_idea(&super::open()?, product, text)?;
-        Ok(format!("Idea queued as task #{id}: the Chief of Staff turns it into a plan and the first tasks."))
+        let store = super::open()?;
+        let id = super::queue_idea(&store, product, text)?;
+        Ok(format!("Idea queued as task #{id}: the Chief of Staff turns it into a plan and the first tasks.{}", duplicate_note(&store, product, text, id)))
     }
 
     fn new_product(&self, name: &str, idea: &str) -> anyhow::Result<String> {
@@ -1343,8 +1396,9 @@ impl Ops for Machine {
     }
 
     fn task(&self, product: &str, title: &str) -> anyhow::Result<String> {
-        let id = super::queue_task(&super::open()?, product, title, "engineer", 0, "")?;
-        Ok(format!("Queued task #{id}."))
+        let store = super::open()?;
+        let id = super::queue_task(&store, product, title, "engineer", 0, "")?;
+        Ok(format!("Queued task #{id}.{}", duplicate_note(&store, product, title, id)))
     }
 
     fn run_job(&self, product: &str, job: &str) -> anyhow::Result<String> {
@@ -1487,6 +1541,25 @@ impl Ops for Machine {
         // of their own.
         anyhow::ensure!(!cmd.terminal_only(), "run `{}` in a terminal: it reads a secret or waits for a code", cmd.cli());
         super::run_account(cmd)
+    }
+
+    fn events(&self, since: Option<i64>) -> anyhow::Result<String> {
+        let store = super::open()?;
+        let events = match since {
+            Some(id) => super::feed::after(&store, id, 50)?,
+            None => super::feed::recent(&store, 30)?,
+        };
+        Ok(if events.is_empty() { "No build events yet.".into() } else { events.iter().map(|e| format!("{:>5} {}", e.id, e.line())).collect::<Vec<_>>().join("\n") })
+    }
+
+    fn checks(&self, task: i64, merged: bool) -> anyhow::Result<String> {
+        let checked = super::with_deps(|d| super::branch::check_branch(d, task, merged))??;
+        Ok(super::branch::checked_text(&checked))
+    }
+
+    fn priority(&self, task: i64, priority: i64) -> anyhow::Result<String> {
+        let c = super::open()?.set_priority(task, priority, "founder", crate::now())?;
+        Ok(format!("Task #{}: priority {} → {}. A higher number starts first.", c.task, c.from, c.to))
     }
 
     fn report(&self, task: i64) -> anyhow::Result<String> {
@@ -1835,6 +1908,15 @@ pub(crate) mod tests {
         fn report(&self, t: i64) -> anyhow::Result<String> {
             self.note(format!("report {t}"))
         }
+        fn events(&self, since: Option<i64>) -> anyhow::Result<String> {
+            self.note(format!("events {since:?}"))
+        }
+        fn checks(&self, t: i64, merged: bool) -> anyhow::Result<String> {
+            self.note(format!("checks {t} merged={merged}"))
+        }
+        fn priority(&self, t: i64, n: i64) -> anyhow::Result<String> {
+            self.note(format!("priority {t} {n}"))
+        }
         fn reports(&self, p: Option<&str>) -> anyhow::Result<String> {
             self.note(format!("reports {p:?}"))
         }
@@ -2033,6 +2115,27 @@ pub(crate) mod tests {
     fn action(command: &str, args: &[(&str, &str)]) -> Option<Verdict> {
         let args = args.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         Some(Verdict { kind: Kind::Action, answer: String::new(), task: None, product: None, action: Some(classify::Action { command: command.into(), args }) })
+    }
+
+    #[test]
+    fn priority_checks_and_events_parse_and_stay_out_of_telegram() {
+        let ops = FakeOps { ctx: ctx(&["shop"], Some("shop")), ..Default::default() };
+        let p = |t: &str| parse(t, &ops.ctx);
+        assert_eq!(p("/priority 12 50"), Command::Priority { task: 12, priority: 50 });
+        assert_eq!(p("/checks 119"), Command::Checks { task: 119, merged: false });
+        assert_eq!(p("/checks 119 merged"), Command::Checks { task: 119, merged: true });
+        assert_eq!(p("/events"), Command::Events(None));
+        assert_eq!(p("/events 40"), Command::Events(Some(40)));
+        for bad in ["/priority 12", "/priority x 3", "/checks", "/checks 1 now", "/events x"] {
+            assert!(matches!(p(bad), Command::Unknown(_)), "{bad}");
+        }
+        let term = |t: &str| reply(p(t), Surface::Terminal, &ops, false);
+        assert!(!term("/priority 12 50").failed && !term("/checks 119 merged").failed && !term("/events 40").failed);
+        assert_eq!(*ops.log.borrow(), ["priority 12 50", "checks 119 merged=true", "events Some(40)"]);
+        for line in ["/priority 12 50", "/checks 119", "/events"] {
+            assert!(reply(p(line), Surface::Telegram, &ops, false).failed, "{line} is not offered from Telegram");
+        }
+        assert_eq!(ops.log.borrow().len(), 3);
     }
 
     /// An instruction from Telegram never reaches a session that the founder started by hand.

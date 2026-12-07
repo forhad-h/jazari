@@ -22,6 +22,9 @@ jazari build supervisor                                              # the super
 jazari build service install supervisor                              # macOS: run it in the background, from login
 jazari build status                                                  # products, tasks, usage, disk and memory (--format json)
 jazari build tasks                                                   # the queue, and what waits for you (--format json); a branch behind main says so
+jazari build events [--since <id>] [--follow]                        # what changed in the team's work: status changes, duplicate tasks, priority changes
+jazari build checks <task> [--merged]                                # run main's team/checks.sh on a task's branch in its container; changes nothing
+jazari build priority <task> <n>                                     # a higher number starts first; the audit record keeps the change
 jazari build cancel 12                                               # cancel a task; a running task's worker stops
 jazari build retry 12                                                # queue a failed or cancelled task again
 jazari build top 12                                                  # move a queued task to the top of its product's queue

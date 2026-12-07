@@ -434,6 +434,8 @@ fn gated(cmd: &JazariCmd) -> Option<Gated> {
         JazariCmd::Deny { task, said } => g(Action::Deny { task: *task }, format!("/deny {task}"), said),
         JazariCmd::Cancel { task, said } => g(Action::Cancel { task: *task }, format!("/cancel {task}"), said),
         JazariCmd::Top { task, said } => g(Action::Top { task: *task }, format!("/top {task}"), said),
+        // A priority only reorders the queue, like `top`.
+        JazariCmd::Priority { task, priority, said } => g(Action::Top { task: *task }, format!("/priority {task} {priority}"), said),
         JazariCmd::PauseTask { task, said } => g(Action::PauseTask { task: *task }, format!("/pause_task {task}"), said),
         JazariCmd::ResumeTask { task } => g(Action::ResumeTask { task: *task }, format!("/resume_task {task}"), &none),
         JazariCmd::Close { product } => g(Action::Close { product: product.clone() }, format!("/close {product}"), &none),

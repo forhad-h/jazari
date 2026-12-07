@@ -114,6 +114,7 @@ such as \"start a new product called notes: a private notes app\". From any term
 Commands by group:
   Sessions:     link, note, stop, inbox, confirm, refuse, thread, totp, pin, away, lock, unlock
   Your own Claude Code sessions: handoff
+  Branches and the queue: checks, priority, events
 
 The other build commands, such as `jazari build new` and `jazari build task`, still work for one
 release. They are hidden from this list: ask for the same thing in plain English.";

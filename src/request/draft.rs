@@ -175,6 +175,7 @@ fn question(d: &Draft, slot: Slot, env: &Env) -> (String, Vec<(String, String)>)
         (_, Slot::Sort) => ("Sort by what?".into(), choices(Slot::Sort.choices())),
         (_, Slot::Period) => ("Which period?".into(), choices(Slot::Period.choices())),
         (_, Slot::Reply) => ("What is your answer: yes, always or no?".into(), choices(&["yes", "always", "no"])),
+        ("priority", Slot::Value) => (format!("What priority should task #{} get? A higher number starts first.", arg("task")), Vec::new()),
         (action, Slot::Value) => super::settings::question(action),
         _ => (format!("What is the {}?", slot.key()), Vec::new()),
     }

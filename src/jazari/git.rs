@@ -131,6 +131,22 @@ pub fn diff_lines(repo: &Path, base: &str, rev: &str) -> usize {
         .unwrap_or_default()
 }
 
+/// The diff from `base` to `rev` (`git diff base...rev`), for one file when `path` names it. The
+/// path comes after `--`, so it can't be read as an option.
+pub fn diff(repo: &Path, base: &str, rev: &str, path: Option<&str>) -> anyhow::Result<String> {
+    let range = format!("{base}...{rev}");
+    let mut args = vec!["diff", "--no-color", "--no-ext-diff", range.as_str()];
+    if let Some(p) = path {
+        args.extend(["--", p]);
+    }
+    run(repo, &args)
+}
+
+/// `git diff --stat` from `base` to `rev`.
+pub fn diff_stat(repo: &Path, base: &str, rev: &str) -> anyhow::Result<String> {
+    run(repo, &["diff", "--stat", "--no-color", &format!("{base}...{rev}")])
+}
+
 pub fn log(repo: &Path, base: &str, rev: &str) -> Vec<String> {
     run(repo, &["log", "--format=%h %s", "--no-decorate", &format!("{base}..{rev}")]).map(|o| o.lines().map(String::from).collect()).unwrap_or_default()
 }

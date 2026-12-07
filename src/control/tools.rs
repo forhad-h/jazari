@@ -7,10 +7,12 @@
 //!   doesn't start with `-` ([`RelPath`]).
 //! - Every result is redacted (`telegram::redact`), capped, and fenced as untrusted data with a
 //!   fence that the text can't close ([`fenced`]).
-//! - The tools that need git facts, build events or the duplicate check come from other parts of
-//!   jazari. Until a [`Facts`] backs them, they answer [`NOT_YET`].
+//! - [`StoreFacts`] backs the tools from jazari's store, its git facts (`jazari/git.rs`,
+//!   `jazari/branch.rs`), its build events (`jazari/feed.rs`), its duplicate check
+//!   (`jazari/dupes.rs`) and its checks. The tools that nothing backs yet answer [`NOT_YET`].
 
 use super::snapshot::{self, World};
+use crate::jazari::git;
 use crate::jazari::store::{Store, Task};
 use serde_json::Value;
 
@@ -454,8 +456,9 @@ pub fn fenced(text: &str) -> String {
     format!("{fence}untrusted\n{text}\n{fence}")
 }
 
-/// The facts that jazari's store holds: the tasks. The other tools answer [`NOT_YET`] until
-/// their parts of jazari back them.
+/// The facts that jazari's store and the products' repos hold: the tasks, the limits, the git
+/// facts of a task's branch, the build events and the duplicates. The other tools answer
+/// [`NOT_YET`] until their parts of jazari back them.
 pub struct StoreFacts {
     store: std::sync::Mutex<Store>,
     now: f64,
@@ -469,6 +472,20 @@ impl StoreFacts {
     fn with<T>(&self, f: impl FnOnce(&Store) -> anyhow::Result<T>) -> Result<T, String> {
         let store = self.store.lock().map_err(|_| "the store is not readable".to_string())?;
         f(&store).map_err(|e| format!("{e:#}"))
+    }
+
+    /// A task's repo, its base branch and its branch's ref.
+    fn branch_of(&self, task: i64) -> Result<(std::path::PathBuf, String, String), String> {
+        let (t, repo) = self.with(|s| {
+            let t = s.task(task)?.ok_or_else(|| anyhow::anyhow!("there is no task #{task}"))?;
+            let p = s.product(&t.product)?.ok_or_else(|| anyhow::anyhow!("there is no product called {}", t.product))?;
+            Ok((t, std::path::PathBuf::from(p.repo)))
+        })?;
+        if t.branch.is_none() {
+            return Err(format!("task #{task} has no branch yet"));
+        }
+        let base = git::default_branch(&repo).map_err(|e| format!("{e:#}"))?;
+        Ok((repo, base, format!("refs/heads/{}", crate::jazari::worker::branch(&t))))
     }
 }
 
@@ -535,6 +552,83 @@ impl Facts for StoreFacts {
             out.push(format!("Children:\n{}", children.iter().rev().take(8).map(line).collect::<Vec<_>>().join("\n")));
         }
         Ok(out.join("\n\n"))
+    }
+
+    fn limits(&self) -> Result<String, String> {
+        self.with(|s| crate::jazari::limits_report(s, &crate::jazari::schedule::saved(), self.now))
+    }
+
+    fn git(&self, task: i64, check: GitCheck) -> Result<String, String> {
+        let (repo, base, rev) = self.branch_of(task)?;
+        let e = |e: anyhow::Error| format!("{e:#}");
+        Ok(match check {
+            GitCheck::Behind | GitCheck::Conflicts => {
+                let s = crate::jazari::branch::standing(&repo, &base, &rev).map_err(e)?;
+                let conflicts = if s.conflicts.is_empty() { "none".to_string() } else { s.conflicts.join(", ") };
+                format!("Compared with {}: behind by {} commits, ahead by {} commits. Files that conflict when {} is merged in: {conflicts}.", s.base, s.behind, s.ahead, s.base)
+            }
+            GitCheck::Files => {
+                let files = git::changed_files(&repo, &base, &rev);
+                if files.is_empty() { format!("The branch changes no file compared with {base}.") } else { files.join("\n") }
+            }
+            GitCheck::Log => {
+                let log = git::log(&repo, &base, &rev);
+                if log.is_empty() { format!("The branch has no commit that {base} lacks.") } else { log.join("\n") }
+            }
+            GitCheck::Stat => git::diff_stat(&repo, &base, &rev).map_err(e)?,
+        })
+    }
+
+    fn diff(&self, task: i64, file: Option<&RelPath>) -> Result<String, String> {
+        let (repo, base, rev) = self.branch_of(task)?;
+        let d = git::diff(&repo, &base, &rev, file.map(RelPath::as_str)).map_err(|e| format!("{e:#}"))?;
+        Ok(if d.trim().is_empty() { "No difference.".into() } else { d })
+    }
+
+    fn file(&self, at: &At, path: &RelPath) -> Result<String, String> {
+        let (repo, rev) = match at {
+            At::Task(task) => {
+                let (repo, _, rev) = self.branch_of(*task)?;
+                (repo, rev)
+            }
+            At::Product(product) => {
+                let p = self.with(|s| s.product(product)?.ok_or_else(|| anyhow::anyhow!("there is no product called {product}")))?;
+                let repo = std::path::PathBuf::from(p.repo);
+                let base = git::default_branch(&repo).map_err(|e| format!("{e:#}"))?;
+                (repo, base)
+            }
+        };
+        git::show(&repo, &rev, path.as_str()).ok_or_else(|| format!("{} is not on that branch", path.as_str()))
+    }
+
+    fn events(&self, since: Option<i64>, limit: usize) -> Result<String, String> {
+        let events = self.with(|s| match since {
+            Some(id) => crate::jazari::feed::after(s, id, limit),
+            None => crate::jazari::feed::recent(s, limit),
+        })?;
+        if events.is_empty() {
+            return Ok("No build events.".into());
+        }
+        Ok(events.iter().map(|e| format!("{} {}", e.id, e.line())).collect::<Vec<_>>().join("\n"))
+    }
+
+    fn duplicates(&self, product: Option<&str>) -> Result<String, String> {
+        let pairs = self.with(|s| crate::jazari::dupes::pairs(s, product))?;
+        if pairs.is_empty() {
+            return Ok("No two open tasks look alike.".into());
+        }
+        Ok(pairs
+            .iter()
+            .map(|p| format!("{}: #{} {} ~ #{} {} ({:.0}% of the words alike)", p.product, p.older, crate::hook::truncate(&p.older_title, 80), p.newer, crate::hook::truncate(&p.newer_title, 80), p.score * 100.0))
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+
+    /// Runs the checks in the product's container. It changes nothing, and it refuses while a
+    /// task of the product runs.
+    fn checks(&self, task: i64, merged: bool) -> Result<String, String> {
+        let checked = crate::jazari::with_deps(|d| crate::jazari::branch::check_branch(d, task, merged)).and_then(|r| r).map_err(|e| format!("{e:#}"))?;
+        Ok(crate::jazari::branch::checked_text(&checked))
     }
 }
 
@@ -626,5 +720,35 @@ mod tests {
         assert!(f.task(999).unwrap_err().contains("no task #999"));
         assert_eq!(f.tasks(None, Some("failed"), 10).unwrap(), "No task matches.");
         assert_eq!(f.world(false).tasks.len(), 2);
+    }
+
+    #[test]
+    fn store_facts_back_the_git_diff_file_events_and_duplicates_tools() {
+        use crate::jazari::git::tests::{commit, repo};
+        use crate::jazari::store::NewTask;
+        let dir = repo("facts");
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success(), "{args:?}");
+        git(&["switch", "-q", "-c", "jazari/task-1"]);
+        commit(&dir, "src/login.rs", "fn login() {}\n");
+        git(&["switch", "-q", "main"]);
+        commit(&dir, "src/main.rs", "fn main() {}\n");
+        let store = Store::memory();
+        store.add_product("shop", &dir.to_string_lossy(), 0.0).unwrap();
+        let id = store.add_task(&NewTask { product: "shop", role: "backend-engineer", title: "Rate-limit the login form", ..Default::default() }, 0.0).unwrap();
+        store.set_status(id, "blocked", Some("the checks failed"), Some("jazari/task-1"), 1.0).unwrap();
+        store.add_task(&NewTask { product: "shop", role: "backend-engineer", title: "Rate-limit the login form", ..Default::default() }, 2.0).unwrap();
+        store.add_task(&NewTask { product: "shop", role: "backend-engineer", title: "Rate-limit the login form", ..Default::default() }, 3.0).unwrap();
+        let f = StoreFacts::new(store, 10.0);
+        let behind = f.git(id, GitCheck::Behind).unwrap();
+        assert!(behind.contains("behind by 1 commits") && behind.contains("ahead by 1 commits") && behind.contains("conflict when main is merged in: none"), "{behind}");
+        assert_eq!(f.git(id, GitCheck::Files).unwrap(), "src/login.rs");
+        assert!(f.git(id, GitCheck::Log).unwrap().contains("src/login.rs"));
+        assert!(f.diff(id, Some(&RelPath::new("src/login.rs").unwrap())).unwrap().contains("+fn login() {}"));
+        assert_eq!(f.file(&At::Task(id), &RelPath::new("src/login.rs").unwrap()).unwrap().trim(), "fn login() {}");
+        assert!(f.file(&At::Product("shop".into()), &RelPath::new("src/login.rs").unwrap()).is_err(), "not on main");
+        assert!(f.events(None, 10).unwrap().contains("blocked"));
+        assert!(f.duplicates(Some("shop")).unwrap().contains("#2 Rate-limit the login form ~ #3"), "{}", f.duplicates(Some("shop")).unwrap());
+        assert!(f.git(2, GitCheck::Behind).unwrap_err().contains("no branch"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

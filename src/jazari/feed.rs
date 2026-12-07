@@ -9,9 +9,9 @@
 //! - [`PRIORITY`]: a task's priority changed. It also waits for the audit record: only the
 //!   supervisor writes that record, so it copies these events with [`unaudited`] and
 //!   [`mark_audited`].
+//! - `branch.*`: a check or an update of a task branch outside the supervisor
+//!   ([`add_for_audit`]). It waits for the audit record in the same way.
 
-// Some readers of this API, such as the chat, are not connected yet.
-#![allow(dead_code)]
 
 use super::store::Store;
 use rusqlite::params;
@@ -64,10 +64,12 @@ impl Event {
         format!("{} {task}{what}", super::store::clock(self.at))
     }
 
-    /// The kind of the audit entry: `priority`.
-    pub fn audit_kind(&self) -> &'static str {
+    /// The kind of the audit entry: `priority`, or the event's own kind for a branch check or
+    /// update (`branch.checks`, `branch.update`).
+    pub fn audit_kind(&self) -> &str {
         match self.kind.as_str() {
             PRIORITY => "priority",
+            k if k.starts_with("branch.") => k,
             _ => "build.event",
         }
     }
@@ -99,6 +101,17 @@ pub fn add(store: &Store, kind: &str, product: Option<&str>, task: Option<i64>, 
     Ok(store.conn().last_insert_rowid())
 }
 
+/// Writes an event that also waits for the audit record, and returns its id. Code outside the
+/// supervisor uses it, because only the supervisor writes `audit.jsonl`.
+pub fn add_for_audit(store: &Store, kind: &str, product: Option<&str>, task: Option<i64>, detail: &str, data: &Value, now: f64) -> anyhow::Result<i64> {
+    anyhow::ensure!(!kind.trim().is_empty(), "an event needs a kind");
+    store.conn().execute(
+        "INSERT INTO build_events (at, kind, product, task, detail, data, audited) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+        params![now, kind, product, task, detail, data.to_string()],
+    )?;
+    Ok(store.conn().last_insert_rowid())
+}
+
 /// The events after the event `id`, oldest first, at most `limit`. A reader that follows the
 /// feed passes the last id it has seen.
 pub fn after(store: &Store, id: i64, limit: usize) -> anyhow::Result<Vec<Event>> {
@@ -115,6 +128,7 @@ pub fn recent(store: &Store, limit: usize) -> anyhow::Result<Vec<Event>> {
 }
 
 /// The events of one task, oldest first.
+#[allow(dead_code)] // for the chat's task tool
 pub fn of_task(store: &Store, task: i64) -> anyhow::Result<Vec<Event>> {
     let mut st = store.conn().prepare(&format!("SELECT {COLUMNS} FROM build_events WHERE task = ?1 ORDER BY id"))?;
     let rows = st.query_map([task], event_from)?;

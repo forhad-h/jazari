@@ -5,8 +5,6 @@
 //! Only build work counts. A judgment, a review and a fix use their task's title on purpose. A
 //! task in the same line of parents also carries on the same work, so it is not a duplicate.
 
-// Some readers of this API, such as the chat, are not connected yet.
-#![allow(dead_code)]
 
 use super::feed;
 use super::store::{PAUSED, Store, Task, overlap, title_words};

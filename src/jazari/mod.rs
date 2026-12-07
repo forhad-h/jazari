@@ -8,7 +8,7 @@
 pub(crate) mod accounts;
 pub(crate) mod asks;
 mod audit;
-mod branch;
+pub(crate) mod branch;
 mod bridge;
 pub(crate) mod cadence;
 mod card;
@@ -23,7 +23,7 @@ pub(crate) mod dupes;
 mod egress;
 mod evals;
 pub(crate) mod feed;
-mod git;
+pub(crate) mod git;
 pub(crate) mod intent;
 pub(crate) mod ledger;
 pub(crate) mod limits;
@@ -46,7 +46,7 @@ pub(crate) mod shell;
 pub(crate) mod store;
 mod supervisor;
 pub mod telegram;
-mod worker;
+pub(crate) mod worker;
 
 use clap::Subcommand;
 use std::path::PathBuf;
@@ -290,6 +290,35 @@ pub enum JazariCmd {
         /// time such as 15:00.
         #[arg(long = "override", value_name = "today|on|off|HH:MM")]
         override_: Option<String>,
+    },
+    /// The build events: what changed in the team's work. --follow prints new ones as they come.
+    Events {
+        /// Only the events after this event id.
+        #[arg(long)]
+        since: Option<i64>,
+        /// Keep reading the store every second and print each new event (Ctrl-C ends it).
+        #[arg(long)]
+        follow: bool,
+        /// table, or json for tools.
+        #[arg(long, value_enum, default_value = "table")]
+        format: crate::act::Format,
+    },
+    /// Run main's team/checks.sh on a task's branch in the product's container, as the supervisor does. Changes nothing.
+    Checks {
+        /// The task's number, such as 119.
+        task: i64,
+        /// Run them on main merged into the branch.
+        #[arg(long)]
+        merged: bool,
+    },
+    /// Set a task's priority: a higher number starts first. The audit record keeps the change.
+    Priority {
+        /// The task's number, such as 12.
+        task: i64,
+        /// The new priority.
+        priority: i64,
+        #[command(flatten)]
+        said: session_cli::Said,
     },
     /// Print a task's report: what jazari did and why, for a person (default) or an AI session (--ai).
     #[command(hide = true)]
@@ -904,6 +933,20 @@ fn run_cmd(cmd: JazariCmd) -> anyhow::Result<()> {
             }
             Err(e) => anyhow::bail!("the audit record was changed: {e}"),
         },
+        JazariCmd::Events { since, follow, format } => {
+            let store = open()?;
+            let mut last = since;
+            if last.is_none() && follow {
+                // Following starts at the end, after the newest 30 events.
+                last = Some(feed::recent(&store, 30)?.first().map_or(feed::last_id(&store)?, |e| e.id - 1));
+            }
+            print_events(&store, &mut last, format, follow, &|| {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                true
+            })
+        }
+        JazariCmd::Checks { task, merged } => run_command(commands::Command::Checks { task, merged }),
+        JazariCmd::Priority { task, priority, .. } => run_command(commands::Command::Priority { task, priority }),
         JazariCmd::Report { task, ai, path, refresh } => {
             println!("{}", report::show(&open()?, &supervisor::Git, &dir(), task, ai, path, refresh, crate::now())?.trim_end());
             Ok(())
@@ -1765,7 +1808,7 @@ fn set_cap<T>(cap: &mut Option<T>, value: Option<String>, parse: fn(&str) -> any
 /// What `jazari build limits` prints: each window's use and its cap, jazari's own tokens, and
 /// whether jazari would start a task now. With several Claude tokens, each token has its own rows,
 /// and the scheduler's lines name the token in use.
-fn limits_report(store: &store::Store, tokens: &schedule::Tokens, now: f64) -> anyhow::Result<String> {
+pub(crate) fn limits_report(store: &store::Store, tokens: &schedule::Tokens, now: f64) -> anyhow::Result<String> {
     let mut out = String::new();
     let named = tokens.named();
     for t in &tokens.list {
@@ -2156,6 +2199,108 @@ fn run_supervisor(once: bool, skip_evals: bool) -> anyhow::Result<()> {
     result.map(|_| ())
 }
 
+/// Runs main's checks on a task's branch, for the dashboard and the chat. Gives what the founder
+/// reads.
+pub(crate) fn check_branch(task: i64) -> Result<String, String> {
+    with_deps(|d| branch::check_branch(d, task, false)).and_then(|r| r).map(|c| branch::checked_text(&c)).map_err(|e| format!("{e:#}"))
+}
+
+/// Updates a task's branch from main, but only from the commit that it points at now. Gives what
+/// the founder reads.
+pub(crate) fn update_branch(task: i64) -> Result<String, String> {
+    let out = with_deps(|d| -> anyhow::Result<branch::Update> {
+        let t = d.store.task(task)?.ok_or_else(|| anyhow::anyhow!("no task #{task}"))?;
+        let p = d.store.product(&t.product)?.ok_or_else(|| anyhow::anyhow!("no product called {}", t.product))?;
+        let now = git::head(std::path::Path::new(&p.repo), &format!("refs/heads/{}", worker::branch(&t))).unwrap_or_default();
+        branch::update(d, task, &now)
+    });
+    match out.and_then(|r| r).map_err(|e| format!("{e:#}"))? {
+        branch::Update::Updated { branch, old, new, base, .. } => Ok(format!("Updated {branch}: {base} is merged in, and the checks passed. It moved from {} to {}.", &old[..old.len().min(9)], &new[..new.len().min(9)])),
+        branch::Update::UpToDate => Ok(format!("The branch of #{task} already has every commit of main.")),
+        branch::Update::NoBranch => Err(format!("Task #{task} has no branch yet.")),
+        branch::Update::Running(id) => Err(format!("Task #{id} of the product runs now. Try again after it ends.")),
+        branch::Update::Protected(files) => Err(format!("The branch changes {}, so only you decide what happens to it.", files.join(", "))),
+        branch::Update::Conflict(files) => Err(format!("Main conflicts with the branch in {}. A worker must merge them: ask for a task that does.", files.join(", "))),
+        branch::Update::ChecksFailed(c) => Err(format!("The checks failed on main merged into the branch, so the branch didn't move. The last lines:\n{}", c.log.lines().rev().take(10).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"))),
+        branch::Update::Changed { .. } => Err(format!("The branch of #{task} changed while jazari worked, so it didn't move. Try again.")),
+    }
+}
+
+/// Prints the build events after `last` (or the newest 30), and moves `last` on. With `follow`,
+/// it reads the store again after each `wait` until `wait` says to stop. The store is only read.
+fn print_events(store: &store::Store, last: &mut Option<i64>, format: crate::act::Format, follow: bool, wait: &dyn Fn() -> bool) -> anyhow::Result<()> {
+    loop {
+        let events = match *last {
+            Some(id) => feed::after(store, id, feed::MAX_READ)?,
+            None => feed::recent(store, 30)?,
+        };
+        for e in &events {
+            match format {
+                crate::act::Format::Table => println!("{:>5} {}", e.id, e.line()),
+                crate::act::Format::Json => println!("{}", serde_json::to_string(e)?),
+            }
+        }
+        if let Some(e) = events.last() {
+            *last = Some(e.id);
+        } else if last.is_none() {
+            *last = Some(feed::last_id(store)?);
+        }
+        if !follow || !wait() {
+            return Ok(());
+        }
+    }
+}
+
+/// Runs `f` with the supervisor's dependencies, for work outside the supervisor that reuses its
+/// steps, such as the checks on a branch (`branch::check_branch`) and a branch update
+/// (`branch::update`). Only the supervisor writes `audit.jsonl`, so the audit entries become build
+/// events that wait for it (`feed::add_for_audit`). It makes no model call and sends nothing to
+/// the founder.
+pub(crate) fn with_deps<R>(f: impl FnOnce(&supervisor::Deps) -> R) -> anyhow::Result<R> {
+    let store = open()?;
+    let runner = worker::Docker;
+    let now = crate::now;
+    let paused = || crate::act::paused() || supervisor_paused();
+    let ensure = |p: &str, work: &str, hosts: &[String]| sandbox::ensure(p, work, hosts);
+    let denied = |p: &str, since: f64| egress::denied(p, since);
+    let reset = |name: &str| sandbox::reset(name);
+    let skills = |work: &std::path::Path| write_skills(work);
+    let no_model = |_: &str, _: &str, _: &str| -> anyhow::Result<serde_json::Value> { anyhow::bail!("no model call outside the supervisor") };
+    let calibrate = || -> anyhow::Result<Option<String>> { Ok(None) };
+    let profile_file = |_: &str| {};
+    let notify = |_: &str, _: &[supervisor::Button]| {};
+    let work = |p: &str| work_dir(p);
+    let audit = |kind: &str, data: serde_json::Value| {
+        if let Err(e) = feed::add_for_audit(&store, kind, None, data["task"].as_i64(), "", &data, crate::now()) {
+            eprintln!("[jazari] couldn't keep the audit entry {kind}: {e:#}");
+        }
+    };
+    let deps = supervisor::Deps {
+        store: &store,
+        runner: &runner,
+        repo: &supervisor::Git,
+        github: &ci::Gh,
+        profile: limits::plan().profile(),
+        tokens: &schedule::saved,
+        secret: &claude_secret,
+        now: &now,
+        paused: &paused,
+        work: &work,
+        ensure: &ensure,
+        denied: &denied,
+        reset: &reset,
+        skills: &skills,
+        llm: &no_model,
+        retro_llm: &no_model,
+        calibrate: &calibrate,
+        profile_file: &profile_file,
+        notify: &notify,
+        audit: &audit,
+        build_dir: None,
+    };
+    Ok(f(&deps))
+}
+
 /// What identifies the binary this process was started from: its device, inode and modified time.
 /// An update writes a new file, so a change means the supervisor should restart on it.
 fn binary_stamp() -> Option<(u64, u64, std::time::SystemTime)> {
@@ -2299,6 +2444,25 @@ fn supervise(deps: &supervisor::Deps, once: bool, replaced: &dyn Fn() -> bool) -
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn events_follow_reads_new_events_and_stops_at_the_end_of_the_store() {
+        let store = super::store::Store::memory();
+        super::feed::add(&store, "task.queued", Some("shop"), Some(1), "one", &serde_json::json!({}), 1.0).unwrap();
+        let mut last = None;
+        let rounds = std::cell::Cell::new(0);
+        // The second round finds a new event; the third finds none and ends.
+        let wait = || {
+            rounds.set(rounds.get() + 1);
+            if rounds.get() == 1 {
+                super::feed::add(&store, "task.running", Some("shop"), Some(1), "one", &serde_json::json!({}), 2.0).unwrap();
+            }
+            rounds.get() < 3
+        };
+        super::print_events(&store, &mut last, crate::act::Format::Table, true, &wait).unwrap();
+        assert_eq!(last, Some(2), "both events were read");
+        assert_eq!(rounds.get(), 3);
+    }
+
     #[test]
     fn tasks_flag_a_branch_that_is_behind_the_base_branch() {
         use super::git::tests::{commit, repo};

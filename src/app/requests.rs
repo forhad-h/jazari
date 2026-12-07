@@ -534,6 +534,20 @@ impl App {
                     _ => Some(format!("Automatic cleanup is {}.", if self.clean.as_ref().is_some_and(|c| c.auto) { "on" } else { "off" })),
                 }
             }
+            ("checks.run" | "branch.update", Some(_)) => {
+                let Some(task) = args.get("task").and_then(|t| t.parse::<i64>().ok()) else { return Action::None };
+                let tx = self.turn_tx.clone();
+                let update = action == "branch.update";
+                // The checks take minutes, so they run on a thread, and the reply comes back as a turn.
+                std::thread::spawn(move || {
+                    let text = if update { crate::jazari::update_branch(task) } else { crate::jazari::check_branch(task) };
+                    let _ = tx.send(match text {
+                        Ok(text) => Turn::Done { text, choices: Vec::new() },
+                        Err(why) => Turn::Refused { why },
+                    });
+                });
+                Some(if update { format!("Updating the branch of #{task}: main is merged in and the checks run. This takes a few minutes.") } else { format!("Running the checks on the branch of #{task}. This takes a few minutes.") })
+            }
             ("supervisor.start" | "supervisor.stop", Some(_)) => {
                 if self.view != View::Build {
                     self.open_build();

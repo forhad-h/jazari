@@ -1150,6 +1150,7 @@ mod tests {
             Command::Help(_) | Command::HostOnly | Command::Unknown(_) | Command::Quit => Reach::Reply,
             // Refused in Telegram: they run only at the computer.
             Command::Add { .. } | Command::Close(_) | Command::Report(_) | Command::Reports(_) | Command::Team | Command::Clean { .. } => Reach::Reply,
+            Command::Events(_) | Command::Checks { .. } | Command::Priority { .. } => Reach::Reply,
             // Telegram can never switch Claude tokens or Telegram bots.
             Command::Account(_) => Reach::Reply,
             Command::Status
