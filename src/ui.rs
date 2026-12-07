@@ -263,6 +263,13 @@ pub fn draw(f: &mut Frame, app: &App) {
             draw_clean(f, body, clean, app.system.as_ref(), app.tick);
             ranked(clean.keys())
         }
+        (View::Session, Some(s)) => {
+            let entries: Vec<_> = s.timeline().into_iter().filter(|e| e.agent == crate::model::MAIN_AGENT).collect();
+            let ended = s.status == Status::Ended;
+            let waiting = crate::session_view::waiting_lines(app.waiting_prompt(), crate::answer::enabled(), ended);
+            crate::session_view::draw(f, body, s, &entries, waiting, app.session_scroll, &app.session_last);
+            crate::keys::session()
+        }
         (View::History, Some(s)) => {
             draw_history(f, body, app, s);
             let team_run = s.team().is_some_and(|t| t.lead.is_some());
@@ -322,6 +329,8 @@ pub fn draw(f: &mut Frame, app: &App) {
     let keys = if app.help.open {
         crate::help_ui::draw(f, body, &app.help, &keys);
         ranked(app.help.keys().into_iter().chain(app.bar.keys(false)))
+    } else if typing && app.view == View::Session {
+        ranked([("enter", "send to the session"), ("ctrl+o", "reply"), ("ctrl+x", "stop"), ("→ on empty", "details"), (":", "to jazari"), ("esc", "keys"), ("← on empty", "back")])
     } else if typing || (bar && app.view == View::List) {
         ranked(app.bar.keys(app.view == View::List))
     } else if bar {

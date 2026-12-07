@@ -1,0 +1,246 @@
+//! One session's screen, opened with enter on a session in the list: its conversation, the
+//! prompt or question that waits for the founder, and the input field. Text typed here talks to
+//! the session:
+//! - A short answer while a prompt waits answers it: yes, allow, always, no, deny, or an
+//!   option's number. An allow still asks for Touch ID in the session's hook.
+//! - A whole phrase of a session action runs it: stop, interrupt, details, last reply, copy.
+//! - Text that starts with `:` goes to jazari instead.
+//! - Any other text is a message to the session, as `t` sends it.
+
+use crate::answer::{Answer, Request};
+use crate::model::{EventKind, MessageState, Session, TimelineEntry};
+use crate::request::registry;
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Paragraph, Wrap};
+use std::collections::{BTreeMap, BTreeSet};
+
+const ACCENT: Color = Color::Cyan;
+const MUTED: Color = Color::Indexed(247);
+const FRAME: Style = Style::new().fg(Color::Indexed(240));
+
+/// Where a text typed on the session screen goes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Route {
+    /// The answer to the waiting prompt.
+    Answer(Answer),
+    /// The waiting prompt needs the full answer view: a question with several parts, a plan,
+    /// or a multi-select.
+    OpenAnswer,
+    /// A request for jazari.
+    Jazari(String),
+    /// A message to the session.
+    Message(String),
+}
+
+/// The session actions whose whole phrase runs the action on this screen.
+const ACTIONS: &[&str] = &["session.stop", "session.interrupt", "session.details", "session.reply", "session.copy"];
+
+/// Whether a text is a whole phrase of a session action, such as "stop" or "last reply".
+fn is_action(text: &str) -> bool {
+    let typed = crate::request::matcher::words(text).join(" ");
+    let typed = typed.trim_start_matches("this ").trim_end_matches(" this").trim_end_matches(" it");
+    ACTIONS.iter().filter_map(|a| registry::find(a)).flat_map(|a| a.phrases.iter()).any(|p| crate::request::matcher::words(p).join(" ") == typed)
+}
+
+/// The answer that a short text gives to a waiting prompt, if it is one.
+fn short_answer(text: &str, req: &Request) -> Option<Route> {
+    let t = text.trim().to_ascii_lowercase();
+    let t = t.trim_start_matches("answer ").trim_end_matches(['.', '!']).trim();
+    if req.questions.is_empty() {
+        return match t {
+            "yes" | "y" | "allow" | "ok" | "approve" => Some(Route::Answer(Answer::Allow)),
+            "always" | "always allow" => Some(Route::Answer(Answer::AlwaysAllow)),
+            "no" | "n" | "deny" | "reject" => Some(Route::Answer(Answer::Deny)),
+            "answer" | "open" => Some(Route::OpenAnswer),
+            _ => None,
+        };
+    }
+    if matches!(t, "no" | "deny") {
+        return Some(Route::Answer(Answer::Deny));
+    }
+    // One question with single choice: its option's number picks it.
+    match req.questions.as_slice() {
+        [q] if !q.multi => {
+            let n = t.parse::<usize>().ok()?;
+            let label = q.options.get(n.checked_sub(1)?)?;
+            Some(Route::Answer(Answer::Choose { answers: BTreeMap::from([(q.question.clone(), label.clone())]), typed: BTreeSet::new() }))
+        }
+        _ if matches!(t, "answer" | "open") || t.parse::<usize>().is_ok() => Some(Route::OpenAnswer),
+        _ => None,
+    }
+}
+
+/// Where a typed text goes. `waiting` is the prompt that waits; `ended` that the session ended,
+/// so text goes to jazari.
+pub fn route(text: &str, waiting: Option<&Request>, ended: bool) -> Route {
+    let text = text.trim();
+    if let Some(rest) = text.strip_prefix(':') {
+        return Route::Jazari(rest.trim().to_string());
+    }
+    if ended {
+        return Route::Jazari(text.to_string());
+    }
+    if let Some(r) = waiting.and_then(|req| short_answer(text, req)) {
+        return r;
+    }
+    if is_action(text) {
+        return Route::Jazari(text.to_string());
+    }
+    Route::Message(text.to_string())
+}
+
+fn clock(at: Option<&str>) -> String {
+    at.and_then(|a| chrono::DateTime::parse_from_rfc3339(a).ok()).map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string()).unwrap_or_else(|| "     ".into())
+}
+
+/// The conversation: the founder's prompts, Claude's replies, the questions and jazari's
+/// messages, oldest first.
+pub fn conversation(entries: &[TimelineEntry]) -> Vec<Line<'static>> {
+    let who = |w: &str, c: Color| Span::styled(format!("{w:<7} "), Style::new().fg(c).add_modifier(Modifier::BOLD));
+    let mut out = Vec::new();
+    for e in entries {
+        let at = Span::styled(format!("{} ", clock(e.event.at.as_deref())), Style::new().fg(MUTED));
+        let (head, text, note) = match &e.event.kind {
+            EventKind::Prompt(t) => (who("you", ACCENT), format!("› {t}"), None),
+            EventKind::Response(t) => (who("claude", Color::Green), t.clone(), None),
+            EventKind::Question { question, answer } => (who("asked", Color::Yellow), question.clone(), Some(answer.clone().map_or_else(|| "waits".to_string(), |a| format!("→ {a}")))),
+            EventKind::Message { text, state } => {
+                let state = match state {
+                    MessageState::Waiting => "waits",
+                    MessageState::Read => "read",
+                    MessageState::Dropped => "dropped",
+                };
+                (who("jazari", ACCENT), format!("› {text}"), Some(state.to_string()))
+            }
+            _ => continue,
+        };
+        let mut lines = text.lines();
+        let first = lines.next().unwrap_or("").to_string();
+        let mut spans = vec![at, head, Span::raw(first)];
+        if let Some(n) = note {
+            spans.push(Span::styled(format!("   {n}"), Style::new().fg(MUTED)));
+        }
+        out.push(Line::from(spans));
+        for l in lines {
+            out.push(Line::from(vec![Span::raw(" ".repeat(14)), Span::raw(l.to_string())]));
+        }
+    }
+    if out.is_empty() {
+        out.push(Line::from(Span::styled("Nothing said yet. Type a message for the session below.", Style::new().fg(MUTED))));
+    }
+    out
+}
+
+/// The part that waits for the founder: the prompt and the answers to type, or why the
+/// dashboard can't answer.
+pub fn waiting_lines(req: Option<&Request>, answering_on: bool, ended: bool) -> Option<(String, Vec<Line<'static>>)> {
+    let muted = |t: &str| Line::from(Span::styled(t.to_string(), Style::new().fg(MUTED)));
+    if ended {
+        return Some(("Ended".into(), vec![muted("This session has ended. ctrl+y copies its name and id for claude --resume. Text goes to jazari.")]));
+    }
+    let Some(req) = req else {
+        return (!answering_on).then(|| ("Answering is off".into(), vec![muted("Answering from the dashboard is off. Turn it on with: jazari watch answering on")]));
+    };
+    let mut lines = Vec::new();
+    if req.questions.is_empty() {
+        lines.push(Line::from(vec![Span::styled(format!("{}: ", req.tool), Style::new().add_modifier(Modifier::BOLD)), Span::raw(req.summary.clone())]));
+        let always = if req.rule.is_some() { " · always" } else { "" };
+        lines.push(muted(&format!("type: yes{always} · no      (yes asks for Touch ID)")));
+        return Some(("Waiting for you · permission".into(), lines));
+    }
+    for q in &req.questions {
+        lines.push(Line::from(Span::styled(q.question.clone(), Style::new().add_modifier(Modifier::BOLD))));
+        let opts: Vec<String> = q.options.iter().enumerate().map(|(i, o)| format!("{} {o}", i + 1)).collect();
+        lines.push(Line::from(opts.join("   ")));
+    }
+    let how = match req.questions.as_slice() {
+        [q] if !q.multi => "type an option's number, or answer for the full view",
+        _ => "type answer for the full view",
+    };
+    lines.push(muted(how));
+    Some(("Waiting for you · question".into(), lines))
+}
+
+/// The screen: a header line, the conversation and the waiting part.
+pub fn draw(f: &mut Frame, area: Rect, s: &Session, entries: &[TimelineEntry], waiting: Option<(String, Vec<Line<'static>>)>, scroll: Option<u16>, last_row: &std::cell::Cell<u16>) {
+    let wait_h = waiting.as_ref().map_or(0, |(_, l)| l.len() as u16 + 2);
+    let [head, talk, wait] = Layout::vertical([Constraint::Length(1), Constraint::Min(3), Constraint::Length(wait_h)]).areas(area);
+    let status = format!("{:?}", s.status).to_uppercase();
+    let header = Line::from(vec![
+        Span::styled(format!(" {} ", s.name()), Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+        Span::styled(format!("· {} · {status}", s.project()), Style::new().fg(MUTED)),
+    ]);
+    f.render_widget(Paragraph::new(header), head);
+    let block = Block::bordered().border_type(BorderType::Rounded).border_style(FRAME).title(Span::styled(" Conversation ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)));
+    let inner = block.inner(talk);
+    f.render_widget(block, talk);
+    let text = Paragraph::new(conversation(entries)).wrap(Wrap { trim: false });
+    let rows = text.line_count(inner.width).min(u16::MAX.into()) as u16;
+    let last = rows.saturating_sub(inner.height);
+    last_row.set(last);
+    f.render_widget(text.scroll((scroll.unwrap_or(last).min(last), 0)), inner);
+    if let Some((title, lines)) = waiting {
+        let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(Color::Yellow)).title(Span::styled(format!(" {title} "), Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)));
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }).block(block), wait);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::answer::Question;
+
+    fn permission() -> Request {
+        Request { session: "s1".into(), project: "jazari".into(), tool: "Bash".into(), summary: "git push".into(), detail: String::new(), questions: Vec::new(), rule: None, opened: 0.0, until: 60.0 }
+    }
+
+    fn question(multi: bool) -> Request {
+        let q = Question { question: "Which provider?".into(), options: vec!["Twilio".into(), "Vonage".into()], multi, header: String::new(), descriptions: Vec::new(), previews: Vec::new() };
+        Request { questions: vec![q], ..permission() }
+    }
+
+    #[test]
+    fn answer_yes_answers_the_waiting_prompt() {
+        let p = permission();
+        assert_eq!(route("answer yes", Some(&p), false), Route::Answer(Answer::Allow));
+        assert_eq!(route("yes", Some(&p), false), Route::Answer(Answer::Allow));
+        assert_eq!(route("always", Some(&p), false), Route::Answer(Answer::AlwaysAllow));
+        assert_eq!(route("deny", Some(&p), false), Route::Answer(Answer::Deny));
+        // With no prompt waiting, "yes" is a message.
+        assert_eq!(route("yes", None, false), Route::Message("yes".into()));
+    }
+
+    #[test]
+    fn a_question_takes_an_option_number_or_opens_the_full_view() {
+        let q = question(false);
+        let Route::Answer(Answer::Choose { answers, .. }) = route("2", Some(&q), false) else { panic!() };
+        assert_eq!(answers.get("Which provider?").map(String::as_str), Some("Vonage"));
+        assert_eq!(route("3", Some(&q), false), Route::Message("3".into()), "no third option");
+        assert_eq!(route("answer", Some(&question(true)), false), Route::OpenAnswer, "a multi-select opens the full view");
+    }
+
+    #[test]
+    fn other_text_is_a_message_and_a_colon_goes_to_jazari() {
+        assert_eq!(route("run the whole suite before you push", None, false), Route::Message("run the whole suite before you push".into()));
+        assert_eq!(route(":pause 2h", None, false), Route::Jazari("pause 2h".into()));
+        assert_eq!(route("stop", None, false), Route::Jazari("stop".into()), "a session action's whole phrase runs it");
+        assert_eq!(route("last reply", None, false), Route::Jazari("last reply".into()));
+        assert_eq!(route("stop using the old clock", None, false), Route::Message("stop using the old clock".into()));
+        assert_eq!(route("hello", None, true), Route::Jazari("hello".into()), "an ended session takes no messages");
+    }
+
+    #[test]
+    fn the_waiting_part_says_what_to_type_or_why_it_cant() {
+        let (title, lines) = waiting_lines(Some(&permission()), true, false).unwrap();
+        assert_eq!(title, "Waiting for you · permission");
+        let text: String = lines.iter().flat_map(|l| l.spans.iter().map(|s| s.content.to_string())).collect();
+        assert!(text.contains("Bash: git push") && text.contains("yes asks for Touch ID"), "{text}");
+        let (title, _) = waiting_lines(None, false, false).unwrap();
+        assert_eq!(title, "Answering is off");
+        assert!(waiting_lines(None, true, false).is_none());
+        assert_eq!(waiting_lines(None, true, true).unwrap().0, "Ended");
+    }
+}

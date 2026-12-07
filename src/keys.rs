@@ -138,7 +138,22 @@ fn row_waits(app: &App, s: &Session) -> bool {
     app.answers.as_ref().is_some_and(|a| !a.waiting(&s.id).is_empty())
 }
 
-/// Session details (`enter` on a session). `roles` is what `J/K` scroll; `team_run` adds `tab`.
+/// A session's screen in window focus (esc on an empty field).
+pub fn session() -> Vec<Key> {
+    ranked([
+        ("↑↓ j/k", "scroll"),
+        ("J/K g/G", "scroll faster, top/bottom"),
+        ("i →", "details"),
+        ("r", "answer"),
+        ("o", "last reply"),
+        ("y", "copy name+id"),
+        ("x X", "stop, interrupt"),
+        (":", "type"),
+        ("q/esc", "back to the list"),
+    ])
+}
+
+/// Session details (→ on a session). `roles` is what `J/K` scroll; `team_run` adds `tab`.
 pub fn history(roles: bool, team_run: bool, roles_focus: bool, filter: &str) -> Vec<Key> {
     let mut keys = vec![Key::new("↑↓", "scroll", 0), Key::new("J/K", if roles { "scroll roles" } else { "scroll details" }, 1)];
     if team_run {
@@ -266,6 +281,7 @@ mod tests {
         // The list's single keys are the input field's; the Ctrl letters are named with ctrl+.
         assert_named("list", &list(&ListState::default()), handled(include_str!("input_bar.rs"), "KeyCode::Char"), &['h', 'p', 'n', 'u', 'w', '@']);
         assert_named("details", &history(false, true, false, "all"), handled(APP, "View::History"), &['h', 'l', ' ']);
+        assert_named("session", &session(), handled(APP, "View::Session"), &['h']);
         assert_named("board", &board(), handled(APP, "View::Board"), &['h', 'b', ' ']);
         let both: Vec<Key> = usage(true, "").into_iter().chain(usage(false, "")).collect();
         assert_named("usage", &both, handled(include_str!("usage.rs"), "KeyCode::Char"), &['h', 'l', ' ', 'u']);

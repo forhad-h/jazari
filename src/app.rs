@@ -100,6 +100,8 @@ const STALE_SECS: f64 = 12.0 * 3600.0;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum View {
     List,
+    /// One session's screen: its conversation, what waits for the founder, and the input field.
+    Session,
     History,
     Usage,
     /// The shared AGENT-BOARD.md of the selected session's repo.
@@ -272,6 +274,10 @@ pub struct App {
     pub pin: Option<crate::pin::Pin>,
     /// The selected session's last reply on the whole screen (`o`).
     pub reply: Option<crate::reply_view::ReplyView>,
+    /// The session screen's top row. None follows the newest line.
+    pub session_scroll: Option<u16>,
+    /// The last row that scrolling can bring to the top, set when the screen is drawn.
+    pub session_last: std::cell::Cell<u16>,
 }
 
 /// A message being typed to one session.
@@ -843,6 +849,8 @@ impl App {
             sampler: crate::system::Sampler::default(),
             pin: None,
             reply: None,
+            session_scroll: None,
+            session_last: std::cell::Cell::new(0),
         }
     }
 
@@ -1829,7 +1837,8 @@ impl App {
         }
         match self.view {
             View::List => "the session list, the dashboard's main view",
-            View::History => "session details (enter on a session)",
+            View::Session => "a session's screen (enter on a session)",
+            View::History => "session details (→ on a session)",
             View::Usage => "the usage history (u)",
             View::Board => "the board (b)",
             View::Clean => "disk cleanup (D)",
@@ -1938,6 +1947,19 @@ impl App {
                     self.view = View::List;
                 }
             }
+            (View::Session, KeyCode::Esc | KeyCode::Char('q' | 'h') | KeyCode::Left) => self.view = View::List,
+            (View::Session, KeyCode::Right | KeyCode::Char('i')) => self.open_details(),
+            (View::Session, KeyCode::Down | KeyCode::Char('j')) => self.scroll_session(1),
+            (View::Session, KeyCode::Up | KeyCode::Char('k')) => self.scroll_session(-1),
+            (View::Session, KeyCode::Char('J')) => self.scroll_session(crate::keys::SCROLL_STEP),
+            (View::Session, KeyCode::Char('K')) => self.scroll_session(-crate::keys::SCROLL_STEP),
+            (View::Session, KeyCode::Char('g')) => self.session_scroll = Some(0),
+            (View::Session, KeyCode::Char('G')) => self.session_scroll = None,
+            (View::Session, KeyCode::Char('o')) => self.open_reply(),
+            (View::Session, KeyCode::Char('y')) => self.copy_session_id(),
+            (View::Session, KeyCode::Char('r')) => self.answer_key(),
+            (View::Session, KeyCode::Char('x')) => self.send_request("stop this"),
+            (View::Session, KeyCode::Char('X')) => self.send_request("interrupt this"),
             (View::History, KeyCode::Char('o')) => self.open_reply(),
             (View::Clean, code) => {
                 if !self.clean.as_mut().is_some_and(|c| c.on_key(code)) {

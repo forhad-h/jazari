@@ -553,6 +553,15 @@ fn risk_of(spec: &ActionSpec, args: &Args, env: &dyn Env) -> Risk {
     }
 }
 
+/// Proposes one action by name, with its details, as an exact request: the session screen sends
+/// a typed message or answer this way. It passes the path's rules and the gate like any other.
+pub fn direct(action: &str, args: Args, req: &Request, env: &dyn Env) -> Turn {
+    let Some(spec) = registry::find(action) else { return Turn::Refused { why: "That action is not known.".into() } };
+    let risk = risk_of(spec, &args, env);
+    let presence = presence_of(spec, &args, env);
+    propose(spec, args, risk, true, presence, None, req, env)
+}
+
 /// The founder said no to a held action.
 pub fn decline(key: &str, env: &dyn Env) -> Turn {
     let _ = env.take(key);
@@ -853,5 +862,19 @@ pub(crate) mod tests {
         assert!(matches!(handle(&req("thanks a lot", From::Dashboard, View::List), &f), Turn::Answer { ref text, .. } if text == "You're welcome."));
         assert!(matches!(handle(&req("bake me a cake", From::Dashboard, View::List), &f), Turn::Answer { ref text, .. } if text == NOT_PLACED));
         assert!(f.ran().is_empty());
+    }
+
+    #[test]
+    fn the_session_screen_sends_messages_and_answers_through_the_gate() {
+        let f = Fake::new(&[]);
+        let args = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Args>();
+        let screen = req("run the suite", From::Dashboard, View::Session);
+        let t = direct("session.message", args(&[("session", "1fe6aa00-0000"), ("text", "run the suite")]), &screen, &f);
+        assert!(matches!(t, Turn::Window { action: "session.message", ticket: Some(_), .. }), "a typed message goes at once, as t sends it: {t:?}");
+        let t = direct("session.answer", args(&[("session", "1fe6aa00-0000"), ("reply", "{\"answer\":\"allow\"}")]), &screen, &f);
+        assert!(matches!(t, Turn::Window { action: "session.answer", ticket: Some(_), .. }), "{t:?}");
+        // The same from Telegram never reaches the session.
+        let t = direct("session.message", args(&[("session", "1fe6aa00-0000"), ("text", "hi")]), &req("hi", From::Telegram, View::Session), &f);
+        assert!(matches!(t, Turn::Refused { ref why } if why == commands::HOST_ONLY), "{t:?}");
     }
 }

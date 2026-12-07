@@ -27,6 +27,8 @@ impl App {
     /// The label at the start of the field: where the text goes.
     pub(crate) fn bar_label(&self) -> String {
         match self.view {
+            View::Session if self.bar.text.chars.first() == Some(&':') => "jazari".into(),
+            View::Session => self.selected_session().map_or_else(|| "jazari".into(), |s| s.name()),
             View::Build => "build".into(),
             View::Usage => "usage".into(),
             View::Settings => "settings".into(),
@@ -39,6 +41,7 @@ impl App {
     fn request_view(&self) -> request::View {
         match self.view {
             View::List => request::View::List,
+            View::Session => request::View::Session,
             View::History => request::View::Details,
             View::Usage => request::View::Usage,
             View::Board => request::View::Board,
@@ -55,7 +58,7 @@ impl App {
             _ => (None, None),
         };
         // "this" is a session only where a session is selected or open.
-        let session = matches!(self.view, View::List | View::History).then(|| self.selected_session().map(|s| s.id.clone())).flatten();
+        let session = matches!(self.view, View::List | View::Session | View::History).then(|| self.selected_session().map(|s| s.id.clone())).flatten();
         Place { view: Some(self.request_view()), session, product, task }
     }
 
@@ -175,6 +178,10 @@ impl App {
         let forward = |app: &mut App, code: KeyCode| app.view_key(KeyEvent::new(code, KeyModifiers::NONE));
         match k {
             Key::None => Action::None,
+            Key::Send(text) if self.view == View::Session => {
+                self.session_text(&text);
+                Action::None
+            }
             Key::Send(text) => {
                 self.send_request(&text);
                 Action::None
@@ -212,7 +219,7 @@ impl App {
                 Action::None
             }
             Key::Open => forward(self, KeyCode::Enter),
-            Key::Details if list => {
+            Key::Details if list || self.view == View::Session => {
                 self.open(View::History);
                 Action::None
             }
@@ -353,10 +360,9 @@ impl App {
                 self.copy_session_id();
                 None
             }
-            ("session.answer", _) => {
+            ("session.answer", Some(_)) => {
                 self.select(args);
-                self.answer_key();
-                None
+                self.answer_session(args.get("reply").map(String::as_str))
             }
             ("session.message", Some(t)) => Some(self.message_session(args, t)),
             ("session.stop", Some(t)) => self.stop_session(args, false, t),
@@ -542,6 +548,69 @@ impl App {
             }
             return;
         }
+        self.open(View::Session);
+        self.session_scroll = None;
+    }
+
+    /// The selected session's details.
+    pub(crate) fn open_details(&mut self) {
         self.open(View::History);
+    }
+
+    pub(crate) fn scroll_session(&mut self, d: i32) {
+        let last = self.session_last.get();
+        let top = (i32::from(self.session_scroll.unwrap_or(last)) + d).clamp(0, last.into()) as u16;
+        self.session_scroll = (top < last).then_some(top);
+    }
+
+    /// The prompt that waits for the selected session, if the dashboard can answer it.
+    pub(crate) fn waiting_prompt(&self) -> Option<&crate::answer::Request> {
+        let s = self.selected_session()?;
+        self.answers.as_ref()?.waiting(&s.id).first().copied()
+    }
+
+    /// Text typed on the session screen: an answer to its waiting prompt, a session action, a
+    /// request for jazari, or a message to the session. Each one that changes something goes
+    /// through the gate.
+    pub(crate) fn session_text(&mut self, text: &str) {
+        let Some(s) = self.selected_session() else { return self.send_request(text) };
+        let ended = s.status == Status::Ended;
+        let id = s.id.clone();
+        let route = crate::session_view::route(text, self.waiting_prompt(), ended);
+        let direct = |app: &mut App, action: &str, args: Args| {
+            app.help.asked(text);
+            app.bar.strip = true;
+            let req = Request { text: text.to_string(), from: From::Dashboard, place: app.request_place() };
+            let env = app.request_env();
+            let t = request::direct(action, args, &req, &env);
+            app.take_turn(t);
+        };
+        match route {
+            crate::session_view::Route::Jazari(t) => self.send_request(&t),
+            crate::session_view::Route::OpenAnswer => self.open_answer(),
+            crate::session_view::Route::Answer(a) => {
+                let reply = serde_json::to_string(&a).unwrap_or_default();
+                direct(self, "session.answer", Args::from([("session".to_string(), id), ("reply".to_string(), reply)]));
+            }
+            crate::session_view::Route::Message(m) => direct(self, "session.message", Args::from([("session".to_string(), id), ("text".to_string(), m)])),
+        }
+    }
+
+    /// Answers the selected session's waiting prompt. `reply` is the answer as JSON, from the
+    /// session screen; without it, the full answer view opens.
+    fn answer_session(&mut self, reply: Option<&str>) -> Option<String> {
+        let answer = reply.and_then(|r| serde_json::from_str::<crate::answer::Answer>(r).ok());
+        let (Some(answer), Some(req)) = (answer, self.waiting_prompt().cloned()) else {
+            self.answer_key();
+            return None;
+        };
+        let confirm = !matches!(answer, crate::answer::Answer::Deny);
+        let name = self.selected_session().map(|s| s.project()).unwrap_or_default();
+        match self.answers.as_mut().map(|a| a.answer(&req, answer)) {
+            Some(Ok(())) if confirm => Some(format!("Sent to {name}: confirm it with Touch ID or your password.")),
+            Some(Ok(())) => Some(format!("Denied {name}'s prompt.")),
+            Some(Err(e)) => Some(format!("Couldn't answer: {e:#}")),
+            None => Some("Another jazari dashboard answers prompts, or this system can't.".into()),
+        }
     }
 }

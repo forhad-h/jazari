@@ -54,6 +54,7 @@ mod request;
 mod risk;
 mod rules;
 mod settings;
+mod session_view;
 mod settings_view;
 mod share;
 mod skill_check;
