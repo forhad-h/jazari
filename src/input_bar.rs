@@ -12,8 +12,16 @@
 //!
 //! Every key exists on a laptop keyboard. The Ctrl keys need Ctrl without Alt, because Ctrl+Alt
 //! (AltGr) types characters such as `@` on many keyboards.
+//!
+//! ctrl+v pastes an image from the clipboard, and a pasted or dragged image path attaches that
+//! file (`crate::attach`). Each image shows in the text as its chip, `[Image #1]`, and Backspace
+//! after a chip removes the chip and its image.
 
+use crate::attach::{self, Clip, ReadFn};
 use crate::prompt_view::TextBox;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::Receiver;
 use crate::request::gate;
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -104,6 +112,28 @@ pub enum Key {
     Window(KeyEvent),
 }
 
+/// The images pasted into the field.
+pub struct Images {
+    /// Each image's number, as its chip in the text, and its saved file.
+    pub list: Vec<(usize, PathBuf)>,
+    next: usize,
+    /// The clipboard read that ctrl+v started, on a thread.
+    reading: Option<Receiver<Clip>>,
+    /// Reads the clipboard; tests give their own.
+    pub read: Arc<ReadFn>,
+    /// Where pasted images are saved.
+    pub dir: PathBuf,
+}
+
+impl Default for Images {
+    fn default() -> Self {
+        Images { list: Vec::new(), next: 1, reading: None, read: Arc::new(attach::read_clipboard), dir: attach::dir() }
+    }
+}
+
+/// The folder under [`attach::dir`] for images pasted into the field.
+const FOLDER: &str = "input";
+
 #[derive(Default)]
 pub struct InputBar {
     pub text: TextBox,
@@ -119,6 +149,7 @@ pub struct InputBar {
     pub note: Option<String>,
     history: Vec<String>,
     recall: Option<usize>,
+    pub images: Images,
 }
 
 fn ctrl(key: &KeyEvent) -> bool {
@@ -227,12 +258,105 @@ impl InputBar {
         self.text.cursor = at;
     }
 
-    /// Text pasted into the field, on one line.
+    /// Text pasted into the field, on one line. A pasted or dragged image path attaches the image.
     pub fn paste(&mut self, pasted: &str) {
         self.focus = Focus::Typing;
+        if !self.code()
+            && let Some(path) = attach::pasted_path(pasted)
+        {
+            self.attach(attach::read_image(&path));
+            return;
+        }
+        self.type_text(pasted);
+    }
+
+    fn type_text(&mut self, pasted: &str) {
         for c in pasted.chars() {
             self.text.on_key(KeyEvent::from(KeyCode::Char(if c == '\n' || c == '\r' { ' ' } else { c })));
         }
+    }
+
+    /// Starts reading the clipboard on a thread; [`InputBar::poll`] takes the result.
+    fn paste_clipboard(&mut self) {
+        if self.images.reading.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let read = self.images.read.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read());
+        });
+        self.images.reading = Some(rx);
+        self.note = Some("reading the clipboard…".into());
+    }
+
+    /// Takes in a finished clipboard read: an image attaches, text is typed.
+    pub fn poll(&mut self) {
+        let Some(rx) = &self.images.reading else { return };
+        let clip = match rx.try_recv() {
+            Ok(clip) => clip,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Clip::Empty("couldn't read the clipboard"),
+        };
+        self.images.reading = None;
+        self.note = None;
+        match clip {
+            Clip::Image(bytes) => self.attach(Ok(bytes)),
+            Clip::Text(text) => self.paste(&text),
+            Clip::Empty(why) => self.note = Some(why.into()),
+        }
+    }
+
+    /// Saves an image and puts its chip at the cursor, or notes why it can't.
+    fn attach(&mut self, bytes: Result<Vec<u8>, String>) {
+        if self.images.list.len() >= attach::MAX_IMAGES {
+            self.note = Some(format!("a request takes at most {} images", attach::MAX_IMAGES));
+            return;
+        }
+        match bytes.and_then(|b| attach::save(&self.images.dir, FOLDER, &b).map_err(|e| format!("{e:#}"))) {
+            Ok(path) => {
+                let id = self.images.next;
+                self.images.next += 1;
+                let before = self.text.cursor.checked_sub(1).and_then(|i| self.text.chars.get(i));
+                let lead = if before.is_some_and(|c| !c.is_whitespace()) { " " } else { "" };
+                self.type_text(&format!("{lead}{} ", attach::chip(id)));
+                self.images.list.push((id, path));
+            }
+            Err(why) => self.note = Some(format!("couldn't attach the image: {why}")),
+        }
+    }
+
+    /// Backspace right after a chip (and its space) removes the chip and its image. False when no
+    /// chip ends there.
+    fn remove_chip(&mut self) -> bool {
+        let before: String = self.text.chars[..self.text.cursor].iter().collect();
+        let trimmed = before.strip_suffix(' ').unwrap_or(&before);
+        let Some(i) = self.images.list.iter().position(|(id, _)| trimmed.ends_with(&attach::chip(*id))) else { return false };
+        let (id, path) = self.images.list.remove(i);
+        let start = trimmed.chars().count() - attach::chip(id).chars().count();
+        self.text.chars.drain(start..self.text.cursor);
+        self.text.cursor = start;
+        let _ = std::fs::remove_file(path);
+        true
+    }
+
+    /// The images of a request that is sent: those whose chip is still in `text`. The others'
+    /// files are removed.
+    pub fn take_images(&mut self, text: &str) -> Vec<(usize, PathBuf)> {
+        let (kept, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.images.list).into_iter().partition(|(id, _)| text.contains(&attach::chip(*id)));
+        for (_, path) in gone {
+            let _ = std::fs::remove_file(path);
+        }
+        self.images.next = 1;
+        kept
+    }
+
+    /// Removes the images of text that is cleared without being sent.
+    fn discard_images(&mut self) {
+        for (_, path) in self.images.list.drain(..) {
+            let _ = std::fs::remove_file(path);
+        }
+        self.images.next = 1;
     }
 
     /// Handles a key. `list` says that the session list is open, where window focus has its
@@ -256,8 +380,14 @@ impl InputBar {
             KeyCode::Left if empty => Key::Back,
             KeyCode::Esc if !empty => {
                 self.take_text();
+                self.discard_images();
                 Key::None
             }
+            KeyCode::Char('v') if ctrl(&key) && !self.code() => {
+                self.paste_clipboard();
+                Key::None
+            }
+            KeyCode::Backspace if self.remove_chip() => Key::None,
             KeyCode::Esc if self.waiting.is_some() => {
                 let w = self.waiting.take().map(|w| w.key).unwrap_or_default();
                 self.choices.clear();
@@ -284,6 +414,7 @@ impl InputBar {
             }
             KeyCode::Char('u') if ctrl(&key) => {
                 self.take_text();
+                self.discard_images();
                 Key::None
             }
             KeyCode::Char('w') if ctrl(&key) => {
@@ -357,9 +488,9 @@ impl InputBar {
     pub fn keys(&self, list: bool) -> Vec<(&'static str, &'static str)> {
         match (self.focus, list) {
             (Focus::Typing, true) => {
-                vec![("enter", "send"), ("↑↓", "select"), ("enter on empty", "open"), ("→", "details"), ("ctrl+o", "reply"), ("ctrl+y", "copy"), ("ctrl+x", "stop"), ("esc", "keys")]
+                vec![("enter", "send"), ("↑↓", "select"), ("enter on empty", "open"), ("→", "details"), ("ctrl+o", "reply"), ("ctrl+v", "image"), ("ctrl+x", "stop"), ("ctrl+y", "copy"), ("esc", "keys")]
             }
-            (Focus::Typing, false) => vec![("enter", "send"), ("↑↓", "move"), ("ctrl+p/n", "earlier"), ("esc", "keys"), ("← on empty", "back")],
+            (Focus::Typing, false) => vec![("enter", "send"), ("↑↓", "move"), ("ctrl+p/n", "earlier"), ("ctrl+v", "image"), ("esc", "keys"), ("← on empty", "back")],
             (Focus::Window, true) => {
                 vec![("↑↓", "select"), ("enter", "open"), ("i", "details"), ("o", "reply"), ("y", "copy"), ("x", "stop"), ("r", "answer"), ("t", "message"), (":", "write"), ("q", "quit")]
             }
@@ -445,6 +576,77 @@ mod tests {
         for c in text.chars() {
             assert_eq!(b.on_key(KeyEvent::from(KeyCode::Char(c)), true), Key::None);
         }
+    }
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+
+    /// A field whose clipboard holds `clip` and whose images go to a fresh folder.
+    fn with_clipboard(name: &str, clip: fn() -> Clip) -> InputBar {
+        let dir = std::env::temp_dir().join(format!("jazari-bar-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut b = InputBar::default();
+        b.images.read = Arc::new(clip);
+        b.images.dir = dir;
+        b
+    }
+
+    fn ctrl_v(b: &mut InputBar) {
+        assert_eq!(b.on_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL), true), Key::None);
+        for _ in 0..200 {
+            b.poll();
+            if b.images.reading.is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the clipboard read never ended");
+    }
+
+    #[test]
+    fn ctrl_v_pastes_an_image_as_a_chip_and_backspace_removes_it() {
+        let mut b = with_clipboard("chip", || Clip::Image(PNG.to_vec()));
+        typed(&mut b, "what is this");
+        ctrl_v(&mut b);
+        assert_eq!(b.text.text(), "what is this [Image #1] ");
+        let (_, path) = b.images.list[0].clone();
+        assert!(path.is_file());
+        // Backspace after the chip removes the chip and its file.
+        assert_eq!(b.on_key(key(KeyCode::Backspace), true), Key::None);
+        assert_eq!(b.text.text(), "what is this ");
+        assert!(b.images.list.is_empty() && !path.exists());
+        // Sent: the image goes with the text.
+        ctrl_v(&mut b);
+        assert_eq!(b.on_key(key(KeyCode::Enter), true), Key::Send("what is this [Image #2]".into()));
+        let images = b.take_images("what is this [Image #2]");
+        assert_eq!(images.iter().map(|i| i.0).collect::<Vec<_>>(), [2]);
+        assert!(b.images.list.is_empty());
+        // Esc on the text drops the text and removes its images.
+        ctrl_v(&mut b);
+        let (_, path) = b.images.list[0].clone();
+        b.on_key(key(KeyCode::Esc), true);
+        assert!(b.is_empty() && b.images.list.is_empty() && !path.exists());
+        let _ = std::fs::remove_dir_all(&b.images.dir);
+    }
+
+    #[test]
+    fn a_pasted_image_path_attaches_the_file_and_other_text_is_typed() {
+        let mut b = with_clipboard("path", || Clip::Empty("unused"));
+        let file = b.images.dir.with_extension("png");
+        std::fs::write(&file, PNG).unwrap();
+        b.paste(&format!("'{}'", file.display()));
+        assert_eq!(b.text.text(), "[Image #1] ");
+        b.paste("and this");
+        assert_eq!(b.text.text(), "[Image #1] and this");
+        // A clipboard without an image says why.
+        let mut e = with_clipboard("empty", || Clip::Empty("the clipboard has no image or text"));
+        ctrl_v(&mut e);
+        assert_eq!(e.note.as_deref(), Some("the clipboard has no image or text"));
+        // An authenticator code takes no image.
+        e.confirm("k".into(), gate::Ask::Code);
+        assert_eq!(e.on_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL), true), Key::None);
+        assert!(e.images.reading.is_none());
+        let _ = std::fs::remove_file(file);
+        let _ = std::fs::remove_dir_all(&b.images.dir);
     }
 
     #[test]

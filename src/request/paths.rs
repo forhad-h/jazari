@@ -131,7 +131,7 @@ pub fn reply_of(turn: Turn) -> Option<Reply> {
 pub fn quick(text: &str, from: From, ops: &dyn Ops) -> Option<Reply> {
     let env = Remote::new(ops, from.clone());
     let view = if from == From::Telegram { None } else { Some(View::Build) };
-    let req = Request { text: text.to_string(), from, place: Place { view, product: ops.context().current, ..Default::default() } };
+    let req = Request { text: text.to_string(), from, place: Place { view, product: ops.context().current, ..Default::default() }, images: Vec::new() };
     reply_of(super::quick(&req, &env))
 }
 

@@ -109,6 +109,14 @@ impl Env for Local {
             Ok(text) | Err(text) => text,
         }
     }
+    fn help_images(&self, question: &str, images: &[(usize, PathBuf)]) -> String {
+        if self.offline {
+            return crate::help_chat::NOTHING_FOUND.into();
+        }
+        match crate::help_chat::answer_with_images(question, images, &self.history, &self.place, &crate::help_chat::claude_image_runner()) {
+            Ok(text) | Err(text) => text,
+        }
+    }
     fn model(&self, system: &str, prompt: &str, schema: &str) -> anyhow::Result<serde_json::Value> {
         anyhow::ensure!(!self.offline, "offline");
         model::claude(system, prompt, schema)
@@ -190,7 +198,7 @@ pub fn run(words: &[String]) -> anyhow::Result<()> {
     let live = crate::live::load_sessions(true);
     let mut env = Local::new(known(&live));
     env.place = "the command line".into();
-    let mut req = Request { text, from: From::Cli { tty }, place: Place::default() };
+    let mut req = Request { text, from: From::Cli { tty }, place: Place::default(), images: Vec::new() };
     loop {
         let turn = super::handle(&req, &env);
         let (out, _) = render(&turn);

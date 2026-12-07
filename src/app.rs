@@ -2307,6 +2307,7 @@ pub fn run() -> anyhow::Result<()> {
             if let Some(c) = app.compose.as_mut() {
                 c.poll();
             }
+            app.bar.poll();
             app.refresh();
         }
     })();

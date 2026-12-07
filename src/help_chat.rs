@@ -501,6 +501,42 @@ pub fn answer(question: &str, history: &[Exchange], place: &str, run: &Runner<'_
     run(&model_input(question, history, &sections, place))
 }
 
+/// The images of a question: each one's number, as its chip in the text, and its file.
+pub type Images = [(usize, std::path::PathBuf)];
+
+/// Runs the model on a question with images. The images go to the model as image blocks.
+pub type ImageRunner<'a> = dyn Fn(&str, &Images) -> Result<String, String> + Send + Sync + 'a;
+
+/// Answers a question that has images, such as a screenshot of an error. Unlike [`answer`], it
+/// asks the model even when no doc section matches, because the image is the question.
+pub fn answer_with_images(question: &str, images: &Images, history: &[Exchange], place: &str, run: &ImageRunner<'_>) -> Result<String, String> {
+    let earlier: Vec<&str> = history.iter().map(|e| e.question.as_str()).collect();
+    let sections = retrieve(question, &earlier, BUDGET);
+    run(&model_input(question, history, &sections, place), images)
+}
+
+/// The stdin of a run with images (`--input-format stream-json`): one user message with the text,
+/// then each image as a base64 image block. A file that is missing, too large or not an image is
+/// refused.
+pub fn image_input(text: &str, images: &Images) -> Result<String, String> {
+    let mut content = vec![serde_json::json!({"type": "text", "text": text})];
+    for (_, path) in images {
+        let bytes = crate::attach::read_image(path)?;
+        let kind = crate::attach::kind(&bytes).ok_or_else(|| format!("{} isn't a PNG, JPEG, GIF or WebP image", path.display()))?;
+        let media = if kind == "jpg" { "image/jpeg".to_string() } else { format!("image/{kind}") };
+        content.push(serde_json::json!({"type": "image", "source": {"type": "base64", "media_type": media, "data": crate::clipboard::base64(&bytes)}}));
+    }
+    let line = serde_json::json!({"type": "user", "message": {"role": "user", "content": content}});
+    Ok(format!("{line}\n"))
+}
+
+/// The real runner for a question with images: the same isolated run as [`claude_runner`], with
+/// the images in its input.
+pub fn claude_image_runner() -> impl Fn(&str, &Images) -> Result<String, String> + Send + Sync + 'static {
+    let run = run_with(SYSTEM_PROMPT, "low", true);
+    move |text: &str, images: &Images| run(&image_input(text, images)?)
+}
+
 /// The arguments of one run: no tools, no transcript, no CLAUDE.md, hooks, plugins or MCP. Without
 /// a model, Claude Code's default is used.
 fn args(model: Option<&str>, system: &str, effort: &str) -> Vec<String> {
@@ -554,6 +590,12 @@ pub fn claude_runner() -> impl Fn(&str) -> Result<String, String> + Send + Sync 
 
 /// The same isolated run with another system prompt and effort, as the help eval's judge uses.
 pub fn runner_with(system: &'static str, effort: &'static str) -> impl Fn(&str) -> Result<String, String> + Send + Sync + 'static {
+    run_with(system, effort, false)
+}
+
+/// The isolated run. With `stream`, stdin is a stream-json user message, so that it can carry
+/// images ([`image_input`]).
+fn run_with(system: &'static str, effort: &'static str, stream: bool) -> impl Fn(&str) -> Result<String, String> + Send + Sync + 'static {
     move |input: &str| {
         if let Some(why) = crate::usage_guard::run_refused() {
             return Err(format!("jazari didn't ask Claude: {why}. Ask again after the reset."));
@@ -565,6 +607,9 @@ pub fn runner_with(system: &'static str, effort: &'static str) -> impl Fn(&str) 
         for model in [Some(MODEL), None] {
             let mut cmd = Command::new(&program);
             cmd.args(args(model, system, effort)).current_dir(&dir).env(crate::prompt_gen::MARKER_ENV, "1");
+            if stream {
+                cmd.args(["--input-format", "stream-json"]);
+            }
             let out = run_captured(&mut cmd, input.as_bytes(), WAIT, &cancel).map_err(|e| match e {
                 RunError::NotFound => "Claude Code was not found. Install Claude Code, check that `claude` runs in a terminal, then ask again.".to_string(),
                 RunError::Spawn(why) => format!("jazari couldn't start `claude`: {why}"),
@@ -761,5 +806,30 @@ mod tests {
         assert!(matches!(reply(&cap(r#"{"type":"result","result":"  "}"#)), Err(Failure::Other(_))));
         let old = Captured { success: false, stdout: Vec::new(), stderr: b"error: unknown option '--safe-mode'".to_vec() };
         assert!(matches!(reply(&old), Err(Failure::Other(w)) if w.contains("too old")));
+    }
+
+    #[test]
+    fn a_question_with_an_image_sends_the_image_as_a_block_even_without_a_doc_match() {
+        let dir = std::env::temp_dir().join(format!("jazari-help-image-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("shot.png");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\nrest").unwrap();
+        let line = image_input("what is this?", &[(1, png.clone())]).unwrap();
+        let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(v["type"], "user");
+        assert_eq!(v["message"]["content"][0]["text"], "what is this?");
+        assert_eq!(v["message"]["content"][1]["source"]["media_type"], "image/png");
+        assert_eq!(v["message"]["content"][1]["source"]["data"], crate::clipboard::base64(b"\x89PNG\r\n\x1a\nrest"));
+        let txt = dir.join("note.png");
+        std::fs::write(&txt, b"not an image").unwrap();
+        assert!(image_input("x", &[(1, txt)]).is_err());
+        let asked = std::sync::Mutex::new(0);
+        let run = |_: &str, images: &Images| {
+            *asked.lock().unwrap() += images.len();
+            Ok("a stack trace".to_string())
+        };
+        assert_eq!(answer_with_images("zzqx", &[(1, png)], &[], "the session list", &run).unwrap(), "a stack trace");
+        assert_eq!(*asked.lock().unwrap(), 1, "the model is asked although no doc section matches");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

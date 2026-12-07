@@ -279,7 +279,7 @@ mod tests {
     fn every_key_the_main_views_handle_is_in_their_table() {
         // `h` and `l` move like the arrows, and space pages down: they stay out of the tables.
         // The list's single keys are the input field's; the Ctrl letters are named with ctrl+.
-        assert_named("list", &list(&ListState::default()), handled(include_str!("input_bar.rs"), "KeyCode::Char"), &['h', 'p', 'n', 'u', 'w', '@']);
+        assert_named("list", &list(&ListState::default()), handled(include_str!("input_bar.rs"), "KeyCode::Char"), &['h', 'p', 'n', 'u', 'w', 'v', '@']);
         assert_named("details", &history(false, true, false, "all"), handled(APP, "View::History"), &['h', 'l', ' ']);
         assert_named("session", &session(), handled(APP, "View::Session"), &['h']);
         assert_named("board", &board(), handled(APP, "View::Board"), &['h', 'b', ' ']);

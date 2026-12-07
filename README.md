@@ -93,6 +93,7 @@ the action, asks for each missing detail, and asks before it changes anything.
 | `ctrl+o` | read the session's last reply |
 | `ctrl+y` | copy the session's name and id |
 | `ctrl+x` | stop the session (it asks first) |
+| `ctrl+v` | paste an image; a dragged image file works too. On a session's screen it goes to the session, elsewhere to Claude |
 | `ctrl+p` / `ctrl+n` | earlier and later requests |
 | `esc` | clear the field. On an empty field: single keys `j k i o y x X r t q`, and `:` to type again |
 

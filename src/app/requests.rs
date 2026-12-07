@@ -79,9 +79,39 @@ impl App {
     /// Sends a request. Steps 1 to 4 run here; the model step runs on a thread, and its turn
     /// comes back through a channel read in `refresh()`.
     pub(crate) fn send_request(&mut self, text: &str) {
+        self.send_request_with(text, Vec::new());
+    }
+
+    /// Text with pasted images. On a session's screen, it is a message to the session, unless it
+    /// starts with `:`. Elsewhere, and after `:`, it goes to the model with its images, in the
+    /// conversation with jazari.
+    pub(crate) fn send_images(&mut self, text: &str, images: Vec<(usize, std::path::PathBuf)>) {
+        if self.view == View::Session && !text.starts_with(':') {
+            let Some(s) = self.selected_session() else { return self.send_request_with(text, images) };
+            if s.status == Status::Ended {
+                self.help.asked(text);
+                self.take_turn(Turn::Refused { why: "That session has ended, so it can't get the images.".into() });
+                return;
+            }
+            let id = s.id.clone();
+            let shown: Vec<(usize, String)> = images.iter().map(|(n, p)| (*n, p.to_string_lossy().into_owned())).collect();
+            let args = Args::from([("session".to_string(), id), ("text".to_string(), text.to_string()), ("images".to_string(), serde_json::to_string(&shown).unwrap_or_default())]);
+            self.help.asked(text);
+            self.bar.strip = true;
+            let req = Request { text: text.to_string(), from: From::Dashboard, place: self.request_place(), images: Vec::new() };
+            let env = self.request_env();
+            let t = request::direct("session.message", args, &req, &env);
+            self.take_turn(t);
+            return;
+        }
+        let text = text.strip_prefix(':').unwrap_or(text).trim().to_string();
+        self.send_request_with(&text, images);
+    }
+
+    fn send_request_with(&mut self, text: &str, images: Vec<(usize, std::path::PathBuf)>) {
         self.help.asked(text);
         self.bar.strip = true;
-        let req = Request { text: text.to_string(), from: From::Dashboard, place: self.request_place() };
+        let req = Request { text: text.to_string(), from: From::Dashboard, place: self.request_place(), images };
         let env = self.request_env();
         match request::quick(&req, &env) {
             Turn::Model => {
@@ -178,12 +208,13 @@ impl App {
         let forward = |app: &mut App, code: KeyCode| app.view_key(KeyEvent::new(code, KeyModifiers::NONE));
         match k {
             Key::None => Action::None,
-            Key::Send(text) if self.view == View::Session => {
-                self.session_text(&text);
-                Action::None
-            }
             Key::Send(text) => {
-                self.send_request(&text);
+                let images = self.bar.take_images(&text);
+                match (self.view, images.is_empty()) {
+                    (View::Session, true) => self.session_text(&text),
+                    (_, true) => self.send_request(&text),
+                    (_, false) => self.send_images(&text, images),
+                }
                 Action::None
             }
             Key::Confirm(key, yes) => {
@@ -329,7 +360,9 @@ impl App {
         let id = args.get("session").cloned().unwrap_or_default();
         let name = self.sessions.get(&id).map_or_else(|| id.chars().take(8).collect(), |s| s.name());
         let text = args.get("text").cloned().unwrap_or_default();
-        match crate::channel::tell_and_wake_with(&id, &text, &[]) {
+        // Images pasted on the session's screen: their numbers, as chips in the text, and files.
+        let images: Vec<(usize, std::path::PathBuf)> = args.get("images").and_then(|j| serde_json::from_str::<Vec<(usize, String)>>(j).ok()).unwrap_or_default().into_iter().map(|(n, p)| (n, p.into())).collect();
+        match crate::channel::tell_and_wake_with(&id, &text, &images) {
             Ok(true) => format!("Queued for {name}, and sent a wake-up to the idle session."),
             Ok(false) => format!("Queued for {name}: Claude reads it at the next tool call or when its turn ends."),
             Err(e) => format!("Couldn't queue the message: {e:#}"),
@@ -580,7 +613,7 @@ impl App {
         let direct = |app: &mut App, action: &str, args: Args| {
             app.help.asked(text);
             app.bar.strip = true;
-            let req = Request { text: text.to_string(), from: From::Dashboard, place: app.request_place() };
+            let req = Request { text: text.to_string(), from: From::Dashboard, place: app.request_place(), images: Vec::new() };
             let env = app.request_env();
             let t = request::direct(action, args, &req, &env);
             app.take_turn(t);

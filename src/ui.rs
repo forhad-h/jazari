@@ -371,7 +371,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         crate::help_ui::draw(f, body, &app.help, &keys);
         ranked(app.help.keys().into_iter().chain(app.bar.keys(false)))
     } else if typing && app.view == View::Session {
-        ranked([("enter", "send to the session"), ("ctrl+o", "reply"), ("ctrl+x", "stop"), ("→ on empty", "details"), (":", "to jazari"), ("esc", "keys"), ("← on empty", "back")])
+        ranked([("enter", "send to the session"), ("ctrl+v", "image"), ("ctrl+o", "reply"), ("ctrl+x", "stop"), ("→ on empty", "details"), (":", "to jazari"), ("esc", "keys"), ("← on empty", "back")])
     } else if typing || (bar && app.view == View::List) {
         let mut keys = ranked(app.bar.keys(app.view == View::List));
         // Build questions that wait: the request `build` opens them.

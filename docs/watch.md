@@ -156,6 +156,13 @@ jazari finds the parts of the docs that match. Claude Code (`claude`) answers fr
 only, and it takes your earlier questions into account. Each question is one `claude -p` run with
 no tools and no saved session, so the run does not show in the session list.
 
+**Images.** `ctrl+v` in the input field pastes an image from the clipboard. A pasted or dragged
+image file (PNG, JPEG, GIF or WebP) works too. Each image shows in the text as a chip, such as
+`[Image #1]`, and `backspace` right after a chip removes the chip and its image. A request with an
+image skips the matching of actions, and it goes to Claude with the image, in the conversation.
+Claude reads the image and answers, for example about a screenshot of an error. A request takes at
+most 5 images of at most 10 MB each.
+
 `jazari ask "<request>"` takes the same requests in a terminal. `jazari help "<question>"` answers
 a question from the docs. `jazari help` alone lists the commands, and `jazari help watch status`
 shows the help of that command.
@@ -527,6 +534,9 @@ Text that you type there goes to that session:
 - The whole name of a session action runs it: `stop`, `interrupt`, `details`, `last reply`, `copy`.
 - Text that starts with `:` goes to jazari instead, and the label changes to "jazari ›".
 - Any other text is a message to the session, the same as `t`. An idle session gets the wake-up.
+- An image that you paste with `ctrl+v`, or a dragged image file, goes to the session with the
+  message. Claude opens it with its Read tool. With `:` first, the image goes to jazari's
+  conversation instead.
 
 An ended session shows its conversation only. `ctrl+y` copies its name and id for
 `claude --resume`, and text goes to jazari. A jazari worker or team row takes no messages: `enter`

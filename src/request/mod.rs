@@ -92,6 +92,9 @@ pub struct Request {
     pub text: String,
     pub from: From,
     pub place: Place,
+    /// Images pasted into the field, each shown in `text` as its chip. A request with images skips
+    /// the matcher and goes to the model.
+    pub images: Vec<(usize, std::path::PathBuf)>,
 }
 
 /// What jazari says back.
@@ -188,6 +191,11 @@ pub trait Env {
         let _ = question;
         commands::help(None, Surface::Terminal)
     }
+    /// The model's answer to a question with images.
+    fn help_images(&self, question: &str, images: &[(usize, std::path::PathBuf)]) -> String {
+        let _ = (question, images);
+        "Images go to the model only from the jazari dashboard.".into()
+    }
     /// A build command that only reads.
     fn build_read(&self, line: &str, surface: Surface) -> Reply {
         match self.ops() {
@@ -237,6 +245,9 @@ pub fn handle(req: &Request, env: &dyn Env) -> Turn {
 /// help, chat or unclear. A question that the model can't place goes to help.
 pub fn slow(req: &Request, env: &dyn Env) -> Turn {
     let text = req.text.trim();
+    if !req.images.is_empty() {
+        return Turn::answer(env.help_images(text, &req.images));
+    }
     let ctx = env.ctx();
     let sessions = env.sessions();
     let actions: Vec<&'static ActionSpec> = registry::ACTIONS
@@ -275,6 +286,11 @@ pub const NOT_PLACED: &str = "I'm not sure what you mean. Say it in other words,
 /// Steps 1 to 4. `Turn::Model` when they found nothing.
 pub fn quick(req: &Request, env: &dyn Env) -> Turn {
     let text = req.text.trim();
+    // An image is for the model: no step of code reads it.
+    if !req.images.is_empty() {
+        let _ = env.set_draft(None);
+        return Turn::Model;
+    }
     if text.is_empty() {
         return Turn::answer("Type what you want, such as \"pause 2h\" or \"stop this\".");
     }
@@ -781,7 +797,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn req(text: &str, from: From, view: View) -> Request {
-        Request { text: text.into(), from, place: Place { view: Some(view), session: Some("1fe6aa00-0000".into()), product: None, task: Some(4) } }
+        Request { text: text.into(), from, place: Place { view: Some(view), session: Some("1fe6aa00-0000".into()), product: None, task: Some(4) }, images: Vec::new() }
     }
 
     fn key_of(t: &Turn) -> String {
@@ -826,6 +842,18 @@ pub(crate) mod tests {
         assert!(matches!(t, Turn::Ask { .. }));
         assert!(matches!(handle(&req("never mind", From::Dashboard, View::Build), &f), Turn::Answer { ref text, .. } if text == "OK, I dropped that."));
         assert!(f.draft.borrow().is_none());
+    }
+
+    #[test]
+    fn a_request_with_an_image_skips_the_matcher_and_goes_to_the_model() {
+        let f = Fake::new(&["shop"]);
+        let mut r = req("pause 2h [Image #1]", From::Dashboard, View::List);
+        r.images = vec![(1, "/tmp/shot.png".into())];
+        assert!(matches!(quick(&r, &f), Turn::Model), "even words that name an action");
+        assert!(f.ran().is_empty());
+        let t = slow(&r, &f);
+        assert!(matches!(t, Turn::Answer { ref text, .. } if text.contains("only from the jazari dashboard")), "{t:?}");
+        assert_eq!(f.calls.get(), 0, "the action sorter is never asked");
     }
 
     #[test]
