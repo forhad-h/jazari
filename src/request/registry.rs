@@ -208,6 +208,7 @@ const BUILD: &[BuildRow] = &[
     b("ci", &["ci", "github ci", "ci on github"], &[Product, Switch], &[], Act),
     b("pause", &["pause", "pause work", "pause build work", "pause build", "pause all", "pause builder", "hold work", "stop starting tasks"], &[], &[Duration], Change),
     b("resume", &["resume", "resume work", "resume build work", "unpause", "start tasks again", "continue work"], &[], &[], Change),
+    b("lock", &["lock telegram", "lock telegram control", "lock", "panic lock", "lost my phone"], &[], &[], Change),
     b("clean", &["clean", "free disk space", "free space", "what can be freed", "disk space"], &[], &[], Read),
     b("plan", &["plan", "claude plan", "my plan", "set plan"], &[], &[Plan], Read),
     b("claude", &["claude tokens", "claude accounts", "jazari tokens"], &[], &[], Read),

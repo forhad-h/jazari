@@ -193,6 +193,8 @@ pub struct BuildView {
     pub details: bool,
     /// The task that the open details show. The details stay on it when the lists reload.
     pub shown: Option<i64>,
+    /// The open details show the full question, the summary and the brief.
+    pub more: bool,
     /// Rows scrolled in the details.
     pub scroll: u16,
     /// The last row that scrolling can bring to the top of the details, set when they are drawn.
@@ -278,6 +280,7 @@ impl BuildView {
             sel_task: 0,
             details: false,
             shown: None,
+            more: false,
             scroll: 0,
             scroll_max: std::cell::Cell::new(0),
             input: None,
@@ -653,11 +656,11 @@ impl BuildView {
         self.details = false;
         self.shown = self.task().map(|t| t.id);
         self.details = self.shown.is_some();
-        self.scroll = 0;
+        (self.scroll, self.more) = (0, false);
     }
 
     fn close_details(&mut self) {
-        (self.details, self.shown, self.scroll) = (false, None, 0);
+        (self.details, self.shown, self.scroll, self.more) = (false, None, 0, false);
     }
 
     /// Opens the details of a task that waits for the founder, selected in Needs you.
@@ -943,6 +946,7 @@ impl BuildView {
             KeyCode::Char('K') if self.details => self.scroll_by(-crate::keys::SCROLL_STEP),
             KeyCode::PageDown if self.details => self.scroll_by(PAGE.into()),
             KeyCode::PageUp if self.details => self.scroll_by(-i32::from(PAGE)),
+            KeyCode::Char('i') | KeyCode::Right if self.details => (self.more, self.scroll) = (!self.more, 0),
             KeyCode::Char('g') if self.details => self.scroll = 0,
             KeyCode::Char('G') if self.details => self.scroll = self.scroll_max.get(),
             // A command line that still runs goes on, and the next Build view shows its reply.
@@ -1117,7 +1121,7 @@ impl BuildView {
         }
         keys.push(("c/C", "discuss")); // chat view
         if self.details {
-            keys.extend([("↑↓", "select"), ("J/K", "scroll details"), ("g/G", "top/bottom"), (":", "ask"), ("/", "command")]);
+            keys.extend([("↑↓", "select"), ("J/K", "scroll details"), ("g/G", "top/bottom"), ("→", "more"), (":", "ask"), ("/", "command")]);
         } else {
             keys.extend([("↑↓", "select"), ("tab", "pane")]);
             if self.task().is_some() {
@@ -1532,7 +1536,11 @@ mod tests {
         s.tasks[0].question = Some("Which provider?".into());
         tx.send(Msg::Snapshot(Ok(s))).unwrap();
         v.tick();
-        assert_eq!(shown(&v).matches("stderr change").count(), 1, "a different question keeps the summary");
+        assert_eq!(shown(&v).matches("stderr change").count(), 0, "a different question leaves the summary to the full view");
+        v.on_key(key('i'));
+        assert_eq!(shown(&v).matches("stderr change").count(), 1, "i shows the summary");
+        v.on_key(code(KeyCode::Right));
+        assert!(!v.more, "→ hides it again");
     }
 
     #[test]

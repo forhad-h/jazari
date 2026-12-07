@@ -1558,6 +1558,24 @@ mod tests {
     }
 
     #[test]
+    fn messages_run_in_the_reserve() {
+        let w = five(99.4, NOW + 3600.0);
+        for ok in [
+            "jazari watch tell 3f2a 'please stop after this step'",
+            "jazari watch say \"handing off now\"",
+            "jazari build note 14 --quote \"use Stripe, not PayPal\"",
+            "jazari build approve 14",
+            "jazari build pause",
+            "jazari build inbox",
+        ] {
+            assert_eq!(block_decision(&bash(ok), &w, 98, "jazari"), None, "{ok}");
+        }
+        for no in ["jazari watch tell 3f2a hi; cargo build", "jazari build tell 3f2a \"$(id)\"", "jazari build retry 12"] {
+            assert!(block_decision(&bash(no), &w, 98, "jazari").is_some(), "{no}");
+        }
+    }
+
+    #[test]
     fn a_subagent_is_blocked_but_told_to_report_back() {
         let raw = json!({ "session_id": "s1", "agent_id": "a1", "tool_name": "Edit" });
         let reason = block_decision(&raw, &five(99.0, NOW + 3600.0), 98, "jazari").unwrap();

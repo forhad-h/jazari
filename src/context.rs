@@ -274,7 +274,7 @@ fn allowed_past_block(raw: &Value, me: &Me) -> bool {
         return false;
     }
     let Some(cmd) = raw["tool_input"]["command"].as_str() else { return false };
-    is_handoff_as(cmd, me) || is_jazari_read(cmd, me) || is_read_only_git(cmd)
+    is_handoff_as(cmd, me) || is_jazari_read(cmd, me) || is_jazari_message(cmd, me) || is_read_only_git(cmd)
 }
 
 /// Whether a tool call may run while a guard refuses work until a handoff: the context block, or
@@ -362,6 +362,62 @@ fn is_jazari_read(cmd: &str, me: &Me) -> bool {
         Some("status" | "system" | "say") => true,
         _ => false,
     }
+}
+
+/// A message between the user, sessions and jazari's builder: `jazari watch tell|say`, or
+/// `jazari build link|note|answer|approve|deny|cancel|stop|pause|inbox|messages`. These spend no
+/// tokens, so no limit holds them. The command check still asks or refuses where it would
+/// otherwise, and an approval still needs the user's own step. Words in single or double quotes
+/// can hold any text, but nothing outside quotes may be shell syntax, and a double-quoted word
+/// may hold no `$`, backquote or backslash, so the shell runs nothing else.
+fn is_jazari_message(cmd: &str, me: &Me) -> bool {
+    let Some(words) = plain_words(cmd) else { return false };
+    let Some(first) = words.first() else { return false };
+    if !is_this_jazari(first, me) {
+        return false;
+    }
+    match (words.get(1).map(String::as_str), words.get(2).map(String::as_str)) {
+        (Some("watch"), Some("tell" | "say")) => true,
+        (Some("build"), Some(sub)) => matches!(sub, "link" | "note" | "answer" | "approve" | "deny" | "cancel" | "stop" | "pause" | "lock" | "inbox" | "messages"),
+        _ => false,
+    }
+}
+
+/// The words of `cmd` after the shell removes quotes, or `None` when the shell would do more than
+/// run one plain command: any operator, redirect, substitution, variable, glob, comment or
+/// escape outside quotes, or a `$`, backquote or backslash inside double quotes.
+fn plain_words(cmd: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut chars = cmd.trim().chars();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' => words.extend(word.take()),
+            '\'' => {
+                let w = word.get_or_insert_with(String::new);
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        x => w.push(x),
+                    }
+                }
+            }
+            '"' => {
+                let w = word.get_or_insert_with(String::new);
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '$' | '`' | '\\' => return None,
+                        x => w.push(x),
+                    }
+                }
+            }
+            c if c.is_alphanumeric() || "-_./:=,@%+".contains(c) => word.get_or_insert_with(String::new).push(c),
+            _ => return None,
+        }
+    }
+    words.extend(word);
+    Some(words)
 }
 
 /// `git status`, `git log` or `git diff` with no shell syntax, so the handoff can list the
@@ -626,6 +682,59 @@ mod tests {
         assert!(block_decision(&bash("./jazari.sh watch context"), "s1", 95.0, 90, &dir, "jazari").is_some());
         for no in ["cargo build", "jazari watch context --block off", "jazari watch usage-guard --reserve 0", "git commit -m x", "git diff --output=x", "git status; rm x", "jazari watch clean --run"] {
             assert!(block_decision(&bash(no), "s1", 95.0, 90, &dir, "jazari").is_some(), "{no}");
+        }
+    }
+
+    #[test]
+    fn messages_run_past_the_block_and_shell_syntax_does_not() {
+        let dir = std::env::temp_dir().join(format!("jazari-allowed-msg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let edit_like = |cmd: &str| block_decision(&bash(cmd), "s1", 95.0, 90, &dir, "jazari");
+        for ok in [
+            "jazari watch tell 3f2a please rebase first",
+            "jazari watch say \"tests next (about 5 minutes); then the docs\"",
+            "jazari watch tell 3f2a 'use $HOME & the main branch | not dev'",
+            "jazari build note 14 --quote \"use Stripe, not PayPal\" --context 'the EU shop'",
+            "jazari build answer 39 --quote \"Stripe please\"",
+            "jazari build approve 14",
+            "jazari build deny 14",
+            "jazari build cancel 12",
+            "jazari build stop 12",
+            "jazari build pause 1d",
+            "jazari build link",
+            "jazari build inbox --format json",
+            "jazari build messages M41",
+            "jazari build lock",
+        ] {
+            assert_eq!(edit_like(ok), None, "{ok}");
+        }
+        for no in [
+            "jazari watch tell 3f2a hi; rm -rf x",
+            "jazari watch tell 3f2a \"$(cat secret)\"",
+            "jazari watch tell 3f2a \"`id`\"",
+            "jazari watch tell 3f2a hi > /tmp/x",
+            "jazari watch tell 3f2a $NOTE",
+            "jazari watch tell 3f2a hi && cargo build",
+            "jazari watch tell 3f2a 'unclosed",
+            "jazari watch tell 3f2a \"a\\\"b\"",
+            "jazari build note 14 hi\ncargo build",
+            "jazari build resume",
+            "jazari build retry 12",
+            "jazari build task shop x",
+            "jazari watch pause --for 1d",
+            "./jazari.sh build approve 14",
+            "echo jazari build approve 14",
+        ] {
+            assert!(edit_like(no).is_some(), "{no}");
+        }
+    }
+
+    #[test]
+    fn plain_words_remove_quotes_and_refuse_shell_syntax() {
+        assert_eq!(plain_words("jazari watch say 'a b' \"c (d)\" e"), Some(vec!["jazari".into(), "watch".into(), "say".into(), "a b".into(), "c (d)".into(), "e".into()]));
+        assert_eq!(plain_words("a''b"), Some(vec!["ab".to_string()]));
+        for no in ["a|b", "a;b", "a&b", "a>b", "a<b", "a $b", "a `b`", "a \\b", "a #b", "a *", "a ~/x", "a (b)", "\"a$b\""] {
+            assert_eq!(plain_words(no), None, "{no}");
         }
     }
 

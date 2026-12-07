@@ -311,12 +311,21 @@ Telegram. In the shell and the Build view, it asks for Touch ID or the Mac passw
 command line, use `jazari build job <job> [product]`.
 
 **What needs you.** Every message jazari sends you is a short card in Easy English:
-1. an icon and a title.
-2. what happened or what is needed.
-3. why.
-4. the options, with what each one changes.
-5. the recommendation.
-6. how to reply.
+1. the decision, as the title. For example: "Task #119 keeps failing its checks (4 tries). How should the team go on?"
+2. why the team needs you, in one line.
+3. what failed, in at most 5 lines. jazari takes them from the log: the names of the failing tests or checks,
+   the error lines, and the failing command with its exit code. Passing tests, timings and YAML blocks are left
+   out, and a repeated line shows once. When no line looks like a failure, the last 3 lines show.
+4. the choices, numbered, with the recommended choice first and what each one does.
+5. how to reply.
+
+The Build view shows a question and an approval the same way, in the task's details. The full question, the
+worker's summary and the brief stay hidden until you press `i` or `→`. The full log is always in the task's brief.
+In the Build view, `1`–`4` pick a choice and `a` types your own answer. To close the task, type `/cancel <task>`.
+A task that waits for you stays paused until you answer.
+
+When a task keeps failing and the egress proxy refused a host that is not in `team/EGRESS` yet, the first
+choice is "Allow `<host>`". Add the host to `team/EGRESS` on the base branch, then pick it. Only you can add a host.
 
 Options come as buttons. A worker that needs a decision asks this way, and you tap a button or reply with
 `/answer`. To deploy, spend money or contact real users, a worker must ask for approval with ✅ Approve and ❌ Deny
@@ -830,6 +839,86 @@ how much space can go without losing anything. That space is the caches that reb
 (tier A in `jazari watch clean`). The "Free" button runs `/clean free`, which removes only those caches. The
 disk cleanup view (`disk` in the dashboard's input field) shows everything else. `/clean` and the request to add a
 project work only at your computer. In Telegram, jazari says so.
+
+## Instructions from your Claude Code sessions
+
+You can tell the builder something from one of your own Claude Code sessions. For example, you can
+say "tell task 14 to use Stripe" or "approve 14". Your session then runs the `jazari build`
+command for you. jazari sorts each instruction by the harm that it can do:
+
+| Kind | Commands | What jazari needs |
+|---|---|---|
+| Reads | `status`, `tasks`, `messages`, `inbox`, `report` | nothing |
+| Low risk | `note`, `answer`, `deny`, `cancel`, `stop`, `pause`, `top` | a linked session, and your words from a prompt that you typed in it |
+| High risk | `approve`, `accept`, `retry`, `new`, `idea`, `task`, `job`, `resume`, `mode`, `auto-answer`, `ci`, `plan`, `limits`, `link`, an answer with `override:` | the low-risk checks, then your own step for each one |
+
+**Link a session first.** Ask the session to run `jazari build link`. It asks for Touch ID or the
+password. The link lasts until the session's Claude process ends, or 12 hours at most. A session
+that is not linked can only read.
+
+**Your words.** A low-risk instruction needs `--quote` with at least 3 of your words. jazari finds
+those words in a prompt that you typed in that session in the last 30 minutes, after the link.
+Messages from other sessions and from the builder never count as your prompts. One prompt
+authorizes at most 3 instructions. The session's own words go in `--context`, and a worker reads
+them as the session's words, not yours. An answer from a session must use words from your quote.
+
+```sh
+jazari build link                                    # in the session: link it (Touch ID or your code)
+jazari build note 14 --quote "use Stripe, not PayPal" --context "the EU shop"   # the next run of #14 reads it
+jazari build answer 14 Stripe --quote "go with Stripe please"
+jazari build stop 14 --quote "stop task 14 now"      # stop the worker and cancel the task
+jazari build inbox                                   # in a session: the builder's messages for it
+jazari build thread task:14 [--open]                 # whether a thread is halted; --open opens it (high risk)
+```
+
+**Your own step.** A high-risk instruction asks for Touch ID or the password at once, in the
+command's own process. jazari shows at most one such dialog per session every 2 minutes. On a
+computer without that dialog, the request waits for you for 15 minutes:
+
+- At the computer: `jazari build inbox` in your terminal lists the waiting requests.
+  `jazari build confirm <id>` confirms one with the current code from your authenticator app.
+  `jazari build refuse <id>` refuses it.
+- In Telegram, only in away mode: tap Confirm on the card, then send the code and your PIN in
+  one message (see [Telegram](telegram.md)).
+
+Without Touch ID and without an authenticator app, jazari refuses high-risk instructions from a
+session. Run them in your own terminal or in the build shell instead. In your own terminal, a
+high-risk command also asks for Touch ID where the computer can.
+
+**Limits.** A session can send 30 instructions an hour, and a task can get 10 an hour. The same
+text to the same task works once an hour, and at most 3 requests from one session can wait for you
+at once. When a limit is reached, jazari halts that thread for an hour and tells the session once.
+`jazari build thread <thread> --open` opens it again sooner.
+
+**Messages from the builder.** When a task stops for your answer or your approval, jazari also
+hands the short question to each linked session, for example `#14 asks: Which provider? 1. Stripe
+2. PayPal (recommended: Stripe)`. The session gets it at its next tool call, marked as not from
+you, and asks you. jazari wakes an idle session for a question or an approval, at most once every
+10 minutes. A session gets at most 6 such messages about one task in an hour.
+
+**Notes in the run.** The next run of a task reads its notes in a section of its prompt. The
+section names your words as yours. A session's own words follow under a label that says that they
+are not yours.
+
+### The authenticator app, the PIN and Telegram control
+
+These commands work only in your own terminal, never from a Claude Code session:
+
+```sh
+jazari build totp setup      # a new authenticator key, shown once as a QR code (Touch ID first)
+jazari build totp status     # whether a key and a PIN are set
+jazari build pin             # the PIN or passphrase that a confirmation from Telegram needs (Touch ID first)
+jazari build away [12h]      # Telegram may confirm requests for this long (at most 72h); `away off` ends it
+jazari build lock            # lock Telegram control now (/lock in Telegram does the same)
+jazari build unlock          # unlock it (Touch ID or your password)
+jazari build lock --rotate   # also unpair Telegram, delete the key and the PIN, and end every session link
+```
+
+`totp setup` shows a QR code to scan with an authenticator app, such as Google Authenticator or
+1Password. It also shows the key and an `otpauth://` link, for typing by hand. A new key replaces
+the old one. On macOS jazari keeps the key and the PIN's hash in the Keychain. Elsewhere it keeps
+them in files in jazari's data folder that only you can read. jazari never reads them from an
+environment variable.
 
 ## jazari manifest
 

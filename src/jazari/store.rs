@@ -204,6 +204,36 @@ CREATE TABLE IF NOT EXISTS answers (
     at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS answers_of ON answers(task, id);
+CREATE TABLE IF NOT EXISTS session_links (
+    id INTEGER PRIMARY KEY,
+    session TEXT NOT NULL,
+    pid INTEGER NOT NULL,
+    started REAL NOT NULL,
+    linked REAL NOT NULL,
+    ends REAL NOT NULL,
+    ended REAL,
+    proof TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS session_links_of ON session_links(session, ended);
+CREATE TABLE IF NOT EXISTS threads (
+    thread TEXT PRIMARY KEY,
+    state TEXT NOT NULL DEFAULT 'open',
+    halted REAL,
+    reason TEXT NOT NULL DEFAULT '',
+    noted INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS gate_events (
+    id INTEGER PRIMARY KEY,
+    session TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS gate_events_of ON gate_events(session, kind, at);
+CREATE TABLE IF NOT EXISTS totp_used (
+    step INTEGER PRIMARY KEY,
+    request TEXT NOT NULL,
+    at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS chat_links (
     bot TEXT NOT NULL DEFAULT 'default',
     chat_message_id INTEGER NOT NULL,
@@ -246,7 +276,7 @@ fn add_bot_columns(conn: &Connection) -> anyhow::Result<()> {
 }
 
 /// Columns added to other tables after their first schema: (table, column, definition).
-const LATER_COLUMNS: [(&str, &str, &str); 18] = [
+const LATER_COLUMNS: [(&str, &str, &str); 25] = [
     // A closed product: hidden from the lists, with its repo and its data kept.
     ("products", "archived", "INTEGER NOT NULL DEFAULT 0"),
     // The run that used a founder's reply, and what came of it: `changed` or `no_effect`.
@@ -264,6 +294,18 @@ const LATER_COLUMNS: [(&str, &str, &str); 18] = [
     ("messages", "ack_buttons", "TEXT NOT NULL DEFAULT '[]'"),
     ("messages", "version", "INTEGER NOT NULL DEFAULT 0"),
     ("messages", "synced", "INTEGER NOT NULL DEFAULT 0"),
+    // Messages between a founder session and the builder (`channel = 'session'`): `in` from the
+    // session, `out` to it; the session's id; the thread (`task:<n>`, `supervisor`,
+    // `product:<name>`); the tier (0, 1, 2); what proved it (`quote:<uuid>`, `presence`, `totp`,
+    // `telegram:C<card>`, `none`); a hash of the text for the repeat check; and when a pending
+    // request or an undelivered message expires.
+    ("messages", "direction", "TEXT NOT NULL DEFAULT 'in'"),
+    ("messages", "peer", "TEXT"),
+    ("messages", "thread", "TEXT"),
+    ("messages", "tier", "INTEGER"),
+    ("messages", "proof", "TEXT"),
+    ("messages", "hash", "TEXT"),
+    ("messages", "expires", "REAL"),
     // The tokens the scheduler expected a run to use, to compare with what it used.
     ("runs", "estimate", "INTEGER"),
     // The Claude token a run used; NULL is the default token.
@@ -795,6 +837,7 @@ impl Store {
             }
         }
         conn.execute_batch("CREATE INDEX IF NOT EXISTS messages_update ON messages(chat, update_id)")?;
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS messages_session ON messages(channel, peer, direction, status)")?;
         // The saved Telegram bot beside each stored message id.
         add_bot_columns(&conn)?;
         Ok(Store { conn })

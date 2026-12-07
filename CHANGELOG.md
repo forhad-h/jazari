@@ -12,8 +12,10 @@ GitHub release. Keep each bullet to one short line.
 - `→` on an empty field opens a session's details; `ctrl+o`, `ctrl+y` and `ctrl+x` read the last reply, copy, and stop
 - `esc` on an empty field gives single keys (`j k i o y x X r t q`); the old keys such as `u` and `B` are now requests and show a note
 - The request "show the chat" opens the whole conversation with jazari; it replaces the Help window (`?`)
-- Telegram's menu shows only /status, /tasks and /help; plain messages such as "pause task 4" match with no model call
+- Telegram's menu shows only /status, /tasks, /help and /lock; plain messages such as "pause task 4" match with no model call
 - `/pause_task 4` holds one task until `/resume_task 4`, and `/close <product>` hides a product and stops its tasks; its repo and data stay
+- A question or approval from the team now opens with the decision, one line of why, the 5 lines that failed and numbered choices; the log, summary and brief show only on request
+- A task that keeps failing offers to allow a host that the proxy refused, and its Telegram card has no raw log
 - `jazari ask "<request>"` does what you ask in plain English, such as `jazari ask "pause the build work for 2h"`; a change asks y/N first
 - Most `jazari build` commands and some `jazari watch` commands are hidden from `--help`; they still work for one release
 - Every key works on a laptop keyboard without PgUp, PgDn, Home, End, Delete or F keys: `J`/`K` scroll boxes, `g`/`G` jump to the top or the bottom, `shift+↑↓` scrolls while you type, and `ctrl+a`, `ctrl+e` and `ctrl+d` edit a text box
@@ -21,10 +23,19 @@ GitHub release. Keep each bullet to one short line.
 - Outside desk hours, jazari works up to 95% of each usage window, and it times its night work so that a fresh 5-hour window starts at desk start
 - jazari keeps 7-day room for the office days left before the window resets, from your own measured use per office day (15% until it knows)
 - `--override today|on` lets jazari work in desk hours too; `/limits` says when the override is on
-
-
-## Unreleased
-
+- Your Claude Code sessions can send the builder instructions: `jazari build link`, then `note`, `answer`, `stop` and more with `--quote` and your own words
+- A high-risk build command from a session (approve, retry, new work, settings) needs your Touch ID, or your authenticator code at the computer
+- `jazari build confirm|refuse <id>` and `jazari build inbox` handle the requests from sessions that wait for you
+- A linked session gets a blocked task's short question or approval; a task's next run reads its notes, with your words kept apart from the session's
+- `jazari build totp setup` shows an authenticator key as a QR code; `jazari build pin` sets the PIN for Telegram confirmations
+- `jazari build away [12h]`, `lock`, `unlock` and `lock --rotate` control what Telegram may confirm
+- In the `bypassPermissions` and `dontAsk` modes, jazari refuses the build shell from a session
+- Messages (`jazari watch tell|say`, and `jazari build answer`, `approve`, `deny`, `cancel`, `pause`, `messages`) still run at the usage limit and past the context block
+- `jazari watch tell` between sessions: the same text once an hour, at most 30 messages an hour from a session and 10 to a session
+- A session asks you before it writes Claude Code's transcripts or session files
+- While the supervisor is stopped, the Telegram bridge sends the waiting cards itself
+- `/lock` in Telegram (now in its "/" menu) locks Telegram control at once; only the computer can unlock it
+- A request from a session can be confirmed in Telegram only in away mode, with the authenticator code and your PIN in one message
 - At the usage block, jazari now refuses only heavy work: builds, test runs, installs, containers, new subagents and web research. Small steps go on until the handoff reserve; then only reading, searching and the handoff run
 - `jazari watch usage-guard --reserve <points>` sets the handoff reserve (default 1 point, plus 3 minutes of use at the current rate); also in Settings
 - A limit reset on claude.ai ends the usage block at the next status line report, and sessions that stopped at the limit go on without waiting for the old reset time

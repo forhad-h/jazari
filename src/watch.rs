@@ -140,6 +140,9 @@ pub struct Env {
     pub fresh: Fresh,
     /// Another saved Claude account that a fresh session can start on before the reset.
     pub account: Box<dyn FnMut() -> Option<crate::after_reset::Account>>,
+    /// Wakes the idle linked sessions that a message from jazari's builder waits for
+    /// ([`crate::channel::builder_round`]).
+    pub builder: Box<dyn FnMut()>,
 }
 
 /// What the watcher remembers between checks.
@@ -218,6 +221,9 @@ impl Watcher {
             }
         }
         self.resume(env, &sessions, now);
+        if !sessions.is_empty() {
+            (env.builder)();
+        }
         if sessions.is_empty() {
             let since = *self.idle_since.get_or_insert(now);
             now - since < IDLE_EXIT_SECS
@@ -656,6 +662,7 @@ impl Env {
             planned: Box::new(crate::after_reset::log_plan),
             fresh: Box::new(crate::after_reset::start_fresh),
             account: Box::new(crate::after_reset::usable_account),
+            builder: Box::new(crate::channel::builder_round_now),
         }
     }
 }
@@ -792,6 +799,8 @@ mod tests {
         fresh_ok: Rc<Cell<bool>>,
         /// Another saved account that can take work now.
         account: Rc<RefCell<Option<crate::after_reset::Account>>>,
+        /// How often the builder's round ran.
+        builder: Rc<Cell<usize>>,
     }
 
     fn fake(ballast: PathBuf) -> (Fake, Env) {
@@ -810,7 +819,9 @@ mod tests {
             saved: Rc::new(RefCell::new(std::collections::HashMap::new())),
             fresh_ok: Rc::new(Cell::new(true)),
             account: Rc::new(RefCell::new(None)),
+            builder: Rc::new(Cell::new(0)),
         };
+        let builder = f.builder.clone();
         let (warning, context, saved, fresh_ok, account) = (f.warning.clone(), f.context.clone(), f.saved.clone(), f.fresh_ok.clone(), f.account.clone());
         let (s9, s10) = (f.seen.clone(), f.seen.clone());
         let p = f.pressure.clone();
@@ -872,8 +883,21 @@ mod tests {
                 fresh_ok.get()
             }),
             account: Box::new(move || account.borrow().clone()),
+            builder: Box::new(move || builder.set(builder.get() + 1)),
         };
         (f, env)
+    }
+
+    #[test]
+    fn the_builder_round_runs_while_sessions_run() {
+        let dir = std::env::temp_dir().join(format!("jazari-watch-builder-{}", std::process::id()));
+        let (f, mut env) = fake(dir.join("ballast"));
+        let mut w = Watcher::default();
+        w.tick(&mut env);
+        assert_eq!(f.builder.get(), 0, "no session, no round");
+        f.sessions.borrow_mut().push(live("s1", Some(10)));
+        w.tick(&mut env);
+        assert_eq!(f.builder.get(), 1);
     }
 
     fn live(id: &str, pid: Option<u32>) -> Live {

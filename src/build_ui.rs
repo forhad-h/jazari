@@ -332,6 +332,11 @@ fn draw_tasks(f: &mut Frame, area: Rect, v: &BuildView) {
 }
 
 fn draw_details(f: &mut Frame, area: Rect, t: &TaskRow, v: &BuildView) {
+    draw_details_with(f, area, t, v, v.more);
+}
+
+/// The task's details. With `more`, they also show the full question, the summary and the brief.
+fn draw_details_with(f: &mut Frame, area: Rect, t: &TaskRow, v: &BuildView, more: bool) {
     let b = block(&format!("#{} · {}", t.id, t.product), true).padding(ratatui::widgets::Padding::horizontal(1));
     let inner = b.inner(area);
     f.render_widget(b, area);
@@ -357,16 +362,52 @@ fn draw_details(f: &mut Frame, area: Rect, t: &TaskRow, v: &BuildView) {
         // The last answer from any place, such as Telegram.
         lines.push(Line::from(vec![label("answered"), Span::raw(a.clone())]));
     }
+    let ask = Style::new().fg(Color::Yellow).bold();
+    // What the short view leaves out: the full question text, the summary and the brief.
+    let (mut hidden, mut cut_question) = (false, false);
     if let Some(a) = &t.approval {
+        let shown = crate::jazari::asks::approval(a, &t.summary);
         lines.push(Line::default());
-        lines.push(Line::from(vec![Span::styled("Waits for your approval: ", Style::new().fg(Color::Yellow).bold()), Span::raw(a.clone())]));
+        lines.push(Line::from(Span::styled(shown.decision, ask)));
+        if !shown.why.is_empty() {
+            lines.push(Line::from(vec![label("why"), Span::raw(shown.why)]));
+        }
+        lines.push(Line::from(shown.effect));
         lines.push(Line::from(dim("y approves, n denies. Then y confirms it, and any other key cancels.")));
+        hidden |= !t.summary.is_empty();
     }
     if let Some(q) = &t.question {
+        let shown = crate::jazari::asks::parse(q);
         lines.push(Line::default());
-        lines.push(Line::from(Span::styled("Waits for your answer:", Style::new().fg(Color::Yellow).bold())));
-        lines.extend(q.lines().map(|l| Line::from(format!("  {l}"))));
-        if t.recommended().is_some() {
+        // An older question can hold a whole log in its first lines: the short view cuts it.
+        let decision = crate::hook::truncate(&shown.decision, 240);
+        cut_question = decision != shown.decision;
+        lines.push(Line::from(Span::styled(decision, ask)));
+        if let Some(why) = &shown.why {
+            lines.push(Line::from(vec![label("why"), Span::raw(why.clone())]));
+        }
+        if !shown.failed.is_empty() {
+            lines.push(Line::from(Span::styled("What failed:", Style::new().bold())));
+            lines.extend(shown.failed.iter().map(|l| Line::from(format!("  - {l}"))));
+        }
+        for (i, (name, effect)) in shown.options.iter().enumerate() {
+            let mut spans = vec![Span::styled(format!("{}. ", i + 1), Style::new().fg(ACCENT).bold()), Span::raw(name.clone())];
+            if shown.recommended.as_deref() == Some(name.as_str()) {
+                spans.push(Span::styled(" (recommended)", Style::new().fg(Color::Green)));
+            }
+            if !effect.is_empty() {
+                spans.push(dim(format!(": {effect}")));
+            }
+            lines.push(Line::from(spans));
+        }
+        let pick = match shown.options.len() {
+            0 => String::new(),
+            1 => "1 picks it · ".to_string(),
+            n => format!("1-{} pick an option · ", n.min(4)),
+        };
+        lines.push(Line::from(dim(format!("Keys: {pick}a types your own answer · /cancel {} closes the task", t.id))));
+        hidden |= cut_question;
+        if more && t.recommended().is_some() {
             lines.push(Line::from(dim(
                 "If this question crosses a hard line, another option than the recommended one needs an answer that starts with \"override:\" and gives your reason.",
             )));
@@ -374,13 +415,25 @@ fn draw_details(f: &mut Frame, area: Rect, t: &TaskRow, v: &BuildView) {
     }
     // A worker that stops without its own question asks with its summary: then it shows once.
     let asked = t.question.as_deref().is_some_and(|q| q.trim().starts_with(t.summary.trim()));
-    if !t.summary.is_empty() && !asked {
+    hidden |= !t.brief.is_empty() || (!t.summary.is_empty() && !asked);
+    if more {
+        if let Some(q) = t.question.as_deref().filter(|_| cut_question) {
+            lines.push(Line::default());
+            lines.push(Line::from(label("question")));
+            lines.extend(q.lines().map(|l| Line::from(dim(format!("  {l}")))));
+        }
+        if !t.summary.is_empty() && !asked {
+            lines.push(Line::default());
+            lines.push(Line::from(vec![label("summary"), Span::raw(t.summary.clone())]));
+        }
+        if !t.brief.is_empty() {
+            lines.push(Line::default());
+            lines.extend(t.brief.lines().map(|l| Line::from(dim(l.to_string()))));
+        }
         lines.push(Line::default());
-        lines.push(Line::from(vec![label("summary"), Span::raw(t.summary.clone())]));
-    }
-    if !t.brief.is_empty() {
-        lines.push(Line::default());
-        lines.extend(t.brief.lines().map(|l| Line::from(dim(l.to_string()))));
+        lines.push(Line::from(dim("→ hides the full text")));
+    } else if hidden {
+        lines.push(Line::from(dim("→ shows the full log, summary and brief")));
     }
     let text = Paragraph::new(lines).wrap(Wrap { trim: false });
     // Scrolling stops when the last row reaches the bottom of the box.
@@ -505,6 +558,90 @@ mod tests {
         v.conn = Some(crate::jazari::connections::sample(true));
         let screen = render(&v, 110, 18);
         assert!(screen.contains("Connections Claude Code OK  Telegram OK  Background OK  Docker OK"), "{screen}");
+    }
+
+    const TAP_LOG: &str = "TAP version 13\n# Subtest: the gate passes with bash -c from the repo root\nok 8 - the gate passes with bash -c from the repo root\n  ---\n  duration_ms: 82.462\n  ...\nnot ok 9 - the k6 download host is allowed in team/EGRESS\n  ---\n  duration_ms: 3.1\n  error: 'dl.k6.io is not in team/EGRESS'\n  ...\n";
+
+    fn failing_task(more_log: usize) -> TaskRow {
+        let findings = format!("The harness ran `team/checks.sh` on your branch and it failed:\n```\nexit code 1\n{TAP_LOG}{}```\nMake it pass.", "ok 1 - passing test\n  duration_ms: 1.0\n".repeat(more_log));
+        let q = crate::jazari::asks::fix_question(119, 4, &findings, &["dl.k6.io".to_string()]).stored();
+        TaskRow {
+            id: 119,
+            product: "load-test-kit".into(),
+            role: "platform-engineer".into(),
+            title: "Fix: Allow the GitHub hosts for the pinned k6 download in team/EGRESS".into(),
+            status: "blocked".into(),
+            summary: "The worker changed team/EGRESS.".into(),
+            brief: format!("{findings}\n\nThe original spec:\nPin k6."),
+            branch: Some("jazari/task-96".into()),
+            question: Some(q),
+            approval: None,
+            answered_by: None,
+            answered: None,
+            updated: 0.0,
+            kind: "work".into(),
+            round: 4,
+            attempts: 0,
+            model_why: None,
+        }
+    }
+
+    fn render_details(t: &TaskRow, more: bool, w: u16, h: u16) -> String {
+        let mut v = BuildView::for_render();
+        v.snap.tasks = vec![t.clone()];
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        term.draw(|f| draw_details_with(f, f.area(), t, &v, more)).unwrap();
+        let b = term.backend().buffer().clone();
+        (0..h).map(|y| (0..w).map(|x| b[(x, y)].symbol().to_string()).collect::<String>().trim_end().to_string()).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn a_question_shows_the_decision_the_reason_what_failed_and_numbered_choices_and_hides_the_rest() {
+        let t = failing_task(30);
+        for (w, h) in [(182, 37), (110, 33)] {
+            let screen = render_details(&t, false, w, h);
+            for needle in [
+                "Task #119 keeps failing its checks (4 tries). How should the team go on?",
+                "why       The team cannot fix it alone: the proxy refused `dl.k6.io`",
+                "What failed:",
+                "- not ok 9 - the k6 download host is allowed in team/EGRESS",
+                "- `team/checks.sh` exited with code 1",
+                "1. Allow `dl.k6.io` (recommended)",
+                "2. Try again",
+                "Keys: 1-2 pick an option · a types your own answer · /cancel 119 closes the task",
+                "→ shows the full log, summary and brief",
+            ] {
+                assert!(screen.contains(needle), "{w}x{h}: {needle}\n{screen}");
+            }
+            assert!(!screen.contains("duration_ms") && !screen.contains("```") && !screen.contains("The original spec") && !screen.contains("The worker changed"), "{w}x{h}\n{screen}");
+        }
+    }
+
+    #[test]
+    fn the_full_text_shows_when_asked() {
+        let t = failing_task(3);
+        let screen = render_details(&t, true, 110, 80);
+        assert!(screen.contains("duration_ms") && screen.contains("The original spec") && screen.contains("The worker changed team/EGRESS."), "{screen}");
+        assert!(screen.contains("→ hides the full text") && !screen.contains("shows the full"), "{screen}");
+    }
+
+    #[test]
+    fn an_approval_says_what_happens_and_why_before_the_keys() {
+        let mut t = failing_task(0);
+        (t.question, t.approval, t.summary) = (None, Some("deploy: v1 to fly.io".into()), "The build passed and the release is tagged.".into());
+        let screen = render_details(&t, false, 110, 33);
+        for needle in ["The team wants to deploy: v1 to fly.io. Approve it?", "why       The build passed and the release is tagged.", "If you approve (y), the team goes on and does it.", "y approves, n denies."] {
+            assert!(screen.contains(needle), "{needle}\n{screen}");
+        }
+    }
+
+    #[test]
+    fn a_short_old_question_still_shows_and_a_task_with_nothing_more_has_no_hint() {
+        let mut t = failing_task(0);
+        (t.question, t.summary, t.brief) = (Some("Which name?".into()), String::new(), String::new());
+        let screen = render_details(&t, false, 110, 33);
+        assert!(screen.contains("Which name?") && screen.contains("Keys: a types your own answer"), "{screen}");
+        assert!(!screen.contains("shows the full"), "{screen}");
     }
 
     #[test]

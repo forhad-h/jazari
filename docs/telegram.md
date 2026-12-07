@@ -25,7 +25,9 @@ until you set it up, and nothing is sent anywhere before that.
    supervisor is stopped, the bot does not answer. If no bot is paired when the supervisor starts,
    it tries again every minute, so you can pair later with no restart.
    `jazari build bridge` still runs the Telegram part alone, for example in tmux. While it runs, the
-   supervisor leaves Telegram to it.
+   supervisor leaves Telegram to it. While the supervisor is not running, the bridge also sends the
+   cards that wait in the outbox, so a question or a card that asks for your confirmation still
+   reaches you.
 
 To check Telegram, press `L` in the Build view or run `jazari build connections`. They show the
 saved bots, the bot in use and whether each bot is paired. They also show whether the supervisor
@@ -227,6 +229,48 @@ Before anything is sent, credentials are replaced with `[redacted]`:
 
 `jazari build telegram status` checks the setup, `telegram test` sends a test message, and
 `telegram unpair` forgets the chat.
+
+### Requests from your sessions, and a lost phone
+
+A Claude Code session that you linked can ask for a high-risk step, such as an approval. On a
+computer with Touch ID or the password dialog, that dialog confirms it at once. Telegram can confirm
+such a request only when all of these are true:
+
+- Away mode is on. You turn it on at the computer with `jazari build away [12h]`, which asks for
+  Touch ID or your password. It lasts at most 72 hours (12 hours by default), and it ends by
+  itself. `jazari build away off` ends it sooner. When away mode is off, the request
+  waits for you at the computer. Telegram then does only the builder work that it always did.
+- Telegram control is not locked.
+- You tap Confirm on the card. Then you type the current 6-digit code from your authenticator app,
+  a space and your PIN, all in one message. `jazari build totp setup` and `jazari build pin` set
+  them up at the computer. jazari reads that message, then deletes it from the
+  chat. The ledger keeps only a note, never the code or the PIN.
+
+The card names only the builder task and the action. A code works once, and only for that one
+request. A wrong code or a wrong PIN counts as a failed try. After 3 failed tries in 24 hours,
+jazari locks all Telegram control. Each try and the lock are in the message list and the audit
+record. While Telegram control is locked, the bot refuses every message, and only your computer can
+unlock it, with `jazari build unlock`.
+
+`/lock` locks Telegram control at once and ends away mode. It needs no code, because it only takes
+power away. Send it when your phone is lost, or when you think someone else uses your Telegram.
+`jazari build lock` does the same at the computer. `jazari build lock --rotate` also removes the
+Telegram pairing, the authenticator key and the PIN, and ends every session link. After that, set
+them up again at the computer, then run `jazari build unlock`.
+
+Some steps never work from Telegram, even in away mode with the code and the PIN:
+
+- A push or a merge into main, and the deletion of data or a branch.
+- A change to the pairing, the authenticator key, the PIN, away mode or the limits.
+- A new session link, or a shell command in a session.
+
+Why this design: one phone holds both Telegram and the authenticator app. So a stolen phone has
+both. The PIN is something you remember, and the phone does not store it. jazari keeps only a slow
+argon2id hash of the PIN. On macOS the hash is in the Keychain. Elsewhere it is in a file that only
+you can read. Away mode keeps the risk short, and the lock and the hard limits keep it small. Any
+program that runs as your user on the computer can read the authenticator key: on macOS with the
+`security` tool, elsewhere from the file. So the code alone proves little at the computer. In
+Telegram it counts only together with the PIN and the paired chat.
 
 ### Discussions in Telegram
 

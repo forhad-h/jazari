@@ -18,6 +18,10 @@ call except these:
 - Tools that read and search files (Read, Grep, Glob and similar tools).
 - `git status`, `git diff` and `git log`.
 - `jazari watch context`, `usage-guard`, `status`, `system` and `say`.
+- Messages, which spend no tokens: `jazari watch tell|say`, and `jazari build answer`,
+  `approve`, `deny`, `cancel`, `pause` and `messages`. Text in quotes
+  can be anything, but the command can hold no other shell syntax. The command check still asks
+  you where it would at other times, and an approval still needs your own step.
 - The handoff itself: `jazari build handoff <<'EOF'`, with the delimiter in quotes.
 
 The refusal tells Claude what to do next, with the exact commands. Subagents are not blocked,
@@ -88,7 +92,7 @@ window and its reset time. It says that small steps can go on, and then asks for
 
 When only the **handoff reserve** is left, jazari refuses every tool call except the ones that the
 context block allows. These are reading, searching, `git status|diff|log`, jazari's own read
-commands and the handoff. By default the reserve is 1 point of the window. The guard adds the
+commands, messages and the handoff. By default the reserve is 1 point of the window. The guard adds the
 points that the account uses in 3 minutes at the current rate. The guard measures the rate from
 the figures of the last 10 minutes of the window. For example, at 0.1 points a minute the reserve
 starts at 98.7%. At 1 point a minute it starts at once at the block level. When the guard cannot
@@ -655,6 +659,16 @@ It removes caches, changes settings and updates itself. Every one of those goes 
   without asking: reading status,
   `say`, `tell` with a message, a handoff of its own session, `jazari watch clean --tier-a`,
   `jazari install` and any command with `--help` or `-h`.
+- **Builder commands check their caller.** A `jazari build` command that changes the builder's
+  work checks who runs it, in its own process. From a session it needs a link and your words, or
+  your own Touch ID or code (see "Instructions from your Claude Code sessions" in
+  [build.md](build.md)). This works in every permission mode, because the command itself asks,
+  not Claude Code. The authenticator, PIN and Telegram control commands work only in your own
+  terminal.
+- **No question, no run.** In the `bypassPermissions` and `dontAsk` permission modes, Claude Code
+  might run a call without showing you the question. So jazari refuses the build shell
+  (`jazari build` with no command) from a session in these two modes. Run the command yourself in
+  a terminal, or use the build shell or the dashboard.
 - **Install and uninstall.** Earlier versions asked before a session ran `jazari install`, because it
   edits `~/.claude/settings.json`. That prompt is gone. `install` only adds or refreshes jazari's own
   hooks and keeps all other settings, and the prompt stopped autonomous work while it waited for you.
@@ -668,6 +682,16 @@ It removes caches, changes settings and updates itself. Every one of those goes 
   a tmux pane only when the pane holds that session. A session can only end itself.
 - **Limits on messages.** jazari drops control characters. It cuts a message at 2,000 characters.
   No more than 20 messages wait for one session.
+- **No loops between sessions.** A session can send the same text to the same session only once
+  per hour. One session can send at most 30 messages an hour. One session can get at most 10
+  messages an hour from other sessions. When jazari reaches a limit, it stops messages to that
+  session for an hour, and the dashboard marks the sender once. jazari finds the sender from the process tree,
+  so a session can't pass as another one. Messages from you, in a terminal or the dashboard, have
+  no such limit.
+- **Transcripts are Claude Code's.** A session asks you before it writes Claude Code's transcripts
+  (`~/.claude/projects`) or session files (`~/.claude/sessions`). jazari reads these files to check
+  that you typed an instruction. A project's `memory` folder does not count, because sessions write
+  their notes there.
 - **One cleanup at a time.** Cleanups from the dashboard, the command line and the automatic one
   share a lock.
 - **`jazari watch pause`** (`--for 30m`, `2h`, `1d`) holds everything jazari does on its own.

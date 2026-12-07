@@ -33,6 +33,7 @@ mod help_view;
 mod input_bar;
 mod hook;
 mod install;
+mod instruct;
 mod jazari;
 mod jsonl;
 mod keys;
@@ -67,6 +68,7 @@ mod store;
 mod system;
 mod term;
 mod terminal;
+mod totp;
 mod transcript;
 mod ui;
 mod update;
@@ -109,6 +111,7 @@ such as \"start a new product called notes: a private notes app\". From any term
 `jazari ask \"<request>\"` does the same.
 
 Commands by group:
+  Sessions:     link, note, stop, inbox, confirm, refuse, thread, totp, pin, away, lock, unlock
   Your own Claude Code sessions: handoff
 
 The other build commands, such as `jazari build new` and `jazari build task`, still work for one
@@ -803,11 +806,11 @@ mod cli_tests {
         for line in ["jazari build autoanswer off", "jazari build auto-answer shop off"] {
             assert!(matches!(build(line), jazari::JazariCmd::AutoAnswer { .. }), "{line}");
         }
-        assert!(matches!(build("jazari build pause --for 2h"), jazari::JazariCmd::Pause { for_: Some(_), duration: None }));
-        assert!(matches!(build("jazari build pause 2h"), jazari::JazariCmd::Pause { duration: Some(_), for_: None }));
+        assert!(matches!(build("jazari build pause --for 2h"), jazari::JazariCmd::Pause { for_: Some(_), duration: None, .. }));
+        assert!(matches!(build("jazari build pause 2h"), jazari::JazariCmd::Pause { duration: Some(_), for_: None, .. }));
         assert!(matches!(build("jazari build idea Add gift cards"), jazari::JazariCmd::Idea { product: None, .. }));
         assert!(matches!(build("jazari build ask why did 40 fail?"), jazari::JazariCmd::Ask { .. }));
-        assert!(matches!(build("jazari build cancel 12"), jazari::JazariCmd::Cancel { task: 12 }));
+        assert!(matches!(build("jazari build cancel 12"), jazari::JazariCmd::Cancel { task: 12, .. }));
         assert!(matches!(build("jazari build status --format json"), jazari::JazariCmd::Status { format: act::Format::Json }));
         for line in ["jazari watch answer --on", "jazari watch answer --hook", "jazari watch answering on", "jazari watch answering"] {
             ok(line);
