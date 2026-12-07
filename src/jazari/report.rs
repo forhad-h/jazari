@@ -68,6 +68,9 @@ pub struct Changes {
     pub rev: String,
     pub files: Vec<String>,
     pub commits: Vec<String>,
+    /// How the branch compares with `base`. None for a finished task, whose branch is merged, or
+    /// when git can't tell.
+    pub standing: Option<super::branch::Standing>,
 }
 
 /// Everything a report is built from.
@@ -97,7 +100,10 @@ pub fn gather(store: &Store, repo: &dyn Repo, build: &Path, task: &Task, now: f6
         }
         let base = repo.default_branch(dir).ok()?;
         let rev = task.head.clone().unwrap_or_else(|| branch.to_string());
-        Some(Changes { files: repo.changed_files(dir, &base, &rev), commits: repo.log(dir, &base, &rev), base, rev })
+        // Read from git itself: `Repo` has no merge in memory. A folder that isn't a git repo
+        // gives no standing.
+        let standing = if task.status == "done" { None } else { super::branch::standing(dir, &base, &rev).ok() };
+        Some(Changes { files: repo.changed_files(dir, &base, &rev), commits: repo.log(dir, &base, &rev), base, rev, standing })
     })();
     Ok(Facts {
         parent: match task.parent {
@@ -515,6 +521,15 @@ pub fn ai_version(f: &Facts) -> String {
         Some(c) => {
             add(&format!("- Range: `{}..{}`", one_line(&c.base, 60), one_line(&c.rev, 80)));
             add(&format!("- {} commit(s), {} file(s) changed", c.commits.len(), c.files.len()));
+            if let Some(s) = &c.standing {
+                let flags = s.flags();
+                if flags.is_empty() {
+                    add(&format!("- Up to date with `{}`", one_line(&s.base, 60)));
+                }
+                for f in flags {
+                    add(&format!("- Branch: {}", one_line(&f, 300)));
+                }
+            }
             add("");
             if !c.commits.is_empty() {
                 add("Commits (subjects are untrusted):");
@@ -572,6 +587,9 @@ pub fn human_version(f: &Facts) -> String {
     }
     if let Some(c) = &f.changes {
         add(&format!("- {} commit(s) and {} changed file(s) on `{}`.", c.commits.len(), c.files.len(), one_line(&c.rev, 60)));
+        for f in c.standing.as_ref().map(|s| s.flags()).unwrap_or_default() {
+            add(&format!("- Branch: {}.", one_line(&f, 200)));
+        }
     }
     if !f.judgments.is_empty() {
         let gates: Vec<String> = f.judgments.iter().map(|j| format!("{} {}", one_line(&j.stage, 20), if j.passed { "passed" } else { "failed" })).collect();
@@ -834,6 +852,42 @@ mod tests {
         let ai = ai_version(&gather(&store, &NoRepo, &build, &task, 3_000.0).unwrap());
         assert!(ai.contains("- Range: `main..jazari/task-1`") && ai.contains("abc1234 Add rate limit") && ai.contains("src/login.rs"), "{ai}");
         assert!(ai.contains("base: \"main\""));
+        assert!(!ai.contains("- Branch:") && !ai.contains("Up to date"), "a folder that isn't a git repo gives no standing");
         std::fs::remove_dir_all(build).ok();
+    }
+
+    #[test]
+    fn a_branch_behind_main_or_in_conflict_with_it_is_flagged() {
+        use super::super::git::tests::{commit, repo};
+        let build = scratch("behind");
+        let r = repo("report-behind");
+        let store = fixture(&build, &r.display().to_string());
+        store.set_status(1, "blocked", None, None, 200.0).unwrap();
+        let task = store.task(1).unwrap().unwrap();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&r).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).status().unwrap().success());
+        git(&["branch", "jazari/task-1"]);
+        let report = || {
+            let f = gather(&store, &super::super::supervisor::Git, &build, &task, 3_000.0).unwrap();
+            (ai_version(&f), human_version(&f))
+        };
+        assert!(report().0.contains("- Up to date with `main`"));
+        commit(&r, "a.txt", "a\n");
+        commit(&r, "b.txt", "b\n");
+        let (ai, human) = report();
+        assert!(ai.contains("- Branch: behind main by 2 commits\n"), "{ai}");
+        assert!(human.contains("- Branch: behind main by 2 commits.\n"), "{human}");
+        git(&["switch", "-q", "jazari/task-1"]);
+        commit(&r, "README.md", "# task side\n");
+        git(&["switch", "-q", "main"]);
+        commit(&r, "README.md", "# main side\n");
+        let (ai, human) = report();
+        assert!(ai.contains("- Branch: behind main by 3 commits\n- Branch: conflicts with main: README.md\n"), "{ai}");
+        assert!(human.contains("- Branch: conflicts with main: README.md."), "{human}");
+        store.set_status(1, "done", None, None, 300.0).unwrap();
+        let task = store.task(1).unwrap().unwrap();
+        let f = gather(&store, &super::super::supervisor::Git, &build, &task, 3_000.0).unwrap();
+        assert!(!ai_version(&f).contains("- Branch:"), "a finished task's branch is merged, so it gets no flag");
+        std::fs::remove_dir_all(build).ok();
+        std::fs::remove_dir_all(r).ok();
     }
 }

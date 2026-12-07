@@ -55,6 +55,7 @@ GitHub release. Keep each bullet to one short line.
 - After you switch Claude accounts with /login, the dashboard and the usage guard drop the old account's usage limits within a second, without a restart
 - `jazari watch carry <session>` copies a session without its thinking and resumes it, after a switch to another Claude account; such a session gets a note with the command
 - `jazari watch status --format json` has a `note` field for each session
+- A task report says when the task's branch is behind the base branch by N commits, and which files conflict with it
 
 ## 1.1.21 - 2026-12-06
 

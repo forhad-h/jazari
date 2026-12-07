@@ -426,7 +426,7 @@ pub struct Checks {
 /// The checks script to run for a change: the base branch's, so the change can't weaken the gate
 /// it is judged by. While the base has none, the change's own copy is used once; such a change
 /// always gets full review. Returns the script and whether it is that first copy.
-fn checks_script(d: &Deps, repo: &Path, base: &str, rev: &str) -> (Option<String>, bool) {
+pub(crate) fn checks_script(d: &Deps, repo: &Path, base: &str, rev: &str) -> (Option<String>, bool) {
     match d.repo.show(repo, base, CHECKS) {
         Some(s) => (Some(s), false),
         None => (d.repo.show(repo, rev, CHECKS), true),
@@ -477,7 +477,7 @@ pub fn run_checks(d: &Deps, container: &str, dir: &str, script: Option<&str>) ->
 }
 
 /// Clones `rev` into a scratch folder of the work area, runs the checks there, and removes it.
-fn checks_on(d: &Deps, container: &str, work: &Path, name: &str, clone: impl FnOnce(&Path) -> anyhow::Result<()>, script: Option<&str>, docs: &[String]) -> (Checks, String) {
+pub(crate) fn checks_on(d: &Deps, container: &str, work: &Path, name: &str, clone: impl FnOnce(&Path) -> anyhow::Result<()>, script: Option<&str>, docs: &[String]) -> (Checks, String) {
     let dir = work.join(name);
     let result = match clone(&dir) {
         Ok(()) => {
