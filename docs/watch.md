@@ -31,6 +31,11 @@ When no session runs yet, the session list shows a "Next" block. It names the Bu
 the commands that start a product (`jazari build new <name> "<idea>"`) and connect Telegram
 (`jazari build telegram pair`).
 
+Every key works without `pgup`, `pgdn`, `home`, `end`, `insert`, forward `delete` and the `F` keys, because many laptop keyboards have none of them. These keys do the same job in every view:
+
+- `J`/`K` scroll a box or a long text by 3 lines, and `g`/`G` jump to the top or the bottom. `pgup`/`pgdn` and `home`/`end` still work as extra keys.
+- In a text box, `J` and `K` are letters. There `shift+↑↓` scrolls by 3 lines, `ctrl+a` moves the cursor to the start of the line, and `ctrl+e` moves it to the end. `ctrl+d` deletes the character after the cursor. `ctrl+e` keeps its other job in the prompt writer (it opens the editor) and in the chat (it scrolls to the newest turn). The chat also keeps `ctrl+d` for closing the thread.
+
 Keys in the session list:
 
 - `↑↓`/`jk` select. `g`/`G` jump to the first or the last session.
@@ -76,7 +81,7 @@ The footer ends with `? help`. When the window is too narrow for every key hint,
 Keys in the Help window. Its bottom border shows them too:
 
 - `enter` asks the question in the box.
-- `↑↓`, `pgup`/`pgdn` and the mouse wheel scroll the answers.
+- `↑↓` scroll by one line, `shift+↑↓` by 3 lines, and the mouse wheel scrolls too. `pgup`/`pgdn` also work.
 - `ctrl+l` starts a new chat. You can also type `/clear` or `/new` and press `enter`. jazari does not send this text to Claude.
 - `esc` closes the window. Letters, `q` and `?` go into the box, so they do not close it.
 
@@ -91,7 +96,7 @@ The wheel scrolls through the terminal's own "alternate screen" setting, which t
 In this default mode the wheel is a real key press. Over a text box it arrives as an arrow key. Over a `y/n` confirmation it ends the question and keeps your data.
 `M` (or the "Mouse" row in the settings view) switches to wheel scrolling. Then jazari captures the mouse. The wheel scrolls every list and pane, and it never types into a text box or answers a question. A drag no longer selects text. The choice is saved as `mouse_wheel` in `settings.json`, and the status line says which mode is on.
 After `kill -9`, the dashboard cannot restore the terminal. Then mouse moves appear in the shell as text such as `35;32;21M`. Run `reset` to fix the terminal.
-In session details: `↑↓` scroll · `g`/`G` top/bottom · `esc` back.
+In session details: `↑↓` scroll · `J`/`K` scroll by 3 lines · `g`/`G` top/bottom · `esc` back.
 In session details also: `f` filter by event kind · `J`/`K` scroll the selected event's details. For a jazari team, `J`/`K` scroll the Roles box when the team has no run. When it has a run, `tab` moves `J`/`K` between the Roles box and the event's details.
 History lists the newest events first. By default, sessions that are working or waiting on you sit on top. The rest keep their place. So rows don't jump around as sessions run.
 
@@ -435,7 +440,7 @@ usually holds the next steps. A line such as `… 8,000 characters left out …`
 was cut. A prompt keeps only its start.
 
 `o`, on the session list or in the details, shows the session's last reply on the whole screen.
-`↑↓`/`jk`, `g`/`G` and the mouse wheel scroll it. `y` copies the reply. `t` opens the message
+`↑↓`/`jk`, `J`/`K` (3 lines), `g`/`G` and the mouse wheel scroll it. `y` copies the reply. `t` opens the message
 box for the session, so you can send the next step from there. `esc` goes back. If the session
 has not finished a reply yet, the footer says so.
 
@@ -484,6 +489,7 @@ Press `enter` to copy the command. Your choice is remembered, so next time `c`, 
 - `enter` writes the prompt, or presses the focused button.
 - `alt+enter` starts a new line.
 - `ctrl+e` opens the idea in `$EDITOR`.
+- `ctrl+a` moves the cursor to the start of the idea, and `ctrl+d` deletes the character after it.
 - `esc` cancels.
 
 Claude can take a minute or two to write or revise the draft. In that time, `m` hides the writer, and Claude keeps working. You can use the dashboard as usual. The status row under the header shows how the writer is doing: `◐ prompt: writing 1:05`, then `✓ prompt ready` or `✗ prompt failed`. The footer also says when the draft is ready. On the session list, `n` opens the writer again in the state it is in. While a writer is hidden, `n` and `e` never start a new one. They open the hidden writer instead, so a hidden draft is never lost. If you quit while Claude still works, jazari stops that run, like `esc`. If a hidden draft is ready but not saved, `q` asks first, and a second `q` quits.
@@ -492,7 +498,8 @@ Claude turns the idea into a prompt file. It has explicit, checkable rules with 
 
 - `enter` saves it to your prompts and ticks it.
 - `e` opens it in `$EDITOR`.
-- `r` opens a box under the draft, where you ask Claude for a change in your own words. In that box, `alt+enter` starts a new line and `ctrl+e` opens `$EDITOR`. `enter` sends it, and `esc` goes back to the draft.
+- `r` opens a box under the draft, where you ask Claude for a change in your own words. In that box, `alt+enter` starts a new line and `ctrl+e` opens `$EDITOR`. `enter` sends it, and `esc` goes back to the draft. `shift+↑↓` scrolls the draft while you type.
+- `↑↓`/`jk` scroll the draft by one line, `J`/`K` by 3 lines, and `g`/`G` jump to the top or the bottom.
 - A question's number answers that question in the same box. This also revises the draft.
 - `n` renames it.
 - `esc` discards it. An unsaved draft asks first. Press `esc` again to discard it.

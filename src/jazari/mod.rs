@@ -6,15 +6,17 @@
 //!   call for it.
 
 pub(crate) mod accounts;
+pub(crate) mod asks;
 mod audit;
 mod bridge;
-mod cadence;
+pub(crate) mod cadence;
 mod card;
 mod ci;
-mod classify;
+pub(crate) mod classify;
 pub mod commands;
 pub mod connections;
 pub mod dashboard;
+pub(crate) mod desk;
 pub(crate) mod discuss;
 mod egress;
 mod evals;
@@ -22,7 +24,7 @@ mod git;
 mod intent;
 pub(crate) mod ledger;
 mod limits;
-mod llm;
+pub(crate) mod llm;
 pub mod manifest;
 mod model_choice;
 mod personas;
@@ -50,6 +52,7 @@ use telegram::{Bot, Curl};
 #[derive(Subcommand)]
 pub enum JazariCmd {
     /// Start a product from an idea: a new git repo, and a task for the Chief of Staff to plan it.
+    #[command(hide = true)]
     New {
         /// The product's name: lowercase letters, digits and dashes.
         name: String,
@@ -61,16 +64,20 @@ pub enum JazariCmd {
         autonomous: bool,
     },
     /// List the products, and show which one is current.
+    #[command(hide = true)]
     Products,
     /// Choose the current product: the shell and Telegram use it when a command names no product.
+    #[command(hide = true)]
     Use {
         /// The product's name.
         product: String,
     },
     /// Add or list the products jazari works on (each gets its own container).
     #[command(subcommand)]
+    #[command(hide = true)]
     Product(ProductCmd),
     /// Give a product a new idea for the Chief of Staff to plan (default: the current product).
+    #[command(hide = true)]
     Idea {
         /// The idea, in your own words. A first word that names the current product is the product.
         #[arg(required = true, value_name = "IDEA")]
@@ -80,6 +87,7 @@ pub enum JazariCmd {
         product: Option<String>,
     },
     /// Queue a task for a product's workers (default: the current product).
+    #[command(hide = true)]
     Task {
         /// What to do, in one line. A first word that names the current product is the product.
         #[arg(required = true, value_name = "TITLE")]
@@ -100,6 +108,7 @@ pub enum JazariCmd {
     /// Queue a scheduled job now (bugs, red-team, ux, …) as a normal task for a product (default:
     /// the current product). With no job, list the jobs.
     #[command(alias = "run-job")]
+    #[command(hide = true)]
     Job {
         /// The job, such as red-team (alone: list the jobs).
         job: Option<String>,
@@ -107,6 +116,7 @@ pub enum JazariCmd {
         product: Option<String>,
     },
     /// Cancel a task: the supervisor never starts it, and a running task's worker is stopped.
+    #[command(hide = true)]
     Cancel {
         /// The task's number, such as 12.
         task: i64,
@@ -114,11 +124,13 @@ pub enum JazariCmd {
         said: session_cli::Said,
     },
     /// Queue a failed or cancelled task again, with its attempts reset.
+    #[command(hide = true)]
     Retry {
         /// The task's number, such as 12.
         task: i64,
     },
     /// Move a queued task to the top of its product's queue.
+    #[command(hide = true)]
     Top {
         /// The task's number, such as 12.
         task: i64,
@@ -126,6 +138,7 @@ pub enum JazariCmd {
         said: session_cli::Said,
     },
     /// Answer a blocked task's question; it goes back in the queue with your answer.
+    #[command(hide = true)]
     Answer {
         /// The task's number, such as 39.
         task: i64,
@@ -136,11 +149,13 @@ pub enum JazariCmd {
         said: session_cli::Said,
     },
     /// Approve a task's deploy, spend or contact request.
+    #[command(hide = true)]
     Approve {
         /// The task's number, such as 14.
         task: i64,
     },
     /// Deny a task's deploy, spend or contact request.
+    #[command(hide = true)]
     Deny {
         /// The task's number, such as 14.
         task: i64,
@@ -148,16 +163,19 @@ pub enum JazariCmd {
         said: session_cli::Said,
     },
     /// Accept a proposal from jazari (an automatic check for a recurring problem).
+    #[command(hide = true)]
     Accept {
         /// The proposal's number, such as 3.
         id: i64,
     },
     /// Ignore a proposal from jazari.
+    #[command(hide = true)]
     Ignore {
         /// The proposal's number, such as 3.
         id: i64,
     },
     /// Ask about the work; the answer uses what `status` and `tasks` show (one Claude call).
+    #[command(hide = true)]
     Ask {
         /// Your question, such as "why did #40 fail?".
         #[arg(required = true)]
@@ -165,31 +183,37 @@ pub enum JazariCmd {
     },
     /// Start or go on with a discussion: `#24` or a product name first picks the topic, and the
     /// rest is your question. Prints jazari's answer and the ways to settle it.
+    #[command(hide = true)]
     Discuss {
         /// `#24` or a product name first, then your question.
         words: Vec<String>,
     },
     /// List the discussions, newest first.
+    #[command(hide = true)]
     Threads,
     /// Close the current discussion; `settled` marks it as decided.
+    #[command(hide = true)]
     Done {
         /// `settled` marks the discussion as decided.
         settled: Option<String>,
     },
     /// What jazari's build work is connected to: the Claude Code accounts (required), the Telegram
     /// bots (optional) and the background supervisor, each with what is missing and how to fix it.
+    #[command(hide = true)]
     Connections {
         /// table, or json for tools.
         #[arg(long, value_enum, default_value = "table")]
         format: crate::act::Format,
     },
     /// Products, tasks, the usage at the last run, and the machine's disk and memory.
+    #[command(hide = true)]
     Status {
         /// table, or json for tools.
         #[arg(long, value_enum, default_value = "table")]
         format: crate::act::Format,
     },
     /// List tasks: running and blocked first, then queued, then finished.
+    #[command(hide = true)]
     Tasks {
         /// Only this product's tasks.
         #[arg(long)]
@@ -203,6 +227,7 @@ pub enum JazariCmd {
     },
     /// The last usage reading, your caps, and whether jazari would start a task now. With options,
     /// sets the caps; "off" removes one cap.
+    #[command(hide = true)]
     Limits {
         /// Stop when the whole account has used this percent of the 5-hour window (1-100).
         #[arg(long = "max-5h", value_name = "PCT")]
@@ -223,7 +248,28 @@ pub enum JazariCmd {
         #[arg(long, value_enum, default_value = "table")]
         format: crate::act::Format,
     },
+    /// Desk hours: while you work at the desk, jazari starts no new work on your own Claude account,
+    /// and at night it works up to 95% of each window. Without options, shows the setting.
+    #[command(hide = true)]
+    Desk {
+        /// on or off.
+        state: Option<String>,
+        /// The desk hours in your local time, such as 09:00-18:00.
+        #[arg(long, value_name = "HH:MM-HH:MM")]
+        hours: Option<String>,
+        /// Your local time's offset from UTC, such as +6 or +5:30.
+        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        utc: Option<String>,
+        /// The office days, such as sun-thu or mon,wed,fri.
+        #[arg(long, value_name = "DAYS")]
+        days: Option<String>,
+        /// Let jazari work in desk hours: today (until today's desk hours end), on, off, or until a
+        /// time such as 15:00.
+        #[arg(long = "override", value_name = "today|on|off|HH:MM")]
+        override_: Option<String>,
+    },
     /// Print a task's report: what jazari did and why, for a person (default) or an AI session (--ai).
+    #[command(hide = true)]
     Report {
         /// The task's number, such as 12.
         task: i64,
@@ -238,6 +284,7 @@ pub enum JazariCmd {
         refresh: bool,
     },
     /// List the task reports, newest task first.
+    #[command(hide = true)]
     Reports {
         /// Only this product's reports.
         #[arg(long)]
@@ -248,6 +295,7 @@ pub enum JazariCmd {
     },
     /// Your messages to jazari and what came of each, the ones that need a look first. With an id,
     /// the full trail of that message.
+    #[command(hide = true)]
     Messages {
         /// A message id, such as 41 or M41.
         id: Option<String>,
@@ -262,6 +310,7 @@ pub enum JazariCmd {
         format: crate::act::Format,
     },
     /// Tell the team something about how you like the work done; jazari learns it after a few times.
+    #[command(hide = true)]
     Feedback {
         /// What you like or don't like. A first word that names a product, or `all`, is the product.
         #[arg(required = true, value_name = "TEXT")]
@@ -272,6 +321,7 @@ pub enum JazariCmd {
     },
     /// Set a preference now: a product (or `all`), an area (design, copy, code, product, process,
     /// communication) and the rule.
+    #[command(hide = true)]
     Prefer {
         /// A product's name, or `all`.
         product: String,
@@ -282,18 +332,21 @@ pub enum JazariCmd {
         rule: Vec<String>,
     },
     /// List what jazari has learned about how you like the work done.
+    #[command(hide = true)]
     Prefs {
         /// Only this product's preferences.
         #[arg(long)]
         product: Option<String>,
     },
     /// Drop a preference (it stays in the history).
+    #[command(hide = true)]
     Forget {
         /// The preference's number, from `prefs`.
         id: i64,
     },
     /// Set how a product works: `normal` stops when your tasks are done; `autonomous` keeps
     /// improving it (bugs, security, UX, performance, docs, next improvements).
+    #[command(hide = true)]
     Mode {
         /// [PRODUCT] normal|autonomous. Without a product, the current product.
         #[arg(required = true, num_args = 1..=2, value_name = "[PRODUCT] MODE")]
@@ -302,6 +355,7 @@ pub enum JazariCmd {
     /// Let jazari answer a worker's routine question with the worker's recommended option (`on`,
     /// the default), or send every question to you (`off`).
     #[command(alias = "autoanswer")]
+    #[command(hide = true)]
     AutoAnswer {
         /// [PRODUCT] on|off. Without a product, the current product.
         #[arg(required = true, num_args = 1..=2, value_name = "[PRODUCT] STATE")]
@@ -310,17 +364,20 @@ pub enum JazariCmd {
     /// Run the product's own GitHub CI on each task branch before it merges (`on`), or not (`off`,
     /// the default). jazari pushes only the task branch, from your computer, and deletes it again
     /// after the merge.
+    #[command(hide = true)]
     Ci {
         /// [PRODUCT] on|off. Without a product, the current product.
         #[arg(required = true, num_args = 1..=2, value_name = "[PRODUCT] STATE")]
         args: Vec<String>,
     },
     /// Show or set your Claude plan (pro, max5, max20); it sets how hard jazari works and what it keeps for you.
+    #[command(hide = true)]
     Plan {
         /// pro, max5 or max20 (alone: show the plan).
         plan: Option<String>,
     },
     /// Start no new task for a while (30m, 2h, 1d) or until `resume`; a running task finishes.
+    #[command(hide = true)]
     Pause {
         /// How long: 30m, 2h or 1d (default: until `resume`).
         duration: Option<String>,
@@ -331,16 +388,20 @@ pub enum JazariCmd {
         said: session_cli::Said,
     },
     /// Start tasks again after `pause`.
+    #[command(hide = true)]
     Resume,
     /// List the roles workers can take, with their model tier and rubric.
+    #[command(hide = true)]
     Personas {
         /// Copy the built-in personas.md and rubrics.md to ~/.jazari/build/ to edit; jazari uses those copies.
         #[arg(long)]
         export: bool,
     },
     /// How each role's work fares at each gate: checks, evaluator, reviews, the merge queue.
+    #[command(hide = true)]
     Quality,
     /// The team retro: proposals to change the roles and rubrics where reviews keep failing.
+    #[command(hide = true)]
     Retro {
         /// Run a retro now instead of waiting until one is due (one Claude call on the lead model).
         #[arg(long)]
@@ -348,6 +409,7 @@ pub enum JazariCmd {
     },
     /// Check the team after a change to personas, rubrics or the evaluator: lint for free, then
     /// calibrate the judges with known-good and known-bad cases, with effort matched to the change.
+    #[command(hide = true)]
     Evals {
         /// Check everything at full effort, as if nothing had been checked before.
         #[arg(long)]
@@ -360,28 +422,35 @@ pub enum JazariCmd {
         json: bool,
     },
     /// Check that the audit record is whole.
+    #[command(hide = true)]
     Audit,
     /// Connect your Telegram bot: pair a chat, send a test message, check or remove the pairing,
     /// and save, choose or remove bots.
     #[command(subcommand)]
+    #[command(hide = true)]
     Telegram(TelegramCmd),
     /// The Claude login tokens jazari's work runs on: save, order, choose, skip or remove them,
     /// and turn automatic switching on or off.
     #[command(subcommand)]
+    #[command(hide = true)]
     Claude(ClaudeCmd),
     /// Take commands about jazari's own work from the paired Telegram chat (runs until stopped).
+    #[command(hide = true)]
     Bridge,
     /// Run the bridge or the supervisor in the background on macOS: it starts at login and again
     /// after a crash. Nothing runs this way until you install it.
     #[command(subcommand)]
+    #[command(hide = true)]
     Service(ServiceCmd),
     /// Send a message to the paired Telegram chat (credentials in it are redacted).
+    #[command(hide = true)]
     Notify {
         /// The message; read from stdin when left out.
         message: Vec<String>,
     },
     /// Run the supervisor: take queued tasks one at a time until stopped (--once: at most one task).
     #[command(alias = "run")]
+    #[command(hide = true)]
     Supervisor {
         /// Run at most one task, then stop.
         #[arg(long)]
@@ -765,6 +834,10 @@ fn run_cmd(cmd: JazariCmd) -> anyhow::Result<()> {
             set_cap(&mut caps.max_tokens_7d, max_tokens_7d, limits::parse_tokens)?;
             limits::set_caps(&caps)?;
             println!("Caps: {}.", caps.describe());
+            Ok(())
+        }
+        JazariCmd::Desk { state, hours, utc, days, override_ } => {
+            println!("{}", desk::command(&open()?, desk::Args { state, hours, utc, days, override_ }, crate::now())?);
             Ok(())
         }
         JazariCmd::Supervisor { once, skip_evals } => run_supervisor(once, skip_evals),
@@ -1320,7 +1393,7 @@ fn queue_task(store: &store::Store, product: &str, title: &str, role: &str, prio
 }
 
 /// `~/code/shop` → the folder in the home folder.
-fn expand_home(path: &str) -> PathBuf {
+pub(crate) fn expand_home(path: &str) -> PathBuf {
     match path.strip_prefix("~/") {
         Some(rest) => std::env::var_os("HOME").map(|h| PathBuf::from(h).join(rest)).unwrap_or_else(|| PathBuf::from(path)),
         None => PathBuf::from(path),
@@ -1663,21 +1736,28 @@ fn limits_report(store: &store::Store, tokens: &schedule::Tokens, now: f64) -> a
         let (profile, caps) = (&t.profile, &t.caps);
         let l = limits::reading_on(store, &t.id);
         let spent = limits::spent_on(store, &l, &t.id, now)?;
+        // Desk hours replace the plan's reserve on the founder's own account.
+        let desk = schedule::desk_now(store, t, now);
         let rows = [
-            ("5-hour", l.five_hour, caps.max_5h_pct, profile.reserve_5h, spent.tokens_5h, caps.max_tokens_5h),
-            ("7-day ", l.seven_day, caps.max_7d_pct, profile.reserve_7d, spent.tokens_7d, caps.max_tokens_7d),
+            ("5-hour", l.five_hour, caps.max_5h_pct, profile.reserve_5h, spent.tokens_5h, caps.max_tokens_5h, desk.as_ref().map(|d| d.stop_5h)),
+            ("7-day ", l.seven_day, caps.max_7d_pct, profile.reserve_7d, spent.tokens_7d, caps.max_tokens_7d, desk.as_ref().map(|d| d.stop_7d)),
         ];
-        for (name, w, cap, reserve, used, max) in rows {
+        for (name, w, cap, reserve, used, max, desk_stop) in rows {
             let usage = match w {
                 Some(w) if w.resets_at <= now => "reset since the last reading".into(),
                 Some(w) => format!("{:.0}% used{}", w.used_pct, if w.allowed { "" } else { " (refused)" }),
                 None => "no reading yet".into(),
             };
-            let limit = cap.map_or(100.0 - reserve, f64::from);
-            let mut stop = cap.map_or(format!("stops at {limit:.0}% ({kept})"), |c| format!("stops at {c}% (your cap)"));
+            let cap = cap.filter(|c| desk_stop.is_none_or(|s| f64::from(*c) <= s));
+            let (limit, mut stop) = match (cap, desk_stop) {
+                (Some(c), _) => (f64::from(c), format!("stops at {c}% (your cap)")),
+                (None, Some(s)) => (s, format!("stops at {s:.0}% (desk hours)")),
+                (None, None) => (100.0 - reserve, format!("stops at {:.0}% ({kept})", 100.0 - reserve)),
+            };
             // The weekly pace slows work earlier in the week, when the work can't move to another
-            // token. With switching on, a token keeps the work until a hard limit.
-            if let Some(pace) = limits::pace(&l, profile, caps, now).filter(|pace| tokens.pace() && name.starts_with("7-day") && *pace < limit) {
+            // token. With switching on, a token keeps the work until a hard limit. With desk hours
+            // the share kept for the office days left takes its place.
+            if let Some(pace) = limits::pace(&l, profile, caps, now).filter(|pace| tokens.pace() && desk.is_none() && name.starts_with("7-day") && *pace < limit) {
                 stop.push_str(&format!(", {pace:.0}% for now (weekly pace)"));
             }
             let own = max.map_or(format!("jazari {} tokens, no cap", crate::model::fmt_count(used)), |m| {

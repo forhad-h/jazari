@@ -1,17 +1,19 @@
 //! Requests in plain English, such as "start a new product", "add my repo at ~/code/shop" or
-//! "free some disk space". The sorting call (`classify.rs`) names the command and the details that
-//! the message gives. This module checks each detail, asks for the first one that is missing or
-//! wrong, one question at a time, and ends with the exact command line.
+//! "free some disk space", in the form that the build commands use: the sorting call
+//! (`classify.rs`) names the command and the details that the message gives, and this module
+//! hands them to the request layer's drafts (`crate::request::draft`). They check each detail,
+//! ask for the first one that is missing or wrong, one question at a time, and end with the
+//! exact command line.
 //!
 //! Safety rules:
-//! - The model only fills in details. Code here checks every value: a product must exist, a
-//!   name must be a valid product name, a folder must exist, a task must be a number.
+//! - The model only fills in details. Code checks every value.
 //! - A command that changes something is never run from here: the reply shows its command line
 //!   with a "Run it" button, and that button runs the line like a typed command, with the same
 //!   Touch ID check and the same Telegram limits.
 //! - Only commands that only read (`/status`, `/tasks`, ...) run at once.
 
 use super::commands::{Ctx, Scope, Surface};
+use crate::request::{draft, registry};
 use std::collections::BTreeMap;
 
 /// The commands that a request can name.
@@ -23,10 +25,7 @@ pub const COMMANDS: &[&str] = &[
 pub const ARGS: &[&str] = &["name", "idea", "path", "product", "text", "task", "job", "duration"];
 
 /// How long a request waits for the founder's next detail.
-pub const DRAFT_SECS: f64 = 600.0;
-
-/// Words that drop the open request.
-const STOP_WORDS: &[&str] = &["cancel", "stop", "no", "nevermind", "never mind", "forget it", "abort"];
+pub const DRAFT_SECS: f64 = draft::DRAFT_SECS;
 
 /// A request that waits for a detail from the founder.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -58,67 +57,56 @@ pub struct Env<'a> {
     pub is_dir: &'a dyn Fn(&std::path::Path) -> bool,
 }
 
-/// The details that a command needs, in the order that they are asked for.
-fn slots(command: &str) -> &'static [&'static str] {
-    match command {
-        "new" => &["name", "idea"],
-        "add" => &["path", "name"],
-        "task" => &["product", "text"],
-        "use" => &["product"],
-        "job" => &["job", "product"],
-        "cancel" | "retry" | "top" | "approve" | "deny" | "report" => &["task"],
-        _ => &[],
+fn to_draft(d: &Draft) -> draft::Draft {
+    draft::Draft { action: d.command.clone(), args: d.args.clone(), asking: d.asking.clone(), at: d.at }
+}
+
+fn from_draft(d: draft::Draft) -> Draft {
+    Draft { command: d.action, args: d.args, asking: d.asking, at: d.at }
+}
+
+fn step_of(d: &Draft, step: draft::Step) -> Step {
+    match step {
+        draft::Step::Ask { text, buttons } => Step::Ask { text, buttons },
+        draft::Step::Stop(why) => Step::Stop(why),
+        draft::Step::Ready => {
+            let Some(spec) = registry::find(&d.command) else { return Step::Stop(format!("There is no command {}.", d.command)) };
+            let acts = spec.risk != registry::Risk::Read;
+            let what = if acts { registry::what(spec, &d.args, &|id| id.to_string()) } else { String::new() };
+            Step::Ready { line: registry::same_as(spec, &d.args), what, acts }
+        }
     }
 }
 
-/// Whether a command changes something, so it waits for a tap.
-fn acts(command: &str) -> bool {
-    !matches!(command, "status" | "tasks" | "products" | "limits" | "report" | "clean")
+/// Runs a draft step with the request layer's checks.
+fn with_env<T>(env: &Env, f: impl FnOnce(&draft::Env) -> T) -> T {
+    let place = crate::request::Place::default();
+    let denv = draft::Env { ctx: env.ctx, sessions: &[], place: &place, is_dir: env.is_dir };
+    f(&denv)
 }
 
 /// Starts a request from what the model found. A detail that fails its check is dropped, and the
 /// question for it says why.
 pub fn start(command: &str, found: &BTreeMap<String, String>, env: &Env, now: f64) -> (Draft, Step) {
-    let mut d = Draft { command: command.into(), at: now, ..Default::default() };
-    let mut why = None;
+    let empty = Draft { command: command.into(), at: now, ..Default::default() };
     if let Some(stop) = refused_here(command, env) {
-        return (d, Step::Stop(stop));
+        return (empty, Step::Stop(stop));
     }
-    for slot in slots(command) {
-        let Some(value) = found.get(*slot) else { continue };
-        match check(slot, value, env) {
-            Ok(v) => {
-                d.args.insert(slot.to_string(), v);
-            }
-            Err(e) => {
-                why.get_or_insert(e);
-            }
-        }
-    }
-    if command == "pause"
-        && let Some(t) = found.get("duration")
-    {
-        d.args.insert("duration".into(), t.trim().to_string());
-    }
-    let step = advance(&mut d, env, why);
+    let Some(spec) = registry::find(command).filter(|s| s.run == registry::Run::Build) else {
+        return (empty, Step::Stop(format!("There is no command {command}.")));
+    };
+    let (d, step) = with_env(env, |denv| draft::start(spec, found, denv, now));
+    let d = from_draft(d);
+    let step = step_of(&d, step);
     (d, step)
 }
 
 /// The founder's reply to the last question.
 pub fn answer(d: &mut Draft, text: &str, env: &Env, now: f64) -> Step {
-    let typed = text.trim();
-    if STOP_WORDS.contains(&typed.to_ascii_lowercase().trim_end_matches(['.', '!']).trim()) {
-        return Step::Stop("OK, I dropped that.".into());
-    }
-    d.at = now;
-    let Some(slot) = d.asking.clone() else { return advance(d, env, None) };
-    match check(&slot, typed, env) {
-        Ok(v) => {
-            d.args.insert(slot, v);
-            advance(d, env, None)
-        }
-        Err(why) => advance(d, env, Some(why)),
-    }
+    let mut inner = to_draft(d);
+    let step = with_env(env, |denv| draft::answer(&mut inner, text, denv, now));
+    *d = from_draft(inner);
+    step_of(d, step)
 }
 
 /// Whether a draft is still open at `now`.
@@ -135,121 +123,8 @@ fn refused_here(command: &str, env: &Env) -> Option<String> {
             "clean" => "Freeing disk space",
             _ => "That",
         };
-        format!("{what} works only at your computer. Ask the same in the jazari dashboard (press : there).")
+        format!("{what} works only at your computer. Ask the same in the jazari dashboard.")
     })
-}
-
-/// Fills in what can be known without asking, then asks for the first missing detail.
-fn advance(d: &mut Draft, env: &Env, why: Option<String>) -> Step {
-    let products = &env.ctx.products;
-    for slot in slots(&d.command) {
-        if d.args.contains_key(*slot) {
-            continue;
-        }
-        if *slot == "product" && d.command != "use" {
-            let only = (products.len() == 1).then(|| products[0].clone());
-            if let Some(p) = env.ctx.current.clone().or(only) {
-                d.args.insert("product".into(), p);
-                continue;
-            }
-        }
-        if *slot == "product" && products.is_empty() {
-            return Step::Stop("There are no products yet. Ask me to start a new product, or to add a project that you already have.".into());
-        }
-        d.asking = Some(slot.to_string());
-        let (question, buttons) = question(d, slot, env);
-        let text = match why {
-            Some(why) => format!("{why} {question}"),
-            None => question,
-        };
-        return Step::Ask { text, buttons };
-    }
-    d.asking = None;
-    let (line, what) = line(d);
-    Step::Ready { line, what, acts: acts(&d.command) }
-}
-
-/// The question for a missing detail, and the buttons that answer it.
-fn question(d: &Draft, slot: &str, env: &Env) -> (String, Vec<(String, String)>) {
-    let arg = |k: &str| d.args.get(k).cloned().unwrap_or_default();
-    match (d.command.as_str(), slot) {
-        ("new", "name") => ("What should the new product be called? One short word, such as notes.".into(), Vec::new()),
-        ("new", "idea") => (format!("What should {} be? Describe it in a sentence or two.", arg("name")), Vec::new()),
-        ("add", "path") => ("Where is the project? Type its folder, such as ~/code/shop.".into(), Vec::new()),
-        ("add", "name") => {
-            let folder = std::path::Path::new(&arg("path")).file_name().map(|f| name_of(&f.to_string_lossy())).unwrap_or_default();
-            let free = super::store::valid_name(&folder) && !env.ctx.products.contains(&folder);
-            let buttons = if free { vec![(format!("Call it {folder}"), folder)] } else { Vec::new() };
-            ("What should jazari call it? One short word.".into(), buttons)
-        }
-        (_, "product") => ("Which product?".into(), env.ctx.products.iter().take(9).map(|p| (p.clone(), p.clone())).collect()),
-        ("task", "text") => (format!("What should the task for {} do? Describe it in a sentence.", arg("product")), Vec::new()),
-        (_, "job") => ("Which job?".into(), super::cadence::JOBS.iter().map(|j| (j.title.to_string(), j.key.to_string())).collect()),
-        (_, "task") => (format!("Which task should I {}? Type its number, such as 12.", d.command), Vec::new()),
-        _ => (format!("What is the {slot}?"), Vec::new()),
-    }
-}
-
-/// A product name from free text: "My Shop" is `my-shop`.
-fn name_of(text: &str) -> String {
-    let lower = text.trim().trim_matches(['"', '\'', '`', '.']).to_lowercase();
-    lower.split(|c: char| c.is_whitespace() || c == '_').filter(|w| !w.is_empty()).collect::<Vec<_>>().join("-")
-}
-
-/// Checks one detail. `Ok` holds the value to use, and `Err` why it can't be used.
-fn check(slot: &str, value: &str, env: &Env) -> Result<String, String> {
-    let value = value.trim().trim_matches(['"', '\'', '`']).trim();
-    if value.is_empty() {
-        return Err("I didn't get that.".into());
-    }
-    let products = &env.ctx.products;
-    match slot {
-        "name" => {
-            let name = name_of(value);
-            if !super::store::valid_name(&name) {
-                return Err(format!("'{value}' can't be a product name: use lowercase letters, digits and dashes."));
-            }
-            if products.contains(&name) {
-                return Err(format!("There is already a product named {name}."));
-            }
-            Ok(name)
-        }
-        "path" => {
-            let path = super::expand_home(value);
-            if (env.is_dir)(&path) { Ok(path.to_string_lossy().into_owned()) } else { Err(format!("I can't find the folder {value}.")) }
-        }
-        "product" => products.iter().find(|p| p.eq_ignore_ascii_case(value)).cloned().ok_or_else(|| format!("There is no product named {value}.")),
-        "task" => value.trim_start_matches('#').parse::<i64>().ok().filter(|n| *n > 0).map(|n| n.to_string()).ok_or_else(|| format!("'{value}' is not a task number.")),
-        "job" => {
-            let by_title = super::cadence::JOBS.iter().find(|j| j.title.eq_ignore_ascii_case(value));
-            by_title.or_else(|| super::cadence::find(value)).map(|j| j.key.to_string()).ok_or_else(|| format!("There is no job called {value}."))
-        }
-        _ => Ok(value.to_string()),
-    }
-}
-
-/// The command line of a full request, and what it does in a few words.
-fn line(d: &Draft) -> (String, String) {
-    let a = |k: &str| d.args.get(k).cloned().unwrap_or_default();
-    match d.command.as_str() {
-        "new" => (format!("/new {} {}", a("name"), a("idea")), format!("start a new product called {}: {}", a("name"), a("idea"))),
-        "add" => (format!("/add {} {}", a("name"), a("path")), format!("add the project in {} as {}", a("path"), a("name"))),
-        "task" => (format!("/task {} {}", a("product"), a("text")), format!("queue a task for {}: {}", a("product"), a("text"))),
-        "use" => (format!("/use {}", a("product")), format!("work on {} when you name no product", a("product"))),
-        "job" => (format!("/job {} {}", a("job"), a("product")), format!("run the {} job for {} now", a("job"), a("product"))),
-        "pause" => match d.args.get("duration") {
-            Some(t) => (format!("/pause {t}"), format!("start no new task for {t}")),
-            None => ("/pause".into(), "start no new task until you resume".into()),
-        },
-        "resume" => ("/resume".into(), "start tasks again".into()),
-        "cancel" => (format!("/cancel {}", a("task")), format!("cancel task #{}", a("task"))),
-        "retry" => (format!("/retry {}", a("task")), format!("queue task #{} again", a("task"))),
-        "top" => (format!("/top {}", a("task")), format!("move task #{} to the top of its queue", a("task"))),
-        "approve" => (format!("/approve {}", a("task")), format!("approve the request of task #{}", a("task"))),
-        "deny" => (format!("/deny {}", a("task")), format!("deny the request of task #{}", a("task"))),
-        "report" => (format!("/report {}", a("task")), String::new()),
-        other => (format!("/{other}"), String::new()),
-    }
 }
 
 #[cfg(test)]

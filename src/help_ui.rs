@@ -209,7 +209,7 @@ mod tests {
             let rows = screen(w, h, &v, &keys);
             let all = rows.join("|");
             let bottom = rows.iter().rev().find(|r| r.contains("esc close")).unwrap();
-            assert!(bottom.contains("enter ask · ↑↓ pgup/pgdn scroll · ctrl+l or /clear new chat · esc close"), "{w}x{h}: {bottom}");
+            assert!(bottom.contains("enter ask · ↑↓ shift+↑↓ scroll · ctrl+l or /clear new chat · esc close"), "{w}x{h}: {bottom}");
             assert!(all.contains("Help") && all.contains("esc close") && all.contains("Ask about jazari · ctrl+l new chat") && all.contains("enter asks"), "{w}x{h}: {all}");
             for Key { keys: k, label, .. } in &keys {
                 assert!(rows.iter().any(|r| r.contains(&format!("{k}  ")) && r.contains(label.as_str())), "{w}x{h}: {k} {label} missing");

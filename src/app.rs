@@ -2023,6 +2023,8 @@ impl App {
             (View::Board, KeyCode::Esc | KeyCode::Char('q' | 'b') | KeyCode::Left | KeyCode::Char('h')) => self.view = View::List,
             (View::Board, KeyCode::Down | KeyCode::Char('j')) => self.board.scroll(1),
             (View::Board, KeyCode::Up | KeyCode::Char('k')) => self.board.scroll(-1),
+            (View::Board, KeyCode::Char('J')) => self.board.scroll(crate::keys::SCROLL_STEP as isize),
+            (View::Board, KeyCode::Char('K')) => self.board.scroll(-(crate::keys::SCROLL_STEP as isize)),
             (View::Board, KeyCode::PageDown | KeyCode::Char(' ')) => self.board.scroll(10),
             (View::Board, KeyCode::PageUp) => self.board.scroll(-10),
             (View::Board, KeyCode::Home | KeyCode::Char('g')) => self.board.scroll(isize::MIN / 2),

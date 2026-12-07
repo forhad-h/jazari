@@ -60,6 +60,7 @@ pub struct Snapshot {
     pub generator_model: String,
     pub judge_model: Option<String>,
     pub plan: String,
+    pub desk: crate::jazari::desk::Desk,
     /// The saved Claude tokens, the one in use first.
     pub claude_tokens: String,
     pub auto_switch: bool,
@@ -109,6 +110,7 @@ impl Snapshot {
             generator_model: crate::settings::generator_model(),
             judge_model: crate::settings::get("models").and_then(|m| m["clean_judge"].as_str().map(str::to_string)).filter(|m| !m.trim().is_empty()),
             plan: crate::jazari::plan_label().to_string(),
+            desk: crate::jazari::desk::settings(),
             claude_tokens: accounts::tokens_line(&j),
             auto_switch: accounts::auto_switch(&j),
             telegram_bot: accounts::bot_line(&j),
@@ -151,6 +153,7 @@ pub enum Id {
     GeneratorModel,
     JudgeModel,
     Plan,
+    DeskHours,
     ClaudeTokens,
     AutoSwitch,
     AutoAnswer,
@@ -196,6 +199,7 @@ pub const ROWS: &[Row] = &[
     Row { id: Id::GeneratorModel, area: "Models", name: "Prompt writer", help: "The model that writes a prompt from a rough idea (`n`). Edit `generator_model` in settings.json." },
     Row { id: Id::JudgeModel, area: "Models", name: "Cleanup advice", help: "The model that `J` asks about data in the disk view. Edit `models.clean_judge` in settings.json." },
     Row { id: Id::Plan, area: "Build", name: "Claude plan", help: "Your Claude plan. jazari's workers keep part of the usage window free for you, based on it." },
+    Row { id: Id::DeskHours, area: "Build", name: "Desk hours", help: "On your own Claude account, jazari starts only urgent fixes in your desk hours, and at night it works up to 95% of each window. Enter steps through off, on, an override until today's desk hours end, and an override with no end. `jazari build desk` sets the hours." },
     Row { id: Id::ClaudeTokens, area: "Build", name: "Claude tokens", help: "The Claude login tokens that jazari's work runs on, in order. The first one runs the next task. Press a to save a new token from `claude setup-token`, or enter to choose the token in use." },
     Row { id: Id::AutoSwitch, area: "Build", name: "Auto-switch tokens", help: "When the first token's usage window is full, the next task runs on the next token, and the work goes back once the window resets. Turning it on asks for Touch ID or your password." },
     Row { id: Id::AutoAnswer, area: "Build", name: "Auto-answer", help: "Per product: jazari answers a worker's routine question with the worker's recommended option." },
@@ -229,6 +233,7 @@ pub enum Write {
     AutoCleanFrom(crate::disk::Level),
     FocusAuto(bool),
     AutoSwitch(bool),
+    DeskHours(crate::jazari::desk::Step),
 }
 
 /// The handoff warning's steps, each one earlier than the one before it.
@@ -305,6 +310,7 @@ pub fn value(id: Id, s: &Snapshot) -> String {
         Id::GeneratorModel => s.generator_model.clone(),
         Id::JudgeModel => s.judge_model.clone().unwrap_or_else(|| "default".into()),
         Id::Plan => s.plan.clone(),
+        Id::DeskHours => s.desk.short(crate::now()),
         Id::ClaudeTokens => s.claude_tokens.clone(),
         Id::AutoSwitch => on_off(s.auto_switch).into(),
         Id::TelegramBot => s.telegram_bot.clone(),
@@ -338,6 +344,7 @@ pub fn next(id: Id, s: &Snapshot) -> Option<Write> {
         Id::AutoCleanFrom => Write::AutoCleanFrom(if s.auto_clean_from == crate::disk::Level::Notice { crate::disk::Level::Warning } else { crate::disk::Level::Notice }),
         Id::FocusAuto => Write::FocusAuto(!s.focus_auto),
         Id::AutoSwitch => Write::AutoSwitch(!s.auto_switch),
+        Id::DeskHours => Write::DeskHours(s.desk.step(crate::now()).next()),
         _ => return None,
     })
 }
@@ -364,6 +371,9 @@ pub fn needs_presence(w: Write, s: &Snapshot) -> bool {
         Write::AutoCleanFrom(level) => level == crate::disk::Level::Notice,
         // It can move jazari's work to another account, so turning it on needs the check.
         Write::AutoSwitch(on) => on,
+        // Desk hours keep your usage windows free, so turning them off or overriding them is the
+        // looser change.
+        Write::DeskHours(step) => step != crate::jazari::desk::Step::On,
         Write::Warn(p) => later(s.warn, p),
         Write::Block(p) => later(s.block, p),
         Write::UsageWarn(p) => later(s.usage_warn, p),
@@ -397,6 +407,12 @@ pub fn write_command(w: Write) -> String {
         Write::AutoCleanFrom(level) => format!("jazari watch clean --auto-from {}", level.key()),
         Write::FocusAuto(on) => format!("jazari watch focus --auto {}", on_off(on)),
         Write::AutoSwitch(on) => format!("jazari build claude auto-switch {}", on_off(on)),
+        Write::DeskHours(step) => match step {
+            crate::jazari::desk::Step::Off => "jazari build desk off".into(),
+            crate::jazari::desk::Step::On => "jazari build desk on --override off".into(),
+            crate::jazari::desk::Step::Today => "jazari build desk on --override today".into(),
+            crate::jazari::desk::Step::Always => "jazari build desk on --override on".into(),
+        },
         Write::Alerts(_) => "press m in the list".into(),
         Write::MouseWheel(_) => "press M in the list".into(),
         Write::LaunchMode(_) => "choose it in the c picker".into(),
@@ -506,6 +522,7 @@ fn apply(w: Write) -> anyhow::Result<()> {
             j["claude_auto_switch"] = json!(on);
             crate::jazari::accounts::save(j)
         }
+        Write::DeskHours(step) => crate::jazari::desk::set_step(step, crate::now()),
     }
 }
 
@@ -1131,6 +1148,7 @@ fn after(id: Id, w: Write, s: &Snapshot) -> String {
         Write::AutoCleanFrom(v) => s.auto_clean_from = v,
         Write::FocusAuto(v) => s.focus_auto = v,
         Write::AutoSwitch(v) => s.auto_switch = v,
+        Write::DeskHours(step) => s.desk = s.desk.with_step(step, crate::now()),
     }
     value(id, &s)
 }
@@ -1630,6 +1648,21 @@ mod tests {
             assert!(form || next(row.id, &s).is_some() != command(row.id).is_some(), "{:?}", row.id);
             assert!(!form || (next(row.id, &s).is_none() && command(row.id).is_none()), "{:?}", row.id);
         }
+    }
+
+    #[test]
+    fn desk_hours_turn_on_freely_and_ask_before_they_are_turned_off_or_overridden() {
+        use crate::jazari::desk::{Desk, Step};
+        let off = safe();
+        assert_eq!(next(Id::DeskHours, &off), Some(Write::DeskHours(Step::On)));
+        assert!(!needs_presence(Write::DeskHours(Step::On), &off));
+        let on = Snapshot { desk: Desk { on: true, ..Desk::default() }, ..safe() };
+        assert_eq!(value(Id::DeskHours, &on), "on, 09:00–18:00");
+        assert_eq!(next(Id::DeskHours, &on), Some(Write::DeskHours(Step::Today)));
+        for step in [Step::Today, Step::Always, Step::Off] {
+            assert!(needs_presence(Write::DeskHours(step), &on), "{step:?}");
+        }
+        assert_eq!(write_command(Write::DeskHours(Step::Today)), "jazari build desk on --override today");
     }
 
     fn press(v: &mut SettingsView, keys: &str) {

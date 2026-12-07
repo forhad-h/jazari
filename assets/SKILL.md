@@ -30,7 +30,8 @@ Live data is not in the usage database; use `jazari watch status` for it.
 ## Talking to jazari and to other sessions
 
 jazari has two parts: `jazari watch …` (these commands) and `jazari build …` (products, tasks, handoff, prompts,
-skills). Use the lines below as written.
+skills). Use the lines below as written. Most `jazari build` commands and some `jazari watch` commands are hidden from
+`--help` now, but they still work as written here.
 
 ```sh
 jazari watch say "what this session is doing"            # shown on this session in jazari's dashboard
@@ -39,6 +40,7 @@ jazari build notify "short note for the user"      # send it to the user's paire
 jazari build status | tasks | products | prefs | quality | retro | limits # jazari: its state, the queue, the products, the founder's preferences, gate pass rates, the team retro, usage (status, tasks and limits: --format json); status and limits also show a product on hold and the error that stops its work (JSON: holds)
                                                     # with several Claude tokens, `limits` shows each token's windows, the token in use, one line per token (usage, budget left, reset, waits until) and "would start a task now on <token>"; JSON adds token_in_use, auto_switch and tokens[]. The work moves to another token only at a hard limit, so with automatic switching on the weekly pace is not shown
 jazari build limits --max-5h 40 --max-7d 30         # the founder's caps on jazari's usage (--max-tokens-5h 2M, "off", --clear); only when the user asks
+jazari build desk                                   # desk hours: shows the setting and what it does now; `on|off`, --hours 09:00-18:00, --utc +6, --days sun-thu and --override today|on|off|HH:MM change it, only when the user asks
 jazari build new|idea|feedback|prefer|forget|mode   # jazari: start or steer products (see `jazari build --help`)
 jazari build pause --for 2h | resume | plan max5   # change what jazari does on its own; only when the user asks (see "Instructions to jazari's builder")
 jazari build ci [<product>] on|off                  # run the product's GitHub CI on each task branch; jazari asks the user for Touch ID or a code first, so only when the user asks
@@ -55,6 +57,7 @@ jazari build job [<job>] [<product>]                # queue a scheduled job (bug
 jazari build cancel|retry|top <task>                # cancel a task, queue a failed or cancelled one again, or move a queued one to the top; only when the user asks
 jazari manifest [--format json]                     # jazari's build commands, roles, scheduled jobs and team/ files, with exact names
 jazari help "<question>"                            # how to do something with jazari, answered from its docs (one Claude run, no tools)
+jazari ask "<request>"                              # a request in plain English; from a session it only reads: for a change it prints the command line to run, and jazari asks the user before that line runs
 jazari watch tell <session-id> "message"                  # queue a message; an idle session also gets a wake-up
 jazari watch tell <session-id> --stop                     # stop that session before its next tool call
 jazari watch answering [on|off]                           # whether the user answers prompts from the dashboard (--wait <secs>); on also adds a missing answer hook

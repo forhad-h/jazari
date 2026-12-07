@@ -5,6 +5,16 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- A question or approval from the team now opens with the decision, one line of why, the 5 lines that failed and numbered choices; the log, summary and brief show only on request
+- A task that keeps failing offers to allow a host that the proxy refused, and its Telegram card has no raw log
+- `jazari ask "<request>"` does what you ask in plain English, such as `jazari ask "pause the build work for 2h"`; a change asks y/N first
+- Most `jazari build` commands and some `jazari watch` commands are hidden from `--help`; they still work for one release
+- Every key works on a laptop keyboard without PgUp, PgDn, Home, End, Delete or F keys: `J`/`K` scroll boxes, `g`/`G` jump to the top or the bottom, `shift+↑↓` scrolls while you type, and `ctrl+a`, `ctrl+e` and `ctrl+d` edit a text box
+- Desk hours (`jazari build desk`, Settings): on your own account, jazari starts only urgent work while you work at the desk
+- Outside desk hours, jazari works up to 95% of each usage window, and it times its night work so that a fresh 5-hour window starts at desk start
+- jazari keeps 7-day room for the office days left before the window resets, from your own measured use per office day (15% until it knows)
+- `--override today|on` lets jazari work in desk hours too; `/limits` says when the override is on
+
 - Your Claude Code sessions can send the builder instructions: `jazari build link`, then `note`, `answer`, `stop` and more with `--quote` and your own words
 - A high-risk build command from a session (approve, retry, new work, settings) needs your Touch ID, or your authenticator code at the computer
 - `jazari build confirm|refuse <id>` and `jazari build inbox` handle the requests from sessions that wait for you

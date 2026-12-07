@@ -259,6 +259,8 @@ impl Usage {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Left | KeyCode::Char('h') => self.drill = None,
                 KeyCode::Down | KeyCode::Char('j') => drill.scroll = (drill.scroll + 1).min(max),
                 KeyCode::Up | KeyCode::Char('k') => drill.scroll = drill.scroll.saturating_sub(1),
+                KeyCode::Char('J') => drill.scroll = (drill.scroll + crate::keys::SCROLL_STEP as usize).min(max),
+                KeyCode::Char('K') => drill.scroll = drill.scroll.saturating_sub(crate::keys::SCROLL_STEP as usize),
                 KeyCode::PageDown | KeyCode::Char(' ') => drill.scroll = (drill.scroll + 10).min(max),
                 KeyCode::PageUp => drill.scroll = drill.scroll.saturating_sub(10),
                 KeyCode::Home | KeyCode::Char('g') => drill.scroll = 0,
@@ -410,5 +412,25 @@ mod tests {
         u.on_key(KeyCode::Char('P'));
         assert_eq!(u.period, Period::Year, "wraps around");
         assert_eq!(u.days.len(), 2);
+    }
+
+    #[test]
+    fn capital_j_and_k_scroll_a_drill_three_rows() {
+        let mut u = usage_with("");
+        let run = || crate::store::RunRow { at: String::new(), agent_type: String::new(), skill: String::new(), via: crate::model::Via::Tool, turns: 0, output: 0, total: 0 };
+        let session = crate::store::SessionRow { session_id: "s".into(), project: "p".into(), title: String::new(), model: String::new(), total: 0, output: 0, turns: 0, skill_runs: 0 };
+        u.drill = Some(Drill { session, runs: (0..10).map(|_| run()).collect(), days: Vec::new(), scroll: 0 });
+        let scroll = |u: &Usage| u.drill.as_ref().unwrap().scroll;
+        u.on_key(KeyCode::Char('J'));
+        assert_eq!(scroll(&u), 3);
+        u.on_key(KeyCode::Char('K'));
+        u.on_key(KeyCode::Char('K'));
+        assert_eq!(scroll(&u), 0);
+        u.on_key(KeyCode::Char('G'));
+        assert_eq!(scroll(&u), 9);
+        u.on_key(KeyCode::Char('J'));
+        assert_eq!(scroll(&u), 9, "stops at the last run");
+        u.on_key(KeyCode::Char('g'));
+        assert_eq!(scroll(&u), 0);
     }
 }
