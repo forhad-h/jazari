@@ -72,6 +72,8 @@ pub struct Snapshot {
     pub bots: Vec<(String, Option<String>)>,
     /// The name of the bot in use.
     pub bot_in_use: String,
+    /// The temporary changes that wait to be undone (`request::settings`).
+    pub temporary: Vec<crate::request::settings::Temp>,
 }
 
 impl Snapshot {
@@ -117,6 +119,7 @@ impl Snapshot {
             tokens: accounts::claude_tokens(&j).into_iter().map(|t| (t.name, t.use_it)).collect(),
             bot_in_use: bots.iter().find(|b| b.id == active).map_or(active.clone(), |b| b.name.clone()),
             bots: bots.into_iter().map(|b| (b.name, b.username)).collect(),
+            temporary: crate::request::settings::temporary(),
         }
     }
 }
@@ -276,6 +279,41 @@ fn pct_label(p: Option<u32>) -> String {
 
 /// The value shown for a row.
 pub fn value(id: Id, s: &Snapshot) -> String {
+    let plain = plain_value(id, s);
+    // A temporary change shows when it ends and what comes back: "95% until 13:00, then 98%".
+    match setting_of(id) {
+        Some(action) => crate::request::settings::shown(action, &plain, &s.temporary),
+        None => plain,
+    }
+}
+
+/// The setting action of a row, for the rows that a request can change.
+fn setting_of(id: Id) -> Option<&'static str> {
+    Some(match id {
+        Id::CommandCheck => "setting.command_check",
+        Id::Osv => "setting.osv",
+        Id::DiskGuard => "setting.disk_guard",
+        Id::ResourcesGuard => "setting.resources_guard",
+        Id::Warn => "setting.handoff_warning",
+        Id::Block => "setting.context_block",
+        Id::HandoffPick => "setting.handoff_pick",
+        Id::HandoffClose => "setting.handoff_close",
+        Id::UsageWarn => "setting.usage_warning",
+        Id::UsageBlock => "setting.usage_block",
+        Id::UsageReserve => "setting.handoff_reserve",
+        Id::UsageResume => "setting.usage_resume",
+        Id::SkillCheck => "setting.skill_check",
+        Id::AutoClean => "setting.auto_clean",
+        Id::AutoCleanB => "setting.auto_clean_b",
+        Id::AutoCleanFrom => "setting.auto_clean_from",
+        Id::FocusAuto => "setting.focus_auto",
+        Id::AutoSwitch => "setting.auto_switch",
+        Id::DeskHours => "setting.desk",
+        _ => return None,
+    })
+}
+
+fn plain_value(id: Id, s: &Snapshot) -> String {
     match id {
         Id::Alerts => on_off(s.alerts).into(),
         Id::Mouse => mouse_label(s.mouse_wheel).into(),
@@ -488,7 +526,7 @@ fn default_free(kind: Kind) -> bool {
 
 /// Saves one change through the same functions as the matching command, so the action log
 /// records it.
-fn apply(w: Write) -> anyhow::Result<()> {
+pub(crate) fn apply(w: Write) -> anyhow::Result<()> {
     use serde_json::json;
     match w {
         Write::Alerts(on) => crate::settings::set_alerts(on),
@@ -1465,6 +1503,17 @@ mod tests {
             bot_in_use: "default".into(),
             ..Snapshot::default()
         }
+    }
+
+    #[test]
+    fn a_temporary_change_shows_when_it_ends_and_what_comes_back() {
+        use crate::request::settings::{Temp, clock};
+        let until = 1_796_600_000.0;
+        let mut s = Snapshot { usage_block: Some(95), ..Snapshot::default() };
+        assert_eq!(value(Id::UsageBlock, &s), "95%");
+        s.temporary = vec![Temp { action: "setting.usage_block".into(), value: "95%".into(), restore: "98%".into(), until }];
+        assert_eq!(value(Id::UsageBlock, &s), format!("95% until {}, then 98%", clock(until)));
+        assert_eq!(value(Id::UsageWarn, &s), "off", "another row is not changed");
     }
 
     fn select(v: &mut SettingsView, id: Id) {

@@ -185,6 +185,12 @@ pub fn run_line(line: &str, ops: &dyn Ops, presence: &dyn Fn(&str) -> Presence) 
 /// [`run_line`] for a typed line, with the reply for a computer that can't ask for Touch ID or
 /// the Mac password. The dashboard's Build view runs its command line through it.
 pub fn run_typed(line: &str, ops: &dyn Ops, presence: &dyn Fn(&str) -> Presence, no_check: &str) -> Outcome {
+    // A change of a setting, as the Build chat's Run it sends it, goes through the gate.
+    if crate::request::settings::parse_line(line).is_some()
+        && let Some(r) = paths::quick(line, crate::request::From::Shell { tty: true }, ops)
+    {
+        return Outcome::Reply(r);
+    }
     // The authenticator code for an action that the request layer held.
     if let Some((key, code)) = code_tap(line) {
         return Outcome::Reply(match ops.take(key) {
@@ -250,7 +256,7 @@ pub fn run_piped_line(line: &str, ops: &dyn Ops, presence: &dyn Fn(&str) -> Pres
         return Outcome::Reply(Err::<String, String>("Not done: a held request runs only when you confirm it at the keyboard.".into()).into());
     }
     // Plain text through a pipe reads only: a change gets its command line instead.
-    if !line.trim_start().starts_with('/')
+    if (!line.trim_start().starts_with('/') || crate::request::settings::parse_line(line).is_some())
         && let Some(r) = paths::quick(line, crate::request::From::Shell { tty: false }, ops)
     {
         return Outcome::Reply(r);

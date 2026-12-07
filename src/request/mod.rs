@@ -21,6 +21,7 @@ pub mod matcher;
 pub mod model;
 pub mod paths;
 pub mod registry;
+pub mod settings;
 
 use crate::jazari::commands::{self, Command, Ctx, Ops, Reply, Surface};
 use registry::{ActionSpec, Risk, Run};
@@ -178,6 +179,10 @@ pub trait Env {
     fn tasks_waiting(&self) -> bool {
         true
     }
+    /// Where settings are read and written. None: settings can't change here.
+    fn setting(&self) -> Option<&dyn settings::Backend> {
+        None
+    }
     /// The answer to a question from the docs.
     fn help(&self, question: &str) -> String {
         let _ = question;
@@ -287,6 +292,17 @@ pub fn quick(req: &Request, env: &dyn Env) -> Turn {
         }
         let step = draft::answer(&mut d, text, &denv, now);
         return after_draft(d, step, false, None, req, env);
+    }
+    // 2. A change of a setting, as the Build chat's Run it sends it.
+    if let Some(parsed) = settings::parse_line(text) {
+        let _ = env.set_draft(None);
+        return match parsed {
+            Ok((spec, args)) => {
+                let (risk, presence) = (risk_of(spec, &args, env), presence_of(spec, &args, env));
+                propose(spec, args, risk, true, presence, None, req, env)
+            }
+            Err(why) => Turn::Refused { why },
+        };
     }
     // 2. A slash command.
     if slash(text) {
@@ -432,13 +448,24 @@ fn after_draft(d: draft::Draft, step: draft::Step, sure: bool, alias: Option<Str
     }
 }
 
-/// Whether a build row's command asks for Touch ID today.
+/// Whether a build row's command asks for Touch ID today, or a setting's change makes it looser.
 fn presence_of(spec: &ActionSpec, args: &Args, env: &dyn Env) -> bool {
+    if spec.run == Run::Setting {
+        return settings::needs_presence(spec, args, env.now(), env.setting());
+    }
     if spec.run != Run::Build {
         return false;
     }
     let line = registry::same_as(spec, args);
     commands::parse(&line, &env.ctx()).needs_presence()
+}
+
+/// What a request does, for its confirmation. A setting shows its value now and the new one.
+fn what_of(spec: &ActionSpec, args: &Args, env: &dyn Env) -> String {
+    if spec.run == Run::Setting {
+        return settings::what(spec, args, env.now(), env.setting());
+    }
+    registry::what(spec, args, &session_namer(env))
 }
 
 fn session_namer(env: &dyn Env) -> impl Fn(&str) -> String {
@@ -450,7 +477,7 @@ fn session_namer(env: &dyn Env) -> impl Fn(&str) -> String {
 #[allow(clippy::too_many_arguments)]
 fn propose(spec: &'static ActionSpec, args: Args, risk: Risk, sure: bool, presence: bool, alias: Option<String>, req: &Request, env: &dyn Env) -> Turn {
     let same_as = registry::same_as(spec, &args);
-    let what = registry::what(spec, &args, &session_namer(env));
+    let what = what_of(spec, &args, env);
     let presence = presence && env.asks_presence();
     // A read runs at once and never passes the gate, but still follows the path's rules.
     if risk == Risk::Read {
@@ -483,6 +510,10 @@ fn propose(spec: &'static ActionSpec, args: Args, risk: Risk, sure: bool, presen
 
 /// A slash command as a command line, for the paths outside the build shell and Telegram.
 fn cli_same_as(same_as: &str, from: &From) -> String {
+    // A setting has no build command: `jazari ask` takes its line in a terminal.
+    if same_as.starts_with("/setting ") && !matches!(from, From::Dashboard | From::Shell { tty: true }) {
+        return format!("jazari ask \"{same_as}\"");
+    }
     match from {
         From::Cli { .. } | From::Session(_) | From::Shell { tty: false } => commands::cli_text(same_as),
         _ => same_as.to_string(),
@@ -506,7 +537,7 @@ pub fn confirm(key: &str, proof: gate::Proof, env: &dyn Env) -> Turn {
 fn with_proposal<T>(p: &Pending, env: &dyn Env, f: impl FnOnce(&'static ActionSpec, &gate::Proposal) -> T) -> Option<T> {
     let spec = registry::find(&p.action)?;
     let same_as = registry::same_as(spec, &p.args);
-    let what = registry::what(spec, &p.args, &session_namer(env));
+    let what = what_of(spec, &p.args, env);
     let presence = presence_of(spec, &p.args, env) && env.asks_presence();
     let spec_for_gate = ActionSpec { risk: risk_of(spec, &p.args, env), ..*spec };
     // A code confirms only this held request, and only before it is too old.
@@ -538,7 +569,7 @@ pub fn asks(p: &Pending, env: &dyn Env) -> gate::Ask {
 
 /// The reason that the Touch ID dialog shows for a held action.
 pub fn reason(p: &Pending, env: &dyn Env) -> String {
-    registry::find(&p.action).map_or_else(String::new, |spec| registry::what(spec, &p.args, &session_namer(env)))
+    registry::find(&p.action).map_or_else(String::new, |spec| what_of(spec, &p.args, env))
 }
 
 /// Confirms a held action that the caller already took from its store.
@@ -562,6 +593,9 @@ pub fn confirm_pending(p: Pending, proof: gate::Proof, env: &dyn Env) -> Turn {
 /// How much a build command line changes: `/plan max20` and `/clean free` change something,
 /// while `/plan` and `/clean` only read.
 fn risk_of(spec: &ActionSpec, args: &Args, env: &dyn Env) -> Risk {
+    if spec.run == Run::Setting {
+        return settings::risk(spec, args, env.now(), env.setting());
+    }
     if spec.run != Run::Build {
         return spec.risk;
     }
@@ -603,6 +637,14 @@ fn execute(spec: &'static ActionSpec, args: &Args, ticket: Option<gate::Ticket>,
             None => Turn::Refused { why: "That needs a confirmation.".into() },
         },
         Run::Window => Turn::Window { action: spec.name, args: args.clone(), ticket },
+        Run::Setting => match (ticket, env.setting()) {
+            (None, _) => Turn::Refused { why: "That needs a confirmation.".into() },
+            (Some(_), None) => Turn::Refused { why: "Settings change only at your computer: in the dashboard, the build shell or `jazari ask` in a terminal.".into() },
+            (Some(_), Some(b)) => match settings::apply(b, spec, args, env.now()) {
+                Ok(text) => Turn::Done { text, choices: Vec::new() },
+                Err(why) => Turn::Refused { why },
+            },
+        },
         Run::Build => {
             let line = registry::same_as(spec, args);
             let reply = match &ticket {
@@ -646,6 +688,8 @@ pub(crate) mod tests {
         pub codes: RefCell<Vec<String>>,
         /// No task waits in the queue.
         pub idle: bool,
+        /// The settings, in memory.
+        pub settings: settings::tests::Fake,
     }
 
     impl Fake {
@@ -719,6 +763,9 @@ pub(crate) mod tests {
         }
         fn tasks_waiting(&self) -> bool {
             !self.idle
+        }
+        fn setting(&self) -> Option<&dyn settings::Backend> {
+            Some(&self.settings)
         }
         fn model(&self, _: &str, _: &str, _: &str) -> anyhow::Result<serde_json::Value> {
             self.calls.set(self.calls.get() + 1);
@@ -803,6 +850,42 @@ pub(crate) mod tests {
         assert!(matches!(close(&f), Turn::Refused { ref why } if why == crate::instruct::NO_FACTOR_HERE));
         f.factor = None;
         assert!(matches!(close(&f), Turn::Confirm { ask: gate::Ask::Presence, .. }), "Touch ID where the computer can ask");
+    }
+
+    #[test]
+    fn a_setting_changes_through_the_gate_and_a_looser_change_asks_for_touch_id() {
+        use settings::Value;
+        let mut f = Fake::new(&["shop"]);
+        f.settings = settings::tests::Fake::with(&[("setting.usage_block", Value::Pct(Some(98))), ("setting.max_5h", Value::Pct(Some(70)))]);
+        let block = || f.settings.values.borrow()["setting.usage_block"];
+        // An earlier block is stricter: typed exactly, it runs at once.
+        let t = handle(&req("/setting usage_block 95%", From::Dashboard, View::Settings), &f);
+        assert!(matches!(t, Turn::Done { ref text, .. } if text == "Usage limit block: 98% → 95%."), "{t:?}");
+        assert_eq!(block(), Value::Pct(Some(95)));
+        // Off is looser: Touch ID first, and the confirmation names both values.
+        let t = handle(&req("/setting usage_block off", From::Dashboard, View::Settings), &f);
+        let Turn::Confirm { ref what, ask: gate::Ask::Presence, .. } = t else { panic!("{t:?}") };
+        assert_eq!(what, "Change Usage limit block: 95% → off");
+        assert!(matches!(confirm(&key_of(&t), gate::Proof::Presence(false), &f), Turn::Refused { .. }));
+        assert_eq!(block(), Value::Pct(Some(95)));
+        // A request in plain English finds the setting and its value.
+        let t = handle(&req("set the 5-hour cap to 60%", From::Dashboard, View::Settings), &f);
+        assert!(matches!(t, Turn::Confirm { .. } | Turn::Done { .. }), "{t:?}");
+        if let Turn::Confirm { key, .. } = &t {
+            confirm(key, gate::Proof::Tapped, &f);
+        }
+        assert_eq!(f.settings.values.borrow()["setting.max_5h"], Value::Pct(Some(60)));
+        // A temporary change.
+        let t = handle(&req("/setting max_5h 85 until 2h", From::Dashboard, View::Settings), &f);
+        let Turn::Confirm { ask: gate::Ask::Presence, .. } = t else { panic!("a higher cap is looser: {t:?}") };
+        let Turn::Done { text, .. } = confirm(&key_of(&t), gate::Proof::Presence(true), &f) else { panic!() };
+        assert!(text.starts_with("5-hour cap: 60% → 85% until ") && text.ends_with(", then 60%."), "{text}");
+        assert_eq!(f.settings.temps.borrow().len(), 1);
+        // Telegram never reaches a setting, and a pipe gets the command line.
+        assert!(matches!(handle(&req("/setting usage_block 90", From::Telegram, View::List), &f), Turn::Refused { .. }));
+        let t = handle(&req("/setting usage_block 90", From::Cli { tty: false }, View::List), &f);
+        assert!(matches!(t, Turn::Refused { ref why } if why.contains("jazari ask \"/setting usage_block 90\"")), "{t:?}");
+        assert!(matches!(handle(&req("/setting usage_block maybe", From::Dashboard, View::Settings), &f), Turn::Refused { ref why } if why.contains("percent")));
     }
 
     #[test]

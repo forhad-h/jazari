@@ -150,7 +150,9 @@ pub fn details(toks: &[Token], products: &[String], sessions: &[Known]) -> Detai
         if w.starts_with('#') && !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()) {
             d.task = Some(number.to_string());
             used[i] = true;
-        } else if !w.is_empty() && w.chars().all(|c| c.is_ascii_digit()) {
+        } else if !w.trim_end_matches('%').is_empty() && w.trim_end_matches('%').chars().all(|c| c.is_ascii_digit()) {
+            // A percent, such as 90%, is a number too: a setting's value.
+            let w = w.trim_end_matches('%');
             let after_task = i > 0 && toks[i - 1].norm == "task";
             if after_task && d.task.is_none() {
                 d.task = Some(w.to_string());
@@ -274,7 +276,7 @@ fn fill(spec: &ActionSpec, d: &Details, place: &Place) -> (Args, usize) {
     put(Slot::Product, d.product.clone());
     put(Slot::Task, d.task.clone());
     if let Some(n) = &d.number {
-        let slot = [Slot::Task, Slot::Id, Slot::Reply].into_iter().find(|s| spec.takes(*s) && !args.contains_key(s.key()));
+        let slot = [Slot::Task, Slot::Id, Slot::Reply, Slot::Value].into_iter().find(|s| spec.takes(*s) && !args.contains_key(s.key()));
         match slot {
             Some(s) => {
                 args.insert(s.key().to_string(), n.clone());

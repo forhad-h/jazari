@@ -213,6 +213,19 @@ A session can type keys into the dashboard, so the view sorts changes by how saf
 
 Changes go through the same code as the matching command, so `jazari watch actions` lists them.
 
+**Change a setting in your own words.** In the input field, at your computer, type a request such
+as `set the usage block to 95%` or `turn the disk guard off`. The same rule applies: a looser
+change asks for Touch ID or your password first. Telegram can't change a setting. A change can be
+temporary: `/setting usage_block 95% until 13:00`, `for 2h`, or `until reset`, which means until
+the 5-hour usage window resets. The row then shows `95% until 13:00, then 98%`. At that time,
+jazari puts the old value back. The supervisor does it, and the dashboard does it too while it is
+open. jazari keeps the changes to undo in `temporary-settings.json` in its data folder.
+`/setting` takes these keys: `command_check`, `osv`, `disk_guard`, `resources_guard`,
+`handoff_warning`, `context_block`, `handoff_pick`, `handoff_close`, `usage_warning`,
+`usage_block`, `handoff_reserve`, `usage_resume`, `skill_check`, `auto_clean`, `auto_clean_b`,
+`auto_clean_from`, `focus_auto`, `auto_switch`, `desk`, and the caps `max_5h`, `max_7d`,
+`max_tokens_5h` and `max_tokens_7d`.
+
 ### Claude tokens and Telegram
 
 You can set up Claude tokens and a Telegram bot in the Build group of the view. You do not need a

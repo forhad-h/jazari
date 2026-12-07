@@ -124,6 +124,9 @@ impl Env for Local {
         let secret = crate::totp::load();
         crate::instruct::check_code(&store, secret.as_deref(), request, until, code, crate::now()).map_err(|e| format!("Couldn't check the code: {e:#}"))?
     }
+    fn setting(&self) -> Option<&dyn super::settings::Backend> {
+        (!self.offline).then_some(&super::settings::Real as &dyn super::settings::Backend)
+    }
     fn tasks_waiting(&self) -> bool {
         // Without the store, assume that tasks wait: the stricter rule.
         self.offline || !matches!(crate::jazari::open().and_then(|s| s.queued_all()), Ok(0))

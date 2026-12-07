@@ -494,6 +494,8 @@ pub fn parse(text: &str, ctx: &Ctx) -> Command {
         "pause" => Command::Pause(arg(rest)),
         "resume" => Command::Resume,
         "lock" => Command::Lock,
+        // The build shell and the dashboard read `/setting` in the request layer first.
+        "setting" => Command::Unknown("Settings change only at your computer: tap Run it in the dashboard or the build shell.".into()),
         "limits" => Command::Limits,
         "messages" | "message" => match rest {
             "" => Command::Messages(None),

@@ -1074,6 +1074,10 @@ pub fn tick(d: &Deps) -> anyhow::Result<Tick> {
     audit_replies(d)?;
     audit_messages(d)?;
     flush_outbox(d)?;
+    // A temporary change of a setting ends on time, even while jazari is paused.
+    for line in crate::request::settings::restore_machine((d.now)()) {
+        eprintln!("jazari: {line}");
+    }
     if (d.paused)() {
         return Ok(Tick::Paused);
     }

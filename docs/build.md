@@ -786,6 +786,14 @@ So a discussion never approves a deploy, a spend or a contact. A button runs lik
 After the command works, jazari marks the discussion as settled. `/threads` lists the discussions,
 and `/done` closes the current one (`/done settled` marks it settled).
 
+A discussion never tells you to run a command. You can ask it to change a setting, a cap, desk
+hours, the mode or the plan, or to pause or resume. Then the reply ends with a card and a Run it
+button, for example `Change: Usage limit block: 98% → 95% until 13:00`. The button sends the
+change through the same checks as a request in the input field. A looser change asks for Touch ID
+or your password, and Telegram can't run a change of a setting. A temporary change comes back on
+its own at its end, and `/limits` shows a temporary cap as `5-hour cap: 85% until 13:00, then
+70%`. See "Settings view" in [watch.md](watch.md).
+
 ## Requests in plain English
 
 You can ask jazari to do something in your own words, without the command. Type it in the input

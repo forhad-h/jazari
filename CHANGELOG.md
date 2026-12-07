@@ -40,6 +40,9 @@ GitHub release. Keep each bullet to one short line.
 - `pause-task`, `resume-task` and `close` from a session go through the same checks as the other build commands
 - The Build view lists the requests from sessions that wait for you: `y` confirms one, `n` refuses it; halted threads and Telegram confirmations show there too
 - The header says when away mode is on or Telegram control is locked, and how many session requests wait
+- Change a setting or a cap in your own words, such as "set the usage block to 95%"; a looser change asks for Touch ID
+- A change can be temporary (`/setting usage_block 95% until 13:00`, `for 2h`, `until reset`); jazari puts the old value back on time
+- The Build chat offers a setting change as a card with Run it, and never tells you to run a command
 - At the usage block, jazari now refuses only heavy work: builds, test runs, installs, containers, new subagents and web research. Small steps go on until the handoff reserve; then only reading, searching and the handoff run
 - `jazari watch usage-guard --reserve <points>` sets the handoff reserve (default 1 point, plus 3 minutes of use at the current rate); also in Settings
 - A limit reset on claude.ai ends the usage block at the next status line report, and sessions that stopped at the limit go on without waiting for the old reset time

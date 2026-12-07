@@ -1806,7 +1806,22 @@ fn limits_report(store: &store::Store, tokens: &schedule::Tokens, now: f64) -> a
     for line in supervisor::hold_lines(store, now)? {
         out.push_str(&format!("{line}\n"));
     }
+    out.push_str(&temporary_caps(&crate::request::settings::temporary()));
     Ok(out)
+}
+
+/// The caps that a temporary change set, one line each: "5-hour cap: 85% until 13:00, then 70%".
+fn temporary_caps(temps: &[crate::request::settings::Temp]) -> String {
+    use crate::request::settings;
+    temps
+        .iter()
+        .filter(|t| t.action.starts_with("setting.max_"))
+        .filter_map(|t| {
+            let s = settings::find(&t.action)?;
+            let value = settings::parse(s, &t.value).ok()?.label();
+            Some(format!("{}: {}\n", s.name, settings::shown(&t.action, &value, temps)))
+        })
+        .collect()
 }
 
 /// `jazari build limits --format json`: the same reading as [`limits_report`]. The top-level

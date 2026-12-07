@@ -175,6 +175,7 @@ fn question(d: &Draft, slot: Slot, env: &Env) -> (String, Vec<(String, String)>)
         (_, Slot::Sort) => ("Sort by what?".into(), choices(Slot::Sort.choices())),
         (_, Slot::Period) => ("Which period?".into(), choices(Slot::Period.choices())),
         (_, Slot::Reply) => ("What is your answer: yes, always or no?".into(), choices(&["yes", "always", "no"])),
+        (action, Slot::Value) => super::settings::question(action),
         _ => (format!("What is the {}?", slot.key()), Vec::new()),
     }
 }
@@ -245,7 +246,8 @@ fn check(slot: Slot, value: &str, env: &Env) -> Result<String, String> {
             let ok = value.len() > 1 && matches!(value.chars().last(), Some('m' | 'h' | 'd')) && value[..value.len() - 1].chars().all(|c| c.is_ascii_digit());
             if ok { Ok(lower) } else { Err(format!("'{value}' is not a time such as 30m, 2h or 1d.")) }
         }
-        Slot::Text | Slot::Idea | Slot::Reply => Ok(value.to_string()),
+        // The setting reads its own value when the request is ready (`settings::parse`).
+        Slot::Text | Slot::Idea | Slot::Reply | Slot::Value => Ok(value.to_string()),
     }
 }
 

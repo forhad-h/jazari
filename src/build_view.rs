@@ -1337,6 +1337,8 @@ impl Watch {
                 if db.is_none() && Db::exists() {
                     db = Db::open().ok();
                 }
+                // The dashboard also ends temporary setting changes, for when no supervisor runs.
+                let _ = crate::request::settings::restore_machine(crate::now());
                 let waiting = db.as_ref().and_then(|d| d.waiting().ok()).unwrap_or(0);
                 let gate = db.as_ref().and_then(|d| d.gate(crate::now()).ok());
                 let count = Count { waiting, requests: gate.as_ref().map_or(0, |g| g.1), phone: gate.map(|g| g.0) };

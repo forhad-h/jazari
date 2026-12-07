@@ -82,6 +82,10 @@ impl Env for Remote<'_> {
     fn tasks_waiting(&self) -> bool {
         self.ops.tasks_waiting()
     }
+    fn setting(&self) -> Option<&dyn super::settings::Backend> {
+        // Tests have no data folder, and never change the machine's settings.
+        self.data.as_ref().map(|_| &super::settings::Real as &dyn super::settings::Backend)
+    }
     /// "help" alone is the list of commands. A question about the work is answered from what
     /// `/status` and `/tasks` show.
     fn help(&self, question: &str) -> String {

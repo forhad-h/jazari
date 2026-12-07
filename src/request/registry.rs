@@ -40,6 +40,8 @@ pub enum Slot {
     Reply,
     /// How far back the usage history looks.
     Period,
+    /// A setting's new value: on, off, a percent, a level or a desk-hours step.
+    Value,
 }
 
 impl Slot {
@@ -61,6 +63,7 @@ impl Slot {
             Slot::Sort => "sort",
             Slot::Reply => "reply",
             Slot::Period => "period",
+            Slot::Value => "value",
         }
     }
 
@@ -72,6 +75,7 @@ impl Slot {
             Slot::Plan => &["pro", "max5", "max20"],
             Slot::Sort => &["status", "project", "context", "time", "tokens"],
             Slot::Period => &["week", "month", "quarter", "year", "all"],
+            Slot::Value => &["on", "off", "warning", "notice", "today", "always"],
             _ => &[],
         }
     }
@@ -120,6 +124,8 @@ pub enum Run {
     Window,
     /// The answer comes from the docs.
     Help,
+    /// A setting changes (`settings.rs`).
+    Setting,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -307,6 +313,7 @@ pub static ACTIONS: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         })
         .collect();
     all.extend(OWN.iter().copied());
+    all.extend(super::settings::ACTIONS.iter().copied());
     all
 });
 
@@ -357,6 +364,7 @@ pub fn same_as(spec: &ActionSpec, args: &Args) -> String {
         "session.interrupt" => format!("jazari watch tell {} --interrupt", short(&a("session"))),
         "session.answer" => format!("answer {}'s prompt: {}", short(&a("session")), a("reply")),
         "list.sort" => args.get("sort").map_or("sort the list by the next key".into(), |k| format!("sort the list by {k}")),
+        _ if spec.run == Run::Setting => super::settings::line(spec, args),
         name if spec.run == Run::Build && spec.slots.contains(&Slot::Task) => format!("/{name} {}", a("task")),
         name if spec.run == Run::Build => format!("/{name}"),
         _ => spec.summary.to_string(),
