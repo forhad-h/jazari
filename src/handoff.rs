@@ -214,8 +214,11 @@ pub fn save_run(a: SaveArgs) -> anyhow::Result<()> {
     save_and_open(Save { file: a.file, session: a.session, task: a.task, open: a.open, terminal: a.terminal, close: a.close, keep: a.keep })
 }
 
-/// Waits for the old session to finish its tool call, then ends it.
+/// Waits for the old session to finish its tool call, then ends it. A session can end only itself.
 fn close_later(session: &str, tmux_pane: Option<&str>) -> anyhow::Result<()> {
+    let by_watcher = crate::context::ancestors().get(1).copied().is_some_and(|parent| crate::watch::status().pid == Some(parent));
+    let caller = if by_watcher { None } else { caller() };
+    may_name(caller.as_ref().map(|c| c.as_deref()), session)?;
     std::thread::sleep(CLOSE_DELAY);
     let a = crate::act::Action::new(crate::act::Kind::EndSession, session).detail("after a handoff").on_its_own(true);
     crate::act::run(&a, || close(session, tmux_pane))
@@ -238,27 +241,55 @@ fn settings_flags(pick: Option<&str>, auto_close: Option<&str>) -> anyhow::Resul
     Ok(false)
 }
 
+/// Who runs a handoff command: None for the founder's own terminal, else `Some` with the session's
+/// id when the process tree names one. A Claude process above this one, or the `CLAUDECODE`
+/// variable, makes the caller a session ([`crate::request::cli_from_here`]).
+fn caller() -> Option<Option<String>> {
+    match crate::request::cli_from_here(false) {
+        crate::request::From::Session(id) => Some(id),
+        _ => None,
+    }
+}
+
+/// Whether a caller may name the session `target` with `--session`. The founder's terminal
+/// (`caller` None) may name any session. A session may name only itself, so it can't save a
+/// handoff in another session's name or end another session, also when the command check does not
+/// see the command (for example, inside a script file). A Claude run that jazari can't name as a
+/// session may name none.
+fn may_name(caller: Option<Option<&str>>, target: &str) -> anyhow::Result<()> {
+    match caller {
+        None => Ok(()),
+        Some(Some(me)) if me == target => Ok(()),
+        Some(_) => bail!("--session names another session than the one that runs this command. A session can hand off and end only itself, so nothing was done"),
+    }
+}
+
 /// The session that a handoff is saved for. The session that runs this command comes from the
 /// process tree and its session file, never from `CLAUDE_CODE_SESSION_ID` alone: any session can
 /// set that variable to another session's id, and a handoff in that name would start a fresh session
-/// in its place. `verified` is the caller that the process tree gives. If the variable names another
-/// session, the command stops. `--session` (`explicit`) names a session on purpose, and the command
-/// check asks the user first when a session uses it.
+/// in its place. `caller` is the caller that the process tree gives ([`caller`]). If the variable
+/// names another session, the command stops. `--session` (`explicit`) names a session on purpose:
+/// the founder's terminal may name any session, and a session only itself ([`may_name`]).
 fn session_of<'a>(
     explicit: Option<&str>,
-    verified: Option<&str>,
+    caller: Option<Option<&str>>,
     env_id: Option<&str>,
     sessions: &'a std::collections::HashMap<String, crate::model::Session>,
     ancestors: &[u32],
 ) -> anyhow::Result<Option<&'a crate::model::Session>> {
-    let own = verified.and_then(|id| sessions.get(id)).or_else(|| crate::context::find_session(sessions, None, None, ancestors).ok());
+    let own = caller.flatten().and_then(|id| sessions.get(id)).or_else(|| crate::context::find_session(sessions, None, None, ancestors).ok());
     if let (Some(own), Some(env)) = (own, env_id.filter(|e| !e.is_empty()))
         && !own.id.starts_with(env)
     {
         bail!("CLAUDE_CODE_SESSION_ID names another session than the one that runs this command, so no handoff was saved");
     }
     match explicit {
-        Some(id) => Ok(Some(crate::context::find_session(sessions, Some(id), None, &[])?)),
+        Some(id) => {
+            let named = crate::context::find_session(sessions, Some(id), None, &[])?;
+            let me = own.map(|o| o.id.as_str()).or(caller.flatten());
+            may_name(caller.map(|_| me), &named.id)?;
+            Ok(Some(named))
+        }
         None => Ok(own),
     }
 }
@@ -272,11 +303,8 @@ fn save_and_open(a: Save) -> anyhow::Result<()> {
     let prompt = read_prompt(a.file.as_deref())?;
     let sessions = crate::live::load_sessions(true);
     let env_id = std::env::var("CLAUDE_CODE_SESSION_ID").ok();
-    let verified = match crate::instruct::detect() {
-        crate::instruct::Caller::Session { id, .. } => Some(id),
-        _ => None,
-    };
-    let session = session_of(a.session.as_deref(), verified.as_deref(), env_id.as_deref(), &sessions, &crate::context::ancestors())?;
+    let caller = caller();
+    let session = session_of(a.session.as_deref(), caller.as_ref().map(|c| c.as_deref()), env_id.as_deref(), &sessions, &crate::context::ancestors())?;
     let here = std::env::current_dir().unwrap_or_default();
     let cwd = session.map(|s| PathBuf::from(&s.cwd)).filter(|p| p.is_dir()).unwrap_or(here);
     let from = session.map(|s| s.id.clone());
@@ -810,10 +838,10 @@ mod tests {
         let sessions = known(&[("aaaa1111-0000", 100), ("bbbb2222-0000", 200)]);
         let id = |r: anyhow::Result<Option<&crate::model::Session>>| r.map(|s| s.map(|s| s.id.clone()));
         // The verified caller wins, and the variable that agrees with it changes nothing.
-        assert_eq!(id(session_of(None, Some("aaaa1111-0000"), Some("aaaa1111-0000"), &sessions, &[])).unwrap().as_deref(), Some("aaaa1111-0000"));
-        assert_eq!(id(session_of(None, Some("aaaa1111-0000"), None, &sessions, &[])).unwrap().as_deref(), Some("aaaa1111-0000"));
+        assert_eq!(id(session_of(None, Some(Some("aaaa1111-0000")), Some("aaaa1111-0000"), &sessions, &[])).unwrap().as_deref(), Some("aaaa1111-0000"));
+        assert_eq!(id(session_of(None, Some(Some("aaaa1111-0000")), None, &sessions, &[])).unwrap().as_deref(), Some("aaaa1111-0000"));
         // The variable names the other session: one plain error, nothing is saved.
-        let e = id(session_of(None, Some("aaaa1111-0000"), Some("bbbb2222-0000"), &sessions, &[])).unwrap_err().to_string();
+        let e = id(session_of(None, Some(Some("aaaa1111-0000")), Some("bbbb2222-0000"), &sessions, &[])).unwrap_err().to_string();
         assert!(e.contains("CLAUDE_CODE_SESSION_ID names another session") && e.contains("no handoff was saved"), "{e}");
         // The process tree alone (no session file) is just as good, and checks the variable too.
         assert_eq!(id(session_of(None, None, None, &sessions, &[999, 200])).unwrap().as_deref(), Some("bbbb2222-0000"));
@@ -823,6 +851,27 @@ mod tests {
         // --session names a session on purpose, and an unknown one is an error.
         assert_eq!(id(session_of(Some("bbbb"), None, None, &sessions, &[])).unwrap().as_deref(), Some("bbbb2222-0000"));
         assert!(session_of(Some("zzzz"), None, None, &sessions, &[]).is_err());
+    }
+
+    #[test]
+    fn a_session_names_only_itself_with_session() {
+        let sessions = known(&[("aaaa1111-0000", 100), ("bbbb2222-0000", 200)]);
+        let a = Some(Some("aaaa1111-0000"));
+        let id = |r: anyhow::Result<Option<&crate::model::Session>>| r.map(|s| s.map(|s| s.id.clone()));
+        assert_eq!(id(session_of(Some("aaaa"), a, None, &sessions, &[])).unwrap().as_deref(), Some("aaaa1111-0000"), "a session hands off itself");
+        let e = session_of(Some("bbbb"), a, None, &sessions, &[]).unwrap_err().to_string();
+        assert!(e.contains("only itself") && e.contains("nothing was done"), "a session can't save a handoff in another session's name: {e}");
+        // A Claude run with no session id of its own: the process tree names the session, or none.
+        assert!(session_of(Some("bbbb"), Some(None), None, &sessions, &[100]).is_err());
+        assert!(session_of(Some("aaaa"), Some(None), None, &sessions, &[100]).is_ok());
+        assert!(session_of(Some("aaaa"), Some(None), None, &sessions, &[]).is_err());
+        // The founder's terminal names any session.
+        assert_eq!(id(session_of(Some("bbbb"), None, None, &sessions, &[])).unwrap().as_deref(), Some("bbbb2222-0000"));
+        // `handoff close --session` keeps the same rule.
+        assert!(may_name(Some(Some("aaaa1111-0000")), "bbbb2222-0000").is_err());
+        assert!(may_name(Some(None), "bbbb2222-0000").is_err());
+        assert!(may_name(Some(Some("aaaa1111-0000")), "aaaa1111-0000").is_ok());
+        assert!(may_name(None, "bbbb2222-0000").is_ok());
     }
 
     #[test]
