@@ -197,7 +197,10 @@ pub fn prompt(task: &Task, base: &str) -> String {
     let brief = if task.brief.is_empty() { String::new() } else { format!("\n\n{}", task.brief) };
     let what = match task.kind.as_str() {
         "eval" | "review" | "security" => format!("You are reviewing the branch `{}` against `{base}`.", branch(task)),
-        _ => format!("You are on the branch `{}`, made from `{base}`.", branch(task)),
+        _ => format!(
+            "You are on the branch `{}`, made from `{base}`. Commits already on it are earlier work on this task, or on the task that it fixes: read `git log {base}..HEAD` first, and go on from them.",
+            branch(task)
+        ),
     };
     format!("Product: {}\nTask #{}: {}{brief}\n\n{what} End with the structured result.", task.product, task.id, task.title)
 }
