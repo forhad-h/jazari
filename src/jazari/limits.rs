@@ -187,8 +187,8 @@ pub fn set_caps(caps: &Caps) -> anyhow::Result<()> {
 }
 
 /// What the supervisor's budget decision reads from outside its own runs: the `jazari` settings
-/// (the plan, the caps, the saved tokens and whether to switch between them) and each product's
-/// mode. The supervisor takes it before it decides and compares it while it sleeps, so a change
+/// (the plan, the caps, the saved tokens and whether to switch between them, the desk hours and
+/// the desk override) and each product's mode. The supervisor takes it before it decides and compares it while it sleeps, so a change
 /// from the CLI, the dashboard or Telegram makes it decide again at once.
 pub fn budget_fingerprint(store: &Store) -> String {
     let modes: Vec<(String, String)> = store.products().unwrap_or_default().into_iter().map(|p| (p.name, p.mode)).collect();
@@ -787,6 +787,33 @@ mod tests {
         let added = fingerprint(&j, &modes(&store));
         store.set_mode("shop", "autonomous").unwrap();
         assert_ne!(added, fingerprint(&j, &modes(&store)), "a new mode");
+    }
+
+    #[test]
+    fn the_budget_fingerprint_changes_with_the_desk_hours_and_the_desk_override() {
+        use super::super::desk::{Desk, Override};
+        let mut j = json!({"plan": "max5"});
+        let mut desk = Desk::default();
+        desk.write_to(&mut j);
+        let off = fingerprint(&j, &[]);
+        desk.on = true;
+        desk.write_to(&mut j);
+        let on = fingerprint(&j, &[]);
+        assert_ne!(off, on, "desk hours turned on");
+        desk.end += 60;
+        desk.write_to(&mut j);
+        let longer = fingerprint(&j, &[]);
+        assert_ne!(on, longer, "other desk hours");
+        desk.over = Override::Until(1_800_000_000.0);
+        desk.write_to(&mut j);
+        let until = fingerprint(&j, &[]);
+        assert_ne!(longer, until, "an override until a time");
+        desk.over = Override::Always;
+        desk.write_to(&mut j);
+        assert_ne!(until, fingerprint(&j, &[]), "an override with no end");
+        desk.over = Override::Off;
+        desk.write_to(&mut j);
+        assert_eq!(longer, fingerprint(&j, &[]), "the override ended: the same print as before it");
     }
 
     #[test]
