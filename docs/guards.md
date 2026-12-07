@@ -164,7 +164,7 @@ The table output says which stage is on now. The JSON output has `stage` (`open`
 each window (`null` when the rate is unknown). In settings.json the handoff level is the key
 `usage_handoff_left`.
 
-A session that runs `--warn`, `--block`, `--reserve` or `--handoff-left` is asked for your yes first. In the Settings view, a
+A session that runs `usage-guard` with any option other than `--format` is asked for your yes first. In the Settings view, a
 later level or `off` asks for Touch ID or your password.
 
 ### Going on after the reset

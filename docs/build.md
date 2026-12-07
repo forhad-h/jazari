@@ -564,6 +564,8 @@ jazari build desk --override off
 jazari build desk off
 ```
 
+A change of the desk hours asks for Touch ID or your password. A session can't change them.
+
 The rules count only on the account that your own sessions use. That account is the `default` token,
 or a token that you saved with `--mine`. Other accounts keep their own rules. With automatic switching on, jazari's work moves to
 them in desk hours.
@@ -919,7 +921,7 @@ command for you. jazari sorts each instruction by the harm that it can do:
 |---|---|---|
 | Reads | `status`, `tasks`, `messages`, `inbox`, `report` | nothing |
 | Low risk | `note`, `answer`, `deny`, `cancel`, `stop`, `pause`, `pause-task`, `top` | a linked session, and your words from a prompt that you typed in it |
-| High risk | `approve`, `accept`, `retry`, `new`, `idea`, `task`, `job`, `resume`, `resume-task`, `close`, `mode`, `auto-answer`, `ci`, `plan`, `limits`, `link`, an answer with `override:` | the low-risk checks, then your own step for each one |
+| High risk | `approve`, `accept`, `retry`, `new`, `idea`, `task`, `job`, `resume`, `resume-task`, `close`, `mode`, `auto-answer`, `ci`, `plan`, `limits`, `desk`, `link`, an answer with `override:` | the low-risk checks, then your own step for each one |
 
 **Link a session first.** Ask the session to run `jazari build link`. It asks for Touch ID or the
 password. The link lasts until the session's Claude process ends, or 12 hours at most. A session
@@ -956,6 +958,21 @@ session. Run them in your own terminal or in the build shell instead. In your ow
 high-risk command also asks for Touch ID where the computer can. On a computer without Touch ID
 but with the authenticator app, it asks for the code in that terminal. A command that runs with no
 terminal can't give the code, so jazari refuses it.
+
+The dialog and the card show the whole command with every option. A request that waits for you
+later runs exactly that text as a build shell command. So a session can't ask for an option that no
+build shell command has. These options are:
+
+- the caps and `--clear` of `limits`
+- `--autonomous` of `new`
+- `--role`, `--priority` and `--brief` of `task`
+- any change of `desk`
+
+Run these in your own terminal.
+
+`jazari ask` and the build shell from a session only read. They also only read when the session gives
+them a terminal, for example with `script`. jazari finds the session from the process tree and from
+the `CLAUDECODE` variable.
 
 **Limits.** A session can send 30 instructions an hour, and a task can get 10 an hour. The same
 text to the same task works once an hour, and at most 3 requests from one session can wait for you

@@ -44,7 +44,7 @@ jazari build events [--since <id>] [--follow] [--format json]   # what changed i
 jazari build checks <task> [--merged]       # run main's team/checks.sh on a task's branch in its container; prints pass or fail and the last lines; changes nothing
 jazari build priority <task> <n>            # only when the user asks: a higher number starts first; the audit record keeps the change
 jazari build limits --max-5h 40 --max-7d 30         # the founder's caps on jazari's usage (--max-tokens-5h 2M, "off", --clear); only when the user asks. `limits` also shows a temporary cap as "5-hour cap: 85% until 13:00, then 70%"
-jazari build desk                                   # desk hours: shows the setting and what it does now; `on|off`, --hours 09:00-18:00, --utc +6, --days sun-thu and --override today|on|off|HH:MM change it, only when the user asks
+jazari build desk                                   # desk hours: shows the setting and what it does now; `on|off`, --hours 09:00-18:00, --utc +6, --days sun-thu and --override today|on|off|HH:MM change it; a session can't change it: the user runs it in a terminal
 jazari build new|idea|feedback|prefer|forget|mode   # jazari: start or steer products (see `jazari build --help`)
 jazari build pause --for 2h | resume | plan max5   # change what jazari does on its own; only when the user asks (see "Instructions to jazari's builder")
 jazari build ci [<product>] on|off                  # run the product's GitHub CI on each task branch; jazari asks the user for Touch ID or a code first, so only when the user asks

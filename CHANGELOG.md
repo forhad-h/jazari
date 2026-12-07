@@ -5,6 +5,18 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- A yes to a chat question in Telegram runs only that action with its own details, as in the dashboard
+- `jazari ask` and the build shell from a Claude session only read, also when the session gives them a terminal
+- A branch that renames `team/checks.sh` or `team/EGRESS` is no longer updated on its own
+- The Touch ID text of a session's `limits`, `new` or `task` shows every option, and what runs is exactly that text
+- Settle buttons of a discussion run only commands that Telegram is allowed to run, never an approve or a deny
+- Each numbered question of the chat shows the line "A yes runs: …", which code writes from the action
+- `jazari build desk` with an option asks for Touch ID, and a session can't change the desk hours
+- A session's `usage-guard --handoff-left`, `--cancel` or `--resume` asks for your yes first
+- jazari deletes a code and PIN that you send to Telegram when no request waits, and never keeps them
+- Telegram refuses a request that names `team/checks.sh` or `team/EGRESS`
+- The `watch tell` limits count every caller, not only a known session
+- Host git commands run no git-lfs filter, so a worker's `.lfsconfig` can't make the host fetch
 - The chat is now told the details that each action needs, so a question such as "is the queue in the right order?" gives a priority change that a yes can run
 - `o` and `ctrl+o` show the last reply in the session box, grown upward, and no longer draw over the session list's header
 - A blocked or failed task whose branch is behind main gets main merged in, checked and run again, with no tap and with the dashboard closed

@@ -252,6 +252,8 @@ such a request only when all of these are true:
   a space and your PIN, all in one message. `jazari build totp setup` and `jazari build pin` set
   them up at the computer. jazari reads that message, then deletes it from the
   chat. The ledger keeps only a note, never the code or the PIN.
+  A message in the same shape when no request waits for a code runs nothing. jazari deletes it
+  too, keeps only a note, and never sends it to the chat model.
 
 The card names only the builder task and the action. A code works once, and only for that one
 request. A wrong code or a wrong PIN counts as a failed try. After 3 failed tries in 24 hours,
@@ -268,6 +270,7 @@ them up again at the computer, then run `jazari build unlock`.
 Some steps never work from Telegram, even in away mode with the code and the PIN:
 
 - A push or a merge into main, and the deletion of data or a branch.
+- A request that names the checks (`team/checks.sh`) or the allowed hosts (`team/EGRESS`).
 - A change to the pairing, the authenticator key, the PIN, away mode or the limits.
 - A new session link, or a shell command in a session.
 
@@ -287,6 +290,7 @@ A discussion lets you ask follow-up questions about a task or a product before y
   and an approval card. The button runs `/discuss #<task>`. The card stays open, so you can still
   answer it after the discussion.
 - A discussion never approves or denies. Only `/approve`, `/deny` and the card's own buttons do.
+  Its buttons run only commands that Telegram is allowed to run.
 - While a discussion is open and you used it in the last 30 minutes, a normal message goes into
   it. Each reply starts with a line that says which discussion it is, for example
   `💬 #24 · Fix the login`.
@@ -362,6 +366,10 @@ To answer a question card, tap a button, or use Telegram's reply on the card and
 The card says "Or reply to this card with your answer". A reply to an open card answers that
 card's task. A command that you send as a reply still runs as a command. See "Replies and edited
 cards".
+
+Under each numbered question of the chat, jazari writes the line `A yes runs: <what> (same as
+<command>)`. Code writes this line from the action itself, never from the model's words. So read it
+before you answer yes.
 
 After a restart, jazari runs only the typed messages and taps that it stored but did not handle.
 A stored message that had a secret in it does not run. jazari keeps that text without the secret,
