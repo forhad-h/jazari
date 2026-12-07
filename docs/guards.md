@@ -322,6 +322,10 @@ task number. `jazari resume` with no id starts the newest handoff that was writt
 folder. When several fit, it shows the newest five and asks which one to start. Enter starts the
 first. With no terminal to ask in, it names the choices and asks you to pass an id.
 
+jazari finds the session of a handoff from the process tree, not from `CLAUDE_CODE_SESSION_ID`. If that
+variable names another session, `jazari handoff` saves nothing and says so. After a usage reset, jazari
+starts a fresh session only from a handoff that the stopped session itself saved.
+
 In the dashboard or in `jazari ask`, "resume my last handoff" opens a new terminal that starts the
 newest handoff of any folder. It works only at the computer.
 

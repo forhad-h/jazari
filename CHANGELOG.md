@@ -7,6 +7,7 @@ GitHub release. Keep each bullet to one short line.
 
 - `jazari handoff` saves a handoff and `jazari resume [<id>]` starts it, for sessions and builder tasks
 - A handoff records its session, its folder and its builder task
+- A session can no longer save a handoff in another session's name through `CLAUDE_CODE_SESSION_ID`
 - `jazari resume` with no id starts the newest handoff of this folder, or shows a short list
 - "resume my last handoff" starts the newest handoff in a new terminal, at the computer
 - `jazari build handoff` still works for one release

@@ -238,6 +238,31 @@ fn settings_flags(pick: Option<&str>, auto_close: Option<&str>) -> anyhow::Resul
     Ok(false)
 }
 
+/// The session that a handoff is saved for. The session that runs this command comes from the
+/// process tree and its session file, never from `CLAUDE_CODE_SESSION_ID` alone: any session can
+/// set that variable to another session's id, and a handoff in that name would start a fresh session
+/// in its place. `verified` is the caller that the process tree gives. If the variable names another
+/// session, the command stops. `--session` (`explicit`) names a session on purpose, and the command
+/// check asks the user first when a session uses it.
+fn session_of<'a>(
+    explicit: Option<&str>,
+    verified: Option<&str>,
+    env_id: Option<&str>,
+    sessions: &'a std::collections::HashMap<String, crate::model::Session>,
+    ancestors: &[u32],
+) -> anyhow::Result<Option<&'a crate::model::Session>> {
+    let own = verified.and_then(|id| sessions.get(id)).or_else(|| crate::context::find_session(sessions, None, None, ancestors).ok());
+    if let (Some(own), Some(env)) = (own, env_id.filter(|e| !e.is_empty()))
+        && !own.id.starts_with(env)
+    {
+        bail!("CLAUDE_CODE_SESSION_ID names another session than the one that runs this command, so no handoff was saved");
+    }
+    match explicit {
+        Some(id) => Ok(Some(crate::context::find_session(sessions, Some(id), None, &[])?)),
+        None => Ok(own),
+    }
+}
+
 /// The builder task that a run belongs to: the flag, else the `JAZARI_TASK` variable.
 fn task_of(flag: Option<i64>, env: Option<&str>) -> Option<i64> {
     flag.or_else(|| env.and_then(|t| t.trim().trim_start_matches('#').parse().ok()))
@@ -247,10 +272,11 @@ fn save_and_open(a: Save) -> anyhow::Result<()> {
     let prompt = read_prompt(a.file.as_deref())?;
     let sessions = crate::live::load_sessions(true);
     let env_id = std::env::var("CLAUDE_CODE_SESSION_ID").ok();
-    let session = crate::context::find_session(&sessions, a.session.as_deref(), env_id.as_deref(), &crate::context::ancestors()).ok();
-    if a.session.is_some() && session.is_none() {
-        bail!("no session matches {:?}", a.session.unwrap_or_default());
-    }
+    let verified = match crate::instruct::detect() {
+        crate::instruct::Caller::Session { id, .. } => Some(id),
+        _ => None,
+    };
+    let session = session_of(a.session.as_deref(), verified.as_deref(), env_id.as_deref(), &sessions, &crate::context::ancestors())?;
     let here = std::env::current_dir().unwrap_or_default();
     let cwd = session.map(|s| PathBuf::from(&s.cwd)).filter(|p| p.is_dir()).unwrap_or(here);
     let from = session.map(|s| s.id.clone());
@@ -766,6 +792,37 @@ mod tests {
         std::fs::write(d.join("o.json"), old).unwrap();
         assert_eq!(load(&d, "o").unwrap().task, None, "a handoff saved before tasks were recorded");
         std::fs::remove_dir_all(d).ok();
+    }
+
+    fn known(ids: &[(&str, u32)]) -> std::collections::HashMap<String, crate::model::Session> {
+        ids.iter()
+            .map(|(id, pid)| {
+                let mut s = crate::model::Session::new(id, 0.0);
+                s.pid = Some(*pid);
+                s.cwd = "/w".into();
+                (id.to_string(), s)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_session_comes_from_the_process_tree_and_a_forged_variable_stops_the_command() {
+        let sessions = known(&[("aaaa1111-0000", 100), ("bbbb2222-0000", 200)]);
+        let id = |r: anyhow::Result<Option<&crate::model::Session>>| r.map(|s| s.map(|s| s.id.clone()));
+        // The verified caller wins, and the variable that agrees with it changes nothing.
+        assert_eq!(id(session_of(None, Some("aaaa1111-0000"), Some("aaaa1111-0000"), &sessions, &[])).unwrap().as_deref(), Some("aaaa1111-0000"));
+        assert_eq!(id(session_of(None, Some("aaaa1111-0000"), None, &sessions, &[])).unwrap().as_deref(), Some("aaaa1111-0000"));
+        // The variable names the other session: one plain error, nothing is saved.
+        let e = id(session_of(None, Some("aaaa1111-0000"), Some("bbbb2222-0000"), &sessions, &[])).unwrap_err().to_string();
+        assert!(e.contains("CLAUDE_CODE_SESSION_ID names another session") && e.contains("no handoff was saved"), "{e}");
+        // The process tree alone (no session file) is just as good, and checks the variable too.
+        assert_eq!(id(session_of(None, None, None, &sessions, &[999, 200])).unwrap().as_deref(), Some("bbbb2222-0000"));
+        assert!(session_of(None, None, Some("aaaa1111-0000"), &sessions, &[200]).is_err());
+        // Without a caller above this process, the variable alone names nothing.
+        assert!(session_of(None, None, Some("aaaa1111-0000"), &sessions, &[]).unwrap().is_none());
+        // --session names a session on purpose, and an unknown one is an error.
+        assert_eq!(id(session_of(Some("bbbb"), None, None, &sessions, &[])).unwrap().as_deref(), Some("bbbb2222-0000"));
+        assert!(session_of(Some("zzzz"), None, None, &sessions, &[]).is_err());
     }
 
     #[test]

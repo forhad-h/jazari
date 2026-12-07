@@ -497,6 +497,10 @@ mod tests {
         assert_eq!(handoff_by_id(&dir, session, "20261205-090000-abcd1234").map(|h| h.id), Some("20261205-090000-abcd1234".to_string()));
         assert_eq!(handoff_by_id(&dir, "ffff0000-x", "20261205-090000-abcd1234"), None, "another session's handoff");
         assert_eq!(handoff_by_id(&dir, session, "../20261205-090000-abcd1234"), None);
+        // A handoff saved with no session, or in another session's name, never starts a fresh session.
+        std::fs::write(dir.join("20261205-130000.json"), json!({"id": "20261205-130000", "created": 6_000.0, "cwd": "/w", "from_session": null, "prompt": "x"}).to_string()).unwrap();
+        assert_eq!(handoff_by_id(&dir, session, "20261205-130000"), None, "no recorded session");
+        assert_eq!(handoff_by_id(&dir, session, "20261205-110000-abcd1234"), None, "recorded for another session with the same start");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
