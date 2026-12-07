@@ -819,7 +819,7 @@ Keys:
 
 The task details use the same keys as session details in the dashboard. `↑↓`/`jk` select the
 previous or next task, and the details follow it. `J`/`K` scroll the details, `g`/`G` jump to the top
-or the bottom, and `pgup`/`pgdn` scroll a page. The bottom border shows which lines you see. `esc` or
+or the bottom, and `pgup`/`pgdn` scroll a page. While you type in the command line or the answer box, `shift+↑↓` scrolls the details. The bottom border shows which lines you see. `esc` or
 `q` goes back to the list. `enter` does nothing in the details. The details stay on their task when the lists reload, and so does the
 selection.
 
@@ -867,7 +867,7 @@ bot with its state, and the fix for each problem. It also shows these facts:
 - how many of Claude Code's hook events have a jazari hook in `~/.claude/settings.json`
 - the supervisor's log path
 
-The box changes no setting. `↑↓`, `pgup` and `pgdn` scroll. `r` reads again. `S` starts or stops
+The box changes no setting. `↑↓`/`jk` scroll one line, `J`/`K` 3 lines, `g`/`G` jump to the top or the bottom, and `pgup`/`pgdn` scroll a page. `r` reads again. `S` starts or stops
 the supervisor. `L`, `q` or `esc` close the box. A screen with fewer than 22 rows shows one row
 with all the states instead of one row for each.
 
@@ -915,7 +915,7 @@ the build shell (`jazari build`) and Telegram. Examples are `/idea`, `/task`, `/
 - `enter` runs the line, `esc` closes it, and `↑`/`↓` bring back the lines that you ran before. The
   view keeps these lines only until it closes.
 - A short reply shows in the status line. A long reply, such as the reply to `/help` or
-  `/messages`, opens a box over the panes. `↑↓`/`jk` and `pgup`/`pgdn` scroll the box, and `esc`
+  `/messages`, opens a box over the panes. `↑↓`/`jk` scroll one line, `J`/`K` 3 lines, `g`/`G` jump to the top or the bottom, `pgup`/`pgdn` scroll a page, and `esc`
   closes it. When a reply offers choices, such as "Queue it" for a normal message, `1`–`9` picks one.
   While the box is open, `a`, `y`, `d` and the digits do not act on the task behind it.
 - jazari sorts a normal message without `/` as in Telegram. The sorting can take up to 30 seconds,
@@ -965,8 +965,9 @@ Keys of the chat view (the footer shows all of them):
 
 - `enter` send the message.
 - `alt+1`–`3` settle with a button.
-- `↑↓`, `pgup`/`pgdn` and the mouse wheel scroll the transcript.
+- `↑↓` scroll the transcript by one line, `shift+↑↓` by 3 lines, and `pgup`/`pgdn` and the mouse wheel scroll it too.
 - `ctrl+g` jump to the top, and `ctrl+e` jump back to the newest turn.
+- `ctrl+a` moves the cursor to the start of the line.
 - `ctrl+t` or `/threads` show the list of discussions. `enter` opens one.
 - `ctrl+d` or `/done` close the discussion. `/done settled` marks it as settled.
 - `esc` go back to the Build view. The discussion stays open.

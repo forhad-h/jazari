@@ -84,6 +84,7 @@ jazari build status                                                  # products,
 | Key | What it does |
 |---|---|
 | `↑↓` or `jk` | select a session |
+| `J` / `K`, `g` / `G` | scroll a box or a long text by 3 lines, and jump to the top or the bottom. In a text box, `shift+↑↓` scrolls |
 | `enter` | session details, with its subagents |
 | `o` | read the last reply of the session |
 | `t` | send the session a message |
