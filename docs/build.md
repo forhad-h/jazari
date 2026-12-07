@@ -92,8 +92,8 @@ jazari build · shop (normal) · supervisor running · #42 qa-engineer: Test the
 - Type the same commands as in Telegram. `/help` lists them. A normal message is sorted as in
   Telegram. You type the number of a choice, such as `1` for "Queue it".
 - The shell asks for Touch ID or the Mac password first.
-  It applies to an answer, an approval, an accepted proposal, new work and `/retry`. The Build view in the dashboard does the same.
-  It asks for its keys and for its command line. A deny, `/cancel` and `/top` need no check.
+  It applies to an answer, an approval, an accepted proposal, new work, `/retry`, `/resume_task` and `/close`. The Build view in the dashboard does the same.
+  It asks for its keys and for its command line. A deny, `/cancel`, `/top` and `/pause_task` need no check.
   On a computer that can't ask for Touch ID or the password, an answer is sent without the check,
   and the actions log (`jazari watch actions`) records it. An approval and new work are still refused there.
 - `/quit` or Ctrl-D leaves after the running task finishes. Press Ctrl-D again to stop at once: the
@@ -583,7 +583,7 @@ what the task will cost. Then it starts only work that fits in the tokens that a
 - 10% of each token cap is kept for urgent work. Urgent work is a fix that a branch needs before it can be
   merged, and a task that you answered.
 - Tasks still go by priority (`/top`), then by age. A task that waits for another task, waits for your answer,
-  or was cancelled never starts. If the first task does not fit, it waits with a reason, and a smaller task
+  or was cancelled never starts. A paused task (`/pause_task 4`) does not start until `/resume_task 4`. If the first task does not fit, it waits with a reason, and a smaller task
   behind it can start. Here is an example of a reason:
   "#12 waits for the 5-hour window: needs ~120k, 40k left after the 90k kept for urgent work, resets Tue 15:30".
 - When 20% of a cap or less is left, the budget is low. Then the cheapest of the tasks with the same priority
@@ -753,6 +753,16 @@ changes at most one time per reset, so the work does not move back and forth.
   show one line per token, with its usage, the budget that is left, the reset time, and until when
   it waits. With only the `default` token, they show what they showed before.
 
+## Pause a task or close a product
+
+- `/pause_task 4`, or "pause task 4", holds one task. It does not start until `/resume_task 4`. A
+  running task's worker stops, and nothing of that run is merged. A paused question or approval
+  comes back when you resume the task.
+- `/close shop`, or "close the product shop", closes a product at your computer. The product
+  leaves the lists, and its queued, waiting and running tasks are cancelled. Its repo, its tasks
+  and its history stay. From the dashboard, closing a product asks for the strongest
+  confirmation: Touch ID or your password now, and an authenticator code once jazari has one.
+
 ## Discussions
 
 A discussion lets you ask follow-up questions about one task or one product, and then decide. The
@@ -807,8 +817,8 @@ jazari understands it like this:
 
 These requests can:
 
-- start a new product, add a project, or choose the current product.
-- queue a task, run a scheduled job, or cancel, retry or move a task.
+- start a new product, add a project, choose the current product, or close a product.
+- queue a task, run a scheduled job, or cancel, retry, pause, resume or move a task.
 - approve or deny a request, and pause or resume jazari.
 - show the status, the tasks, the products, the limits or a report.
 - free disk space.

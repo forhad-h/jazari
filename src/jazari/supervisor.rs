@@ -1325,8 +1325,9 @@ fn run_task(d: &Deps, task: &Task, now: f64, estimate: Option<u64>, on: Option<&
     // The run keeps this token to its end, whatever changes in the saved tokens meanwhile.
     let outcome = worker::run_with(d.runner, task, &setup, &on.secret);
     refused_hosts(d, task, started);
-    // Cancelled while it ran: the run counts toward the usage, and nothing of it is merged.
-    if d.store.task(task.id)?.is_some_and(|t| t.status == super::store::CANCELLED) {
+    // Cancelled or paused while it ran: the run counts toward the usage, and nothing of it is
+    // merged. The task keeps the status that the founder gave it.
+    if d.store.task(task.id)?.is_some_and(|t| t.status == super::store::CANCELLED || t.status == super::store::PAUSED) {
         let _ = std::fs::remove_dir_all(&clone);
         d.store.add_run(&Run {
             task: task.id,

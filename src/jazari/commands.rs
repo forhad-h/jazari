@@ -63,6 +63,8 @@ pub const SPECS: &[Spec] = &[
     spec("cancel", "<task>", "cancel a task: it never starts, and a running one stops", "/cancel 12", Scope::Both, "Queue"),
     spec("retry", "<task>", "queue a failed or cancelled task again", "/retry 12", Scope::Both, "Queue"),
     spec("top", "<task>", "move a queued task to the top of its product's queue", "/top 12", Scope::Both, "Queue"),
+    spec("pause_task", "<task>", "hold a task until /resume_task; a running one stops", "/pause_task 4", Scope::Both, "Queue"),
+    spec("resume_task", "<task>", "queue a paused task again", "/resume_task 4", Scope::Both, "Queue"),
     spec("tasks", "[product]", "what runs, what waits for you, and what comes next", "/tasks", Scope::Both, "Follow"),
     spec("ask", "<question>", "ask about the work; the answer uses what /status and /tasks show", "/ask why did #40 fail?", Scope::Both, "Follow"),
     spec("discuss", "[product|#task] [text]", "talk a task or a product through, then settle it with a tap", "/discuss #24 why did it fail?", Scope::Both, "Follow"),
@@ -78,6 +80,7 @@ pub const SPECS: &[Spec] = &[
     spec("prefs", "", "what jazari learned about how you like the work", "/prefs", Scope::Both, "Preferences"),
     spec("forget", "<id>", "drop a preference", "/forget 4", Scope::Both, "Preferences"),
     spec("mode", "[product] normal|autonomous", "stop after your tasks, or keep improving the product", "/mode autonomous", Scope::Both, "Settings"),
+    spec("close", "<product>", "hide a product and stop its tasks; its repo and data stay", "/close shop", Scope::Terminal, "Settings"),
     spec("autoanswer", "[product] on|off", "let jazari answer routine questions, or send each one to you", "/autoanswer off", Scope::Both, "Settings"),
     spec("ci", "[product] on|off", "run the product's GitHub CI on each task branch before it merges; on only at your computer", "/ci on", Scope::Both, "Settings"),
     spec("pause", "[30m|2h|1d]", "start no new task; a running task finishes", "/pause 2h", Scope::Both, "Settings"),
@@ -151,6 +154,10 @@ pub enum TaskOp {
     Retry,
     /// A queued task gets the highest priority of its product.
     Top,
+    /// The task doesn't start until it is resumed, and a running worker is stopped.
+    Pause,
+    /// A paused task goes back in the queue.
+    Resume,
 }
 
 impl TaskOp {
@@ -159,6 +166,8 @@ impl TaskOp {
             TaskOp::Cancel => "cancel",
             TaskOp::Retry => "retry",
             TaskOp::Top => "top",
+            TaskOp::Pause => "pause_task",
+            TaskOp::Resume => "resume_task",
         }
     }
 }
@@ -177,8 +186,10 @@ pub enum Command {
     Jobs,
     /// `/job <job> [product]`: queue a scheduled job now. `job` is a key of [`cadence::JOBS`].
     RunJob { product: String, job: String },
-    /// `/cancel`, `/retry` or `/top` with a task.
+    /// `/cancel`, `/retry`, `/top`, `/pause_task` or `/resume_task` with a task.
     Manage { task: i64, op: TaskOp },
+    /// `/close <product>`: the product leaves the lists, and its tasks stop.
+    Close(String),
     Tasks(Option<String>),
     Answer { task: i64, text: String },
     Decide { task: i64, approve: bool },
@@ -238,6 +249,7 @@ impl Command {
             Command::Task { .. } => "task",
             Command::Jobs | Command::RunJob { .. } => "job",
             Command::Manage { op, .. } => op.name(),
+            Command::Close(_) => "close",
             Command::Tasks(_) => "tasks",
             Command::Answer { .. } => "answer",
             Command::Decide { approve: true, .. } => "approve",
@@ -299,7 +311,8 @@ impl Command {
                 | Command::Mode { .. }
                 | Command::AutoAnswer { .. }
                 | Command::Ci { .. }
-                | Command::Manage { op: TaskOp::Retry, .. }
+                | Command::Manage { op: TaskOp::Retry | TaskOp::Resume, .. }
+                | Command::Close(_)
         ) || matches!(self, Command::Confirm { choice, .. } if matches!(choice.as_str(), "answer" | "idea" | "task" | "run"))
             || matches!(self, Command::Account(a) if a.needs_presence())
     }
@@ -350,7 +363,8 @@ impl Command {
             Command::Mode { product, mode } => format!("set {product} to {mode} mode"),
             Command::AutoAnswer { product, .. } => format!("change who answers the questions for {product}"),
             Command::Ci { product, on } => format!("turn CI on GitHub {} for {product}", if *on { "on" } else { "off" }),
-            Command::Manage { task, op: TaskOp::Retry } => format!("queue build task #{task} again"),
+            Command::Manage { task, op: TaskOp::Retry | TaskOp::Resume } => format!("queue build task #{task} again"),
+            Command::Close(p) => format!("close the product {p}"),
             Command::Account(a) => a.reason(),
             Command::Confirm { choice, .. } if choice == "answer" => "send your answer to a build task".into(),
             Command::Confirm { choice, .. } if choice == "task" => "queue your task".into(),
@@ -423,13 +437,15 @@ pub fn parse(text: &str, ctx: &Ctx) -> Command {
         "task" => needs_product("task", &|product, t| (!t.is_empty()).then(|| Command::Task { product, title: t.into() })),
         // `/run` is the old name of `/job`.
         "job" | "run" => run_job(rest, ctx),
-        "cancel" | "retry" | "top" => {
+        "cancel" | "retry" | "top" | "pause_task" | "pause-task" | "resume_task" | "resume-task" => {
             let op = match name.as_str() {
                 "cancel" => TaskOp::Cancel,
                 "retry" => TaskOp::Retry,
+                "pause_task" | "pause-task" => TaskOp::Pause,
+                "resume_task" | "resume-task" => TaskOp::Resume,
                 _ => TaskOp::Top,
             };
-            number(rest).map_or_else(|| usage(&name), |task| Command::Manage { task, op })
+            number(rest).map_or_else(|| usage(op.name()), |task| Command::Manage { task, op })
         }
         "tasks" => Command::Tasks(arg(rest)),
         "answer" => match first_word(rest) {
@@ -451,6 +467,11 @@ pub fn parse(text: &str, ctx: &Ctx) -> Command {
             Err(why) => Command::Unknown(why),
         },
         "prefs" => Command::Prefs,
+        "close" => match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
+            [p] if ctx.is_product(p) => Command::Close(p.to_string()),
+            [p] => Command::Unknown(no_product(p, &ctx.products)),
+            _ => usage("close"),
+        },
         "forget" => number(rest).map_or_else(|| usage("forget"), Command::Forget),
         "mode" => needs_product("mode", &|product, m| {
             let mode = m.to_ascii_lowercase();
@@ -573,6 +594,10 @@ pub trait Ops {
     fn tasks(&self, product: Option<&str>) -> anyhow::Result<String>;
     /// Cancels a task, queues it again, or moves it to the top of the queue.
     fn manage(&self, task: i64, op: TaskOp) -> anyhow::Result<String>;
+    /// Closes a product. Only the computer can, so the default refuses.
+    fn close(&self, product: &str) -> anyhow::Result<String> {
+        anyhow::bail!("closing {product} works only at your computer")
+    }
     /// Whether the supervisor's heartbeat is recent, so queued tasks start.
     fn supervisor_running(&self) -> bool;
     /// `tapped`: the answer came from a button, so its words are an option that a worker wrote.
@@ -725,6 +750,8 @@ fn cli_name(name: &str) -> Option<&'static str> {
         "add" => "product add",
         "clean" => return None,
         "autoanswer" => "auto-answer",
+        "pause_task" => "pause-task",
+        "resume_task" => "resume-task",
         "help" => "--help",
         "quit" | "team" => return None,
         _ => find(name)?.name,
@@ -846,6 +873,7 @@ fn run(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> Result<St
         Command::Jobs => Ok(cadence::list()),
         Command::RunJob { product, job } => about(&product, ops.run_job(&product, &job)),
         Command::Manage { task, op } => done(ops.manage(task, op)),
+        Command::Close(p) => about(&p, ops.close(&p)),
         Command::Tasks(p) => done(ops.tasks(p.as_deref())),
         Command::Answer { task, text } => done(ops.answer(task, &text, tapped)),
         Command::Decide { task, approve } => done(ops.decide(task, approve)),
@@ -917,6 +945,11 @@ fn about(p: &str, r: anyhow::Result<String>) -> Result<String, String> {
 /// one model call. Only feedback is stored at once. An answer or an idea waits for a tap, and so
 /// does a message that the model could not sort.
 fn plain(text: &str, surface: Surface, ops: &dyn Ops) -> Reply {
+    // The request layer first: an open draft, a whole phrase or the fuzzy match, with no model
+    // call. A text that it can't place goes on to the sorting call below.
+    if let Some(r) = crate::request::paths::plain(text, surface, ops) {
+        return r;
+    }
     // A request that waits for a detail takes this message as that detail.
     let ctx = ops.context();
     let is_dir = |p: &std::path::Path| ops.is_dir(p);
@@ -1012,6 +1045,8 @@ fn confirm(key: &str, choice: &str, surface: Surface, ops: &dyn Ops) -> Reply {
             about(p, ops.feedback(p, &held.text)).into()
         }
         ("question", ..) => answer_of(ops.sort(&held.text, true)).into(),
+        // An action that the request layer held: it runs through the gate.
+        (crate::request::paths::CHOICE, ..) => crate::request::paths::confirmed(&held.text, surface, ops, None),
         // A request in plain English, after "Run it": its command line runs as if typed.
         ("run", ..) => match parse(&held.text, &ops.context()) {
             cmd @ (Command::Plain(_) | Command::Confirm { .. }) => Err::<String, String>(format!("Couldn't run {:?}.", cmd)).into(),
@@ -1127,8 +1162,12 @@ fn all_commands(surface: Surface) -> String {
 
 /// The commands for Telegram's command menu (`setMyCommands`): every command that runs there.
 pub fn telegram_menu() -> Vec<(&'static str, &'static str)> {
-    SPECS.iter().filter(|s| s.scope == Scope::Both).map(|s| (s.name, s.summary)).collect()
+    MENU.iter().filter_map(|name| find(name)).filter(|s| s.scope == Scope::Both).map(|s| (s.name, s.summary)).collect()
 }
+
+/// The commands in Telegram's menu. Every other command still works when it is typed, and a
+/// request in plain English reaches the rest. `/lock` shows once the command table has it.
+const MENU: &[&str] = &["status", "tasks", "help", "lock"];
 
 // ---------- the real machine ----------
 
@@ -1287,7 +1326,36 @@ impl Ops for Machine {
                 store.top(task, now)?;
                 Ok(format!("Task #{task} is first in its product's queue now. A running task finishes first."))
             }
+            TaskOp::Pause => {
+                let t = store.pause_task(task, now)?;
+                let mut out = format!("Paused task #{task}: {}. It doesn't start until /resume_task {task}.", t.title);
+                if t.status == "running" {
+                    out.push_str(&match stop_worker(&t) {
+                        Ok(()) => " Its worker was stopped, and nothing of that run is merged.".to_string(),
+                        Err(e) => format!(" Its worker couldn't be stopped now ({e}). When the run ends, nothing of it is merged."),
+                    });
+                }
+                Ok(out)
+            }
+            TaskOp::Resume => {
+                let t = store.resume_task(task, now)?;
+                Ok(format!("Task #{task} ({}) is back in the queue.", t.title))
+            }
         }
+    }
+
+    fn close(&self, product: &str) -> anyhow::Result<String> {
+        let store = super::open()?;
+        let ran = store.close_product(product, crate::now())?;
+        let stopped: Vec<String> = ran.iter().map(|t| match stop_worker(t) {
+            Ok(()) => format!("#{} stopped", t.id),
+            Err(e) => format!("#{} couldn't be stopped now ({e}), and nothing of it is merged", t.id),
+        }).collect();
+        let mut out = "Closed. It no longer shows in the lists, and its open tasks are cancelled. Its repo and its data stay.".to_string();
+        if !stopped.is_empty() {
+            out.push_str(&format!(" Running work: {}.", stopped.join(", ")));
+        }
+        Ok(out)
     }
 
     fn supervisor_running(&self) -> bool {
@@ -1497,6 +1565,20 @@ pub(crate) mod tests {
         for bad in ["/answer 12", "/approve x", "/new notes", "/use", "/use a b", "/forget", "/report", "/messages x", "/frobnicate", ""] {
             assert!(matches!(p(bad), Command::Unknown(_)), "{bad}");
         }
+    }
+
+    #[test]
+    fn pause_task_resume_task_and_close_parse_and_close_only_at_the_computer() {
+        let c = ctx(&["shop"], Some("shop"));
+        assert_eq!(parse("/pause_task 4", &c), Command::Manage { task: 4, op: TaskOp::Pause });
+        assert_eq!(parse("/pause-task #4", &c), Command::Manage { task: 4, op: TaskOp::Pause });
+        assert_eq!(parse("/resume_task 4", &c), Command::Manage { task: 4, op: TaskOp::Resume });
+        assert_eq!(parse("/close shop", &c), Command::Close("shop".into()));
+        assert!(matches!(parse("/close nope", &c), Command::Unknown(ref why) if why.contains("No product named 'nope'")));
+        assert!(parse("/close shop", &c).needs_presence() && parse("/resume_task 4", &c).needs_presence() && !parse("/pause_task 4", &c).needs_presence());
+        let ops = FakeOps { ctx: c, ..Default::default() };
+        let r = reply(parse("/close shop", &ops.ctx), Surface::Telegram, &ops, false);
+        assert!(r.failed && r.text.contains("only at your computer"), "{r:?}");
     }
 
     #[test]
@@ -1795,8 +1877,8 @@ pub(crate) mod tests {
         let send = |t: &str| reply(parse(t, &ops.ctx), Surface::Telegram, &ops, false);
         let log = || std::mem::take(&mut *ops.log.borrow_mut());
 
-        // A command word without its slash: a hint, and no model call.
-        assert!(send("status").text.contains("Did you mean /status?"));
+        // A command word without its slash runs the command, with no model call.
+        assert_eq!(send("status").text, "status");
         assert!(log().is_empty());
 
         *ops.verdict.borrow_mut() = verdict(Kind::Feedback, "", None, Some("notes"));
@@ -1856,8 +1938,9 @@ pub(crate) mod tests {
         let send = |t: &str| reply(parse(t, &ops.ctx), Surface::Terminal, &ops, false);
         let log = || std::mem::take(&mut *ops.log.borrow_mut());
 
+        // The matcher doesn't place this text, so the model names the command.
         *ops.verdict.borrow_mut() = action("add", &[]);
-        assert_eq!(send("add my existing project").text, "Where is the project? Type its folder, such as ~/code/shop.");
+        assert_eq!(send("bring in a repo that I already have").text, "Where is the project? Type its folder, such as ~/code/shop.");
         // The next messages are the details: no model call, and a wrong folder is asked again.
         *ops.verdict.borrow_mut() = None;
         assert!(send("/tmp/nowhere").text.starts_with("I can't find the folder /tmp/nowhere."));
@@ -1865,12 +1948,13 @@ pub(crate) mod tests {
         assert_eq!(r.buttons, [("Call it shop".to_string(), "shop".to_string())]);
         let r = send(&r.buttons[0].1);
         assert_eq!(r.text, "Add the project in /home/me/code/shop as shop? (same as /add shop /home/me/code/shop)");
-        assert_eq!(log(), ["sort add my existing project question=false"], "nothing ran before the tap");
+        assert_eq!(log(), ["sort bring in a repo that I already have question=false"], "nothing ran before the tap");
         assert!(ops.draft.borrow().is_none(), "the request is complete");
-        let tap = parse(&r.buttons[0].1, &ops.ctx);
-        assert!(tap.needs_presence(), "Run it asks for Touch ID like the command");
-        reply(tap, Surface::Terminal, &ops, true);
-        assert_eq!(log(), ["add shop /home/me/code/shop"]);
+        // "Run it" goes back to the request layer. The build shell asks for Touch ID there
+        // (`shell::run_typed`); without that check, adding a project is refused.
+        assert!(r.buttons[0].1.ends_with(" request"), "{:?}", r.buttons);
+        assert!(reply(parse(&r.buttons[0].1, &ops.ctx), Surface::Terminal, &ops, true).failed);
+        assert!(log().is_empty());
 
         // A request that only reads runs at once; "no" drops a request.
         *ops.verdict.borrow_mut() = action("status", &[]);
@@ -1955,7 +2039,7 @@ pub(crate) mod tests {
             assert!(!send("/threads", s).failed && !send("/done settled", s).failed);
         }
         assert_eq!(ops.log.borrow()[..3], ["discuss Task(39) Some(\"which is cheaper?\")", "threads", "done true"]);
-        assert!(telegram_menu().iter().any(|(n, _)| *n == "discuss") && help(Some("all"), Surface::Telegram).contains("/done"));
+        assert!(find("discuss").is_some_and(|s| s.scope == Scope::Both) && help(Some("all"), Surface::Telegram).contains("/done"));
         assert_eq!(execute_cli(parse("/discuss hi", &ops.ctx), &ops, false), Ok("[shop] Stripe is cheaper.\nWays to settle:\n  jazari build answer 39 Stripe – Use Stripe".into()));
 
         // A settle button runs its command, and the reply says which discussion it settled.
@@ -1986,7 +2070,7 @@ pub(crate) mod tests {
         assert_eq!(send("/retry 12").text, "ok\nNext: `/tasks` shows the queue.");
         assert_eq!(send("/top 12").text, "ok\nNext: `/tasks` shows the queue.");
         assert_eq!(*ops.log.borrow(), ["cancel 12", "retry 12", "top 12"]);
-        assert!(telegram_menu().iter().any(|(n, _)| *n == "cancel"));
+        assert!(find("cancel").is_some_and(|s| s.scope == Scope::Both), "it works in Telegram, though the menu leaves it out");
     }
 
     #[test]

@@ -11,6 +11,8 @@ GitHub release. Keep each bullet to one short line.
 - `→` on an empty field opens a session's details; `ctrl+o`, `ctrl+y` and `ctrl+x` read the last reply, copy, and stop
 - `esc` on an empty field gives single keys (`j k i o y x X r t q`); the old keys such as `u` and `B` are now requests and show a note
 - The request "show the chat" opens the whole conversation with jazari; it replaces the Help window (`?`)
+- Telegram's menu shows only /status, /tasks and /help; plain messages such as "pause task 4" match with no model call
+- `/pause_task 4` holds one task until `/resume_task 4`, and `/close <product>` hides a product and stops its tasks; its repo and data stay
 - `jazari ask "<request>"` does what you ask in plain English, such as `jazari ask "pause the build work for 2h"`; a change asks y/N first
 - Most `jazari build` commands and some `jazari watch` commands are hidden from `--help`; they still work for one release
 - Every key works on a laptop keyboard without PgUp, PgDn, Home, End, Delete or F keys: `J`/`K` scroll boxes, `g`/`G` jump to the top or the bottom, `shift+↑↓` scrolls while you type, and `ctrl+a`, `ctrl+e` and `ctrl+d` edit a text box

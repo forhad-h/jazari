@@ -246,7 +246,9 @@ fn add_bot_columns(conn: &Connection) -> anyhow::Result<()> {
 }
 
 /// Columns added to other tables after their first schema: (table, column, definition).
-const LATER_COLUMNS: [(&str, &str, &str); 17] = [
+const LATER_COLUMNS: [(&str, &str, &str); 18] = [
+    // A closed product: hidden from the lists, with its repo and its data kept.
+    ("products", "archived", "INTEGER NOT NULL DEFAULT 0"),
     // The run that used a founder's reply, and what came of it: `changed` or `no_effect`.
     ("replies", "run", "INTEGER"),
     ("replies", "effect", "TEXT"),
@@ -300,6 +302,10 @@ pub const STATUSES: [&str; 6] = ["queued", "running", "done", "blocked", "failed
 /// A task the founder cancelled. It is final: the supervisor never starts it, and a run that was
 /// going on when it was cancelled is not merged.
 pub const CANCELLED: &str = "cancelled";
+
+/// A task that the founder paused. The supervisor doesn't start it, and a run that was going on
+/// when it was paused is not merged. `resume_task` queues it again.
+pub const PAUSED: &str = "paused";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Product {
@@ -813,8 +819,9 @@ impl Store {
             .optional()?)
     }
 
+    /// The products that are not closed.
     pub fn products(&self) -> anyhow::Result<Vec<Product>> {
-        let mut st = self.conn.prepare("SELECT name, repo, mode FROM products ORDER BY name")?;
+        let mut st = self.conn.prepare("SELECT name, repo, mode FROM products WHERE archived = 0 ORDER BY name")?;
         let rows = st.query_map([], |r| Ok(Product { name: r.get(0)?, repo: r.get(1)?, mode: r.get(2)? }))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -1065,6 +1072,39 @@ impl Store {
         let mut st = self.conn.prepare("SELECT id FROM tasks WHERE after_task = ?1 AND status = 'queued' ORDER BY id")?;
         let waiting = st.query_map([id], |r| r.get(0))?.collect::<Result<Vec<i64>, _>>()?;
         Ok((t, waiting))
+    }
+
+    /// Closes a product: it leaves the lists, and its queued, blocked and running tasks are
+    /// cancelled. Its repo, its tasks and its history stay. Returns the tasks that ran, whose
+    /// workers the caller stops.
+    pub fn close_product(&self, product: &str, now: f64) -> anyhow::Result<Vec<Task>> {
+        let n = self.conn.execute("UPDATE products SET archived = 1 WHERE name = ?1 AND archived = 0", [product])?;
+        anyhow::ensure!(n == 1, "no open product called {product}");
+        let open: Vec<Task> = self.tasks(Some(product), 10_000)?.into_iter().filter(|t| matches!(t.status.as_str(), "queued" | "blocked" | "running" | PAUSED)).collect();
+        for t in &open {
+            self.conn.execute(
+                "UPDATE tasks SET status = ?2, question = NULL, approval = NULL, summary = 'Cancelled: the product was closed.', updated = ?3 WHERE id = ?1",
+                params![t.id, CANCELLED, now],
+            )?;
+        }
+        Ok(open.into_iter().filter(|t| t.status == "running").collect())
+    }
+
+    /// Pauses a queued, blocked or running task. Returns the task as it was.
+    pub fn pause_task(&self, id: i64, now: f64) -> anyhow::Result<Task> {
+        let t = self.task(id)?.ok_or_else(|| anyhow::anyhow!("no task #{id}"))?;
+        anyhow::ensure!(matches!(t.status.as_str(), "queued" | "blocked" | "running"), "task #{id} is {}, so there is nothing to pause", t.status);
+        self.conn.execute("UPDATE tasks SET status = ?2, updated = ?3 WHERE id = ?1", params![id, PAUSED, now])?;
+        Ok(t)
+    }
+
+    /// Queues a paused task again. A paused question or approval comes back as it was.
+    pub fn resume_task(&self, id: i64, now: f64) -> anyhow::Result<Task> {
+        let t = self.task(id)?.ok_or_else(|| anyhow::anyhow!("no task #{id}"))?;
+        anyhow::ensure!(t.status == PAUSED, "task #{id} is {}, not paused", t.status);
+        let back = if t.question.is_some() || t.approval.is_some() { "blocked" } else { "queued" };
+        self.conn.execute("UPDATE tasks SET status = ?2, updated = ?3 WHERE id = ?1", params![id, back, now])?;
+        Ok(t)
     }
 
     /// Queues a failed or cancelled task again, with its attempts reset.
@@ -1607,6 +1647,44 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_paused_task_does_not_start_until_it_is_resumed() {
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        let add = |title: &str, priority: i64| s.add_task(&NewTask { product: "shop", role: "engineer", title, priority, ..Default::default() }, 0.0).unwrap();
+        let a = add("First", 5);
+        let b = add("Second", 0);
+        s.pause_task(a, 1.0).unwrap();
+        assert_eq!(s.task(a).unwrap().unwrap().status, PAUSED);
+        assert_eq!(s.next_task().unwrap().unwrap().id, b, "the supervisor skips a paused task");
+        assert!(s.pause_task(a, 1.0).is_err(), "it is paused already");
+        assert!(s.resume_task(b, 2.0).is_err(), "only a paused task resumes");
+        s.resume_task(a, 2.0).unwrap();
+        assert_eq!(s.next_task().unwrap().unwrap().id, a, "it starts again");
+    }
+
+    #[test]
+    fn closing_a_product_hides_it_and_keeps_its_repo_and_data() {
+        let s = Store::memory();
+        s.add_product("shop", "/code/shop", 0.0).unwrap();
+        s.add_product("notes", "/code/notes", 0.0).unwrap();
+        let add = |product: &str, title: &str| s.add_task(&NewTask { product, role: "engineer", title, ..Default::default() }, 0.0).unwrap();
+        let queued = add("shop", "Queued");
+        let running = add("shop", "Running");
+        let done = add("shop", "Done");
+        let other = add("notes", "Other");
+        s.set_status(running, "running", None, None, 1.0).unwrap();
+        s.set_status(done, "done", None, None, 1.0).unwrap();
+        let ran = s.close_product("shop", 2.0).unwrap();
+        assert_eq!(ran.iter().map(|t| t.id).collect::<Vec<_>>(), [running], "the caller stops the running worker");
+        assert_eq!(s.products().unwrap().iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["notes"], "the list hides it");
+        assert_eq!(s.product("shop").unwrap().map(|p| p.repo), Some("/code/shop".into()), "the repo and the data stay");
+        assert_eq!(s.task(queued).unwrap().unwrap().status, CANCELLED);
+        assert_eq!(s.task(done).unwrap().unwrap().status, "done", "finished work stays as it was");
+        assert_eq!(s.next_task().unwrap().unwrap().id, other, "nothing of the closed product starts");
+        assert!(s.close_product("shop", 3.0).is_err(), "it is closed already");
+    }
 
     #[test]
     fn a_task_can_be_cancelled_tried_again_and_moved_to_the_top() {

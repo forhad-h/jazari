@@ -55,6 +55,7 @@ jazari build discuss [#<task>|<product>] <question> # ask about a task or a prod
 jazari build threads                                # the user's discussions, newest first
 jazari build job [<job>] [<product>]                # queue a scheduled job (bugs, red-team, ux, …) now as a task; no job: list them; only when the user asks
 jazari build cancel|retry|top <task>                # cancel a task, queue a failed or cancelled one again, or move a queued one to the top; only when the user asks
+jazari build pause-task|resume-task <task>          # hold one task until resume-task (a running one stops), or queue it again; only when the user asks
 jazari manifest [--format json]                     # jazari's build commands, roles, scheduled jobs and team/ files, with exact names
 jazari help "<question>"                            # how to do something with jazari, answered from its docs (one Claude run, no tools)
 jazari ask "<request>"                              # a request in plain English; from a session it only reads: for a change it prints the command line to run, and jazari asks the user before that line runs

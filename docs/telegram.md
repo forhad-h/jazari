@@ -206,7 +206,10 @@ becomes the current product, and so does the only product. Each reply starts wit
 name in brackets, for example `[shop] Idea queued as task #43`. So you can see at once which product
 a command went to.
 
-Telegram shows these commands in its menu when you type `/`. Some commands work only at your computer:
+When you type `/`, Telegram's menu shows only `/status`, `/tasks` and `/help`. Every other command
+still works when you type it. You can also write what you want in your own words, such as "pause
+task 4" or "approve 14". jazari matches most such messages with no model call. Some commands work
+only at your computer:
 `/report`, `/reports`, `/team`, `/add` and setting the plan. The reason is that they read your files. They also change how every role works, or change
 how much of your own usage jazari leaves free. `/tell` and `/stop` reach your own
 sessions, so the bot refuses them.

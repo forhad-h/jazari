@@ -876,7 +876,7 @@ mod tests {
         match cmd {
             Command::Help(_) | Command::HostOnly | Command::Unknown(_) | Command::Quit => Reach::Reply,
             // Refused in Telegram: they run only at the computer.
-            Command::Add { .. } | Command::Report(_) | Command::Reports(_) | Command::Team | Command::Clean { .. } => Reach::Reply,
+            Command::Add { .. } | Command::Close(_) | Command::Report(_) | Command::Reports(_) | Command::Team | Command::Clean { .. } => Reach::Reply,
             // Telegram can never switch Claude tokens or Telegram bots.
             Command::Account(_) => Reach::Reply,
             Command::Status
@@ -1179,8 +1179,9 @@ mod tests {
         let get = |k: &str| calls[0].1.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone()).unwrap();
         let list: serde_json::Value = serde_json::from_str(&get("commands")).unwrap();
         let names: Vec<&str> = list.as_array().unwrap().iter().map(|c| c["command"].as_str().unwrap()).collect();
-        assert!(names.contains(&"accept") && names.contains(&"autoanswer") && names.contains(&"use"));
-        assert!(!names.contains(&"report") && !names.contains(&"quit"), "{names:?}");
+        // A short menu: the other commands work when typed, and requests in plain English reach them.
+        assert_eq!(names[..3], ["status", "tasks", "help"], "{names:?}");
+        assert!(!names.contains(&"report") && !names.contains(&"quit") && !names.contains(&"accept"), "{names:?}");
         assert!(get("scope").contains("all_private_chats"));
     }
 

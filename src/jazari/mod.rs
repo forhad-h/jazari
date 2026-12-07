@@ -118,6 +118,24 @@ pub enum JazariCmd {
         /// The task's number, such as 12.
         task: i64,
     },
+    /// Hold one task: it doesn't start until resume-task, and a running one stops.
+    #[command(hide = true)]
+    PauseTask {
+        /// The task's number, such as 4.
+        task: i64,
+    },
+    /// Queue a paused task again.
+    #[command(hide = true)]
+    ResumeTask {
+        /// The task's number, such as 4.
+        task: i64,
+    },
+    /// Close a product: it leaves the lists and its tasks stop. Its repo and its data stay.
+    #[command(hide = true)]
+    Close {
+        /// The product's name.
+        product: String,
+    },
     /// Queue a failed or cancelled task again, with its attempts reset.
     #[command(hide = true)]
     Retry {
@@ -718,6 +736,15 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
         JazariCmd::Cancel { task } => run_command(commands::Command::Manage { task, op: commands::TaskOp::Cancel }),
         JazariCmd::Retry { task } => run_command(commands::Command::Manage { task, op: commands::TaskOp::Retry }),
         JazariCmd::Top { task } => run_command(commands::Command::Manage { task, op: commands::TaskOp::Top }),
+        JazariCmd::PauseTask { task } => run_command(commands::Command::Manage { task, op: commands::TaskOp::Pause }),
+        JazariCmd::ResumeTask { task } => run_command(commands::Command::Manage { task, op: commands::TaskOp::Resume }),
+        JazariCmd::Close { product } => {
+            let cmd = commands::Command::Close(product);
+            if crate::presence::available() {
+                anyhow::ensure!(crate::presence::confirm(&cmd.reason()), "not closed: Touch ID or the password was not confirmed");
+            }
+            run_command(cmd)
+        }
         JazariCmd::Ask { question } => run_command(commands::Command::Ask(question.join(" "))),
         JazariCmd::Idea { words, product } => run_words("idea", product, &words),
         JazariCmd::Feedback { words, product } => run_words("feedback", product, &words),

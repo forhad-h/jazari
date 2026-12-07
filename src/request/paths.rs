@@ -114,7 +114,6 @@ pub fn quick(text: &str, from: From, ops: &dyn Ops) -> Option<Reply> {
 }
 
 /// The hook of `commands::plain`: Telegram, or the build shell from the keyboard.
-#[allow(dead_code)]
 pub fn plain(text: &str, surface: Surface, ops: &dyn Ops) -> Option<Reply> {
     quick(text, if surface == Surface::Telegram { From::Telegram } else { From::Shell { tty: true } }, ops)
 }
@@ -202,5 +201,25 @@ mod tests {
         let passed = |_: &str| gate::Proof::Presence(true);
         assert!(!confirmed(&held.text, Surface::Terminal, &o, Some(&passed)).failed);
         assert_eq!(*o.log.borrow(), ["decide 14 true"]);
+    }
+
+    #[test]
+    fn telegram_requests_meet_the_board_rules_before_the_gate() {
+        let o = ops(&["shop"]);
+        // A manual session, a computer-only action and a dashboard window: refused, and nothing
+        // is held for a confirmation.
+        for text in ["stop this session", "tell session 1fe6aa00 run the tests", "add project ~/code/shop", "close the product shop", "show ended"] {
+            let r = plain(text, Surface::Telegram, &o);
+            if let Some(r) = &r {
+                assert!(r.failed || r.buttons.is_empty(), "{text}: {r:?}");
+                assert!(!r.buttons.iter().any(|b| b.1.ends_with(CHOICE)), "{text}: no Run it");
+            }
+        }
+        assert!(o.held.borrow().is_empty(), "nothing reached the gate");
+        assert!(o.log.borrow().is_empty(), "nothing ran");
+        assert_eq!(plain("stop this session", Surface::Telegram, &o).unwrap().text, commands::HOST_ONLY);
+        assert!(plain("close the product shop", Surface::Telegram, &o).unwrap().text.contains("only at your computer"));
+        // jazari's own sandbox work still works there.
+        assert!(!plain("pause task 4", Surface::Telegram, &o).unwrap().failed);
     }
 }
