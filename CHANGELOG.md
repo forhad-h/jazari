@@ -5,6 +5,9 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- Each session that does not work shows why it stopped: the reason, 5 lines of where the work stands, what waits for you and how to go on
+- The reason shows on the session screen, in the details, above the last reply and as a few words in the list row
+- The Build view shows the same summary in the details of a done, failed, blocked or paused task
 - `o` and `ctrl+o` show the last reply in the session box, grown upward, and no longer draw over the session list's header
 - A blocked or failed task whose branch is behind main gets main merged in, checked and run again, with no tap and with the dashboard closed
 - When that fix does not apply, the chat finds out on its own why the task is stuck. Its answer shows as a note in the dashboard
