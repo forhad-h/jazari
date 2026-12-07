@@ -76,6 +76,8 @@ pub enum Kind {
     SessionRequest,
     /// Memory is high, and the founder chooses which apps to close.
     CloseApps,
+    /// In away mode, a request from a linked session waits for the founder's code and PIN.
+    Confirm,
 }
 
 impl Kind {
@@ -95,6 +97,7 @@ impl Kind {
             Kind::SessionWaits => "session.waits",
             Kind::SessionRequest => "session.request",
             Kind::CloseApps => "close-apps",
+            Kind::Confirm => "confirm",
         }
     }
 }
@@ -128,7 +131,7 @@ impl Note {
     /// The note of a card in the outbox: a task's question or approval, or the confirmation of
     /// a request from a session that Telegram answers with the code and the PIN.
     pub fn card(task: Option<i64>, now: f64) -> Note {
-        let kind = if task.is_some() { Kind::Waits } else { Kind::Ask { telegram: true } };
+        let kind = if task.is_some() { Kind::Waits } else { Kind::Confirm };
         Note { task, ..Note::new(kind, "a card that waits for your answer", now) }
     }
 
@@ -179,6 +182,9 @@ fn one_line(text: &str) -> String {
 /// - the auto fixes that failed twice on one task.
 /// - a pause that only a change of a cap can end.
 ///
+/// Two cards from before these notes also push: the card about closing apps, and the card that
+/// confirms a request from a session in away mode.
+///
 /// A note about a normal session that the founder started by hand never goes to Telegram. The
 /// match has no catch-all, so a new kind must say whether it pushes.
 pub fn pushes(note: &Note) -> bool {
@@ -189,8 +195,12 @@ pub fn pushes(note: &Note) -> bool {
         Kind::Ask { telegram } => telegram,
         Kind::Waits | Kind::AutoStopped => true,
         Kind::Paused { cap_only } => cap_only,
-        // The founder chooses which apps to close, at the computer.
+        // The founder must act on the machine's health. The card has no button, so Telegram
+        // changes nothing on the machine.
         Kind::CloseApps => true,
+        // The founder chose away mode for this. The confirmation needs the authenticator code and
+        // the PIN, and the confirmed request runs only builder commands (jazari's sandbox work).
+        Kind::Confirm => true,
         Kind::Blocked
         | Kind::Failed
         | Kind::Stale
@@ -577,12 +587,24 @@ mod tests {
         for kind in kept {
             assert!(!pushes(&note(kind)), "{kind:?} stays in the dashboard");
         }
-        assert!(pushes(&Note::card(Some(3), 0.0)) && pushes(&Note::card(None, 0.0)), "the outbox's cards wait for a decision");
+        assert!(pushes(&Note::card(Some(3), 0.0)), "a task's card waits for a decision");
+    }
+
+    #[test]
+    fn the_card_about_closing_apps_pushes() {
+        assert!(pushes(&Note::new(Kind::CloseApps, "memory is high", 0.0)));
+    }
+
+    #[test]
+    fn the_away_mode_confirm_card_pushes() {
+        let card = Note::card(None, 0.0);
+        assert_eq!(card.kind, Kind::Confirm, "an outbox card with no task confirms a request");
+        assert!(pushes(&card));
     }
 
     #[test]
     fn a_note_about_a_normal_session_never_pushes() {
-        for kind in [Kind::Ask { telegram: true }, Kind::Waits, Kind::AutoStopped, Kind::Paused { cap_only: true }, Kind::CloseApps, Kind::SessionWaits] {
+        for kind in [Kind::Ask { telegram: true }, Kind::Waits, Kind::AutoStopped, Kind::Paused { cap_only: true }, Kind::CloseApps, Kind::Confirm, Kind::SessionWaits] {
             let n = Note { session: Some("1fe6aa00".into()), ..Note::new(kind, "x", 0.0) };
             assert!(!pushes(&n), "{kind:?}");
         }
