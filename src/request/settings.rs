@@ -103,6 +103,9 @@ pub const SETTINGS: &[Setting] = &[
     s("setting.max_7d", "7-day cap", Pct, Looser::Later),
     s("setting.max_tokens_5h", "5-hour token cap", Tokens, Looser::Later),
     s("setting.max_tokens_7d", "7-day token cap", Tokens, Looser::Later),
+    s("setting.chat_budget_5h", "Chat budget per 5 hours", Tokens, Looser::Later),
+    s("setting.chat_budget_7d", "Chat budget per 7 days", Tokens, Looser::Later),
+    s("setting.chat_auto", "Chat fixes on its own", Switch, Looser::On),
 ];
 
 const fn a(name: &'static str, summary: &'static str, phrases: &'static [&'static str]) -> ActionSpec {
@@ -134,6 +137,9 @@ pub const ACTIONS: &[ActionSpec] = &[
     a("setting.max_7d", "cap jazari's share of the 7-day window, a percent, or off", &["7-day cap", "7d cap", "seven day cap", "weekly cap", "cap 7d"]),
     a("setting.max_tokens_5h", "cap jazari's tokens per 5 hours, such as 4M, or off", &["5-hour token cap", "tokens per 5 hours", "5h token cap"]),
     a("setting.max_tokens_7d", "cap jazari's tokens per 7 days, such as 15M, or off", &["7-day token cap", "tokens per 7 days", "weekly token cap"]),
+    a("setting.chat_budget_5h", "cap the chat's own tokens per 5 hours, such as 400k, or off", &["chat budget 5h", "chat 5-hour budget", "chat tokens per 5 hours"]),
+    a("setting.chat_budget_7d", "cap the chat's own tokens per 7 days, such as 1.5M, or off", &["chat budget 7d", "chat 7-day budget", "chat weekly budget"]),
+    a("setting.chat_auto", "let the chat run its small, undoable fixes on its own, on or off", &["chat auto", "chat auto fixes", "chat fixes on its own"]),
 ];
 
 /// The setting of an action, or of a key.
@@ -529,6 +535,9 @@ impl Backend for Real {
             "max_7d" => Value::Pct(caps.max_7d_pct),
             "max_tokens_5h" => Value::Tokens(caps.max_tokens_5h),
             "max_tokens_7d" => Value::Tokens(caps.max_tokens_7d),
+            "chat_budget_5h" => Value::Tokens(crate::control::chat_settings().budget_5h),
+            "chat_budget_7d" => Value::Tokens(crate::control::chat_settings().budget_7d),
+            "chat_auto" => Value::Switch(crate::control::chat_settings().auto),
             other => anyhow::bail!("no setting {other}"),
         })
     }
@@ -536,6 +545,16 @@ impl Backend for Real {
     fn set(&self, s: &Setting, v: &Value) -> anyhow::Result<()> {
         if let Some(w) = write_of(s, v) {
             return crate::settings_view::apply(w);
+        }
+        let chat = crate::control::chat_settings();
+        let chat = match (s.key(), *v) {
+            ("chat_budget_5h", Value::Tokens(n)) => Some(crate::control::ChatSettings { budget_5h: n, ..chat }),
+            ("chat_budget_7d", Value::Tokens(n)) => Some(crate::control::ChatSettings { budget_7d: n, ..chat }),
+            ("chat_auto", Value::Switch(on)) => Some(crate::control::ChatSettings { auto: on, ..chat }),
+            _ => None,
+        };
+        if let Some(chat) = chat {
+            return crate::control::set_chat_settings(&chat);
         }
         let mut caps = crate::jazari::limits::caps();
         match (s.key(), *v) {
@@ -675,6 +694,18 @@ pub(crate) mod tests {
         assert!(asks("setting.disk_guard", "off") && !asks("setting.disk_guard", "on"));
         assert!(asks("setting.max_5h", "85%") && !asks("setting.max_5h", "60%"), "a higher cap is looser");
         assert!(asks("setting.desk", "today") && !asks("setting.desk", "on"));
+    }
+
+    #[test]
+    fn a_bigger_chat_budget_or_chat_auto_on_asks_for_touch_id() {
+        let b = Fake::with(&[("setting.chat_budget_5h", Value::Tokens(Some(400_000))), ("setting.chat_budget_7d", Value::Tokens(Some(1_500_000))), ("setting.chat_auto", Value::Switch(false))]);
+        let asks = |name: &str, value: &str| needs_presence(spec(name), &args(&[("value", value)]), NOW, Some(&b));
+        assert!(asks("setting.chat_budget_5h", "1M") && asks("setting.chat_budget_5h", "off"));
+        assert!(!asks("setting.chat_budget_5h", "200k"), "a smaller budget is stricter");
+        assert!(asks("setting.chat_budget_7d", "2M") && !asks("setting.chat_budget_7d", "1M"));
+        assert!(asks("setting.chat_auto", "on") && !asks("setting.chat_auto", "off"));
+        let (spec, args) = parse_line("/setting chat_budget_5h 300k").unwrap().unwrap();
+        assert_eq!(apply(&b, spec, &args, NOW).unwrap(), "Chat budget per 5 hours: 400k → 300k.");
     }
 
     #[test]

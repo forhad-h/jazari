@@ -883,6 +883,7 @@ impl Store {
         // The saved Telegram bot beside each stored message id.
         add_bot_columns(&conn)?;
         conn.execute_batch(STATUS_TRIGGER)?;
+        conn.execute_batch(crate::control::memory::SCHEMA)?;
         Ok(Store { conn })
     }
 
@@ -1600,6 +1601,13 @@ impl Store {
             |r| r.get(0),
         )?;
         Ok(n.max(0) as u64)
+    }
+
+    /// The tokens of jazari's own model calls of one kind (such as `control`) since `t`, on every
+    /// Claude token. Cached reads are not counted.
+    pub fn host_tokens_since(&self, kind: &str, t: f64) -> anyhow::Result<i64> {
+        let n: i64 = self.conn.query_row("SELECT COALESCE(SUM(MAX(input, 0) + MAX(output, 0)), 0) FROM host_calls WHERE kind = ?1 AND at >= ?2", params![kind, t], |r| r.get(0))?;
+        Ok(n.max(0))
     }
 
     /// A task's worker runs, oldest first.
