@@ -20,6 +20,7 @@
 // Until the dashboard, the Build chat and Telegram call the engine, only tests use its API.
 #![allow(dead_code)]
 
+pub mod auto;
 pub mod brain;
 pub mod shape;
 pub mod snapshot;
