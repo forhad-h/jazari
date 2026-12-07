@@ -262,18 +262,31 @@ pub fn say_engine(store: &Store, id: i64, text: &str, now: f64, engine: Engine, 
 }
 
 /// The engine's proposals as ways to settle: each one whose action is a build command line that
-/// parses as a real command. A settle command keeps the rules of [`canonical`]. The others, such
-/// as a message to a session, are named for the dashboard's input field.
+/// parses as a real command of the same name. The line is made from the action's own details
+/// only. A button can reach Telegram, so it keeps only a command that Telegram may run, and never
+/// one that the model may not propose, nor a decision (approve or deny). A settle command keeps
+/// the rules of [`canonical`]. The others, such as a message to a session, are named for the
+/// dashboard's input field.
 fn engine_settles(asks: &[crate::control::shape::Ask], thread: &Thread, ctx: &Ctx, waiting: &[i64]) -> (Vec<Settle>, Vec<String>) {
-    use crate::request::registry;
+    use crate::request::{gate, registry};
     let (mut settle, mut elsewhere): (Vec<Settle>, Vec<String>) = (Vec::new(), Vec::new());
     for ask in asks {
         let p = &ask.propose;
-        let line = registry::find(&p.action).map(|spec| registry::same_as(spec, &p.args)).filter(|l| l.starts_with('/'));
-        let command = line.and_then(|l| {
+        let line = registry::find(&p.action)
+            .filter(|spec| crate::instruct::telegram_may(spec.name).is_ok())
+            .map(|spec| {
+                let own: crate::request::Args = p.args.iter().filter(|(k, _)| spec.slots.iter().chain(spec.extra).any(|s| s.key() == k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+                (spec, own)
+            })
+            .filter(|(spec, own)| gate::group(spec, own, gate::Tier::One) != Some(gate::Group::Never))
+            .map(|(spec, own)| (spec.name, registry::same_as(spec, &own)))
+            .filter(|(_, l)| l.starts_with('/'));
+        let command = line.and_then(|(name, l)| {
             let cmd = commands::parse(&l, ctx);
             match cmd {
-                Command::Unknown(_) | Command::HostOnly | Command::Plain(_) | Command::Confirm { .. } => None,
+                Command::Unknown(_) | Command::HostOnly | Command::Plain(_) | Command::Confirm { .. } | Command::Decide { .. } => None,
+                // A command that Telegram refuses with these details, such as setting the plan.
+                c if c.spec().is_none_or(|s| s.name != name) || c.scope() != commands::Scope::Both => None,
                 c if settles(&c) => canonical(&c, thread, waiting),
                 _ => Some(one_line(&l)),
             }
@@ -725,6 +738,25 @@ mod tests {
         assert!(memory.contains("```untrusted\nWhich provider?") && memory.contains("Founder: which one?"), "the task and the discussion: {memory}");
         assert!(!memory.contains("and now?"), "the question comes once, after the memory");
         assert_eq!(turns(&s, id).unwrap().last().unwrap().settle, turn.settle, "the buttons are stored with the turn");
+    }
+
+    #[test]
+    fn an_engine_settle_never_approves_denies_or_runs_a_line_arg() {
+        use crate::control::shape::Answer;
+        let (s, t) = shop();
+        let thread = Thread { id: 1, product: "shop".into(), task: Some(t), title: String::new(), status: "open".into(), updated: 0.0 };
+        let ctx = Ctx { products: vec!["shop".into()], current: Some("shop".into()) };
+        let reply = json!({"state": "x", "asks": [
+            {"question": "Switch to shop?", "propose": {"action": "use", "args": {"product": "shop", "line": "/approve 14"}, "why": "x"}},
+            {"question": "Pause #3?", "propose": {"action": "cancel", "args": {"task": 3, "line": "/cancel 3"}, "why": "x"}},
+            {"question": "Approve it?", "propose": {"action": "approve", "args": {"task": t}, "why": "x"}},
+            {"question": "Deny it?", "propose": {"action": "deny", "args": {"task": t}, "why": "x"}},
+            {"question": "Set the plan?", "propose": {"action": "plan", "args": {"plan": "max20"}, "why": "x"}}
+        ]});
+        let answer = Answer::from_model(&reply, &crate::control::proposable(&crate::request::From::Dashboard));
+        let (settle, _) = engine_settles(&answer.asks, &thread, &ctx, &waiting(&s).unwrap());
+        let commands: Vec<&str> = settle.iter().map(|s| s.command.as_str()).collect();
+        assert_eq!(commands, ["/use shop", "/cancel 3"], "only the spec's own details, and only what Telegram may run");
     }
 
     #[test]
