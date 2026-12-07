@@ -583,6 +583,9 @@ pub fn confirm_with_code(store: &Store, id: i64, c: &Code, now: f64) -> anyhow::
         if let Some(why) = phone_forbidden(&m.text, approval.as_deref()) {
             return Ok(Err(why));
         }
+        if let Err(why) = telegram_may(m.text.split_whitespace().next().unwrap_or("")) {
+            return Ok(Err(why));
+        }
     }
     let pending = crate::totp::Pending { id: format!("M{id}"), expires: m.expires.unwrap_or(0.0) };
     if now >= pending.expires {
@@ -689,6 +692,69 @@ pub fn phone_refusal(store: &Store, now: f64) -> anyhow::Result<Option<String>> 
     } else {
         None
     })
+}
+
+// ---------- what Telegram may act on ----------
+
+/// What an instruction acts on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// It only shows something.
+    Read,
+    /// jazari's sandbox work: products, tasks, workers, their questions and approvals, the
+    /// supervisor.
+    Sandbox,
+    /// The lock of Telegram control itself. It only takes power away.
+    Lock,
+    /// A session that the founder started by hand.
+    Session,
+    /// Anything else on this computer: settings, the guards, the disk, apps, accounts.
+    Host,
+}
+
+/// The commands that only show something.
+const TELEGRAM_READ: &[&str] = &["help", "status", "products", "tasks", "ask", "threads", "messages", "limits", "prefs", "plan"];
+/// The commands that act only on jazari's sandbox work.
+const TELEGRAM_SANDBOX: &[&str] = &[
+    "use", "new", "idea", "task", "job", "run", "answer", "approve", "deny", "accept", "ignore", "cancel", "retry", "top", "pause_task", "resume_task", "discuss", "done", "feedback", "prefer",
+    "forget", "mode", "autoanswer", "ci", "pause", "resume",
+];
+
+/// The reply when Telegram asks for something outside jazari's sandbox.
+pub const SANDBOX_ONLY: &str = "From Telegram, jazari acts only on its own sandbox work: products, tasks, workers and the supervisor. Do this at your computer.";
+
+/// What an action or a command acts on, by its name: a build command (`approve`, `/approve`,
+/// `auto-answer`) or a request action (`session.stop`, `setting.usage_block`). A name that no
+/// list knows acts on the host, so a new command stays out of Telegram until it is listed.
+pub fn scope_of(name: &str) -> Scope {
+    let norm = |s: &str| s.trim().trim_start_matches('/').to_ascii_lowercase().replace(['-', '_'], "");
+    let n = norm(name);
+    let listed = |list: &[&str]| list.iter().any(|c| norm(c) == n);
+    if name.starts_with("session.") {
+        Scope::Session
+    } else if listed(TELEGRAM_READ) {
+        Scope::Read
+    } else if listed(TELEGRAM_SANDBOX) {
+        Scope::Sandbox
+    } else if n == "lock" {
+        Scope::Lock
+    } else {
+        Scope::Host
+    }
+}
+
+/// The founder's rule for Telegram: an instruction from Telegram is valid only for the sandbox
+/// inside jazari. It may act on jazari's products, tasks, workers, their questions and approvals,
+/// and the supervisor, and it may lock Telegram control. It never acts on a session that the
+/// founder started by hand, and never on the computer outside the sandbox. Every Telegram path
+/// asks this: the request layer's gate, the build commands, the buttons, the confirmation of a
+/// session's request, and the card that asks to close apps.
+pub fn telegram_may(name: &str) -> Result<(), String> {
+    match scope_of(name) {
+        Scope::Read | Scope::Sandbox | Scope::Lock => Ok(()),
+        Scope::Session => Err(crate::jazari::commands::HOST_ONLY.into()),
+        Scope::Host => Err(SANDBOX_ONLY.into()),
+    }
 }
 
 /// What Telegram says to every instruction while control is locked.

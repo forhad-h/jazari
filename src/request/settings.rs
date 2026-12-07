@@ -127,7 +127,7 @@ pub const ACTIONS: &[ActionSpec] = &[
     a("setting.auto_clean", "turn auto-clean tier A on or off", &["auto clean tier a", "auto-clean tier a", "automatic cleanup tier a"]),
     a("setting.auto_clean_b", "turn auto-clean tier B on or off", &["auto clean tier b", "auto-clean tier b", "automatic cleanup tier b"]),
     a("setting.auto_clean_from", "start auto-clean at the warning or the notice level", &["auto clean starts", "auto-clean level", "auto clean from"]),
-    a("setting.focus_auto", "ask in Telegram to close apps when memory is low, on or off", &["ask to close apps", "close apps", "focus auto"]),
+    a("setting.focus_auto", "tell you in Telegram which apps to close when memory is low, on or off", &["ask to close apps", "close apps", "focus auto"]),
     a("setting.auto_switch", "switch to the next Claude token when a window is full, on or off", &["auto switch", "auto-switch tokens", "switch tokens"]),
     a("setting.desk", "desk hours: off, on, today (an override until today's end) or always", &["desk hours", "desk", "office hours", "desk override"]),
     a("setting.max_5h", "cap jazari's share of the 5-hour window, a percent, or off", &["5-hour cap", "5h cap", "five hour cap", "cap 5h"]),

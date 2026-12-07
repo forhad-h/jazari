@@ -391,17 +391,16 @@ app with unsaved work asks you to save, and it stays open.
 ```sh
 jazari watch focus                    # at the terminal: list the apps with their memory, and choose which to close
 jazari watch focus --list             # only list them
-jazari watch focus --telegram         # ask on Telegram instead (a session that runs `jazari watch focus` always asks there)
-jazari watch focus --auto on          # ask on Telegram by itself when memory reaches the strained level (off by default)
+jazari watch focus --telegram         # tell you on Telegram instead (a session that runs `jazari watch focus` always does)
+jazari watch focus --auto on          # tell you on Telegram by itself when memory reaches the strained level (off by default)
 jazari watch focus --keep "Spotify"   # never offer this app; --unkeep takes it off the list
 jazari watch focus --reopen "Google Chrome"   # open an app again that jazari closed
 ```
 
-The Telegram question is one message with a button for each app, and "Close all" and "Not now".
-A tap on an app closes only that app. Then the same message changes to show the result. jazari
-sends no other message about it. If you do not answer in 10 minutes, nothing closes. jazari asks at
-most once in 60 minutes. The Telegram bridge must run (`jazari build bridge`), because it sends
-the question and reads your taps.
+In Telegram, the message lists the apps and their memory, and it has no buttons. An instruction
+from Telegram acts only on jazari's sandbox work, and closing an app acts on your computer. So you
+close apps at the computer, with `jazari watch focus`. jazari sends this message at most once in
+60 minutes. The Telegram bridge must run (`jazari build bridge`), because it sends the message.
 
 jazari never offers these apps:
 

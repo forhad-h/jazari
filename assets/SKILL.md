@@ -128,7 +128,7 @@ jazari build reports [--product <name>]  # every report, newest first
 ```sh
 jazari watch system --format json        # ok, concerns, disk (used_pct, free_gb, level), memory (used_pct, available_gib, swap_used_gib), cpu (used_pct, load, cores)
 jazari watch system --wait               # returns once memory and CPU have room (or fails after 110 s; run it again)
-jazari watch focus                       # from a session: asks the user on Telegram which apps to close to free memory (macOS)
+jazari watch focus                       # from a session: tells the user on Telegram which apps to close to free memory; the user closes them at the computer (macOS)
 jazari watch focus --reopen "<app>"      # opens an app again that jazari closed, when the work needs it
 jazari watch disk --format json          # every volume in use, the levels, the guard, the watcher, ballast and phone notifications
 ```

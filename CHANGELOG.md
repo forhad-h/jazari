@@ -47,6 +47,8 @@ GitHub release. Keep each bullet to one short line.
 - On a session's screen the image goes to the session; elsewhere it goes to Claude in the conversation
 - At your computer, a request that you typed exactly, such as `stop this` or `cancel task 12`, runs without a second y/n; `ctrl+x` and `S` still ask
 - A second high-risk request from a session within 2 minutes waits in the Build view, where `y` confirms it, instead of being refused
+- Telegram acts only on jazari's sandbox work: never on a session that you started, and never on your computer outside the sandbox
+- The Telegram message about closing apps now only lists them: close them at your computer with `jazari watch focus`
 - At the usage block, jazari now refuses only heavy work: builds, test runs, installs, containers, new subagents and web research. Small steps go on until the handoff reserve; then only reading, searching and the handoff run
 - `jazari watch usage-guard --reserve <points>` sets the handoff reserve (default 1 point, plus 3 minutes of use at the current rate); also in Settings
 - A limit reset on claude.ai ends the usage block at the next status line report, and sessions that stopped at the limit go on without waiting for the old reset time

@@ -55,9 +55,13 @@ Scope: jazari 1.1, the `watch` and `build` parts, on a developer's own machine.
 - Windows has no private socket, so messages there are always "not confirmed".
 - A program that starts jazari outside any Claude session still passes the peer check. The check is a
   second layer, not the only one.
-- Telegram never controls a session that the founder started by hand. Since the decision of
-  2026-12-07, Telegram can confirm a builder request that such a session made, only as described
-  above.
+- An instruction from Telegram is valid only for the sandbox inside jazari: products, tasks,
+  workers, their questions and approvals, and the supervisor, plus the lock of Telegram control.
+  It never acts on a session that the founder started by hand, and never on the computer outside
+  the sandbox: no setting, guard, disk cleanup, account or app to close. `instruct::telegram_may`
+  holds this rule as an allow list, and every Telegram path asks it, so a new command stays out of
+  Telegram until the list names it. Telegram can confirm a builder request that a session made,
+  only as described above, because that request runs only builder commands.
 - Any program that runs as the same user can read the authenticator key: on macOS with the
   `security` tool, on Linux and Windows from its file. So at the computer a code proves little on its
   own. In Telegram it counts only with the PIN, the paired chat and away mode.

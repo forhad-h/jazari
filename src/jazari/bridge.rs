@@ -295,6 +295,16 @@ pub fn serve_once<T: Transport>(bot: &Bot<T>, chat: i64, offset: Option<i64>, op
             continue;
         }
         if let Some(cb) = &u.callback {
+            // A tap on the card about closing apps. Closing an app acts on the computer outside
+            // the sandbox, so Telegram may not do it (`instruct::telegram_may`).
+            if crate::focus::parse_tap(&u.text).is_some()
+                && let Err(why) = crate::instruct::telegram_may(CLOSE_APPS)
+            {
+                bot.answer_button_saying(cb, &why);
+                ledger::understood(store, id, "command", None, None, now)?;
+                ledger::ignored(store, id, &why, now)?;
+                continue;
+            }
             // A tap on the card that asks to close apps: the card itself shows the result.
             if let Some((code, tap)) = crate::focus::parse_tap(&u.text) {
                 bot.answer_button(cb);
@@ -960,6 +970,22 @@ pub fn focus_round<T: Transport>(bot: &Bot<T>, chat: i64, ops: &dyn Ops, now: f6
     Ok(())
 }
 
+/// The action name of closing apps, for the rule of what Telegram may do.
+const CLOSE_APPS: &str = "focus.close";
+
+/// The card about closing apps, as Telegram shows it. Telegram may not close an app, so the card
+/// has no buttons and says where to do it.
+fn focus_card(r: &Request) -> (String, Vec<Vec<(String, String)>>) {
+    let (text, rows) = r.card();
+    if crate::instruct::telegram_may(CLOSE_APPS).is_ok() {
+        return (text, rows);
+    }
+    if rows.is_empty() {
+        return (text, rows);
+    }
+    (format!("{text}\n\nClose apps at your computer: `jazari watch focus` asks which ones."), Vec::new())
+}
+
 /// The card's buttons as Telegram's `reply_markup`.
 fn card_markup(rows: &[Vec<(String, String)>]) -> String {
     let rows: Vec<Vec<serde_json::Value>> = rows.iter().map(|row| row.iter().map(|(label, data)| serde_json::json!({ "text": label, "callback_data": data })).collect()).collect();
@@ -968,7 +994,7 @@ fn card_markup(rows: &[Vec<(String, String)>]) -> String {
 
 /// Sends the card and returns its message id, so later edits can change it.
 fn send_card<T: Transport>(bot: &Bot<T>, chat: i64, r: &Request) -> anyhow::Result<i64> {
-    let (text, rows) = r.card();
+    let (text, rows) = focus_card(r);
     let params = [("chat_id", chat.to_string()), ("text", super::telegram::redact(&text)), ("reply_markup", card_markup(&rows))];
     let sent = bot.transport.call("sendMessage", &params, 0)?;
     sent["message_id"].as_i64().ok_or_else(|| anyhow::anyhow!("Telegram sent no message id"))
@@ -977,7 +1003,7 @@ fn send_card<T: Transport>(bot: &Bot<T>, chat: i64, r: &Request) -> anyhow::Resu
 /// Shows the request's current state on its card. A failed edit only leaves the old card.
 fn edit_card<T: Transport>(bot: &Bot<T>, chat: i64, r: &Request) {
     let Some(id) = r.message else { return };
-    let (text, rows) = r.card();
+    let (text, rows) = focus_card(r);
     let params = [("chat_id", chat.to_string()), ("message_id", id.to_string()), ("text", super::telegram::redact(&text)), ("reply_markup", card_markup(&rows))];
     if let Err(e) = bot.transport.call("editMessageText", &params, 0) {
         eprintln!("[jazari] couldn't update the card: {e}");
@@ -1390,7 +1416,7 @@ mod tests {
     }
 
     #[test]
-    fn the_close_apps_card_is_sent_once_and_taps_edit_it() {
+    fn the_close_apps_card_only_lists_the_apps_and_a_tap_closes_nothing() {
         use crate::focus::tests::{Fake as Machine, app};
         let mut front = app("Xcode", "com.apple.dt.Xcode", 2.0);
         front.front = true;
@@ -1408,31 +1434,18 @@ mod tests {
         assert_eq!(calls[0].0, "sendMessage");
         let (text, data) = card_of(&calls[0]);
         assert!(text.contains("Close apps to free about 1.7 GB?") && !text.contains("Xcode"), "{text}");
-        assert_eq!(data, ["fc:7f3a9c21:0", "fc:7f3a9c21:1", "fc:7f3a9c21:2", "fc:7f3a9c21:all", "fc:7f3a9c21:no"]);
+        assert!(text.contains("Close apps at your computer: `jazari watch focus`"), "{text}");
+        assert!(data.is_empty(), "Telegram may not close an app, so the card has no buttons: {data:?}");
         assert_eq!(ops.focus.borrow().as_ref().unwrap().message, Some(55));
 
-        // A tap from another chat, an old card's code, then Spotify's button twice.
+        // A tap from an old copy of the card closes nothing: closing an app is outside the sandbox.
         bot.transport.calls.borrow_mut().clear();
-        bot.transport.replies.borrow_mut().push(json!([tap(1, 999, "fc:7f3a9c21:1"), tap(2, 42, "fc:00000000:1"), tap(3, 42, "fc:7f3a9c21:1"), tap(4, 42, "fc:7f3a9c21:1")]));
+        bot.transport.replies.borrow_mut().push(json!([tap(3, 42, "fc:7f3a9c21:1"), tap(4, 42, "fc:7f3a9c21:all")]));
         serve_once(&bot, 42, None, &ops, &Store::memory(), &mut |_| {}).unwrap();
-        assert_eq!(ops.machine.borrow().as_ref().unwrap().quits, ["com.spotify.client"], "only Spotify, once");
+        assert!(ops.machine.borrow().as_ref().unwrap().quits.is_empty(), "nothing closed");
         let calls = bot.transport.calls.borrow().clone();
-        assert!(!calls.iter().any(|c| c.0 == "sendMessage"), "a tap sends no new message");
-        let edits: Vec<_> = calls.iter().filter(|c| c.0 == "editMessageText").collect();
-        assert_eq!(edits.len(), 1);
-        assert!(edits[0].1.contains(&("message_id".into(), "55".into())));
-        let (text, data) = card_of(edits[0]);
-        assert!(text.contains("✅ Spotify closed."), "{text}");
-        assert_eq!(data, ["fc:7f3a9c21:0", "fc:7f3a9c21:2", "fc:7f3a9c21:all", "fc:7f3a9c21:no"]);
-
-        // No more answers: after 10 minutes the card loses its buttons and nothing else closes.
-        bot.transport.calls.borrow_mut().clear();
-        focus_round(&bot, 42, &ops, 1000.0 + crate::focus::ANSWER_SECS).unwrap();
-        let calls = bot.transport.calls.borrow().clone();
-        assert_eq!(calls.len(), 1);
-        let (text, data) = card_of(&calls[0]);
-        assert!(text.contains("No answer in 10 minutes") && data.is_empty(), "{text}");
-        assert_eq!(ops.machine.borrow().as_ref().unwrap().quits.len(), 1);
+        assert!(!calls.iter().any(|c| c.0 == "sendMessage" || c.0 == "editMessageText"), "{calls:?}");
+        assert!(calls.iter().any(|c| c.0 == "answerCallbackQuery" && c.1.iter().any(|(_, v)| v.contains("sandbox"))), "the tap says why: {calls:?}");
     }
 
     #[test]

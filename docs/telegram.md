@@ -232,10 +232,12 @@ Before anything is sent, credentials are replaced with `[redacted]`:
 
 ### Requests from your sessions, and a lost phone
 
-Telegram never acts on a Claude Code session that you started yourself. It can't send such a
-session a message, stop or interrupt it, answer its prompt or approve its request for it. It
-also can't change a setting that such a session feels, such as a guard or a block. Each of these
-gets the reply that sessions are controlled only at your computer.
+An instruction from Telegram acts only on jazari's sandbox: its products, tasks and workers,
+their questions and approvals, and the supervisor. It can also lock Telegram control. It never
+acts on a Claude Code session that you started yourself: no message, stop, interrupt, prompt
+answer or approval for it. It also never acts on the computer outside the sandbox: no setting,
+guard, disk cleanup, account, or app to close. jazari checks this rule in one place for every
+Telegram path, and a command that the rule doesn't list stays out of Telegram.
 
 A Claude Code session that you linked can ask for a high-risk step, such as an approval. On a
 computer with Touch ID or the password dialog, that dialog confirms it at once. Telegram can confirm

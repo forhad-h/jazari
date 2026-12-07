@@ -76,6 +76,10 @@ pub fn allowed(spec: &ActionSpec, from: &From) -> Result<(), String> {
     if !reach_ok {
         return Err(unreachable(spec, from));
     }
+    // The founder's rule: from Telegram, only jazari's sandbox work (`instruct::telegram_may`).
+    if *from == From::Telegram {
+        crate::instruct::telegram_may(spec.name)?;
+    }
     // A pipe, a command line with no terminal, and a session run only reads.
     let unattended = matches!(from, From::Shell { tty: false } | From::Cli { tty: false } | From::Session(_));
     if unattended && spec.risk != Risk::Read && spec.run != Run::Help {
@@ -136,6 +140,7 @@ mod tests {
     use super::super::registry::{self, ACTIONS};
     use super::*;
     use crate::jazari::commands::{self, Scope};
+    use crate::jazari::commands::Scope as Scope_;
 
     fn args(pairs: &[(&str, &str)]) -> Args {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
@@ -165,6 +170,37 @@ mod tests {
         }
         for s in commands::SPECS.iter().filter(|s| s.scope != Scope::Both) {
             assert!(allowed(registry::find(s.name).unwrap(), &From::Telegram).is_err(), "/{}", s.name);
+        }
+    }
+
+    /// The founder's rule: an instruction from Telegram is valid only for the sandbox inside
+    /// jazari. Every command that Telegram reaches is listed as a read, sandbox work or the lock;
+    /// every other command and every dashboard, session or setting action is refused there.
+    #[test]
+    fn telegram_reaches_only_the_sandbox() {
+        use crate::instruct::{Scope, SANDBOX_ONLY, scope_of, telegram_may};
+        for s in commands::SPECS.iter() {
+            let scope = scope_of(s.name);
+            if s.scope == Scope_::Both {
+                assert!(matches!(scope, Scope::Read | Scope::Sandbox | Scope::Lock), "/{} reaches Telegram, so the rule must list it: {scope:?}", s.name);
+            } else {
+                assert_eq!(scope, Scope::Host, "/{} works only at the computer", s.name);
+            }
+        }
+        for a in ACTIONS.iter() {
+            let ok = allowed(a, &From::Telegram).is_ok();
+            assert_eq!(ok, matches!(scope_of(a.name), Scope::Read | Scope::Sandbox | Scope::Lock) && a.reach == Reach::All, "{}", a.name);
+            if matches!(a.run, Run::Window | Run::Setting) {
+                assert!(!ok, "{} acts on the dashboard or the computer", a.name);
+            }
+        }
+        assert_eq!(scope_of("session.stop"), Scope::Session);
+        assert_eq!(telegram_may("session.message"), Err(commands::HOST_ONLY.into()));
+        for host in ["setting.disk_guard", "clean", "claude", "telegram", "add", "focus.close", "a-command-from-next-year"] {
+            assert_eq!(telegram_may(host), Err(SANDBOX_ONLY.into()), "{host}");
+        }
+        for sandbox in ["/approve", "auto-answer", "pause_task", "/run", "lock", "status"] {
+            assert!(telegram_may(sandbox).is_ok(), "{sandbox}");
         }
     }
 

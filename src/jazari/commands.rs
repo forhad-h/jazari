@@ -869,6 +869,11 @@ fn run(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> Result<St
             }
             _ => {}
         }
+        // The founder's rule: from Telegram, only jazari's sandbox work. A command with no row
+        // (an unknown one) is refused below with its own reason.
+        if let Some(s) = cmd.spec() {
+            crate::instruct::telegram_may(s.name)?;
+        }
     }
     // A settle command that a discussion offered settles that discussion once it ran.
     let settling = discuss::settles(&cmd).then(|| cmd.clone());
@@ -995,6 +1000,18 @@ fn plain(text: &str, surface: Surface, ops: &dyn Ops) -> Reply {
         Ok(key) => Reply { text: question, buttons: buttons.iter().map(|(label, choice)| (label.to_string(), format!("/confirm {key} {choice}"))).collect(), failed: false },
         Err(e) => Err::<String, String>(format!("Couldn't: {e}")).into(),
     };
+    // The founder's rule: from Telegram, only jazari's sandbox work.
+    let name = match v.kind {
+        Kind::Feedback => "feedback",
+        Kind::Answer => "answer",
+        Kind::Idea => "idea",
+        _ => "ask",
+    };
+    if surface == Surface::Telegram
+        && let Err(why) = crate::instruct::telegram_may(name)
+    {
+        return Err::<String, String>(why).into();
+    }
     match (v.kind, &product, v.task) {
         (Kind::Feedback, p, _) => {
             let p = p.clone().unwrap_or_else(|| "all".into());
@@ -1057,6 +1074,18 @@ fn confirm(key: &str, choice: &str, surface: Surface, ops: &dyn Ops) -> Reply {
         Ok(None) => return "That choice is too old or was already used. Send the message again.".to_string().into(),
         Err(e) => return Err::<String, String>(format!("Couldn't: {e}")).into(),
     };
+    // The founder's rule: from Telegram, only jazari's sandbox work. "run" and "request" check
+    // their own command where it runs.
+    let name = match choice {
+        "question" => "ask",
+        "no" | "run" | crate::request::paths::CHOICE => "status",
+        other => other,
+    };
+    if surface == Surface::Telegram
+        && let Err(why) = crate::instruct::telegram_may(name)
+    {
+        return Err::<String, String>(why).into();
+    }
     match (choice, held.task, held.product.as_deref()) {
         ("no", ..) => "OK. Nothing was sent.".to_string().into(),
         // The founder's own words, confirmed with a tap: a typed answer, so it can teach a preference.
