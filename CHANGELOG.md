@@ -5,6 +5,11 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- A session now asks you before it runs `jazari build approve`, `answer`, `accept`, `retry`, `task`, `idea`, `new`, `job`, `mode` or `auto-answer`
+- In the `bypassPermissions` and `dontAsk` modes, where no question would show, jazari refuses those commands from a session
+
+## Unreleased
+
 - At the usage block, jazari now refuses only heavy work: builds, test runs, installs, containers, new subagents and web research. Small steps go on until the handoff reserve; then only reading, searching and the handoff run
 - `jazari watch usage-guard --reserve <points>` sets the handoff reserve (default 1 point, plus 3 minutes of use at the current rate); also in Settings
 - A limit reset on claude.ai ends the usage block at the next status line report, and sessions that stopped at the limit go on without waiting for the old reset time

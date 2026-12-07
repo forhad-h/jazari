@@ -655,6 +655,15 @@ It removes caches, changes settings and updates itself. Every one of those goes 
   without asking: reading status,
   `say`, `tell` with a message, a handoff of its own session, `jazari watch clean --tier-a`,
   `jazari install` and any command with `--help` or `-h`.
+- **Builder commands ask too.** A session also asks you before it runs a `jazari build` command
+  that changes the builder's work. These commands are `approve`, `accept`, `answer`, `retry`,
+  `task`, `idea`, `new`, and `job`, `mode` or `auto-answer` with a value. The build shell and the Build view ask for
+  Touch ID for the same commands. `deny`, `cancel` and the reads run without asking, because they
+  only stop work or only show it.
+- **No question, no run.** In the `bypassPermissions` and `dontAsk` permission modes, Claude Code
+  might run a call without showing you the question. So jazari refuses those builder commands in
+  these two modes, and the build shell (`jazari build` with no command) as well. Run the command
+  yourself in a terminal, or use the build shell or the dashboard.
 - **Install and uninstall.** Earlier versions asked before a session ran `jazari install`, because it
   edits `~/.claude/settings.json`. That prompt is gone. `install` only adds or refreshes jazari's own
   hooks and keeps all other settings, and the prompt stopped autonomous work while it waited for you.

@@ -525,7 +525,7 @@ pub fn hook_check(raw: &Value) -> Option<String> {
     let input = &raw["tool_input"];
     let data = [crate::data_dir()];
     match raw["tool_name"].as_str()? {
-        "Bash" => command_check(input["command"].as_str()?, &data, raw["cwd"].as_str().map(Path::new)),
+        "Bash" => command_check(input["command"].as_str()?, &data, raw["cwd"].as_str().map(Path::new)).map(|f| f.reason),
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
             let path = input["file_path"].as_str().or(input["notebook_path"].as_str())?;
             in_data(&resolved(Path::new(path), raw["cwd"].as_str().map(Path::new)), &data)
@@ -533,6 +533,26 @@ pub fn hook_check(raw: &Value) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// The refusal for a `jazari build` command that changes the builder's work, in a permission mode
+/// where Claude Code may run the call without showing the user a prompt: `bypassPermissions`
+/// (which Claude Code does not document for a hook's question) and `dontAsk` (which turns every
+/// question into a refusal). Then jazari refuses the call itself, with its reason, and never lets
+/// it through without the user's yes.
+pub fn hook_refusal(raw: &Value) -> Option<String> {
+    if raw["tool_name"] != "Bash" || !matches!(raw["permission_mode"].as_str(), Some("bypassPermissions" | "dontAsk")) {
+        return None;
+    }
+    let found = command_check(raw["tool_input"]["command"].as_str()?, &[crate::data_dir()], raw["cwd"].as_str().map(Path::new))?;
+    found.builder.then(|| format!("{} In this permission mode Claude Code shows no question, so jazari refuses it. Run the command yourself in a terminal, or use the build shell or the dashboard.", found.reason))
+}
+
+/// Why a shell command needs the user's yes, and whether it is a `jazari build` command that
+/// changes the builder's work.
+struct Finding {
+    reason: String,
+    builder: bool,
 }
 
 /// Where `path` really leads: relative to `cwd`, with `.` and `..` removed (as Node, which runs
@@ -560,7 +580,7 @@ fn resolved(path: &Path, cwd: Option<&Path>) -> PathBuf {
 }
 
 /// The reason to ask about a shell command, if any.
-fn command_check(cmd: &str, data: &[PathBuf], cwd: Option<&Path>) -> Option<String> {
+fn command_check(cmd: &str, data: &[PathBuf], cwd: Option<&Path>) -> Option<Finding> {
     // A jazari command counts only where the shell runs it: text in quotes or in a here-document
     // (a PR body, a commit message) only mentions it. When the command can't be read with
     // certainty (an unclosed quote), every word counts, as before.
@@ -583,11 +603,14 @@ fn command_check(cmd: &str, data: &[PathBuf], cwd: Option<&Path>) -> Option<Stri
         // `jazari build` with no command opens the build shell, which reads commands from its
         // input: `echo /pause 1d | jazari build` would pause jazari. A redirect is not a command.
         if build && words.get(at + 1).is_none_or(|w| !w.starts_with(|c: char| c.is_ascii_alphabetic() || c == '-')) {
-            return Some("[jazari] `jazari build` with no command opens the build shell, which can pause or resume jazari and set the plan. jazari asks you before a session does that. Run the one command instead, for example `jazari build status`.".into());
+            let reason = "[jazari] `jazari build` with no command opens the build shell, which can pause or resume jazari and set the plan. jazari asks you before a session does that. Run the one command instead, for example `jazari build status`.".into();
+            return Some(Finding { reason, builder: true });
         }
         let Some(sub) = words.get(at + 1) else { continue };
-        if let Some(what) = acting(sub, &words[at + 2..]) {
-            return Some(format!("[jazari] `jazari {sub}` here {what}. jazari asks you before a session does that."));
+        let builder = if build { build_acting(sub, &words[at + 2..]) } else { None };
+        if let Some(what) = builder.or_else(|| acting(sub, &words[at + 2..])) {
+            let reason = format!("[jazari] `jazari {sub}` here {what}. jazari asks you before a session does that.");
+            return Some(Finding { reason, builder: builder.is_some() });
         }
     }
     let named = |text: &str| text.contains(".jazari") || data.iter().any(|d| !d.as_os_str().is_empty() && text.contains(&*d.to_string_lossy()));
@@ -600,7 +623,7 @@ fn command_check(cmd: &str, data: &[PathBuf], cwd: Option<&Path>) -> Option<Stri
         (named(cmd) || cmd.split_whitespace().any(|w| leads_into(w.trim_matches(['"', '\'']), data, cwd, home.as_deref())))
             && writes.iter().any(|w| cmd.contains(w))
     };
-    writes_data.then(|| "[jazari] This command writes to jazari's own data folder, which only jazari writes. jazari asks you first.".to_string())
+    writes_data.then(|| Finding { reason: "[jazari] This command writes to jazari's own data folder, which only jazari writes. jazari asks you first.".into(), builder: false })
 }
 
 /// Whether the word `w` of a command is a path that leads into one of the `data` folders, through
@@ -961,6 +984,27 @@ fn acting(sub: &str, args: &[&str]) -> Option<&'static str> {
     }
 }
 
+/// What a `jazari build` command with these arguments does to the builder's work that needs the
+/// user's yes. The build shell and the Build view ask for Touch ID for the same commands, so a
+/// session that runs them must not skip that step.
+fn build_acting(sub: &str, args: &[&str]) -> Option<&'static str> {
+    if args.iter().take_while(|a| **a != "--").any(|a| matches!(*a, "--help" | "-h")) {
+        return None;
+    }
+    let value = args.iter().any(|a| !a.starts_with('-'));
+    match sub {
+        "approve" => Some("approves a task's deploy, spend or contact request"),
+        "accept" => Some("accepts a proposal from jazari"),
+        "answer" => Some("answers a worker's question in your name"),
+        "retry" => Some("queues a failed or cancelled task again"),
+        "task" | "idea" | "new" => Some("gives the builder new work, which spends usage"),
+        "job" | "run-job" if value => Some("queues a scheduled job as new work, which spends usage"),
+        "mode" if value => Some("changes how a product works (autonomous keeps adding work)"),
+        "auto-answer" | "autoanswer" if value => Some("changes whether jazari answers worker questions on its own"),
+        _ => None,
+    }
+}
+
 /// The hook output that asks the user about a tool call.
 pub fn ask_json(reason: &str, note: Option<&str>) -> Value {
     let mut out = json!({ "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": "ask", "permissionDecisionReason": reason } });
@@ -1239,6 +1283,71 @@ jazari watch system --wait >/dev/null 2>&1; cargo test --locked probe_tmp -- --n
             "cat ~/.jazari/actions.jsonl",
             "cd ~/Projects/jazari && cargo test",
             "ls ~/Projects/jazari/ > files.txt",
+        ] {
+            assert!(!asks(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn build_commands_that_change_builder_work_ask() {
+        for cmd in [
+            "jazari build approve 14",
+            "jazari build accept 3",
+            "jazari build answer 39 Stripe",
+            "jazari build answer 39 'override: ship it'",
+            "jazari build retry 12",
+            "jazari build task shop \"add a cart\"",
+            "jazari build idea a dark mode",
+            "jazari build new shop \"a small shop\"",
+            "jazari build job red-team",
+            "jazari build run-job ux shop",
+            "jazari build mode shop autonomous",
+            "jazari build auto-answer off",
+            "jazari build autoanswer shop on",
+            "cd /tmp && /usr/local/bin/jazari build approve 14",
+        ] {
+            assert!(asks(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_build_command_is_refused_where_no_question_would_show() {
+        let call = |cmd: &str, mode: Option<&str>| {
+            let mut raw = json!({ "tool_name": "Bash", "tool_input": { "command": cmd } });
+            if let Some(m) = mode {
+                raw["permission_mode"] = json!(m);
+            }
+            raw
+        };
+        for mode in ["bypassPermissions", "dontAsk"] {
+            let why = hook_refusal(&call("jazari build approve 14", Some(mode))).expect(mode);
+            assert!(why.contains("approves a task's deploy") && why.contains("refuses"), "{why}");
+            assert!(hook_refusal(&call("jazari build", Some(mode))).is_some(), "the build shell can approve");
+            assert!(hook_refusal(&call("jazari build tasks", Some(mode))).is_none(), "a read");
+            assert!(hook_refusal(&call("jazari watch pause --for 1d", Some(mode))).is_none(), "not a builder command");
+        }
+        for mode in [None, Some("default"), Some("auto"), Some("acceptEdits"), Some("plan")] {
+            assert!(hook_refusal(&call("jazari build approve 14", mode)).is_none(), "{mode:?} shows the question");
+            assert!(hook_check(&call("jazari build approve 14", mode)).is_some(), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn build_reads_help_and_stops_do_not_ask() {
+        for cmd in [
+            "jazari build approve --help",
+            "jazari build answer -h",
+            "jazari build task --help",
+            "jazari build job",
+            "jazari build mode",
+            "jazari build auto-answer",
+            "jazari build tasks",
+            "jazari build messages M41",
+            "jazari build report 12",
+            "jazari build deny 14",
+            "jazari build cancel 12",
+            "jazari watch answer --help",
+            "jazari watch answering",
         ] {
             assert!(!asks(cmd), "{cmd}");
         }
