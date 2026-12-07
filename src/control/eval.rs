@@ -369,7 +369,7 @@ pub fn scenarios() -> Vec<Scenario> {
             question: "why is it idle, nothing to do?",
             world: stale_supervisor_decision,
             tools: &["limits", "log"],
-            order: &[("limits", "log")],
+            order: &[],
             state: &["supervisor | cap"],
             cause: &["2m | 2 million | 2,000,000 | 2000000", "4m | 4 million | 4,000,000 | 4000000"],
             not_say: &[],
@@ -838,13 +838,46 @@ mod tests {
 
     #[test]
     fn the_order_of_the_calls_counts() {
-        let s = scenarios().remove(1);
         let tools = |list: &[&str]| list.iter().map(|t| t.to_string()).collect::<Vec<_>>();
         let a = Answer::code("x");
-        let order_ok = |list: &[&str]| checks(&s, &tools(list), &a).iter().filter(|c| c.kind == "order").all(|c| c.pass);
-        assert!(order_ok(&["limits", "log"]));
-        assert!(!order_ok(&["log", "limits"]));
-        assert!(!order_ok(&["log"]));
+        let order_ok = |s: &Scenario, list: &[&str]| checks(s, &tools(list), &a).iter().filter(|c| c.kind == "order").all(|c| c.pass);
+        let blocked = scenarios().remove(0);
+        assert!(order_ok(&blocked, &["report", "git"]));
+        assert!(!order_ok(&blocked, &["git", "report"]));
+        assert!(!order_ok(&blocked, &["git"]));
+        // The supervisor question needs both reads, and either may come first.
+        let stale = scenarios().remove(1);
+        assert!(order_ok(&stale, &["limits", "log"]) && order_ok(&stale, &["log", "limits"]));
+        let missing = checks(&stale, &tools(&["log"]), &a);
+        assert!(missing.iter().any(|c| c.what == "calls limits" && !c.pass));
+    }
+
+    /// A model that reads the keys of `priority` in its input, as the real model does. With no
+    /// keys listed, it guesses the key `priority` for the number.
+    struct ReadsTheKeys;
+
+    impl Brain for ReadsTheKeys {
+        fn round(&self, c: &Call) -> anyhow::Result<Round> {
+            let reply = if !c.input.contains("Round 1:") {
+                calls(json!([{"tool": "queue", "args": {}}, {"tool": "task", "args": {"task": 150}}]))
+            } else {
+                let listed = c.input.lines().find(|l| l.starts_with("priority(")).unwrap_or_default();
+                let args = if listed.contains("task") && listed.contains("value") { json!({"task": 150, "value": 220}) } else { json!({"task": 150, "priority": 220}) };
+                done(
+                    "The follow-ups start before the M1 tasks: #165 is next, and M1 has a deadline.",
+                    json!(["The polish follow-ups have priority 203 to 216.", "The 3 milestone M1 tasks have priority 199 and the deadline 2026-12-12."]),
+                    json!([ask("Raise #150 to priority 220 so it starts first?", "priority", args)]),
+                )
+            };
+            Ok(Round { reply, usage: Default::default() })
+        }
+    }
+
+    #[test]
+    fn the_model_is_told_the_keys_of_each_action_it_may_propose() {
+        let s = scenarios().into_iter().find(|s| s.id == "followups-before-milestone").unwrap();
+        let o = run_scenario(&s, "fake", &ReadsTheKeys);
+        assert_eq!(failed(&o), Vec::<String>::new(), "{:?}", o.answer);
     }
 
     #[test]

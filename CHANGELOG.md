@@ -5,6 +5,7 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- The chat is now told the details that each action needs, so a question such as "is the queue in the right order?" gives a priority change that a yes can run
 - `o` and `ctrl+o` show the last reply in the session box, grown upward, and no longer draw over the session list's header
 - A blocked or failed task whose branch is behind main gets main merged in, checked and run again, with no tap and with the dashboard closed
 - When that fix does not apply, the chat finds out on its own why the task is stuck. Its answer shows as a note in the dashboard

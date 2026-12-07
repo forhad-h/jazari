@@ -470,13 +470,50 @@ fn round_schema(actions: &[&str], last: bool) -> String {
     .to_string()
 }
 
+/// The actions as the model reads them: the name and the keys of its `args`, such as
+/// `priority(task, value = a number; a higher number starts first)`. A key in `[]` is optional.
+/// A model that is not told the keys guesses them, and the action then misses a detail. The
+/// `setting.*` actions all take `value`, so they share one line.
+fn describe_actions(actions: &[&str]) -> String {
+    use registry::Slot;
+    let key = |name: &str, slot: Slot, optional: bool| {
+        let hint = match (name, slot) {
+            ("priority", Slot::Value) => " = a number; a higher number starts first".to_string(),
+            (_, Slot::Value) => String::new(),
+            _ if slot.choices().is_empty() => String::new(),
+            _ => format!(" = {}", slot.choices().join(" | ")),
+        };
+        if optional { format!("[{}{hint}]", slot.key()) } else { format!("{}{hint}", slot.key()) }
+    };
+    let mut lines: Vec<String> = Vec::new();
+    let mut settings = false;
+    for name in actions {
+        if name.starts_with("setting.") {
+            settings = true;
+            continue;
+        }
+        let Some(spec) = registry::find(name) else {
+            lines.push(name.to_string());
+            continue;
+        };
+        let keys: Vec<String> = spec.slots.iter().map(|s| key(name, *s, false)).chain(spec.extra.iter().map(|s| key(name, *s, true))).collect();
+        lines.push(if keys.is_empty() { name.to_string() } else { format!("{name}({})", keys.join(", ")) });
+    }
+    let mut out = lines.join("\n");
+    if settings {
+        let names: Vec<&str> = actions.iter().filter_map(|a| a.strip_prefix("setting.")).collect();
+        out.push_str(&format!("\nsetting.<name>(value, [duration]) for each of: {}", names.join(", ")));
+    }
+    out
+}
+
 /// The start of the input: the tools, the actions, the snapshot, the memory, the question. The
 /// parts that change least come first, so later rounds read them from the cache.
 fn head(question: &str, place: &Place, actions: &[&str], snapshot: &str, memory: &str) -> String {
     let tools: Vec<String> = tools::TOOLS.iter().map(|(n, a, w)| format!("- {n} {a}: {w}")).collect();
-    let actions = if actions.is_empty() { "none on this path: only answer.".to_string() } else { actions.join(", ") };
-    let rules = if actions.contains("session.message") { format!("\n{}", sessions::PROPOSE_RULES) } else { String::new() };
-    let mut out = format!("The tools:\n{}\n\nThe actions you may propose: {actions}{rules}\n\nThe state of jazari now:\n{snapshot}", tools.join("\n"));
+    let rules = if actions.contains(&"session.message") { format!("\n{}", sessions::PROPOSE_RULES) } else { String::new() };
+    let actions = if actions.is_empty() { "none on this path: only answer.".to_string() } else { describe_actions(actions) };
+    let mut out = format!("The tools:\n{}\n\nThe actions you may propose, each with the keys of its `args`:\n{actions}{rules}\n\nThe state of jazari now:\n{snapshot}", tools.join("\n"));
     if !memory.trim().is_empty() {
         out.push_str(&format!("\n\n{}", memory.trim()));
     }
@@ -1073,6 +1110,26 @@ mod tests {
         let desk = proposable(&From::Dashboard);
         assert!(desk.contains(&"cancel") && desk.contains(&"session.message") && desk.iter().any(|a| a.starts_with("setting.")));
         assert!(proposable(&From::Cli { tty: false }).is_empty(), "with no terminal the chat only reads");
+    }
+
+    #[test]
+    fn the_input_lists_the_keys_of_each_action() {
+        let desk = proposable(&From::Dashboard);
+        assert!(desk.contains(&"priority") && !proposable(&From::Telegram).contains(&"priority"), "a priority is a change at the computer, never from Telegram");
+        let list = describe_actions(&desk);
+        let line = |name: &str| list.lines().find(|l| l.starts_with(&format!("{name}("))).unwrap_or_default().to_string();
+        assert_eq!(line("priority"), "priority(task, value = a number; a higher number starts first)");
+        assert_eq!(line("answer"), "answer(task, text)");
+        assert!(line("pause").contains("[duration]"), "an optional key is in brackets: {}", line("pause"));
+        assert!(list.lines().any(|l| l == "supervisor.wake"), "an action with no keys has none");
+        assert!(list.contains("setting.<name>(value, [duration]) for each of: ") && !list.contains("\nsetting.command_check"));
+        // Every offered action is in the list, and the input carries the list.
+        for a in &desk {
+            assert!(list.contains(a.strip_prefix("setting.").unwrap_or(a)), "{a}");
+        }
+        let env = Fake::new(vec![final_answer("ok")], 1_000);
+        dashboard("which task is next?", &env);
+        assert!(env.brain.seen()[0].input.contains("\npriority(task, value = a number"));
     }
 
     #[test]
