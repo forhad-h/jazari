@@ -5,6 +5,9 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- A builder run that stops before it finishes keeps its commits, and the next run starts on top of them
+- The next run's prompt lists those commits and what the earlier run had not done yet
+- After a run that reached its turn limit, the next run gets half as many turns again (at most 75), once
 - A yes to a chat question in Telegram runs only that action with its own details, as in the dashboard
 - `jazari ask` and the build shell from a Claude session only read, also when the session gives them a terminal
 - A branch that renames `team/checks.sh` or `team/EGRESS` is no longer updated on its own

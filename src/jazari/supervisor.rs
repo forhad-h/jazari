@@ -75,6 +75,24 @@ pub trait Repo {
     fn clone_for_task(&self, repo: &Path, dest: &Path, branch: &str, base: &str) -> anyhow::Result<()>;
     fn clone_at(&self, repo: &Path, dest: &Path, commit: &str) -> anyhow::Result<()>;
     fn import_bundle(&self, repo: &Path, bundle: &Path, branch: &str) -> anyhow::Result<()>;
+    /// Fetches a worker's branch from its bundle without moving any branch, and returns the
+    /// fetched commit. See [`super::git::fetch_bundle`].
+    fn fetch_bundle(&self, _repo: &Path, _bundle: &Path, branch: &str) -> anyhow::Result<String> {
+        anyhow::bail!("this repo can't fetch {branch} apart from its branch")
+    }
+    /// Drops what [`Repo::fetch_bundle`] fetched.
+    fn forget_fetched(&self, _repo: &Path, _branch: &str) {}
+    /// The first-parent commits from `base` to `rev`, oldest first, one `<sha> <subject>` line each.
+    fn chain(&self, _repo: &Path, _base: &str, _rev: &str) -> Vec<String> {
+        Vec::new()
+    }
+    fn is_ancestor(&self, _repo: &Path, _ancestor: &str, _rev: &str) -> bool {
+        false
+    }
+    /// Points a task branch at `new` only while it points at `old` (None: while it doesn't exist).
+    fn set_branch(&self, _repo: &Path, branch: &str, _new: &str, _old: Option<&str>) -> anyhow::Result<()> {
+        anyhow::bail!("this repo can't move {branch}")
+    }
     fn commits_ahead(&self, repo: &Path, base: &str, rev: &str) -> usize;
     fn changed_files(&self, repo: &Path, base: &str, rev: &str) -> Vec<String>;
     /// The lines added and removed from `base` to `rev`.
@@ -113,6 +131,21 @@ impl Repo for Git {
     }
     fn import_bundle(&self, repo: &Path, bundle: &Path, branch: &str) -> anyhow::Result<()> {
         super::git::import_bundle(repo, bundle, branch)
+    }
+    fn fetch_bundle(&self, repo: &Path, bundle: &Path, branch: &str) -> anyhow::Result<String> {
+        super::git::fetch_bundle(repo, bundle, branch)
+    }
+    fn forget_fetched(&self, repo: &Path, branch: &str) {
+        super::git::forget_fetched(repo, branch)
+    }
+    fn chain(&self, repo: &Path, base: &str, rev: &str) -> Vec<String> {
+        super::git::chain(repo, base, rev)
+    }
+    fn is_ancestor(&self, repo: &Path, ancestor: &str, rev: &str) -> bool {
+        super::git::is_ancestor(repo, ancestor, rev)
+    }
+    fn set_branch(&self, repo: &Path, branch: &str, new: &str, old: Option<&str>) -> anyhow::Result<()> {
+        super::git::set_branch(repo, branch, new, old, "jazari: keep the commits of a run that did not finish")
     }
     fn commits_ahead(&self, repo: &Path, base: &str, rev: &str) -> usize {
         super::git::commits_ahead(repo, base, rev)
@@ -1537,7 +1570,14 @@ fn run_task(d: &Deps, task: &Task, now: f64, estimate: Option<u64>, on: Option<&
     // The founder's notes for this task go into this run's prompt, and the ledger marks them in_run.
     let notes = notes_for_run(d.store, task.id)?;
     ledger::used(d.store, task.id, now)?;
-    (d.audit)("task.start", json!({ "task": task.id, "product": task.product, "role": task.role, "kind": task.kind, "title": task.title, "branch": branch, "estimate": estimate }));
+    // The one retry after a run that reached its turn limit gets more turns.
+    let usual = d.profile.max_turns;
+    let more = d.store.get(&more_turns_key(task.id))?.as_deref() == Some(MORE_DUE);
+    let max_turns = if more { limits::retry_turns(usual) } else { usual };
+    (d.audit)("task.start", json!({ "task": task.id, "product": task.product, "role": task.role, "kind": task.kind, "title": task.title, "branch": branch, "estimate": estimate, "max_turns": max_turns }));
+    if more {
+        (d.audit)("task.more_turns", json!({ "task": task.id, "turns": max_turns, "usual": usual }));
+    }
     let persona = personas::find(&task.role);
     let system_prompt = if task.kind == "eval" {
         let builder = personas::find(&owner(task));
@@ -1559,7 +1599,7 @@ fn run_task(d: &Deps, task: &Task, now: f64, estimate: Option<u64>, on: Option<&
         base: &base,
         model: choice.model,
         effort: choice.effort,
-        max_turns: d.profile.max_turns,
+        max_turns,
         system_prompt: &system_prompt,
         max_follow_ups: persona.max_follow_ups(),
         read_only: judge,
@@ -1567,7 +1607,7 @@ fn run_task(d: &Deps, task: &Task, now: f64, estimate: Option<u64>, on: Option<&
     let started = (d.now)();
     note_token(d, on, task.id);
     // The run keeps this token to its end, whatever changes in the saved tokens meanwhile.
-    let with_notes = Task { brief: format!("{}{notes}", task.brief), ..task.clone() };
+    let with_notes = Task { brief: format!("{}{notes}{}", task.brief, kept_section(d.store, task.id)), ..task.clone() };
     let outcome = worker::run_with(d.runner, &with_notes, &setup, &on.secret);
     refused_hosts(d, task, started);
     // Cancelled or paused while it ran: the run counts toward the usage, and nothing of it is
@@ -1595,11 +1635,23 @@ fn run_task(d: &Deps, task: &Task, now: f64, estimate: Option<u64>, on: Option<&
         (d.audit)("task.cancelled", json!({ "task": task.id, "branch": branch }));
         return Ok(Tick::Ran { task: task.id, kind: Kind::Failed });
     }
+    // A run that did no work (refused by a usage window or for its model) uses up no extra turns.
+    let worked = outcome.kind != Kind::Limited && outcome.rejected.is_none();
+    if more && worked {
+        d.store.put(&more_turns_key(task.id), MORE_USED)?;
+    } else if !more && outcome.turn_limit && d.store.get(&more_turns_key(task.id))?.unwrap_or_default().is_empty() {
+        d.store.put(&more_turns_key(task.id), MORE_DUE)?;
+    }
     // The worker's commits come back as a bundle the container writes; judges change nothing.
     let mut built = false;
+    if !judge && outcome.kind != Kind::Done && outcome.kind != Kind::Blocked && outcome.rejected.is_none() && !since.is_empty() {
+        // The run is still recorded when its commits can't be kept.
+        if let Err(e) = keep_unfinished(d, task, &outcome, &container, &workdir, &repo, &clone, &branch, earlier.as_deref(), &since) {
+            (d.audit)("task.kept_refused", json!({ "task": task.id, "branch": branch, "why": e.to_string() }));
+        }
+    }
     if !judge && outcome.kind == Kind::Done && !since.is_empty() {
-        let command: Vec<String> = ["git", "bundle", "create", &format!("{workdir}/{BUNDLE}"), &branch, &format!("^{since}")].map(String::from).to_vec();
-        if d.runner.run(&container, &workdir, &command, false, &mut |_| {}).is_ok_and(|code| code == 0) {
+        if d.runner.run(&container, &workdir, &bundle_command(&workdir, &branch, &since), false, &mut |_| {}).is_ok_and(|code| code == 0) {
             d.repo.import_bundle(&repo, &clone.join(BUNDLE), &branch)?;
             built = d.repo.commits_ahead(&repo, &base, &branch) > 0;
         } else if earlier.is_some() {
@@ -1616,6 +1668,134 @@ fn run_task(d: &Deps, task: &Task, now: f64, estimate: Option<u64>, on: Option<&
     let docs = super::git::docs_only(&d.repo.changed_files(&repo, &base, &rev));
     record(d, task, &outcome, gates, docs, &branch, now, (estimate, token, &choice))?;
     Ok(Tick::Ran { task: task.id, kind: if hollow(&outcome) { Kind::Failed } else { outcome.kind } })
+}
+
+/// The container command that writes the worker's new commits on `branch`, after `since`, to a
+/// bundle in its clone. Git makes no bundle, and exits with an error, when there are none.
+fn bundle_command(workdir: &str, branch: &str, since: &str) -> Vec<String> {
+    ["git", "bundle", "create", &format!("{workdir}/{BUNDLE}"), branch, &format!("^{since}")].map(String::from).to_vec()
+}
+
+/// The kv key that tells whether a task's next run gets more turns: [`MORE_DUE`], [`MORE_USED`],
+/// or empty while no run of the task reached its turn limit.
+fn more_turns_key(task: i64) -> String {
+    format!("more_turns:{task}")
+}
+const MORE_DUE: &str = "due";
+const MORE_USED: &str = "used";
+
+/// The kv key of what a task's unfinished runs left on its branch ([`Kept`]).
+fn kept_key(task: i64) -> String {
+    format!("kept:{task}")
+}
+
+/// What the earlier runs of a task that did not finish left for its next run.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq)]
+struct Kept {
+    /// The commits that jazari kept on the branch, oldest first: `<sha> <subject>`.
+    commits: Vec<String>,
+    /// How the last of those runs ended.
+    why: String,
+    /// What it had not done yet, from [`Outcome::left`].
+    left: Option<String>,
+    /// Why jazari did not keep some of its commits.
+    refused: Option<String>,
+}
+
+fn kept(store: &Store, task: i64) -> Option<Kept> {
+    store.get(&kept_key(task)).ok().flatten().and_then(|t| serde_json::from_str(&t).ok())
+}
+
+/// The part of a run's prompt that tells it what the earlier runs of the task finished, so that
+/// it goes on from there instead of reading the whole project again. Empty when there is none.
+fn kept_section(store: &Store, task: i64) -> String {
+    let Some(k) = kept(store, task) else { return String::new() };
+    let mut out = format!("\n\n# Work from an earlier run\n\nAn earlier run of this task stopped before it finished: {}.", k.why);
+    if !k.commits.is_empty() {
+        out += "\nThe branch already has its commits, and this run starts on top of them:";
+        for c in &k.commits {
+            let (sha, subject) = c.split_once(' ').unwrap_or((c, ""));
+            out += &format!("\n- {} {}", &sha[..sha.len().min(10)], crate::hook::truncate(subject, 120));
+        }
+    }
+    if let Some(why) = &k.refused {
+        out += &format!("\njazari did not keep its other commits: {why}. Do that part again.");
+    }
+    if let Some(left) = &k.left {
+        out += &format!("\nWhat it had not done yet. {left}");
+    }
+    out + "\nDon't read the whole project again, and don't redo the work above. Check what the task still needs, do only that, and end with the structured result."
+}
+
+/// Keeps the commits of a run that ended without finishing (it reached its turn limit, crashed,
+/// timed out or failed), so that the task's next run starts on them instead of from the start.
+/// The commits are fetched aside first. jazari keeps the oldest of them up to the first one that
+/// changes a protected file, adds a credential or does not build on the branch ([`safe_prefix`]).
+/// The branch then moves to the last kept commit only while it is still where the run started, so
+/// a branch that moved meanwhile is never overwritten. A run that made no commits changes nothing.
+#[allow(clippy::too_many_arguments)]
+fn keep_unfinished(d: &Deps, task: &Task, o: &Outcome, container: &str, workdir: &str, repo: &Path, clone: &Path, branch: &str, earlier: Option<&str>, since: &str) -> anyhow::Result<()> {
+    if !d.runner.run(container, workdir, &bundle_command(workdir, branch, since), false, &mut |_| {}).is_ok_and(|code| code == 0) {
+        return Ok(());
+    }
+    let refuse = |why: &str| (d.audit)("task.kept_refused", json!({ "task": task.id, "branch": branch, "why": why }));
+    let fetched = match d.repo.fetch_bundle(repo, &clone.join(BUNDLE), branch) {
+        Ok(c) => c,
+        Err(e) => {
+            refuse(&format!("the run's commits couldn't be fetched: {e}"));
+            return Ok(());
+        }
+    };
+    let (commits, mut refused) = safe_prefix(d, repo, since, &fetched);
+    let mut kept_now = Vec::new();
+    if let Some(new) = commits.last().and_then(|c| c.split(' ').next()) {
+        match d.repo.set_branch(repo, branch, new, earlier) {
+            Ok(()) => {
+                (d.audit)("task.kept", json!({ "task": task.id, "branch": branch, "old": earlier, "new": new, "commits": commits.len() }));
+                kept_now = commits;
+            }
+            Err(e) => refused = Some(format!("{branch} moved while the run worked, so jazari left the branch as it was ({})", crate::hook::truncate(&e.to_string(), 200))),
+        }
+    }
+    d.repo.forget_fetched(repo, branch);
+    if let Some(why) = &refused {
+        refuse(why);
+    }
+    if kept_now.is_empty() && refused.is_none() {
+        return Ok(());
+    }
+    let mut k = kept(d.store, task.id).unwrap_or_default();
+    k.commits.extend(kept_now);
+    k.why = if o.turn_limit { "it reached its turn limit".into() } else { format!("it ended with \"{}\"", crate::hook::truncate(&o.summary, 200)) };
+    k.left = o.left.clone();
+    k.refused = refused;
+    d.store.put(&kept_key(task.id), &serde_json::to_string(&k)?)
+}
+
+/// The oldest commits from `since` to `fetched` that jazari may keep from a run that did not
+/// finish: each one up to the first that does not build on `since`, changes `team/checks.sh` or
+/// `team/EGRESS`, or adds a credential. Returns them (`<sha> <subject>`) and why the rest are not
+/// kept. A finished run's change to a protected file gets the full review; an unfinished run's
+/// change is not kept.
+fn safe_prefix(d: &Deps, repo: &Path, since: &str, fetched: &str) -> (Vec<String>, Option<String>) {
+    let mut keep = Vec::new();
+    for line in d.repo.chain(repo, since, fetched) {
+        let sha = line.split(' ').next().unwrap_or_default().to_string();
+        let short = &sha[..sha.len().min(10)];
+        if !d.repo.is_ancestor(repo, since, &sha) {
+            return (keep, Some(format!("commit {short} does not build on the branch")));
+        }
+        let touched: Vec<String> = d.repo.changed_files(repo, since, &sha).into_iter().filter(|f| super::branch::PROTECTED.contains(&f.as_str())).collect();
+        if !touched.is_empty() {
+            return (keep, Some(format!("commit {short} changes {}, and jazari keeps such a change only from a run that finished", touched.join(", "))));
+        }
+        let secrets = d.repo.secrets(repo, since, &sha);
+        if !secrets.is_empty() {
+            return (keep, Some(format!("the secret scan found credentials in commit {short} ({})", secrets.join(", "))));
+        }
+        keep.push(line);
+    }
+    (keep, None)
 }
 
 /// Sends a branch back to the role that built it, with what to fix and the original spec. After
@@ -1905,6 +2085,7 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
     match o.kind {
         Kind::Done => {
             s.put(&repeat_key(task.id), "")?;
+            s.put(&kept_key(task.id), "")?;
             s.set_status(task.id, "done", Some(&o.summary), None, now)?;
             let queued = follow_ups(d, task, o)?;
             let more = if queued == 0 { String::new() } else { format!("\n+{queued} follow-up task(s) queued.") };
@@ -2360,6 +2541,16 @@ mod tests {
         main: RefCell<Option<String>>,
         /// The files that conflict with `main` in every branch.
         conflicting: RefCell<Vec<String>>,
+        /// The commits (`<sha> <subject>`, oldest first) that each fetch of an unfinished run's
+        /// bundle brings, in order; none when empty.
+        bundles: RefCell<Vec<Vec<String>>>,
+        /// The commits of the last fetch.
+        fetched: RefCell<Vec<String>>,
+        /// The changed files up to a commit, by its sha; `files` for any other.
+        files_at: RefCell<HashMap<String, Vec<String>>>,
+        /// Each branch move: (branch, new, old).
+        moves: RefCell<Vec<(String, String, Option<String>)>>,
+        forgotten: Cell<usize>,
     }
 
     impl Repo for FakeRepo {
@@ -2386,11 +2577,36 @@ mod tests {
             self.heads.borrow_mut().insert(branch.into(), format!("sha{}", self.imports.get()));
             Ok(())
         }
+        fn fetch_bundle(&self, _r: &Path, _b: &Path, _branch: &str) -> anyhow::Result<String> {
+            let commits = {
+                let mut b = self.bundles.borrow_mut();
+                if b.is_empty() { Vec::new() } else { b.remove(0) }
+            };
+            let last = commits.last().and_then(|c| c.split(' ').next()).unwrap_or("nothing-new").to_string();
+            *self.fetched.borrow_mut() = commits;
+            Ok(last)
+        }
+        fn forget_fetched(&self, _r: &Path, _branch: &str) {
+            self.forgotten.set(self.forgotten.get() + 1);
+        }
+        fn chain(&self, _r: &Path, _base: &str, _rev: &str) -> Vec<String> {
+            self.fetched.borrow().clone()
+        }
+        fn is_ancestor(&self, _r: &Path, _a: &str, _rev: &str) -> bool {
+            true
+        }
+        fn set_branch(&self, _r: &Path, branch: &str, new: &str, old: Option<&str>) -> anyhow::Result<()> {
+            let now = self.heads.borrow().get(branch).cloned();
+            anyhow::ensure!(now.as_deref() == old, "{branch} is at {now:?}, not {old:?}");
+            self.heads.borrow_mut().insert(branch.into(), new.into());
+            self.moves.borrow_mut().push((branch.into(), new.into(), old.map(String::from)));
+            Ok(())
+        }
         fn commits_ahead(&self, _r: &Path, _b: &str, _br: &str) -> usize {
             self.ahead.get()
         }
-        fn changed_files(&self, _r: &Path, _b: &str, _br: &str) -> Vec<String> {
-            self.files.borrow().clone()
+        fn changed_files(&self, _r: &Path, _b: &str, rev: &str) -> Vec<String> {
+            self.files_at.borrow().get(rev).cloned().unwrap_or_else(|| self.files.borrow().clone())
         }
         fn secrets(&self, _r: &Path, _b: &str, _br: &str) -> Vec<String> {
             self.secrets.borrow().clone()
@@ -2652,6 +2868,126 @@ mod tests {
             }
             self.inner.run(c, dir, command, with_token, line)
         }
+    }
+
+    /// A run that stops at its turn limit, after it planned these steps.
+    fn turn_limit(open: &[&str]) -> Vec<String> {
+        let todos: Vec<serde_json::Value> = open.iter().map(|t| json!({"content": t, "status": "pending"})).collect();
+        vec![
+            limit_line(0.1, "allowed"),
+            json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "TodoWrite", "input": {"todos": todos}}]}}).to_string(),
+            json!({"type": "result", "subtype": "error_max_turns", "is_error": true, "session_id": "s-1"}).to_string(),
+        ]
+    }
+
+    /// The `--max-turns` and the prompt of each Claude run so far.
+    fn turns_and_prompts(w: &World) -> Vec<(String, String)> {
+        w.runner.of("claude").iter().map(|e| {
+            let at = e.command.iter().position(|a| a == "--max-turns").unwrap();
+            (e.command[at + 1].clone(), e.command[5].clone())
+        }).collect()
+    }
+
+    #[test]
+    fn a_run_at_its_turn_limit_keeps_its_commits_and_the_retry_starts_on_them_with_more_turns_once() {
+        let w = World::new(vec![turn_limit(&["Write the README"]), turn_limit(&[]), done(json!({}))]);
+        *w.repo.bundles.borrow_mut() = vec![vec!["c1aaaaaaaaaaaa Add the empty folders".into(), "c2bbbbbbbbbbbb Add the e2e hook".into()], Vec::new()];
+        let id = w.add("Build the load test kit");
+        assert_eq!(w.tick(), Tick::Ran { task: id, kind: Kind::Failed });
+        // The commits are kept: the branch did not exist, so it is made at the last one.
+        assert_eq!(*w.repo.moves.borrow(), [("jazari/task-1".to_string(), "c2bbbbbbbbbbbb".to_string(), None)]);
+        assert_eq!((w.repo.imports.get(), w.repo.forgotten.get()), (0, 1), "fetched aside, never imported over the branch");
+        let kept = w.records.borrow().iter().find(|(k, _)| k == "task.kept").map(|(_, v)| v.clone()).expect("recorded");
+        assert_eq!((kept["commits"].as_i64(), kept["new"].as_str()), (Some(2), Some("c2bbbbbbbbbbbb")));
+        let t = w.store.task(id).unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.attempts), ("queued", 1));
+        // The retry starts on the kept commits, knows what they did and what was left, and gets
+        // half as many turns again.
+        w.tick();
+        let runs = turns_and_prompts(&w);
+        assert_eq!((runs[0].0.as_str(), runs[1].0.as_str()), ("30", "45"));
+        assert!(!runs[0].1.contains("Work from an earlier run"));
+        let brief = &runs[1].1;
+        assert!(brief.contains("stopped before it finished: it reached its turn limit"), "{brief}");
+        assert!(brief.contains("- c1aaaaaaaa Add the empty folders\n- c2bbbbbbbb Add the e2e hook"), "{brief}");
+        assert!(brief.contains("- Write the README") && brief.contains("Don't read the whole project again"), "{brief}");
+        assert!(w.runner.of("bundle")[1].command.contains(&"^c2bbbbbbbbbbbb".to_string()), "the retry's new commits are counted from the kept ones");
+        assert!(w.audit.borrow().iter().any(|k| k == "task.more_turns"));
+        // The second stop at the limit made no commits: the branch stays, the note keeps the
+        // commits, and the next run gets the plan's turns again.
+        assert_eq!(w.repo.moves.borrow().len(), 1);
+        assert_eq!(w.tick(), Tick::Ran { task: id, kind: Kind::Done });
+        let runs = turns_and_prompts(&w);
+        assert_eq!(runs[2].0, "30", "more turns only once");
+        assert!(runs[2].1.contains("Add the e2e hook"));
+        assert_eq!(w.store.get(&kept_key(id)).unwrap().as_deref(), Some(""), "a finished task drops the note");
+    }
+
+    #[test]
+    fn a_failed_run_without_commits_changes_nothing_and_other_failures_get_no_more_turns() {
+        let failed = vec![result_line(json!({"status": "failed", "summary": "The tests fail."}))];
+        let w = World::new(vec![failed, vec![], done(json!({}))]);
+        w.runner.no_bundle.set(true);
+        let id = w.add("Build login");
+        w.tick();
+        w.tick();
+        w.tick();
+        assert!(w.repo.moves.borrow().is_empty() && w.repo.forgotten.get() == 0 && w.repo.imports.get() == 0);
+        assert!(!w.audit.borrow().iter().any(|k| k.starts_with("task.kept") || k == "task.more_turns"));
+        let runs = turns_and_prompts(&w);
+        assert!(runs.iter().all(|(turns, prompt)| turns == "30" && !prompt.contains("Work from an earlier run")), "{runs:?}");
+        assert_eq!(w.store.task(id).unwrap().unwrap().status, "done");
+    }
+
+    /// A runner that moves the task branch while the worker runs, as an update from the base would.
+    struct MoveDuringRun<'a> {
+        inner: &'a Script,
+        repo: &'a FakeRepo,
+    }
+
+    impl Runner for MoveDuringRun<'_> {
+        fn run(&self, c: &str, dir: &str, command: &[String], with_token: bool, line: &mut dyn FnMut(&str)) -> anyhow::Result<i32> {
+            if kind(command) == "claude" {
+                self.repo.heads.borrow_mut().insert("jazari/task-1".into(), "moved".into());
+            }
+            self.inner.run(c, dir, command, with_token, line)
+        }
+    }
+
+    #[test]
+    fn a_branch_that_moved_during_the_run_is_never_overwritten() {
+        let w = World::new(vec![turn_limit(&[])]);
+        *w.repo.bundles.borrow_mut() = vec![vec!["c1aaaaaaaaaaaa Add the hook".into()]];
+        w.repo.heads.borrow_mut().insert("jazari/task-1".into(), "start".into());
+        w.add("Build login");
+        w.tick_with(&MoveDuringRun { inner: &w.runner, repo: &w.repo });
+        assert_eq!(w.repo.heads.borrow()["jazari/task-1"], "moved");
+        assert!(w.repo.moves.borrow().is_empty() && w.repo.forgotten.get() == 1);
+        let refused = w.records.borrow().iter().find(|(k, _)| k == "task.kept_refused").map(|(_, v)| v["why"].as_str().unwrap().to_string()).expect("recorded");
+        assert!(refused.contains("moved while the run worked"), "{refused}");
+        assert!(kept_section(&w.store, 1).contains("did not keep its other commits"));
+    }
+
+    #[test]
+    fn an_unfinished_run_keeps_its_commits_only_up_to_one_that_changes_a_protected_file() {
+        let w = World::new(vec![turn_limit(&[])]);
+        *w.repo.bundles.borrow_mut() = vec![vec!["c1aaaaaaaaaaaa Add the folders".into(), "c2bbbbbbbbbbbb Add the e2e hook".into(), "c3cccccccccccc Write the README".into()]];
+        w.repo.files_at.borrow_mut().insert("c2bbbbbbbbbbbb".into(), vec!["src/a.rs".into(), CHECKS.into()]);
+        w.repo.files_at.borrow_mut().insert("c3cccccccccccc".into(), vec![CHECKS.into(), "README.md".into()]);
+        w.add("Build login");
+        w.tick();
+        assert_eq!(w.repo.heads.borrow()["jazari/task-1"], "c1aaaaaaaaaaaa", "only the commit before the change to checks.sh");
+        let section = kept_section(&w.store, 1);
+        assert!(section.contains("- c1aaaaaaaa Add the folders") && !section.contains("Add the e2e hook"), "{section}");
+        assert!(section.contains("commit c2bbbbbbbb changes team/checks.sh") && section.contains("Do that part again"), "{section}");
+        // A first commit that changes it keeps nothing.
+        let w = World::new(vec![turn_limit(&[])]);
+        *w.repo.bundles.borrow_mut() = vec![vec!["c1aaaaaaaaaaaa Allow a host".into()]];
+        w.repo.files_at.borrow_mut().insert("c1aaaaaaaaaaaa".into(), vec!["team/EGRESS".into()]);
+        w.add("Build login");
+        w.tick();
+        assert!(w.repo.moves.borrow().is_empty() && !w.repo.heads.borrow().contains_key("jazari/task-1"));
+        assert!(w.audit.borrow().iter().any(|k| k == "task.kept_refused"));
     }
 
     #[test]

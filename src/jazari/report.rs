@@ -275,6 +275,9 @@ fn meaning(e: &Entry) -> String {
         "card.dropped" => format!("card C{} was not sent, because the task was answered first", short("card")),
         k if k.starts_with("message.") => format!("message M{}: {} ({})", short("message"), short("status"), short("detail")),
         "stage.skipped" => "stage skipped: the branch moved after it was queued".into(),
+        "task.kept" => format!("kept {} commit(s) of a run that did not finish on {}, at {}", short("commits"), short("branch"), short("new")),
+        "task.kept_refused" => format!("did not keep commits of a run that did not finish: {}", short("why")),
+        "task.more_turns" => format!("this run got {} turns instead of {}, once, because the run before it reached its turn limit", short("turns"), short("usual")),
         other => one_line(other, 40),
     }
 }
