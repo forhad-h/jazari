@@ -38,7 +38,11 @@ fn no_hooks_at(dir: &Path) -> anyhow::Result<PathBuf> {
 fn safety() -> anyhow::Result<Vec<String>> {
     let hooks = no_hooks_at(&no_hooks_home())?;
     // core.autocrlf off: the founder's own git settings must not rewrite what a worker wrote.
-    let mut a: Vec<String> = ["-c", "user.name=jazari", "-c", "user.email=jazari@localhost", "-c", "commit.gpgsign=false", "-c", "core.fsmonitor=false", "-c", "core.autocrlf=false"]
+    let mut a: Vec<String> = [
+        "-c", "user.name=jazari", "-c", "user.email=jazari@localhost", "-c", "commit.gpgsign=false", "-c", "core.fsmonitor=false", "-c", "core.autocrlf=false",
+        // No git-lfs filter runs on the host (see `git`).
+        "-c", "filter.lfs.process=", "-c", "filter.lfs.smudge=", "-c", "filter.lfs.required=false",
+    ]
         .map(String::from)
         .to_vec();
     a.push("-c".into());
@@ -46,15 +50,24 @@ fn safety() -> anyhow::Result<Vec<String>> {
     Ok(a)
 }
 
+/// A host git command. The git-lfs filter of the founder's own git settings would fetch from the
+/// `lfs.url` of a worker's `.lfsconfig` during a checkout, outside `team/EGRESS`. So the host
+/// skips it, with this variable and with the filter settings of [`safety`].
+fn git() -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_LFS_SKIP_SMUDGE", "1");
+    cmd
+}
+
 fn run(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
-    let out = Command::new("git").arg("-C").arg(dir).args(safety()?).args(args).stdin(Stdio::null()).output()?;
+    let out = git().arg("-C").arg(dir).args(safety()?).args(args).stdin(Stdio::null()).output()?;
     anyhow::ensure!(out.status.success(), "git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 fn ok(dir: &Path, args: &[&str]) -> bool {
     let Ok(safety) = safety() else { return false };
-    Command::new("git").arg("-C").arg(dir).args(safety).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    git().arg("-C").arg(dir).args(safety).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
 /// The branch work is based on and merged into: `develop`, else `main`, else `master`, else
@@ -176,7 +189,7 @@ pub enum MergeTree {
 /// objects, so no checkout, branch or other ref changes. It needs git 2.38 or later.
 pub fn merge_tree(repo: &Path, ours: &str, theirs: &str) -> anyhow::Result<MergeTree> {
     let args = ["merge-tree", "--write-tree", "--name-only", "--no-messages", ours, theirs];
-    let out = Command::new("git").arg("-C").arg(repo).args(safety()?).args(args).stdin(Stdio::null()).output()?;
+    let out = git().arg("-C").arg(repo).args(safety()?).args(args).stdin(Stdio::null()).output()?;
     let text = String::from_utf8_lossy(&out.stdout);
     let mut lines = text.lines();
     let tree = lines.next().unwrap_or("").trim().to_string();
@@ -336,7 +349,7 @@ pub fn push_args(branch: &str, lease: Option<&str>, delete: bool) -> anyhow::Res
 
 /// Runs a push from the host repo. It never asks for a password: a push that needs one fails.
 fn push(repo: &Path, args: &[String]) -> anyhow::Result<()> {
-    let mut cmd = Command::new("git");
+    let mut cmd = git();
     cmd.arg("-C").arg(repo).args(safety()?).args(args).stdin(Stdio::null()).env("GIT_TERMINAL_PROMPT", "0");
     if std::env::var_os("GIT_SSH_COMMAND").is_none() {
         cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
@@ -437,6 +450,15 @@ pub mod tests {
         assert!(valid_branch("jazari/task-12") && !valid_branch("jazari/task-") && !valid_branch("refs/heads/main"));
         std::fs::remove_dir_all(r.with_extension("work")).ok();
         std::fs::remove_dir_all(r).ok();
+    }
+
+    #[test]
+    fn the_host_runs_no_git_lfs_filter() {
+        let s = safety().unwrap();
+        for c in ["filter.lfs.process=", "filter.lfs.smudge=", "filter.lfs.required=false"] {
+            assert!(s.iter().any(|a| a == c), "{c}: {s:?}");
+        }
+        assert!(git().get_envs().any(|(k, v)| k == "GIT_LFS_SKIP_SMUDGE" && v == Some(std::ffi::OsStr::new("1"))));
     }
 
     #[test]
