@@ -540,7 +540,7 @@ fn talk(store: &Store, ops: &dyn Ops, text: &str, now: f64) -> commands::Reply {
         Ok(a) => a,
         Err(e) => return Err::<String, String>(format!("Couldn't: {e}")).into(),
     };
-    if let Err(e) = hold_asks(store, ops, text, &place, &mut answer, now) {
+    if let Err(e) = hold_asks(store, ops, &mut answer, now) {
         return Err::<String, String>(format!("Couldn't keep the questions for your answer: {e}")).into();
     }
     let body = answer.render();
@@ -552,28 +552,24 @@ fn talk(store: &Store, ops: &dyn Ops, text: &str, now: f64) -> commands::Reply {
     body.into()
 }
 
-/// Holds the action of each ask of the engine's answer, and opens the asks as numbered asks. An
-/// ask whose action the request layer refuses, or which misses a detail, is left out.
-fn hold_asks(store: &Store, ops: &dyn Ops, text: &str, place: &crate::request::Place, answer: &mut crate::control::Answer, now: f64) -> anyhow::Result<()> {
-    use crate::request::{self, Turn};
+/// Holds the action of each ask of the engine's answer, and opens the asks as numbered asks. The
+/// gate rules on each one as a model proposal (`request::hold_model`), which keeps only the
+/// action's own details. An ask whose action the request layer refuses, or which misses a detail,
+/// is left out.
+fn hold_asks(store: &Store, ops: &dyn Ops, answer: &mut crate::control::Answer, now: f64) -> anyhow::Result<()> {
+    use crate::request;
     let remote = request::paths::Remote::new(ops, request::From::Telegram);
-    let req = request::Request { text: text.to_string(), from: request::From::Telegram, place: place.clone(), images: Vec::new() };
     let mut kept = Vec::new();
     let mut held = Vec::new();
-    for ask in std::mem::take(&mut answer.asks) {
+    for mut ask in std::mem::take(&mut answer.asks) {
         let action = ask.propose.action.clone();
-        match request::by_key(&action, ask.propose.args.clone(), &req, &remote) {
-            Turn::Confirm { key, .. } => {
-                held.push(crate::control::memory::NewAsk { question: ask.question.clone(), action, args: ask.propose.args.clone(), held: Some(key) });
+        match request::hold_model(&action, &ask.propose.args, &request::From::Telegram, false, &remote) {
+            Ok((key, args)) => {
+                held.push(crate::control::memory::NewAsk { question: ask.question.clone(), action, args: args.clone(), held: Some(key) });
+                ask.propose.args = args;
                 kept.push(ask);
             }
-            Turn::Done { text, .. } => answer.ran(&action, &text),
-            other => {
-                // A question for a missing detail leaves a draft, which must not take the next
-                // message.
-                let _ = request::Env::set_draft(&remote, None);
-                answer.dropped.push(format!("{action}: {other:?}"));
-            }
+            Err(why) => answer.dropped.push(format!("{action}: {why}")),
         }
     }
     answer.asks = kept;
@@ -1916,6 +1912,23 @@ mod tests {
         serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
         assert_eq!(texts(&bot), ["Two sessions wait."], "both asks were dropped");
         assert!(crate::control::memory::open_asks(&store, crate::now()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_line_arg_in_a_chat_ask_can_t_swap_the_command_that_a_yes_runs() {
+        let store = Store::memory();
+        let ops = FakeOps { ctx: crate::jazari::commands::tests::ctx(&["shop"], Some("shop")), ..FakeOps::default() };
+        engine_answers(json!({"state": "Switch?", "asks": [
+            {"question": "Switch to shop?", "propose": {"action": "use", "args": {"product": "shop", "line": "/approve 14"}, "why": "x"}}
+        ]}));
+        let bot = Bot::new(Fake::default());
+        bot.transport.replies.borrow_mut().extend([json!([own(1, 300, "what next?")]), json!({"message_id": 900})]);
+        serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
+        let asks = crate::control::memory::open_asks(&store, crate::now()).unwrap();
+        assert!(asks.iter().all(|a| !a.args.contains_key("line")), "only the spec's own details are kept: {asks:?}");
+        bot.transport.replies.borrow_mut().extend([json!([own(2, 301, "1 yes")]), json!({"message_id": 901})]);
+        serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
+        assert!(!ops.log.borrow().iter().any(|l| l.starts_with("decide")), "a yes to \"use\" never approves: {:?}", ops.log.borrow());
     }
 
     fn own(id: i64, message_id: i64, text: &str) -> serde_json::Value {

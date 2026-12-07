@@ -734,6 +734,10 @@ fn execute(spec: &'static ActionSpec, args: &Args, ticket: Option<gate::Ticket>,
         },
         Run::Build => {
             let line = registry::same_as(spec, args);
+            // A `line` detail can name any command: only this action's own command runs.
+            if commands::parse(&line, &env.ctx()).spec().is_some_and(|s| s.name != spec.name) {
+                return Turn::Refused { why: "Not done: that command is not the one that was asked.".into() };
+            }
             let reply = match &ticket {
                 Some(t) => env.build_change(&line, surface, t),
                 None => env.build_read(&line, surface),
@@ -1186,6 +1190,16 @@ pub(crate) mod tests {
         assert!(hold_model("cancel", &Args::new(), &From::Dashboard, true, &f).unwrap_err().contains("missing"));
         assert!(hold_model("cancel", &args(&[("task", "104")]), &From::Telegram, true, &f).is_err());
         assert_eq!(f.held.borrow().len(), 0, "the refused ones hold nothing; the confirmed ones were taken");
+    }
+
+    #[test]
+    fn a_held_action_runs_only_the_command_of_its_own_name() {
+        let f = Fake::new(&["shop"]);
+        let args: Args = [("product", "shop"), ("line", "/cancel 104")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let p = Pending { action: "use".into(), args, from: From::Dashboard, at: 1_000.0, sure: false, alias: None, by_model: false, auto: false };
+        let key = f.hold(&p).unwrap();
+        assert!(matches!(confirm(&key, gate::Proof::Tapped, &f), Turn::Refused { .. }));
+        assert!(f.ran().is_empty(), "{:?}", f.ran());
     }
 
     #[test]
