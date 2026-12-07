@@ -113,6 +113,21 @@ impl Env for Local {
         anyhow::ensure!(!self.offline, "offline");
         model::claude(system, prompt, schema)
     }
+    fn factor(&self) -> gate::Factor {
+        if self.offline { gate::Factor::Presence } else { crate::instruct::factor(&crate::instruct::Env::real()) }
+    }
+    fn check_code(&self, request: &str, until: f64, code: &str) -> Result<(), String> {
+        if self.offline {
+            return gate::no_code(code);
+        }
+        let store = crate::jazari::open().map_err(|e| format!("Couldn't open jazari's data: {e:#}"))?;
+        let secret = crate::totp::load();
+        crate::instruct::check_code(&store, secret.as_deref(), request, until, code, crate::now()).map_err(|e| format!("Couldn't check the code: {e:#}"))?
+    }
+    fn tasks_waiting(&self) -> bool {
+        // Without the store, assume that tasks wait: the stricter rule.
+        self.offline || !matches!(crate::jazari::open().and_then(|s| s.queued_all()), Ok(0))
+    }
     fn forget_aliases(&self, _ticket: &gate::Ticket) -> Result<String, String> {
         match model::clear_aliases(&model::aliases_path(&self.data)) {
             Ok(0) => Ok("jazari had learned no phrases.".into()),

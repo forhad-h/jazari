@@ -73,9 +73,9 @@ asks for it in this session. jazari checks each one:
 jazari build link                                    # once, when the user asks: links this session; jazari asks the user for Touch ID or a code
 jazari build note <task> --quote "<the user's exact words>" [--context "<your own words>"]  # a note that the task's next run reads
 jazari build answer <task> <answer> --quote "<the user's exact words>"  # the answer must be words from the quote
-jazari build stop|deny|cancel|top <task> --quote "<the user's exact words>" # stop or reorder work
+jazari build stop|deny|cancel|top|pause-task <task> --quote "<the user's exact words>" # stop, hold or reorder work
 jazari build pause --quote "<the user's exact words>"                    # pause the builder
-jazari build approve|retry <task>, accept <id>, task|idea|new|job, resume, mode|auto-answer|ci|plan|limits # each needs the user's own step: Touch ID now, or the request waits for the user's confirmation outside this session
+jazari build approve|retry|resume-task <task>, accept <id>, task|idea|new|job, resume, close <product>, mode|auto-answer|ci|plan|limits # each needs the user's own step: Touch ID now, or the request waits for the user's confirmation outside this session
 jazari build inbox [--format json]                   # the builder's messages for this session, with ids and states
 jazari build thread task:<n>                         # whether that thread is halted, and how many instructions it had this hour
 jazari build link --end                              # end this session's link

@@ -163,6 +163,21 @@ pub trait Env {
     fn asks_presence(&self) -> bool {
         true
     }
+    /// What this place can ask for at tier 2: Touch ID, else the authenticator code. Touch ID by
+    /// default, so a place that can't ask refuses as it does without the gate's code.
+    fn factor(&self) -> gate::Factor {
+        gate::Factor::Presence
+    }
+    /// Checks an authenticator code for the held request `request`, which waits until `until`.
+    fn check_code(&self, request: &str, until: f64, code: &str) -> Result<(), String> {
+        let _ = (request, until, code);
+        gate::no_code(code)
+    }
+    /// Whether tasks wait in jazari's queue. Stopping the supervisor then needs tier 2. A place
+    /// that can't see the queue says yes.
+    fn tasks_waiting(&self) -> bool {
+        true
+    }
     /// The answer to a question from the docs.
     fn help(&self, question: &str) -> String {
         let _ = question;
@@ -444,7 +459,7 @@ fn propose(spec: &'static ActionSpec, args: Args, risk: Risk, sure: bool, presen
         }
         return execute(spec, &args, None, &req.text, &req.from, env);
     }
-    let floor = gate::floor(spec, &args);
+    let floor = gate::floor(spec, &args, env.tasks_waiting());
     let read_only_spec;
     let spec_for_gate = if risk != spec.risk {
         read_only_spec = ActionSpec { risk, ..*spec };
@@ -452,7 +467,7 @@ fn propose(spec: &'static ActionSpec, args: Args, risk: Risk, sure: bool, presen
     } else {
         spec
     };
-    let p = gate::Proposal { action: spec_for_gate, args: &args, what: &what, same_as: &cli_same_as(&same_as, &req.from), from: &req.from, floor, sure, presence };
+    let p = gate::Proposal { action: spec_for_gate, args: &args, what: &what, same_as: &cli_same_as(&same_as, &req.from), from: &req.from, floor, sure, presence, factor: env.factor(), code: &gate::no_code };
     match gate::rule(&p) {
         gate::Ruling::Go(ticket) => execute(spec, &args, Some(ticket), &req.text, &req.from, env),
         gate::Ruling::Refuse(why) => Turn::Refused { why },
@@ -494,15 +509,20 @@ fn with_proposal<T>(p: &Pending, env: &dyn Env, f: impl FnOnce(&'static ActionSp
     let what = registry::what(spec, &p.args, &session_namer(env));
     let presence = presence_of(spec, &p.args, env) && env.asks_presence();
     let spec_for_gate = ActionSpec { risk: risk_of(spec, &p.args, env), ..*spec };
+    // A code confirms only this held request, and only before it is too old.
+    let request = format!("R:{}:{}", p.action, p.at);
+    let code = |c: &str| env.check_code(&request, p.at + PENDING_SECS, c);
     let proposal = gate::Proposal {
         action: &spec_for_gate,
         args: &p.args,
         what: &what,
         same_as: &cli_same_as(&same_as, &p.from),
         from: &p.from,
-        floor: gate::floor(spec, &p.args),
+        floor: gate::floor(spec, &p.args, env.tasks_waiting()),
         sure: p.sure,
         presence,
+        factor: env.factor(),
+        code: &code,
     };
     Some(f(spec, &proposal))
 }
@@ -620,6 +640,12 @@ pub(crate) mod tests {
         /// The model's answers, in order; each call takes the first one.
         pub model: RefCell<Vec<serde_json::Value>>,
         pub calls: std::cell::Cell<usize>,
+        /// What the place asks for at tier 2; None is Touch ID.
+        pub factor: Option<gate::Factor>,
+        /// The requests that a right code confirmed already.
+        pub codes: RefCell<Vec<String>>,
+        /// No task waits in the queue.
+        pub idle: bool,
     }
 
     impl Fake {
@@ -677,6 +703,22 @@ pub(crate) mod tests {
         }
         fn asks_presence(&self) -> bool {
             !self.no_presence
+        }
+        fn factor(&self) -> gate::Factor {
+            self.factor.unwrap_or(gate::Factor::Presence)
+        }
+        fn check_code(&self, request: &str, _until: f64, code: &str) -> Result<(), String> {
+            if code != "123456" {
+                return Err("That code is wrong.".into());
+            }
+            if self.codes.borrow().iter().any(|r| r == request) {
+                return Err("That code was used already.".into());
+            }
+            self.codes.borrow_mut().push(request.into());
+            Ok(())
+        }
+        fn tasks_waiting(&self) -> bool {
+            !self.idle
         }
         fn model(&self, _: &str, _: &str, _: &str) -> anyhow::Result<serde_json::Value> {
             self.calls.set(self.calls.get() + 1);
@@ -740,12 +782,47 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn closing_a_product_without_touch_id_asks_for_the_authenticator_code() {
+        let mut f = Fake::new(&["shop"]);
+        f.factor = Some(gate::Factor::Code);
+        let close = |f: &Fake| handle(&req("/close shop", From::Dashboard, View::Build), f);
+        let t = close(&f);
+        assert!(matches!(t, Turn::Confirm { ask: gate::Ask::Code, .. }), "{t:?}");
+        assert!(matches!(confirm(&key_of(&t), gate::Proof::Tapped, &f), Turn::Refused { .. }), "a tap is not the code");
+        assert!(matches!(confirm(&key_of(&close(&f)), gate::Proof::Code("000000".into()), &f), Turn::Refused { .. }));
+        assert!(f.ran().is_empty());
+        let t = confirm(&key_of(&close(&f)), gate::Proof::Code("123456".into()), &f);
+        assert!(matches!(t, Turn::Done { .. }), "{t:?}");
+        assert_eq!(f.ran(), ["close shop"]);
+        // Pausing and stopping a session never ask for the code.
+        assert!(!matches!(handle(&req("/pause", From::Dashboard, View::Build), &f), Turn::Confirm { ask: gate::Ask::Code, .. }));
+        let t = handle(&req("stop session 1fe6", From::Dashboard, View::List), &f);
+        assert!(matches!(t, Turn::Confirm { ask: gate::Ask::Button, .. }), "{t:?}");
+        // With no Touch ID and no code, a tier 2 request is refused before anything is held.
+        f.factor = Some(gate::Factor::Neither);
+        assert!(matches!(close(&f), Turn::Refused { ref why } if why == crate::instruct::NO_FACTOR_HERE));
+        f.factor = None;
+        assert!(matches!(close(&f), Turn::Confirm { ask: gate::Ask::Presence, .. }), "Touch ID where the computer can ask");
+    }
+
+    #[test]
+    fn stopping_the_supervisor_asks_for_the_code_only_while_tasks_wait() {
+        let mut f = Fake::new(&["shop"]);
+        f.factor = Some(gate::Factor::Code);
+        let t = handle(&req("stop the supervisor", From::Dashboard, View::Build), &f);
+        assert!(matches!(t, Turn::Confirm { ask: gate::Ask::Code, .. }), "{t:?}");
+        f.idle = true;
+        let t = handle(&req("stop the supervisor", From::Dashboard, View::Build), &f);
+        assert!(matches!(t, Turn::Confirm { ask: gate::Ask::Button, .. }), "{t:?}");
+    }
+
+    #[test]
     fn approving_asks_for_presence_and_a_failed_check_runs_nothing() {
         let f = Fake::new(&["shop"]);
         let t = handle(&req("/approve 14", From::Shell { tty: true }, View::Build), &f);
         let Turn::Confirm { ask: gate::Ask::Presence, tap: false, .. } = t else { panic!("{t:?}") };
         let key = key_of(&t);
-        assert!(matches!(confirm(&key, gate::Proof::Presence(false), &f), Turn::Refused { ref why } if why == gate::NOT_CONFIRMED));
+        assert!(matches!(confirm(&key, gate::Proof::Presence(false), &f), Turn::Refused { ref why } if why == crate::instruct::NOT_CONFIRMED));
         assert!(f.ran().is_empty());
         let t = handle(&req("approve 14", From::Shell { tty: true }, View::Build), &f);
         assert!(matches!(confirm(&key_of(&t), gate::Proof::Tapped, &f), Turn::Refused { .. }), "a tap is not Touch ID");

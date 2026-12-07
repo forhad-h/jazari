@@ -62,6 +62,8 @@ pub enum Action {
     /// Pause the supervisor.
     Pause,
     Top { task: i64 },
+    /// Hold one task until it is resumed.
+    PauseTask { task: i64 },
     /// A reply to a builder message on a thread.
     #[allow(dead_code)] // for replies to the supervisor's messages
     Reply { thread: String },
@@ -72,6 +74,10 @@ pub enum Action {
     /// `new`, `idea`, `task`, `job`.
     NewWork { product: Option<String> },
     Resume,
+    /// Queue a paused task again.
+    ResumeTask { task: i64 },
+    /// Close a product: it leaves the lists and its tasks stop. Its repo and its data stay.
+    Close { product: String },
     /// `mode`, `auto-answer`, `ci`, `plan`, `limits`.
     Setting { what: String, product: Option<String> },
     Link,
@@ -85,18 +91,18 @@ impl Action {
     pub fn tier(&self) -> u8 {
         match self {
             Action::Read => 0,
-            Action::Note { .. } | Action::Deny { .. } | Action::Cancel { .. } | Action::Stop { .. } | Action::Pause | Action::Top { .. } | Action::Reply { .. } => 1,
+            Action::Note { .. } | Action::Deny { .. } | Action::Cancel { .. } | Action::Stop { .. } | Action::Pause | Action::PauseTask { .. } | Action::Top { .. } | Action::Reply { .. } => 1,
             Action::Answer { overrides, .. } => if *overrides { 2 } else { 1 },
-            Action::Approve { .. } | Action::Accept { .. } | Action::Retry { .. } | Action::NewWork { .. } | Action::Resume | Action::Setting { .. } | Action::Link | Action::OpenThread { .. } => 2,
+            Action::Approve { .. } | Action::Accept { .. } | Action::Retry { .. } | Action::NewWork { .. } | Action::Resume | Action::ResumeTask { .. } | Action::Close { .. } | Action::Setting { .. } | Action::Link | Action::OpenThread { .. } => 2,
         }
     }
 
     /// The thread that the instruction is on: `task:<n>`, `product:<name>` or `supervisor`.
     pub fn thread(&self) -> String {
         match self {
-            Action::Note { task } | Action::Answer { task, .. } | Action::Deny { task } | Action::Cancel { task } | Action::Stop { task } | Action::Top { task } | Action::Approve { task } | Action::Retry { task } => format!("task:{task}"),
+            Action::Note { task } | Action::Answer { task, .. } | Action::Deny { task } | Action::Cancel { task } | Action::Stop { task } | Action::Top { task } | Action::PauseTask { task } | Action::ResumeTask { task } | Action::Approve { task } | Action::Retry { task } => format!("task:{task}"),
             Action::Reply { thread } | Action::OpenThread { thread } => thread.clone(),
-            Action::NewWork { product: Some(p) } | Action::Setting { product: Some(p), .. } => format!("product:{p}"),
+            Action::NewWork { product: Some(p) } | Action::Setting { product: Some(p), .. } | Action::Close { product: p } => format!("product:{p}"),
             _ => "supervisor".into(),
         }
     }
@@ -107,7 +113,7 @@ impl Action {
             Action::Note { .. } | Action::Reply { .. } => "note",
             Action::Answer { .. } => "answer",
             Action::Approve { .. } | Action::Deny { .. } | Action::Accept { .. } => "approval",
-            Action::Stop { .. } | Action::Cancel { .. } | Action::Pause => "stop",
+            Action::Stop { .. } | Action::Cancel { .. } | Action::Pause | Action::PauseTask { .. } => "stop",
             Action::NewWork { .. } => "idea",
             Action::Link => "link",
             _ => "command",
@@ -135,6 +141,8 @@ impl Action {
             Action::Accept { proposal } => Some(format!("/accept {proposal}")),
             Action::Retry { task } => Some(format!("/retry {task}")),
             Action::Resume => Some("/resume".into()),
+            Action::ResumeTask { task } => Some(format!("/resume_task {task}")),
+            Action::Close { product } => Some(format!("/close {product}")),
             Action::OpenThread { thread } => Some(format!("/thread {thread} --open")),
             _ => None,
         };
@@ -163,6 +171,9 @@ impl Action {
             Action::Stop { task } => format!("stop the worker of #{task}"),
             Action::Pause => "pause the builder".into(),
             Action::Top { task } => format!("move #{task} to the top of its queue"),
+            Action::PauseTask { task } => format!("pause #{task}"),
+            Action::ResumeTask { task } => format!("resume #{task}"),
+            Action::Close { product } => format!("close {product}: it leaves the lists and its tasks stop"),
             Action::Reply { thread } => format!("reply on {thread}"),
             Action::Approve { task } => format!("approve #{task}"),
             Action::Accept { proposal } => format!("accept proposal {proposal}"),
@@ -193,6 +204,9 @@ pub enum Caller {
 /// The typed prompts of a session, by its id.
 pub type PromptsFn = dyn Fn(&str) -> Vec<TypedPrompt>;
 
+/// Shows a prompt in the terminal and reads the code that the founder types.
+pub type ReadCodeFn = dyn Fn(&str) -> Option<String>;
+
 /// The side effects of the gate. [`Env::real`] is the machine's; tests build their own.
 pub struct Env {
     pub now: Box<dyn Fn() -> f64>,
@@ -209,6 +223,12 @@ pub struct Env {
     pub totp: Box<dyn Fn() -> bool>,
     /// Whether a Telegram chat is paired.
     pub telegram: Box<dyn Fn() -> bool>,
+    /// The authenticator secret, when one is set up.
+    pub secret: Box<dyn Fn() -> Option<Vec<u8>>>,
+    /// Shows this text in the founder's own terminal and reads the code that they type there.
+    /// None when no terminal is attached, as for a process that a session started in the
+    /// background.
+    pub read_code: Box<ReadCodeFn>,
 }
 
 impl Env {
@@ -222,6 +242,14 @@ impl Env {
             confirm: Box::new(crate::presence::confirm),
             totp: Box::new(crate::totp::is_set_up),
             telegram: Box::new(|| crate::jazari::secrets::get(crate::jazari::secrets::TELEGRAM_CHAT).is_some()),
+            secret: Box::new(crate::totp::load),
+            read_code: Box::new(|prompt| {
+                use std::io::IsTerminal;
+                if !std::io::stdin().is_terminal() {
+                    return None;
+                }
+                crate::jazari::read_secret(prompt).ok().map(|c| c.trim().to_string()).filter(|c| !c.is_empty())
+            }),
         }
     }
 }
@@ -267,6 +295,18 @@ pub fn check(store: &Store, env: &Env, req: &Request) -> anyhow::Result<Outcome>
         Caller::Terminal if tier == 2 && (env.presence)() => {
             let reason = format!("jazari: {}", req.action.describe());
             return Ok(if (env.confirm)(&reason) { go(None, "presence") } else { refused(None, "Not confirmed, so nothing changed.") });
+        }
+        // Where the computer can't ask for Touch ID, the authenticator code stands in for it. The
+        // code is typed in the terminal, so a process with no terminal can't give it.
+        Caller::Terminal if tier == 2 && (env.totp)() => {
+            let request = format!("T{}", now as i64);
+            let Some(code) = (env.read_code)(&format!("jazari: {}. Code from your authenticator app: ", req.action.describe())) else {
+                return Ok(refused(None, "This needs the code from your authenticator app, typed in a terminal of your own."));
+            };
+            return Ok(match check_code(store, (env.secret)().as_deref(), &request, now + DIALOG_SECS, &code, now)? {
+                Ok(()) => go(None, "totp"),
+                Err(why) => refused(None, &why),
+            });
         }
         Caller::Terminal => return Ok(go(None, "terminal")),
         Caller::Headless(_) if tier == 0 => return Ok(go(None, "none")),
@@ -760,7 +800,7 @@ pub fn pin_setup(store: &Store, env: &Env, pin: &str, save: &dyn Fn(&str) -> any
 /// The build shell commands that a Telegram confirmation may run. Everything else needs the
 /// computer: CI and branch pushes, the plan and the limits, links and threads, and every setting
 /// of Telegram control itself.
-const PHONE_COMMANDS: [&str; 13] = ["/approve", "/accept", "/retry", "/resume", "/answer", "/new", "/idea", "/task", "/job", "/run", "/mode", "/autoanswer", "/auto-answer"];
+const PHONE_COMMANDS: [&str; 14] = ["/approve", "/accept", "/retry", "/resume", "/resume_task", "/answer", "/new", "/idea", "/task", "/job", "/run", "/mode", "/autoanswer", "/auto-answer"];
 
 /// Why Telegram may never run this command, even in away mode with the code and the PIN: it is not
 /// on the list of [`PHONE_COMMANDS`], or its words or the task's approval would push or merge into
@@ -802,6 +842,189 @@ pub fn refuse_request(store: &Store, id: i64, now: f64) -> anyhow::Result<Result
     }
     ledger::ignored(store, id, "refused by the founder", now)?;
     Ok(Ok(()))
+}
+
+// ---------- the founder's own requests ----------
+//
+// The dashboard, the build shell, `jazari ask` in a terminal and Telegram send the founder's own
+// requests. The founder is there, so no link or quote is needed. Each request still gets a tier,
+// and only this gate makes the [`Ticket`] that a change needs (`src/request/gate.rs` builds the
+// request and applies the rules of each input path first).
+
+/// How much proof a request from the founder needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Tier {
+    /// A tap on "Run it", or nothing for an exact typed command.
+    Zero,
+    /// A tap, or Touch ID where the command asks for it.
+    One,
+    /// The founder's own step: Touch ID or the password, or else the authenticator code.
+    Two,
+}
+
+/// What the founder must do before the action runs, from the least to the most.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Ask {
+    Nothing,
+    /// A tap on "Run it" (a y/n in a terminal).
+    Button,
+    /// Touch ID or the Mac password.
+    Presence,
+    /// A 6-digit code from the authenticator app.
+    Code,
+}
+
+/// The proof that the founder gave.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Proof {
+    Tapped,
+    /// The Touch ID or password check: passed or not.
+    Presence(bool),
+    /// This computer can't ask for Touch ID or the Mac password.
+    NoPresence,
+    Code(String),
+}
+
+/// What this computer can ask for as the founder's step at tier 2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Factor {
+    /// Touch ID or the password.
+    Presence,
+    /// No Touch ID here, but an authenticator code is set up.
+    Code,
+    /// Neither.
+    Neither,
+}
+
+/// The second factor of this computer: Touch ID where it can ask, else the authenticator code.
+pub fn factor(env: &Env) -> Factor {
+    if (env.presence)() {
+        Factor::Presence
+    } else if (env.totp)() {
+        Factor::Code
+    } else {
+        Factor::Neither
+    }
+}
+
+/// One request from the founder, as the gate sees it.
+#[derive(Clone, Copy, Debug)]
+pub struct Founder<'a> {
+    /// The action's name, such as `close` or `session.stop`.
+    pub action: &'a str,
+    pub tier: Tier,
+    /// The action stops work or drops something, so it asks even for the exact words.
+    pub stops: bool,
+    /// The founder typed the action's exact words or its command: no fuzzy match or model guess.
+    pub sure: bool,
+    /// The command asks for Touch ID today.
+    pub presence: bool,
+    /// The request came from the paired Telegram chat.
+    pub telegram: bool,
+    pub factor: Factor,
+    /// A request that only reads. It needs no proof.
+    pub reads: bool,
+}
+
+/// What the gate decided.
+#[derive(Debug)]
+pub enum Ruling {
+    Go(Ticket),
+    Confirm { tier: Tier, ask: Ask },
+    Refuse(String),
+}
+
+/// The permission to run one action that changes something. Only this module can make one, so
+/// code that changes something can't run without the gate.
+#[derive(Debug)]
+pub struct Ticket {
+    action: String,
+    /// Touch ID was not available, and the action runs without it (an answer to a task).
+    unchecked: bool,
+}
+
+impl Ticket {
+    pub fn action(&self) -> &str {
+        &self.action
+    }
+
+    /// The action runs without the Touch ID check, and the actions log records it.
+    pub fn unchecked(&self) -> bool {
+        self.unchecked
+    }
+}
+
+/// The reply when the Touch ID or password check failed.
+pub const NOT_CONFIRMED: &str = "Not done: Touch ID or the password was not confirmed.";
+/// The reply for a tier 2 request on a computer with no Touch ID and no authenticator code.
+pub const NO_FACTOR_HERE: &str = "Not done: this needs Touch ID or the code from your authenticator app, and this computer has neither. `jazari build totp setup` sets up the code.";
+
+fn ticket(f: &Founder) -> Ticket {
+    Ticket { action: f.action.to_string(), unchecked: false }
+}
+
+/// Decides what a request from the founder needs. Tier 2 asks for Touch ID, or for the
+/// authenticator code where this computer can't ask for Touch ID.
+pub fn rule(f: &Founder) -> Ruling {
+    if f.reads {
+        return Ruling::Go(ticket(f));
+    }
+    // Telegram can't ask for Touch ID. It reaches only jazari's own work, and a typed command runs
+    // there as it does today.
+    if f.telegram {
+        return match f.tier {
+            Tier::Two => Ruling::Confirm { tier: f.tier, ask: Ask::Button },
+            _ if f.stops || !f.sure => Ruling::Confirm { tier: f.tier, ask: Ask::Button },
+            _ => Ruling::Go(ticket(f)),
+        };
+    }
+    if f.tier == Tier::Two {
+        return match f.factor {
+            Factor::Presence => Ruling::Confirm { tier: f.tier, ask: Ask::Presence },
+            Factor::Code => Ruling::Confirm { tier: f.tier, ask: Ask::Code },
+            Factor::Neither => Ruling::Refuse(NO_FACTOR_HERE.into()),
+        };
+    }
+    if f.presence {
+        Ruling::Confirm { tier: f.tier, ask: Ask::Presence }
+    } else if f.stops || !f.sure {
+        Ruling::Confirm { tier: f.tier, ask: Ask::Button }
+    } else {
+        Ruling::Go(ticket(f))
+    }
+}
+
+/// Checks the proof for a request from the founder, and makes the ticket. `code` checks an
+/// authenticator code for this one request (see [`check_code`]).
+pub fn redeem(f: &Founder, proof: Proof, code: &dyn Fn(&str) -> Result<(), String>) -> Result<Ticket, String> {
+    match (rule(f), proof) {
+        (Ruling::Refuse(why), _) => Err(why),
+        (Ruling::Go(t), _) => Ok(t),
+        (Ruling::Confirm { ask: Ask::Button | Ask::Nothing, .. }, Proof::Tapped | Proof::Presence(true)) => Ok(ticket(f)),
+        (Ruling::Confirm { ask: Ask::Button | Ask::Nothing, .. }, Proof::Code(c)) => code(&c).map(|()| ticket(f)),
+        (Ruling::Confirm { ask: Ask::Button | Ask::Nothing, .. }, _) => Err(NOT_CONFIRMED.into()),
+        (Ruling::Confirm { ask: Ask::Presence, .. }, Proof::Presence(true)) => Ok(ticket(f)),
+        (Ruling::Confirm { ask: Ask::Presence, .. }, Proof::Presence(false)) => Err(NOT_CONFIRMED.into()),
+        // An answer to a task's question is sent without the check where the computer can't ask,
+        // and the actions log records it, as the build shell does today.
+        (Ruling::Confirm { ask: Ask::Presence, tier }, Proof::NoPresence) if tier < Tier::Two && f.action == "answer" => Ok(Ticket { action: f.action.to_string(), unchecked: true }),
+        (Ruling::Confirm { ask: Ask::Presence, .. }, Proof::NoPresence) => Err("Not done: this computer can't ask for Touch ID or your password.".into()),
+        (Ruling::Confirm { ask: Ask::Presence, .. }, _) => Err("Not done: this needs Touch ID or your password.".into()),
+        (Ruling::Confirm { ask: Ask::Code, .. }, Proof::Code(c)) => code(&c).map(|()| ticket(f)),
+        (Ruling::Confirm { ask: Ask::Code, .. }, _) => Err("Not done: this needs the code from your authenticator app.".into()),
+    }
+}
+
+/// Checks an authenticator code for one request, such as a request that the dashboard holds.
+/// The code works once and only for `request`, until `until`. Gives why it did not count.
+pub fn check_code(store: &Store, secret: Option<&[u8]>, request: &str, until: f64, code: &str, now: f64) -> anyhow::Result<Result<(), String>> {
+    let pending = crate::totp::Pending { id: request.to_string(), expires: until };
+    let check = crate::totp::verify(secret, &pending, code.trim(), now, |step, r| ledger::claim_totp_step(store, step, r, now))?;
+    Ok(match check {
+        crate::totp::Check::Ok { .. } => Ok(()),
+        crate::totp::Check::Expired => Err("This request expired, so nothing changed. Ask again.".into()),
+        other => Err(other.refusal().unwrap_or_default()),
+    })
 }
 
 fn clock(ts: f64) -> String {
@@ -893,6 +1116,9 @@ mod tests {
         dialogs: Rc<RefCell<Vec<String>>>,
         totp: Rc<Cell<bool>>,
         telegram: Rc<Cell<bool>>,
+        secret: Rc<RefCell<Option<Vec<u8>>>>,
+        /// What the founder types at the terminal's code prompt; None for no terminal.
+        typed_code: Rc<RefCell<Option<String>>>,
     }
 
     impl Machine {
@@ -907,6 +1133,8 @@ mod tests {
                 dialogs: Rc::new(RefCell::new(Vec::new())),
                 totp: Rc::new(Cell::new(false)),
                 telegram: Rc::new(Cell::new(false)),
+                secret: Rc::new(RefCell::new(None)),
+                typed_code: Rc::new(RefCell::new(None)),
             }
         }
 
@@ -920,7 +1148,9 @@ mod tests {
                 presence: Box::new({ let m = m.clone(); move || m.presence.get() }),
                 confirm: Box::new({ let m = m.clone(); move |t| { m.dialogs.borrow_mut().push(t.to_string()); m.pass.get() } }),
                 totp: Box::new({ let m = m.clone(); move || m.totp.get() }),
-                telegram: Box::new(move || m.telegram.get()),
+                telegram: Box::new({ let m = m.clone(); move || m.telegram.get() }),
+                secret: Box::new({ let m = m.clone(); move || m.secret.borrow().clone() }),
+                read_code: Box::new(move |_| m.typed_code.borrow().clone()),
             }
         }
 
@@ -1520,5 +1750,70 @@ mod tests {
         assert_eq!(m.dialogs.borrow().as_slice(), ["jazari: approve #1"]);
         m.presence.set(false);
         assert_eq!(check(&s, &m.env(), &req(Action::Approve { task: 1 }, "/approve 1", None)).unwrap(), go(None, "terminal"));
+    }
+
+    #[test]
+    fn the_terminal_without_touch_id_asks_for_the_code_at_tier_two() {
+        let m = Machine::new();
+        *m.caller.borrow_mut() = Caller::Terminal;
+        m.presence.set(false);
+        m.totp.set(true);
+        let key = b"12345678901234567890".to_vec();
+        *m.secret.borrow_mut() = Some(key.clone());
+        let s = Store::memory();
+        let approve = || check(&s, &m.env(), &req(Action::Approve { task: 1 }, "/approve 1", None)).unwrap();
+        // No terminal to type the code in, as for a process that a session left in the background.
+        assert!(matches!(approve(), Outcome::Refused { ref reason, .. } if reason.contains("typed in a terminal")));
+        *m.typed_code.borrow_mut() = Some("000000".into());
+        assert!(matches!(approve(), Outcome::Refused { .. }), "a wrong code");
+        *m.typed_code.borrow_mut() = Some(crate::totp::code_at(&key, NOW));
+        assert_eq!(approve(), go(None, "totp"));
+        assert!(matches!(approve(), Outcome::Refused { ref reason, .. } if reason.contains("used already")), "a code works once");
+        // Tier 1 never asks.
+        assert_eq!(check(&s, &m.env(), &req(Action::Deny { task: 1 }, "/deny 1", None)).unwrap(), go(None, "terminal"));
+    }
+
+    fn founder(tier: Tier, factor: Factor) -> Founder<'static> {
+        Founder { action: "close", tier, stops: true, sure: true, presence: true, telegram: false, factor, reads: false }
+    }
+
+    fn ask(r: Ruling) -> Ask {
+        match r {
+            Ruling::Go(_) => Ask::Nothing,
+            Ruling::Confirm { ask, .. } => ask,
+            Ruling::Refuse(why) => panic!("refused: {why}"),
+        }
+    }
+
+    #[test]
+    fn tier_two_from_the_founder_asks_for_touch_id_else_the_code() {
+        assert_eq!(ask(rule(&founder(Tier::Two, Factor::Presence))), Ask::Presence);
+        assert_eq!(ask(rule(&founder(Tier::Two, Factor::Code))), Ask::Code);
+        assert!(matches!(rule(&founder(Tier::Two, Factor::Neither)), Ruling::Refuse(ref why) if why == NO_FACTOR_HERE));
+        // Below tier 2 the code is never asked, whatever this computer has.
+        assert_eq!(ask(rule(&founder(Tier::One, Factor::Code))), Ask::Presence);
+        let stop = Founder { action: "session.stop", presence: false, ..founder(Tier::One, Factor::Code) };
+        assert_eq!(ask(rule(&stop)), Ask::Button);
+        // Telegram can't ask for Touch ID: a tap there, as today.
+        assert_eq!(ask(rule(&Founder { telegram: true, ..founder(Tier::Two, Factor::Code) })), Ask::Button);
+        // A read needs nothing.
+        assert_eq!(ask(rule(&Founder { reads: true, ..founder(Tier::Two, Factor::Neither) })), Ask::Nothing);
+    }
+
+    #[test]
+    fn only_a_right_code_for_this_request_makes_a_ticket() {
+        let s = Store::memory();
+        let key = b"12345678901234567890".to_vec();
+        let f = founder(Tier::Two, Factor::Code);
+        let code = |c: &str| check_code(&s, Some(&key), "R:close:1", NOW + 600.0, c, NOW).unwrap();
+        assert!(redeem(&f, Proof::Tapped, &code).is_err(), "a tap is not the code");
+        assert!(redeem(&f, Proof::Presence(true), &code).is_err(), "the ruling asks for the code here");
+        assert!(redeem(&f, Proof::Code("000000".into()), &code).is_err());
+        let right = crate::totp::code_at(&key, NOW);
+        assert_eq!(redeem(&f, Proof::Code(right.clone()), &code).unwrap().action(), "close");
+        assert!(redeem(&f, Proof::Code(right.clone()), &code).is_err(), "a code works once");
+        let late = check_code(&s, Some(&key), "R:close:2", NOW - 1.0, &right, NOW).unwrap();
+        assert!(late.unwrap_err().contains("expired"));
+        assert!(check_code(&s, None, "R:close:3", NOW + 600.0, &right, NOW).unwrap().is_err(), "no key set up");
     }
 }

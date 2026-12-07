@@ -401,6 +401,9 @@ fn gated(cmd: &JazariCmd) -> Option<Gated> {
         JazariCmd::Deny { task, said } => g(Action::Deny { task: *task }, format!("/deny {task}"), said),
         JazariCmd::Cancel { task, said } => g(Action::Cancel { task: *task }, format!("/cancel {task}"), said),
         JazariCmd::Top { task, said } => g(Action::Top { task: *task }, format!("/top {task}"), said),
+        JazariCmd::PauseTask { task, said } => g(Action::PauseTask { task: *task }, format!("/pause_task {task}"), said),
+        JazariCmd::ResumeTask { task } => g(Action::ResumeTask { task: *task }, format!("/resume_task {task}"), &none),
+        JazariCmd::Close { product } => g(Action::Close { product: product.clone() }, format!("/close {product}"), &none),
         JazariCmd::Pause { duration, for_, said } => g(Action::Pause, format!("/pause {}", duration.clone().or(for_.clone()).unwrap_or_default()).trim_end().to_string(), said),
         JazariCmd::Retry { task } => g(Action::Retry { task: *task }, format!("/retry {task}"), &none),
         JazariCmd::Resume => g(Action::Resume, "/resume".into(), &none),
@@ -497,6 +500,9 @@ mod tests {
         assert_eq!(action("task --product shop add a cart").map(|a| (a.0, a.1)), Some((Action::NewWork { product: Some("shop".into()) }, "/task shop add a cart".into())));
         assert_eq!(action("mode shop autonomous").map(|a| a.1), Some("/mode shop autonomous".into()));
         assert_eq!(action("limits --max-5h 90").map(|a| a.0), Some(Action::Setting { what: "limits".into(), product: None }));
+        assert_eq!(action("pause-task 4 --quote hold-task-four").map(|a| (a.0, a.1)), Some((Action::PauseTask { task: 4 }, "/pause_task 4".into())));
+        assert_eq!(action("resume-task 4").map(|a| a.0), Some(Action::ResumeTask { task: 4 }));
+        assert_eq!(action("close shop").map(|a| (a.0, a.1)), Some((Action::Close { product: "shop".into() }, "/close shop".into())));
         for read in ["tasks", "status", "limits", "plan", "job", "messages", "report 3", "ignore 2"] {
             assert!(action(read).is_none(), "{read}");
         }

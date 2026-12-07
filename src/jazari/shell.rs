@@ -805,7 +805,7 @@ mod tests {
         let tap = held();
         assert!(tap.ends_with(" request"), "{tap}");
         let Outcome::Reply(r) = run_typed(&tap, &ops, &|_| Presence::Failed, NO_CHECK) else { panic!() };
-        assert!(r.failed && r.text == crate::request::gate::NOT_CONFIRMED, "{r:?}");
+        assert!(r.failed && r.text == crate::instruct::NOT_CONFIRMED, "{r:?}");
         assert!(ops.log.borrow().is_empty());
         let tap = held();
         let Outcome::Reply(r) = run_typed(&tap, &ops, &|_| Presence::Confirmed, NO_CHECK) else { panic!() };

@@ -1800,6 +1800,9 @@ pub(crate) mod tests {
         fn close_thread(&self, settled: bool) -> anyhow::Result<String> {
             self.note(format!("done {settled}"))
         }
+        fn close(&self, product: &str) -> anyhow::Result<String> {
+            self.note(format!("close {product}"))
+        }
         fn settled_by(&self, _: &Command) -> Option<i64> {
             self.settled.borrow_mut().take()
         }

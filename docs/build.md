@@ -769,8 +769,8 @@ changes at most one time per reset, so the work does not move back and forth.
   comes back when you resume the task.
 - `/close shop`, or "close the product shop", closes a product at your computer. The product
   leaves the lists, and its queued, waiting and running tasks are cancelled. Its repo, its tasks
-  and its history stay. From the dashboard, closing a product asks for the strongest
-  confirmation: Touch ID or your password now, and an authenticator code once jazari has one.
+  and its history stay. Closing a product asks for the strongest confirmation: Touch ID or your
+  password, or the code from your authenticator app on a computer without Touch ID.
 
 ## Discussions
 
@@ -824,6 +824,18 @@ jazari understands it like this:
    command that you typed exactly, such as `/pause 2h`, runs at once too, unless the command asks
    for Touch ID or stops something.
 
+Three requests ask for the strongest confirmation:
+
+- stopping the supervisor while tasks wait in the queue
+- closing a product
+- starting an autonomous run (`/mode <product> autonomous`).
+
+At your computer, they ask for Touch ID or the password. On a computer that can't ask for Touch
+ID, they ask for the current code from your authenticator app (`jazari build totp setup` sets it
+up). Each code works once, for that one request. Without Touch ID and without the app, jazari
+refuses these three requests. In Telegram, they ask for a tap on "Run it". Stopping a session or
+pausing jazari never asks for the code.
+
 These requests can:
 
 - start a new product, add a project, choose the current product, or close a product.
@@ -849,8 +861,8 @@ command for you. jazari sorts each instruction by the harm that it can do:
 | Kind | Commands | What jazari needs |
 |---|---|---|
 | Reads | `status`, `tasks`, `messages`, `inbox`, `report` | nothing |
-| Low risk | `note`, `answer`, `deny`, `cancel`, `stop`, `pause`, `top` | a linked session, and your words from a prompt that you typed in it |
-| High risk | `approve`, `accept`, `retry`, `new`, `idea`, `task`, `job`, `resume`, `mode`, `auto-answer`, `ci`, `plan`, `limits`, `link`, an answer with `override:` | the low-risk checks, then your own step for each one |
+| Low risk | `note`, `answer`, `deny`, `cancel`, `stop`, `pause`, `pause-task`, `top` | a linked session, and your words from a prompt that you typed in it |
+| High risk | `approve`, `accept`, `retry`, `new`, `idea`, `task`, `job`, `resume`, `resume-task`, `close`, `mode`, `auto-answer`, `ci`, `plan`, `limits`, `link`, an answer with `override:` | the low-risk checks, then your own step for each one |
 
 **Link a session first.** Ask the session to run `jazari build link`. It asks for Touch ID or the
 password. The link lasts until the session's Claude process ends, or 12 hours at most. A session
@@ -883,7 +895,9 @@ computer without that dialog, the request waits for you for 15 minutes:
 
 Without Touch ID and without an authenticator app, jazari refuses high-risk instructions from a
 session. Run them in your own terminal or in the build shell instead. In your own terminal, a
-high-risk command also asks for Touch ID where the computer can.
+high-risk command also asks for Touch ID where the computer can. On a computer without Touch ID
+but with the authenticator app, it asks for the code in that terminal. A command that runs with no
+terminal can't give the code, so jazari refuses it.
 
 **Limits.** A session can send 30 instructions an hour, and a task can get 10 an hour. The same
 text to the same task works once an hour, and at most 3 requests from one session can wait for you

@@ -1226,6 +1226,11 @@ impl Store {
         }))
     }
 
+    /// Queued tasks of every product.
+    pub fn queued_all(&self) -> anyhow::Result<i64> {
+        Ok(self.conn.query_row("SELECT COUNT(*) FROM tasks WHERE status = 'queued'", [], |r| r.get(0))?)
+    }
+
     /// Queued tasks of a product.
     pub fn queued(&self, product: &str) -> anyhow::Result<i64> {
         Ok(self.conn.query_row("SELECT COUNT(*) FROM tasks WHERE product = ?1 AND status = 'queued'", [product], |r| r.get(0))?)

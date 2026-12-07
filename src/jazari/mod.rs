@@ -128,6 +128,8 @@ pub enum JazariCmd {
     PauseTask {
         /// The task's number, such as 4.
         task: i64,
+        #[command(flatten)]
+        said: session_cli::Said,
     },
     /// Queue a paused task again.
     #[command(hide = true)]
@@ -761,15 +763,10 @@ fn run_cmd(cmd: JazariCmd) -> anyhow::Result<()> {
         JazariCmd::Cancel { task, .. } => run_command(commands::Command::Manage { task, op: commands::TaskOp::Cancel }),
         JazariCmd::Retry { task } => run_command(commands::Command::Manage { task, op: commands::TaskOp::Retry }),
         JazariCmd::Top { task, .. } => run_command(commands::Command::Manage { task, op: commands::TaskOp::Top }),
-        JazariCmd::PauseTask { task } => run_command(commands::Command::Manage { task, op: commands::TaskOp::Pause }),
+        JazariCmd::PauseTask { task, .. } => run_command(commands::Command::Manage { task, op: commands::TaskOp::Pause }),
         JazariCmd::ResumeTask { task } => run_command(commands::Command::Manage { task, op: commands::TaskOp::Resume }),
-        JazariCmd::Close { product } => {
-            let cmd = commands::Command::Close(product);
-            if crate::presence::available() {
-                anyhow::ensure!(crate::presence::confirm(&cmd.reason()), "not closed: Touch ID or the password was not confirmed");
-            }
-            run_command(cmd)
-        }
+        // The gate asked for Touch ID or the code already (`session_cli::gate`).
+        JazariCmd::Close { product } => run_command(commands::Command::Close(product)),
         JazariCmd::Ask { question } => run_command(commands::Command::Ask(question.join(" "))),
         JazariCmd::Idea { words, product } => run_words("idea", product, &words),
         JazariCmd::Feedback { words, product } => run_words("feedback", product, &words),
@@ -1067,7 +1064,7 @@ fn run_account_cli(cmd: accounts::AccountCmd) -> anyhow::Result<()> {
 
 /// Reads a secret that the founder pastes: with the typing hidden at a terminal, or as one line
 /// from a pipe. It is never printed.
-fn read_secret(prompt: &str) -> anyhow::Result<String> {
+pub(crate) fn read_secret(prompt: &str) -> anyhow::Result<String> {
     use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
     use std::io::{IsTerminal, Write};
     if !std::io::stdin().is_terminal() {
