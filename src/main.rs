@@ -100,7 +100,7 @@ const WATCH_HELP: &str = "Start here: run `jazari` alone to open the dashboard, 
 sessions as text.
 
 Most used: status, report, clean, system, tell.
-Other requests go to `jazari ask` in plain English, such as `jazari ask \"turn answering on\"`.
+Other requests go to `jazari ask` in plain English, such as `jazari ask \"free disk space\"`.
 The older commands still work for one release, and `jazari watch <command> --help` shows each one.";
 
 /// The groups and the first steps after the list of `jazari build --help`.

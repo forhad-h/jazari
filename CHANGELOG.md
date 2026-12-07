@@ -5,6 +5,12 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- Every dashboard window has an input field at the bottom: type what you want in your own words, such as "stop this" or "usage"
+- jazari matches most requests with no model call, asks for each missing detail, and asks before it changes anything
+- Enter on a session opens its screen: its conversation, what waits for you, and a field that talks to the session
+- `→` on an empty field opens a session's details; `ctrl+o`, `ctrl+y` and `ctrl+x` read the last reply, copy, and stop
+- `esc` on an empty field gives single keys (`j k i o y x X r t q`); the old keys such as `u` and `B` are now requests and show a note
+- The request "show the chat" opens the whole conversation with jazari; it replaces the Help window (`?`)
 - `jazari ask "<request>"` does what you ask in plain English, such as `jazari ask "pause the build work for 2h"`; a change asks y/N first
 - Most `jazari build` commands and some `jazari watch` commands are hidden from `--help`; they still work for one release
 - Every key works on a laptop keyboard without PgUp, PgDn, Home, End, Delete or F keys: `J`/`K` scroll boxes, `g`/`G` jump to the top or the bottom, `shift+↑↓` scrolls while you type, and `ctrl+a`, `ctrl+e` and `ctrl+d` edit a text box

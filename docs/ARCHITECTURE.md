@@ -140,20 +140,35 @@ Every file in `src/` is named once in these tables.
 | Files | What they do |
 |---|---|
 | `app.rs` | Dashboard state and the `tick()` loop |
+| `app/requests.rs` | The input field's keys, requests from the dashboard, and the actions that only a window runs |
+| `input_bar.rs` | The input field at the bottom of every window, its two focus states, and the reply strip |
+| `help_view.rs`, `help_ui.rs`, `help_chat.rs` | The conversation with jazari (the request "show the chat"), and answers from jazari's docs |
+| `session_view.rs` | A session's screen (enter on a session): its conversation, what waits, and where typed text goes |
 | `app/workers.rs` | The workers of `jazari build supervisor` as dashboard rows |
 | `ui.rs` | Draws the screens, and holds the footer key hints |
 | `term.rs`, `terminal.rs` | Keeps complex text aligned, and opens a new terminal |
 | `watch.rs` | `jazari guard`: the background disk watcher |
-| `reply_view.rs` | The last reply of a session (`o`) |
+| `reply_view.rs` | The last reply of a session (`ctrl+o`) |
 | `pin.rs` | A window that lists sessions and stays on top |
 | `clipboard.rs` | Copy text to the clipboard |
+
+### Requests in plain English
+
+| Files | What they do |
+|---|---|
+| `request/mod.rs` | The request layer: one request from the dashboard, `jazari ask`, the build shell or Telegram, to a question, a confirmation or a run |
+| `request/registry.rs` | The action table: phrases, details, risk and the input paths of each action; the build rows come from the build command table |
+| `request/matcher.rs`, `request/draft.rs` | The fast matcher (code only), and the questions for each missing detail |
+| `request/model.rs` | The model step when the matcher finds nothing, and the phrases that the founder confirmed |
+| `request/gate.rs` | The rules for each input path, and the gate that every change passes; only it makes the ticket that a change needs |
+| `request/cli.rs`, `request/paths.rs` | `jazari ask` and the dashboard's place for requests; Telegram and the build shell |
 
 ### Talk to sessions
 
 | Files | What they do |
 |---|---|
 | `channel.rs` | Messages to and from running sessions |
-| `answer.rs`, `answer_view.rs` | Answer a prompt or question (`r`) |
+| `answer.rs`, `answer_view.rs` | Answer a prompt or question (`r`, or a short answer on the session's screen) |
 | `attach.rs` | Images attached to a message |
 | `act.rs` | The gate that every outside action passes |
 | `peer.rs`, `presence.rs` | Who is on a local socket, and whether the user is present |
@@ -192,7 +207,7 @@ Every file in `src/` is named once in these tables.
 
 | Files | What they do |
 |---|---|
-| `build_view.rs`, `build_ui.rs` | The Build view (`B`) and its drawing |
+| `build_view.rs`, `build_ui.rs` | The Build view (the request `build`) and its drawing |
 | `jazari/mod.rs` | Module list and the build command table |
 | `jazari/supervisor.rs` | Runs tasks and the gates |
 | `jazari/ci.rs` | CI on GitHub: pushes a task branch, reads its runs, deletes it after the merge |

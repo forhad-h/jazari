@@ -54,7 +54,7 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/forhad-h/jazari/re
 Or download a binary from [Releases](https://github.com/forhad-h/jazari/releases), or build from
 source with `cargo install --git https://github.com/forhad-h/jazari`.
 
-`jazari --help` lists install, claude, watch, build and update first, with a "Start here" line.
+`jazari --help` lists install, claude, watch, build, update and ask, with a "Start here" line.
 `jazari watch --help` and `jazari build --help` list their commands, the most used first.
 
 ## Quick start: watch
@@ -74,35 +74,31 @@ background services, if you installed any. If that step fails, it prints the com
 ## Quick start: build
 
 ```sh
-jazari build new notes "A private, end-to-end encrypted notes app"   # a new product
-jazari build supervisor                                              # start the supervisor (or: jazari build, the build shell)
-jazari build status                                                  # products, tasks, usage, disk and memory
+jazari ask "start a new product called notes: a private, end-to-end encrypted notes app"
+jazari build                          # the build shell: it starts the supervisor, and takes requests in your own words
+jazari ask status                     # products, tasks, usage, disk and memory
 ```
 
 ## Main keys
 
+Type what you want in the input field at the bottom of every window, in your own words. For
+example: `stop this`, `pause the build work for 2h`, `usage` or `how do I connect Telegram?`. jazari finds
+the action, asks for each missing detail, and asks before it changes anything.
+
 | Key | What it does |
 |---|---|
-| `↑↓` or `jk` | select a session |
-| `J` / `K`, `g` / `G` | scroll a box or a long text by 3 lines, and jump to the top or the bottom. In a text box, `shift+↑↓` scrolls |
-| `enter` | session details, with its subagents |
-| `o` | read the last reply of the session |
-| `t` | send the session a message |
-| `r` | answer the permission prompt, question or plan of the session |
-| `x` | stop the session before its next tool call |
-| `u` | usage history |
-| `B` | Build view: products, tasks and questions |
-| `:` | ask jazari in plain English, such as "add my project" or "free some disk space" |
-| `c` / `C` | in the Build view: chat about the selected task / the product |
-| `S` | in the Build view: start or stop the supervisor |
-| `L` | in the Build view: what jazari is connected to (Claude Code, Telegram, background work) |
-| `,` | settings |
-| `M` | mouse: select text with a drag, or scroll with the wheel |
-| `D` | disk cleanup |
-| `?` | Help: every key of the current view, and answers to your questions about jazari |
-| `q` | quit |
+| `enter` | send the request. With an empty field: open the selected session's screen |
+| `↑↓` | select a session, or move in the open window |
+| `→` on an empty field | the session's details |
+| `ctrl+o` | read the session's last reply |
+| `ctrl+y` | copy the session's name and id |
+| `ctrl+x` | stop the session (it asks first) |
+| `ctrl+p` / `ctrl+n` | earlier and later requests |
+| `esc` | clear the field. On an empty field: single keys `j k i o y x X r t q`, and `:` to type again |
 
-The full key list is in [Commands and keys](docs/watch.md#commands-and-keys).
+On a session's screen, text goes to that session: `yes`, `always` or `no` answers its waiting
+prompt, and other text is a message. Text that starts with `:` goes to jazari. The old single keys,
+such as `u`, `B` and `D`, are now requests, such as `usage` or `build`. The full key list is in [Commands and keys](docs/watch.md#commands-and-keys).
 
 ## Docs
 

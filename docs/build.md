@@ -769,32 +769,41 @@ and `/done` closes the current one (`/done settled` marks it settled).
 
 ## Requests in plain English
 
-You can ask jazari to do something in your own words, without the command. Type it after `:` in
-the dashboard, in the build shell, or in Telegram. Examples:
+You can ask jazari to do something in your own words, without the command. Type it in the input
+field at the bottom of the dashboard, in the build shell, after `jazari ask` in a terminal, or in
+Telegram. Examples:
 
-- "start a new product: a private notes app"
+- "start a new product called notes: a private notes app"
 - "add my existing project"
 - "free some disk space"
 - "retry task 12", "pause for 2 hours", "how is it going?"
 
 jazari understands it like this:
 
-1. One small model call finds the command and the details that your message gives. It is the same
-   call that sorts a normal message, with Haiku at low effort. A small model is enough here, because it only
-   reads your words. The work itself uses the model that jazari picks for each task.
-2. jazari checks each detail:
+1. Code tries first, with no model call. A slash command, such as `/retry 12`, matches at once.
+   So does the whole name of an action, such as `status`. Code also takes out the details: `#12` or
+   `task 12` is a task, `2h` is a time, a product's name names it, and `~/code/shop` is a folder.
+   The other words are compared with the names of the actions, with words of the same meaning
+   and one typing error allowed.
+2. Only when code finds nothing, one small model call finds the command and the details that
+   your message gives. It uses Haiku at low effort, with no tools and no CLAUDE.md, hooks,
+   plugins or MCP servers. Your words go to it as data. In Telegram and the build shell, the same
+   call also sorts feedback, ideas and answers to a task's question, as before.
+3. jazari checks each detail:
    - a product must exist.
    - a product name must use lowercase letters, digits and dashes.
    - a folder must exist, and a task must be a number.
-3. When a detail is missing or wrong, jazari asks for it, one question at a time. For example,
+4. When a detail is missing or wrong, jazari asks for it, one question at a time. For example,
    "add my existing project" gets "Where is the project?". Then it gets "What should jazari call
    it?", with a button for the folder's name. Your next message is the answer, and it needs no model
-   call. In the dashboard the line opens again for it. "no" or "cancel" drops the request. jazari
-   also drops a request that gets no answer for 10 minutes.
-4. When every detail is there, jazari shows the command that it would run, for example
-   `Add the project in /home/me/code/shop as shop? (same as /add shop /home/me/code/shop)`.
+   call. "no" or "cancel" drops the request. jazari also drops a request that gets no answer for
+   10 minutes.
+5. When every detail is there, jazari shows what it would do and the command that does the same,
+   for example `Add the project in /home/me/code/shop as shop? (same as /add shop /home/me/code/shop)`.
    Nothing runs until you choose "Run it". That choice asks for Touch ID or the password, like
-   the command itself. Requests that only read, such as `/status` and `/tasks`, run at once.
+   the command itself. Requests that only read, such as `/status` and `/tasks`, run at once. A
+   command that you typed exactly, such as `/pause 2h`, runs at once too, unless the command asks
+   for Touch ID or stops something.
 
 These requests can:
 
@@ -804,10 +813,12 @@ These requests can:
 - show the status, the tasks, the products, the limits or a report.
 - free disk space.
 
+Through a pipe, a request only reads: for a change, the reply names the command line instead.
+
 **Disk space.** "free some disk space" runs `/clean`. It says how full the disk is. It also says
 how much space can go without losing anything. That space is the caches that rebuild themselves
 (tier A in `jazari watch clean`). The "Free" button runs `/clean free`, which removes only those caches. The
-disk cleanup view (`D` in the dashboard) shows everything else. `/clean` and the request to add a
+disk cleanup view (`disk` in the dashboard's input field) shows everything else. `/clean` and the request to add a
 project work only at your computer. In Telegram, jazari says so.
 
 ## jazari manifest
@@ -833,7 +844,7 @@ Two parts of jazari send the manifest to Claude:
 
 ## Build view
 
-`B` in the dashboard opens the Build view. It shows jazari's own work: products, tasks and the
+The request `build` in the dashboard's input field opens the Build view. It shows jazari's own work: products, tasks and the
 questions that workers ask you. Each product's team also shows in the session list. See
 "jazari's teams in the session list".
 
@@ -859,9 +870,13 @@ questions that workers ask you. Each product's team also shows in the session li
 - **Connections:** three rows under Now. They show what jazari is connected to. See "Connections".
 - **Status line:** whether the supervisor runs, and the 5-hour and 7-day usage.
 
-Keys:
+The input field at the bottom has the label "build ›". Type a request there, such as `pause task 4`
+or `approve 14`: the selected product and task come first. `↑↓` select while you type, and `enter`
+with an empty field opens the selected task's details. `esc` with an empty field gives the view its
+keys:
 
-- `S` start the supervisor when it is stopped, or stop it when it runs.
+- `S` start the supervisor when it is stopped, or stop it when it runs. It goes through the same
+  confirmation as the request: starting asks for Touch ID, and stopping asks for Touch ID too.
 - `↑↓`/`jk` select.
 - `tab` switch between Needs you, Products and Tasks.
 - `enter` task details.
@@ -872,9 +887,9 @@ Keys:
 - `/` open the command line.
 - `c` discuss the selected task. `C` discuss the selected product.
 - `L` open the Connections box.
-- `esc` or `q` close the box or the details. In the lists, `esc`, `q` and `B` go back to the
+- `esc` or `q` close the box or the details. In the lists, `esc` and `q` go back to the
   session list.
-- `?` open the Help window: every key of the view, and answers to questions about jazari.
+- `:` goes back to typing in the input field.
 
 The task details use the same keys as session details in the dashboard. `↑↓`/`jk` select the
 previous or next task, and the details follow it. `J`/`K` scroll the details, `g`/`G` jump to the top
@@ -978,7 +993,7 @@ the build shell (`jazari build`) and Telegram. Examples are `/idea`, `/task`, `/
   closes it. When a reply offers choices, such as "Queue it" for a normal message, `1`–`9` picks one.
   While the box is open, `a`, `y`, `d` and the digits do not act on the task behind it.
 - jazari sorts a normal message without `/` as in Telegram. The sorting can take up to 30 seconds,
-  and you can go on using the view in that time. `esc` and `B` still leave the view while a
+  and you can go on using the view in that time. `esc` still leaves the view while a
   command runs. The command keeps running, and the reply shows when you open the Build view again.
 - Some commands ask for Touch ID or the Mac password in the shell, and they ask for it here too.
   These are answers, approvals, accepted proposals, new products, ideas, tasks, `/retry`, `/mode`,
@@ -988,11 +1003,11 @@ the build shell (`jazari build`) and Telegram. Examples are `/idea`, `/task`, `/
   You can then change it. When the failed command was a choice, the choices stay, so the same number picks it
   again. The view uses the same code as the `jazari build` commands, and it sends
 nothing to Telegram. When build questions wait, the session list's footer shows their count next
-to `B`.
+to `build`.
 
-**Requests in plain English.** `:` opens the same line, but empty, with the title "Ask jazari".
-`:` in the session list opens the Build view with this line. You can say what you want done in
-your own words. You do not need to know the command. See "Requests in plain English".
+**Requests in plain English.** The input field at the bottom takes the same requests in your own
+words, and so does the input field of every other window. You do not need to know the command.
+See "Requests in plain English".
 
 **Chat view.** The chat view shows one discussion (see "Discussions") over the whole Build view.
 You can open it in three ways:
@@ -1067,7 +1082,7 @@ run works, it is the newest run that waits for you. When the team has no such ru
 show the context, tokens and history of that run, and `tab` moves `J`/`K` between the Roles box and
 the details of the selected event.
 
-`B` shows every task.
+The Build view (the request `build`) shows every task.
 
 `w` hides the team rows, and `w` again shows them. While they are hidden, the `jazari` header
 stays in the list with its counts. `↑↓` then moves only through your own sessions.
@@ -1093,4 +1108,4 @@ A worker can't take a message while it runs, so the keys do different things on 
 - `t` says that a worker takes no messages.
 
 A worker's question does not play the dashboard's alert sound. It reaches you through the count
-next to `B` and through Telegram, while the supervisor runs.
+next to `build` in the session list's footer and through Telegram, while the supervisor runs.

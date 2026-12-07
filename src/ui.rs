@@ -332,7 +332,13 @@ pub fn draw(f: &mut Frame, app: &App) {
     } else if typing && app.view == View::Session {
         ranked([("enter", "send to the session"), ("ctrl+o", "reply"), ("ctrl+x", "stop"), ("→ on empty", "details"), (":", "to jazari"), ("esc", "keys"), ("← on empty", "back")])
     } else if typing || (bar && app.view == View::List) {
-        ranked(app.bar.keys(app.view == View::List))
+        let mut keys = ranked(app.bar.keys(app.view == View::List));
+        // Build questions that wait: the request `build` opens them.
+        let waiting = app.build_watch.as_ref().map_or(0, |w| w.waiting);
+        if app.view == View::List && waiting > 0 {
+            keys.insert(0, crate::keys::Key::new("build", format!("{waiting} question{} wait", if waiting == 1 { "" } else { "s" }), 0));
+        }
+        keys
     } else if bar {
         // Window focus in a window: its own keys, and `:` to write.
         let mut keys = keys;

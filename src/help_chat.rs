@@ -680,7 +680,8 @@ mod tests {
     #[test]
     fn a_new_project_question_picks_the_build_docs() {
         let picked = retrieve("how to start a new project", &[], BUDGET);
-        assert!(picked.iter().take(3).any(|s| s.text.contains("jazari build new")), "{:?}", picked.iter().map(|s| &s.heading).collect::<Vec<_>>());
+        let teaches = |s: &&Section| s.text.contains("jazari build new") || s.text.contains("start a new product called");
+        assert!(picked.iter().take(3).any(teaches), "{:?}", picked.iter().map(|s| &s.heading).collect::<Vec<_>>());
     }
 
     #[test]

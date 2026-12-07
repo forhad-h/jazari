@@ -27,74 +27,145 @@ jazari watch focus       # free memory: choose apps to close (macOS; see "Free m
 
 Restart running Claude Code sessions after `install` so they load the hooks.
 
-When no session runs yet, the session list shows a "Next" block. It names the Build view (`B`), and
-the commands that start a product (`jazari build new <name> "<idea>"`) and connect Telegram
-(`jazari build telegram pair`).
+When no session runs yet, the session list shows a "Next" block. It names the Build view (type
+`build`), and the commands that start a product (`jazari build new <name> "<idea>"`) and connect
+Telegram (`jazari build telegram pair`).
 
 Every key works without `pgup`, `pgdn`, `home`, `end`, `insert`, forward `delete` and the `F` keys, because many laptop keyboards have none of them. These keys do the same job in every view:
 
 - `J`/`K` scroll a box or a long text by 3 lines, and `g`/`G` jump to the top or the bottom. `pgup`/`pgdn` and `home`/`end` still work as extra keys.
 - In a text box, `J` and `K` are letters. There `shift+↑↓` scrolls by 3 lines, `ctrl+a` moves the cursor to the start of the line, and `ctrl+e` moves it to the end. `ctrl+d` deletes the character after the cursor. `ctrl+e` keeps its other job in the prompt writer (it opens the editor) and in the chat (it scrolls to the newest turn). The chat also keeps `ctrl+d` for closing the thread.
 
-Keys in the session list:
+### The input field
 
-- `↑↓`/`jk` select. `g`/`G` jump to the first or the last session.
-- `enter` opens session details, with its subagents.
-- `o` reads the session's last reply on the whole screen. `y` copies it, and `t` sends the session a message.
-- `y` copies the session name in quotes and its id, such as `"fix login" (1234…)`.
-- `t` sends the session a message. `ctrl+v` in the box pastes an image.
-- `x` stops it before its next tool call.
-- `X` interrupts it now.
-- `C` cancels what jazari would do for the session after the usage reset. The session then waits at its prompt until you write to it.
-- `r` answers the session's permission prompt, question or plan, with an option or your own text (`e`). Turn this on first with `jazari watch answering on`. A question opens full screen with its tabs, option descriptions and previews.
-- For a jazari team row (in the `jazari` group), `r` opens its oldest waiting question in the Build view. `x` stops the run that works now. See "jazari's teams in the session list".
-- `u` shows usage history.
-- `B` opens the Build view. It shows products, tasks and what jazari's workers ask you. It has a `/` command line for the build commands. See "Build view".
-- `:` opens the Build view with an empty line for a request in plain English, such as "add my project" or "free some disk space". jazari asks for each detail that is missing. See "Requests in plain English" in [build.md](build.md#requests-in-plain-english).
-- `,` opens settings, where you see every setting and change it. See "Settings view".
-- `D` opens disk cleanup. The top line says how much disk is used, how much jazari found, and how much is not explained. Inside it, `F` frees space now: it removes every tier A and tier B item at once, without a question, and the first line says how much goes from each tier. `enter` removes the selected item. `space` ticks an item, and `a` ticks or unticks its whole group. With items ticked, `enter` asks one question for all of them, and `esc` clears the ticks. Removals run in the background, so you can move, tick and remove more while they run. On a report-only item, `enter` shows how to free it yourself, and `y` copies its command or path. A path with a space is copied in quotes, for example `~/"Library/Application Support/Claude/vm_bundles"`, so that it pastes as one path. `A` removes all tier A. `c` asks Claude. `o` turns auto-clean on or off. `R` rescans. The view lists only what can be freed; `jazari watch clean` also lists the large folders that no item explains.
-- `p` opens badges and share to LinkedIn. While a share is hidden, `p` opens it again. The footer then shows `p open share`, or `p share ready` when the line is ready.
-- `P` pins a status window on top of other apps (macOS).
-- `b` opens the agent board.
-- `c` copies a launch command with your choice of prompts and skills. It works for a session or an agent team. It can also copy only the prompts' file path, to paste into a running session. The selected session's project set is ticked, and `s` saves the ticks as that project's set. You can write your own: `n` new prompt or skill, `e` edit, `d` delete, `v` versions, `u` undo a delete.
-- `n` writes a new prompt from a rough idea. While a prompt writer is hidden, `n` opens it again. The footer then shows `n open prompt`, or `n prompt ready` when the draft is ready.
-- `a` shows or hides ended sessions.
-- `w` shows or hides jazari's team rows.
-- `m` turns alerts on or off.
-- `M` switches the mouse between selecting text with a drag (the default) and scrolling with the wheel.
-- `s` cycles the sort column: status, project, context, time, tokens.
-- `S` reverses the sort.
-- `?` opens the Help window: all keys of the current view, and a box to ask questions about jazari.
+Every window has one input field at the bottom. Type what you want in your own words and press
+`enter`. For example: `stop this`, `pause the build work for 2h`, `sort by tokens` or `how do I
+connect a Telegram bot?`. The label at the start of the field says where the text goes:
+"jazari ›" in the session list, the session's name on a session's screen, "build ›" in the Build
+view, and "usage ›", "settings ›" or "disk ›" in those views. The open window's own actions match
+first, but every action works from every window.
+
+jazari finds the action like this:
+
+1. When jazari asked you for a detail, your text is the answer. `no`, `cancel` or `never mind`
+   drops the request.
+2. A command with a slash, such as `/pause 2h`, or the whole name of an action, such as
+   `usage`, matches at once.
+3. Code takes out the details:
+   - `#12` or `task 12` is a task, and `2h` is a time.
+   - A product's or a session's name names it, and a folder such as `~/code/shop` is a path.
+   - `this`, `it` or `that` is the selected session or task.
+4. The other words are compared with the names of the actions. A word with the same meaning, such
+   as `end` or `kill` for `stop`, and a word with one typing error also count. When two actions
+   are close, jazari asks "Did you mean 1 …, or 2 …?". A text that starts with a question word
+   (how, what, why, where, when, can, does, is) never becomes an action in this step.
+5. Only when these steps find nothing, one small model call sorts the text. A question goes to
+   jazari's docs. You might confirm an action that the model found. Then jazari keeps your words
+   in `request-aliases.json` in its data folder. So the same words need no model call next time.
+   The request `forget my phrases` clears them. A kept phrase still asks for the confirmation.
+
+jazari then asks for each detail that is missing, one question at a time. It shows what it will
+do and the command that does the same, such as `Same as: jazari watch tell 1fe6 --stop`. The
+confirmation is as strong as the key or the command that did it before. Stopping a session asks
+y/n, and approving a build task asks for Touch ID or your password. Type `1` or `y` to run it, and
+`2`, `n` or `esc` to drop it. A request that only reads, such as `usage`, runs at once.
+
+The strip over the field shows your last request and jazari's reply, with numbered choices. A
+number picks a choice. `esc` closes the strip.
+
+Keys while you type (the default):
+
+- `enter` sends the text. With an empty field, it opens the selected session's screen (see "A
+  session's screen").
+- `↑↓` move the selection in the window. The field has one line, so it needs no arrows.
+- `→` with an empty field opens the selected session's details. `←` with an empty field goes back
+  to the session list.
+- `ctrl+o` reads the selected session's last reply on the whole screen.
+- `ctrl+y` copies the session name in quotes and its id, such as `"fix login" (1234…)`.
+- `ctrl+x` stops the selected session before its next tool call. It asks first, in the field.
+- `ctrl+p` and `ctrl+n` bring back your earlier and later requests.
+- `ctrl+u` clears the field, and `ctrl+w` deletes the word before the cursor.
+- `esc` clears the text. With an empty field, it moves the focus to the window.
+
+These Ctrl keys need Ctrl without Alt. On many keyboards, Ctrl+Alt (AltGr) types characters such
+as `@`, and those characters still type.
+
+Single keys, after `esc` on an empty field (the field turns dim and says "type : to write"):
+
+- `↑↓`/`jk` select, and `g`/`G` jump to the first or the last session.
+- `enter` or `l` opens the selected session's screen, and `i` or `→` opens its details.
+- `o` reads the last reply, `y` copies the name and id, `x` stops the session, and `X` interrupts
+  it now. Both ask first.
+- `r` answers the session's permission prompt, question or plan. For a jazari team row, `r`
+  opens its oldest waiting question in the Build view.
+- `t` sends the session a message. `ctrl+v` in the message box pastes an image.
 - `q` quits.
+- `esc`, `h` or `←` go back to typing. So does `:`. Any other letter also goes back to typing,
+  and it types itself.
 
-The footer ends with `? help`. When the window is too narrow for every key hint, the footer leaves out some keys. `? help` and the key that quits or goes back always stay. In a text box, `?` is text, the same as any other letter.
+In the other windows, the single keys are the window's own keys, as the footer shows them, and
+`:` goes back to typing.
 
-### Help window
+### Requests in place of the old keys
 
-`?` opens the Help window over the current view. At the top, it lists every key of that view and what each key does. Under the keys is a chat about jazari:
+The old single keys of the session list are now requests. For one release, an old key in window
+focus types its letter and shows a note, such as "u is now: type usage".
 
-1. Type a question, for example "how do I connect a Telegram bot?", and press `enter`.
-2. jazari finds the parts of its own docs that match the question. Claude Code (`claude`) answers from those parts only, in short steps with the exact keys and commands.
-3. Ask a follow-up question in the same way. The answer takes the earlier questions into account.
-4. To start again on a new topic, press `ctrl+l` or type `/clear`. The window says "New chat. The earlier questions are gone." After that, the earlier questions do not change which docs jazari picks or what Claude reads. The title line of the chat shows `ctrl+l new chat`, so you can always find it.
+| Old key | Request |
+|---|---|
+| `u` | `usage` |
+| `D` | `disk` or `free disk space` |
+| `,` | `settings` |
+| `B` | `build` |
+| `p` | `share` |
+| `b` | `board` |
+| `c` | `launch command` |
+| `n` | `new prompt` |
+| `C` | `cancel the resume` |
+| `m` | `alerts off` or `alerts on` |
+| `M` | `mouse wheel` |
+| `P` | `pin on top` |
+| `a` | `show ended` |
+| `w` | `hide jazari` |
+| `s` | `sort by tokens` (or status, project, context, time) |
+| `S` | `reverse the sort` |
+| `?` | `help`, or your question |
 
-Keys in the Help window. Its bottom border shows them too:
+More requests:
 
-- `enter` asks the question in the box.
-- `↑↓` scroll by one line, `shift+↑↓` by 3 lines, and the mouse wheel scrolls too. `pgup`/`pgdn` also work.
-- `ctrl+l` starts a new chat. You can also type `/clear` or `/new` and press `enter`. jazari does not send this text to Claude.
-- `esc` closes the window. Letters, `q` and `?` go into the box, so they do not close it.
+- In the usage view: `last week`, `last month`, `all time`, `resync`.
+- In disk cleanup: `free the caches` (it ticks them, then asks y/n), `rescan`, `turn auto-clean off`.
+- In the Build view: `start the supervisor`, `stop the supervisor`, `pause task 4`, `approve 14`,
+  and every build command in your own words. See "Requests in plain English" in
+  [build.md](build.md#requests-in-plain-english).
+- In settings: `turn alerts off`, `plan max20`.
 
-The chat stays until you quit the dashboard, so `?` opens it again where you left it. If an answer comes in after you closed the window, the footer says so. If `claude` is missing or fails, the window says why. Then the question goes back into the box, so `enter` asks it again. Each question is one `claude -p` run with no tools and no saved session. So the run does not show in the session list.
+The footer shows the keys of the field's focus. When the window is too narrow for every key hint,
+the footer leaves out some keys. The key that quits or goes back always stays.
 
-`jazari help "<question>"` gives the same answer in a terminal. `jazari help` alone lists the commands, and `jazari help watch status` shows the help of that command.
+### The conversation
+
+The request `show the chat` opens the whole conversation over the window: every request that you
+typed and jazari's reply, oldest first. At the top, it lists every key of the window under it.
+The input field stays at the bottom. `↑↓` scroll by one line, `shift+↑↓` by 3 lines, and the mouse
+wheel scrolls too. `esc` with an empty field closes it. The conversation stays until you quit the
+dashboard.
+
+A question, such as "how do I connect a Telegram bot?", gets its answer from jazari's own docs.
+jazari finds the parts of the docs that match. Claude Code (`claude`) answers from those parts
+only, and it takes your earlier questions into account. Each question is one `claude -p` run with
+no tools and no saved session, so the run does not show in the session list.
+
+`jazari ask "<request>"` takes the same requests in a terminal. `jazari help "<question>"` answers
+a question from the docs. `jazari help` alone lists the commands, and `jazari help watch status`
+shows the help of that command.
 
 The dashboard needs a terminal of at least 100 columns by 24 rows. In a smaller window it draws only the message "Make the window larger". The message shows the size that jazari needs and the size that the window has. A smaller window would cut the session table, the details and the System panel. Keys still work. You cannot make the window that `P` pins smaller than one full session row and the machine lines. So its text is never cut.
 
-Select and copy text: by default the dashboard does not capture the mouse. A drag selects text as in any terminal app, and `Cmd+C` copies it (`Ctrl+Shift+C` in most Linux terminals). `y` copies in the views that have it: the session name and id in the list and the details, a command or path in the disk view, and the reply in the reply view.
-The wheel scrolls through the terminal's own "alternate screen" setting, which turns it into `↑↓` keys. macOS Terminal does this by default. In iTerm2, turn on "Scroll wheel sends arrow keys when in alternate screen mode" in Settings > Profiles > Terminal. Or press `M`.
+Select and copy text: by default the dashboard does not capture the mouse. A drag selects text as in any terminal app, and `Cmd+C` copies it (`Ctrl+Shift+C` in most Linux terminals). `ctrl+y` copies the session name and id in the list. `y` copies in the views that have it: a command or path in the disk view, and the reply in the reply view.
+The wheel scrolls through the terminal's own "alternate screen" setting, which turns it into `↑↓` keys. macOS Terminal does this by default. In iTerm2, turn on "Scroll wheel sends arrow keys when in alternate screen mode" in Settings > Profiles > Terminal. Or type `mouse wheel`.
 In this default mode the wheel is a real key press. Over a text box it arrives as an arrow key. Over a `y/n` confirmation it ends the question and keeps your data.
-`M` (or the "Mouse" row in the settings view) switches to wheel scrolling. Then jazari captures the mouse. The wheel scrolls every list and pane, and it never types into a text box or answers a question. A drag no longer selects text. The choice is saved as `mouse_wheel` in `settings.json`, and the status line says which mode is on.
+The request `mouse wheel` (or the "Mouse" row in the settings view) switches to wheel scrolling. Then jazari captures the mouse. The wheel scrolls every list and pane, and it never types into a text box or answers a question. A drag no longer selects text. The choice is saved as `mouse_wheel` in `settings.json`, and the status line says which mode is on.
 After `kill -9`, the dashboard cannot restore the terminal. Then mouse moves appear in the shell as text such as `35;32;21M`. Run `reset` to fix the terminal.
 In session details: `↑↓` scroll · `J`/`K` scroll by 3 lines · `g`/`G` top/bottom · `esc` back.
 In session details also: `f` filter by event kind · `J`/`K` scroll the selected event's details. For a jazari team, `J`/`K` scroll the Roles box when the team has no run. When it has a run, `tab` moves `J`/`K` between the Roles box and the event's details.
@@ -102,19 +173,19 @@ History lists the newest events first. By default, sessions that are working or 
 
 ## Window on top
 
-`P` opens a small window in the top-right corner. It stays on top of every other app. It lists
+The request `pin on top` opens a small window in the top-right corner. It stays on top of every other app. It lists
 each session that works or needs you (ACTIVE, QUESTION, APPROVE or ERROR) in the dashboard's order:
 name, project, then its status in the dashboard's color. Idle and ended sessions are left out; the
 title line still counts the idle ones. After an empty line, at the bottom as in the dashboard, it shows two short
 lines: the machine (CPU, memory and disk, with what is free) and jazari's own CPU, memory and data.
 The last line is the selected session's context and the 5-hour limit, colored as on the dashboard. So you can watch sessions while you read or browse, without switching back to the terminal.
-The window doesn't take focus when clicked. Drag it anywhere. `P` again or its close button closes
+The window doesn't take focus when clicked. Drag it anywhere. `pin on top` again or its close button closes
 it, and it closes with the dashboard. It works on macOS only, because it runs through `osascript`.
 On other systems, use your terminal's own "always on top" setting.
 
 ## Settings view
 
-`,` opens the Settings view. It lists jazari's settings in groups, such as Safety, Disk and
+The request `settings` opens the Settings view. It lists jazari's settings in groups, such as Safety, Disk and
 Build. Each row shows the current value, and the selected row shows a line about what the setting
 does. `↑↓` selects a row, `enter` or `space` changes it, and `esc` goes back to the list.
 
@@ -203,7 +274,7 @@ While the dashboard is open, it plays a sound when a session starts waiting on y
 QUESTION or APPROVE. It plays another sound when a session finishes its work. It also shows a
 desktop notification that names the project and what it is waiting on. If you press Esc or
 interrupt a turn, that doesn't count as finishing. A session that still has work running
-finishes only when that work is done. `m` turns alerts off and on. jazari keeps the choice
+finishes only when that work is done. The requests `alerts off` and `alerts on` turn them off and on. jazari keeps the choice
 in `~/.jazari/settings.json`.
 
 macOS uses its Ping and Glass sounds. It shows notifications on the lock screen if Script Editor
@@ -247,7 +318,7 @@ claude.ai Pro/Max only. The header keeps today's and all-time token totals.
 
 Under the list, the left panel shows what the selected session is doing now. It also shows its id
 and model, plus any command check finding or waiting message. Its `reply` line shows the first line of the
-session's last reply and how long ago it came. Press `enter` for its details. They show the full
+session's last reply and how long ago it came. Press `→` with an empty field for its details. They show the full
 context gauge, tokens, permission mode, folder, agents and skills. The history comes after them.
 
 These exact figures come from Claude Code's status line feed. So `jazari install` sets
@@ -279,7 +350,7 @@ line says what jazari will do at the reset:
 - `starts a fresh session for api now on Work (context 87%) from 20261205-101010-abcd1234`: the
   same, but at once, on another saved Claude account that can take work now.
 
-`C` on the session cancels the plan. The Build view lists the same plans. After the reset, if the
+The request `cancel the resume` on the selected session cancels the plan. The Build view lists the same plans. After the reset, if the
 usage is still too high, the line says `usage reset at 2:10pm · waits for the usage to drop`.
 Afterwards the `jazari` line says `resumed after the usage reset at 2:10pm`, or that the work went
 on in a fresh session, until your next prompt. The background watcher does this, so it works while
@@ -311,6 +382,11 @@ terminal. With `--no-launch` it prints the `claude --resume` command instead.
 
 jazari can reach a running session even when you aren't at its terminal. A session can also reach
 you through jazari.
+
+The easiest way is the session's screen (see "A session's screen"): text that you type there
+goes to the session. The keys in this section do the same from the session list, in window focus
+(`esc` on an empty field). Each one has a request too, such as `tell it run the tests`, `stop
+this` or `answer`.
 
 - **`t`** (or `jazari watch tell <id> "…"`) sends the selected session a message. The guard hook hands it
   to Claude at the session's next tool call or prompt. Claude gets it as a note to act on before going on. If the
@@ -352,7 +428,8 @@ you through jazari.
   cleanly and `claude --resume <id>` continues it. A prompt you send the session first cancels it, and
   so does the end of the turn.
 - **`X`** (`jazari watch tell <id> --interrupt`) interrupts it now, as Esc does, after checking the process is
-  still that session's Claude Code. Both ask for `y` first.
+  still that session's Claude Code. Both ask first, in the input field. `ctrl+x` stops the session
+  while you type.
 - **`r`** answers the selected session's permission prompt, question or plan from the dashboard. Turn it on
   with `jazari watch answering on`, in a terminal outside Claude Code. A Claude Code session can't turn it on,
   because then the dashboard can approve that session's tool calls. The answer feature works on macOS and Linux. `--wait <secs>` sets how long a
@@ -418,9 +495,38 @@ file. So you cannot untick it. The `c` list and the `jazari claude --pick` list 
 locked row,
 "Working with jazari · always on", above the prompts that you can tick.
 
+## A session's screen
+
+`enter` on a session in the list, with an empty field, opens the session's screen. It shows the
+conversation: your prompts, Claude's replies, the questions and jazari's messages, oldest first.
+Under it, a box shows the permission prompt or the question that waits for you, or why the
+dashboard can't answer it. The input field has the session's name as its label.
+
+Text that you type there goes to that session:
+
+- A short answer while a prompt waits answers it: `yes`, `allow`, `answer yes`, `always`, `no` or
+  `deny`, or an option's number for a question. An allow still asks for Touch ID in the session's
+  hook. A question with several parts, a multi-select or a plan opens the full answer view, as `r`
+  does.
+- The whole name of a session action runs it: `stop`, `interrupt`, `details`, `last reply`, `copy`.
+- Text that starts with `:` goes to jazari instead, and the label changes to "jazari ›".
+- Any other text is a message to the session, the same as `t`. An idle session gets the wake-up.
+
+An ended session shows its conversation only. `ctrl+y` copies its name and id for
+`claude --resume`, and text goes to jazari. A jazari worker or team row takes no messages: `enter`
+opens the Build view at its waiting task.
+
+`↑↓` scroll the conversation. `→` with an empty field opens the details, and `←` goes back. In
+window focus, these single keys work:
+
+- `j`/`k` and `J`/`K` scroll, and `g`/`G` jump to the top or the bottom.
+- `i` opens the details, `r` answers, and `o` reads the last reply.
+- `y` copies, and `x`/`X` stop or interrupt.
+- `q` or `esc` go back to the list.
+
 ## Session details
 
-`enter` on a session opens its details. They show what it is doing now, context, tokens, model,
+`→` on a session, with an empty field, or `i` in window focus, opens its details. They show what it is doing now, context, tokens, model,
 permission mode, folder, agents by type and skills. Under them sits a scrollable timeline of
 what happened in it, newest first. The newest event is selected when the details open:
 
@@ -467,7 +573,7 @@ To go through all subagents, press `f` until the filter shows "subagents", then 
 
 When several Claude Code sessions work in one repo, jazari's coordination rules keep them from editing the same files. Sessions that load the rules share one `AGENT-BOARD.md` at the root of the repo's main checkout. One board serves all its worktrees. Git ignores it through `.git/info/exclude`. A bare clone or a submodule keeps it inside its git directory. On the board, sessions register and claim files before editing them. They record binding decisions and message each other. They log conflicts they can't settle as `needs-human`.
 
-`c` opens a picker of prompts. It lists the prompts jazari ships: **Coordination** and **Output hygiene**. It also lists your own. **Output hygiene** keeps the request, who asked and how the work was done out of code, commits, PRs and docs. Add your own as `.md` files in `~/.jazari/prompts/`. The first `# ` heading is its title. The first line of text is its summary. Each row is tagged `[built-in]` or `[yours]`. Tick prompts with `space` or their number and press `enter`. Then choose what the command starts:
+The request `launch command` opens a picker of prompts. It lists the prompts jazari ships: **Coordination** and **Output hygiene**. It also lists your own. **Output hygiene** keeps the request, who asked and how the work was done out of code, commits, PRs and docs. Add your own as `.md` files in `~/.jazari/prompts/`. The first `# ` heading is its title. The first line of text is its summary. Each row is tagged `[built-in]` or `[yours]`. Tick prompts with `space` or their number and press `enter`. Then choose what the command starts:
 
 - **Normal session**: one Claude Code session follows the prompts.
 - **Agent team**: the lead of an [agent team](https://code.claude.com/docs/en/agent-teams) follows them and passes them on. A teammate never sees the lead's system prompt. It sees only the project's CLAUDE.md, skills and MCP servers, and the spawn prompt the lead writes. So jazari writes a second file for the teammates. It tells the lead to start every spawn prompt with "read this file". The lead's file also tells it how to lead:
@@ -483,7 +589,7 @@ When several Claude Code sessions work in one repo, jazari's coordination rules 
 
 Press `enter` to copy the command. Your choice is remembered, so next time `c`, `enter`, `enter` is enough.
 
-**Writing your own.** `n` on the session list, or in the picker, opens a text box. You write a rough idea in your own words ("make Claude stop over-explaining in PRs") and an optional name. Keys in the box:
+**Writing your own.** The request `new prompt`, or `n` in the picker, opens a text box. You write a rough idea in your own words ("make Claude stop over-explaining in PRs") and an optional name. Keys in the box:
 
 - `tab` moves between the idea, the name, and the **Write prompt** and **Cancel** buttons.
 - `enter` writes the prompt, or presses the focused button.
@@ -492,7 +598,7 @@ Press `enter` to copy the command. Your choice is remembered, so next time `c`, 
 - `ctrl+a` moves the cursor to the start of the idea, and `ctrl+d` deletes the character after it.
 - `esc` cancels.
 
-Claude can take a minute or two to write or revise the draft. In that time, `m` hides the writer, and Claude keeps working. You can use the dashboard as usual. The status row under the header shows how the writer is doing: `◐ prompt: writing 1:05`, then `✓ prompt ready` or `✗ prompt failed`. The footer also says when the draft is ready. On the session list, `n` opens the writer again in the state it is in. While a writer is hidden, `n` and `e` never start a new one. They open the hidden writer instead, so a hidden draft is never lost. If you quit while Claude still works, jazari stops that run, like `esc`. If a hidden draft is ready but not saved, `q` asks first, and a second `q` quits.
+Claude can take a minute or two to write or revise the draft. In that time, `m` hides the writer, and Claude keeps working. You can use the dashboard as usual. The status row under the header shows how the writer is doing: `◐ prompt: writing 1:05`, then `✓ prompt ready` or `✗ prompt failed`. The footer also says when the draft is ready. On the session list, the request `new prompt` opens the writer again in the state it is in. While a writer is hidden, `n` and `e` never start a new one. They open the hidden writer instead, so a hidden draft is never lost. If you quit while Claude still works, jazari stops that run, like `esc`. If a hidden draft is ready but not saved, `q` asks first, and a second `q` quits.
 
 Claude turns the idea into a prompt file. It has explicit, checkable rules with their reasons, and it is short enough to follow. The review shows the draft, what Claude assumed, and the questions the idea left open. Keys in the review:
 

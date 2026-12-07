@@ -58,14 +58,17 @@ pub const DROP: &[&str] = &["cancel", "stop", "no", "nevermind", "never mind", "
 pub struct Token {
     pub raw: String,
     pub norm: String,
+    /// The text from this word to the end, as typed, marks and all.
+    pub tail: String,
 }
 
 pub fn tokens(text: &str) -> Vec<Token> {
     text.split_whitespace()
         .map(|w| {
+            let at = w.as_ptr() as usize - text.as_ptr() as usize;
             let raw = w.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '(' | ')')).to_string();
             let raw = raw.trim_end_matches(['.', ',', '!', '?', ';', ':']).to_string();
-            Token { norm: raw.to_lowercase(), raw }
+            Token { norm: raw.to_lowercase(), raw, tail: text[at..].trim_end().to_string() }
         })
         .filter(|t| !t.raw.is_empty())
         .collect()
@@ -313,11 +316,11 @@ fn rest_after(toks: &[Token], phrase: &[String], d: &Details) -> Option<String> 
         }
         i += 1;
     }
-    while i < toks.len() && (d.used.contains(&i) && !toks[i].norm.chars().all(|c| c.is_ascii_digit())) {
+    // Skip what names the target ("it", a product) and "called" before a name.
+    while i < toks.len() && ((d.used.contains(&i) && !toks[i].norm.chars().all(|c| c.is_ascii_digit())) || matches!(toks[i].norm.as_str(), "called" | "named")) {
         i += 1;
     }
-    let rest: Vec<&str> = toks[i..].iter().map(|t| t.raw.as_str()).collect();
-    (!rest.is_empty()).then(|| rest.join(" "))
+    toks.get(i).map(|t| t.tail.clone())
 }
 
 /// Scores one action against the words that are left.
@@ -347,7 +350,7 @@ fn score(spec: &'static ActionSpec, toks: &[Token], d: &Details, left: &[String]
             // `new` takes the first word as the name and the rest as the idea.
             if *slot == Slot::Idea && spec.takes(Slot::Name) && !a.contains_key("name") {
                 let (name, idea) = rest.split_once(' ').unwrap_or((rest.as_str(), ""));
-                a.insert("name".into(), name.to_string());
+                a.insert("name".into(), name.trim_end_matches([':', ',', '.']).to_string());
                 if !idea.trim().is_empty() {
                     a.insert(key.into(), idea.trim().to_string());
                 }
@@ -553,6 +556,10 @@ mod tests {
         assert_eq!((name.as_str(), arg(&a, "product").as_str(), arg(&a, "text").as_str()), ("task", "shop", "Add rate limiting"));
         let (name, a, _) = one("new product notes2 A private notes app", View::Build);
         assert_eq!((name.as_str(), arg(&a, "name").as_str(), arg(&a, "idea").as_str()), ("new", "notes2", "A private notes app"));
+        let (name, a, _) = one("start a new product called notes3: a private, end-to-end encrypted notes app", View::List);
+        assert_eq!((name.as_str(), arg(&a, "name").as_str(), arg(&a, "idea").as_str()), ("new", "notes3", "a private, end-to-end encrypted notes app"));
+        let (_, a, _) = one("tell it: don't push yet, run the suite!", View::List);
+        assert_eq!(arg(&a, "text"), "don't push yet, run the suite!", "the text keeps its marks");
     }
 
     #[test]
