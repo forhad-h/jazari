@@ -143,7 +143,7 @@ pub fn set_mouse_wheel(on: bool) -> anyhow::Result<()> {
 }
 
 /// Preferences an export carries; anything else in the file stays on this machine.
-const PORTABLE: &[&str] = &["retention_days", "alerts", "context_warning_pct", "context_block_pct", "usage_warning_pct", "usage_block_pct", "usage_resume", "rules", "launch_mode", "generator_model", "skill_check", "mouse_wheel"];
+const PORTABLE: &[&str] = &["retention_days", "alerts", "context_warning_pct", "context_block_pct", "usage_warning_pct", "usage_block_pct", "usage_reserve_pts", "usage_resume", "rules", "launch_mode", "generator_model", "skill_check", "mouse_wheel"];
 
 /// Where versions before 0.4 kept the retention.
 fn legacy_retention_path() -> PathBuf {
@@ -248,6 +248,24 @@ pub fn usage_block() -> Option<u32> {
 
 pub fn set_usage_block(pct: Option<u32>) -> anyhow::Result<()> {
     save("usage_block_pct", pct.map_or(json!(false), |p| json!(p)))
+}
+
+/// Default points of a usage window kept for the handoff, past the block: about the cost of the
+/// handoff itself. The guard adds what the account uses in a few minutes at the current rate.
+pub const DEFAULT_USAGE_RESERVE_PTS: u32 = 1;
+
+fn usage_reserve_at(path: &Path) -> u32 {
+    load_at(path).get("usage_reserve_pts").and_then(Value::as_u64).map_or(DEFAULT_USAGE_RESERVE_PTS, |p| p.min(100) as u32)
+}
+
+/// Points of a usage window kept for the handoff: in them, only reading, searching and the handoff
+/// run.
+pub fn usage_reserve() -> u32 {
+    usage_reserve_at(&path())
+}
+
+pub fn set_usage_reserve(points: u32) -> anyhow::Result<()> {
+    save("usage_reserve_pts", json!(points))
 }
 
 fn usage_resume_at(path: &Path) -> bool {
@@ -427,6 +445,9 @@ mod tests {
         set_at(&file, "usage_resume", json!(false)).unwrap();
         assert!(!usage_resume_at(&file));
         assert_eq!(pct_at(&file, "usage_warning_pct", DEFAULT_USAGE_WARNING_PCT), Some(85));
+        assert_eq!(usage_reserve_at(&file), 1, "the handoff reserve defaults to 1 point");
+        set_at(&file, "usage_reserve_pts", json!(3)).unwrap();
+        assert_eq!(usage_reserve_at(&file), 3);
         std::fs::remove_dir_all(file.parent().unwrap()).ok();
     }
 

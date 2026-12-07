@@ -243,6 +243,9 @@ pub struct StatusSnapshot {
     pub model: Option<String>,
     pub five_hour: Option<RateWindow>,
     pub seven_day: Option<RateWindow>,
+    /// The account that was signed in when the status line wrote the report (`account::current`).
+    /// None in reports from before jazari recorded it.
+    pub account: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug)]

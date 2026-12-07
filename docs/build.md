@@ -562,7 +562,9 @@ For example, if Docker is not installed, the line says so and names the fix.
 When a task fails 3 times in a row, jazari stops it and asks you how to go on. The question has three
 buttons: **Try again**, **Smaller steps** and **Explain the blocker**. jazari marks one of them as
 recommended. If the last run ended without a clear error, it recommends trying again. Otherwise, it
-recommends smaller steps. A worker's own background agents can wake it after its report. jazari then keeps
+recommends smaller steps. A failed run keeps its commits on the task branch. So the next run continues from
+those commits, and it does not start again from zero. The gates check them only after a run ends done.
+A worker's own background agents can wake it after its report. jazari then keeps
 that report, so the run does not count as failed.
 
 jazari does not send news. News is built, merged, sleeping until a limit resets, and preferences learned. Ask with `/status`,

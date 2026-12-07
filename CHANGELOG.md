@@ -3,6 +3,19 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## 1.1.23 - 2026-12-07
+
+- A failed task run keeps its commits, so the next run continues from them
+
+## 1.1.22 - 2026-12-07
+
+- At the usage block, jazari now refuses only heavy work: builds, test runs, installs, containers, new subagents and web research. Small steps go on until the handoff reserve; then only reading, searching and the handoff run
+- `jazari watch usage-guard --reserve <points>` sets the handoff reserve (default 1 point, plus 3 minutes of use at the current rate); also in Settings
+- A limit reset on claude.ai ends the usage block at the next status line report, and sessions that stopped at the limit go on without waiting for the old reset time
+- After you switch Claude accounts with /login, the dashboard and the usage guard drop the old account's usage limits within a second, without a restart
+- `jazari watch carry <session>` copies a session without its thinking and resumes it, after a switch to another Claude account; such a session gets a note with the command
+- `jazari watch status --format json` has a `note` field for each session
+
 ## 1.1.21 - 2026-12-06
 
 - `:` in the dashboard: ask jazari in plain English, such as "start a new product" or "add my project"
