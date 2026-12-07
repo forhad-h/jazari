@@ -259,18 +259,20 @@ The status line saves the account with each report. The dashboard then drops the
 account and shows the new ones with the next report, so a short gap with no limits is normal. The
 context figures and the token totals stay, because they don't depend on the account.
 
-Near the usage limit, jazari protects the work of every session. At 90% of the 5-hour or 7-day
-window, each session is told once to write a handoff. At 98%, heavy work is refused and small
-steps go on; close to 100%, only reading, searching and the handoff run until the window resets. `jazari watch usage-guard` shows the figures and sets both
-levels. The section "Usage limit guard" in [guards.md](guards.md) has the details.
+Near the usage limit, sessions keep working. At 90% of the 5-hour or 7-day window, each session
+gets a note once. The note asks for a handoff only when the session's own context has 200,000
+tokens left or fewer and heavy work is left. At 98%, jazari refuses heavy work, and small steps go
+on. Close to 100%, only reading, searching and the handoff run until the window resets.
+`jazari watch usage-guard` shows the figures and sets the levels. The section "Usage limit guard"
+in [guards.md](guards.md) has the details.
 
 After the reset, jazari starts such a session again by itself. While the session waits, its `now`
 line says what jazari will do at the reset:
 
 - `continues api at 2:10pm`: jazari tells the session to go on.
-- `starts a fresh session for api at 2:10pm (context 87%) from 20261205-101010-abcd1234`: the context is
-  at the handoff warning or higher. So a new session starts from the saved handoff, and the old
-  session ends.
+- `starts a fresh session for api at 2:10pm (context 87%) from 20261205-101010-abcd1234`: the context
+  has 200,000 tokens or fewer left, and the session saved a handoff. So a new session starts from the
+  handoff, and the old session ends.
 - `starts a fresh session for api now on Work (context 87%) from 20261205-101010-abcd1234`: the
   same, but at once, on another saved Claude account that can take work now.
 

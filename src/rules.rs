@@ -695,7 +695,7 @@ You are a teammate in an agent team. The lead gave you a task and the files that
 - Edit only the files on your list. If you need another file, send the lead a message with the file name and the exact change. Edit it after the lead agrees.\n\
 - The lead reads your message only after its current turn ends. While you wait for an answer, go on with other parts of your task. Do not ask the same question again.\n\
 - Ask the lead, not the user, and do not use `jazari watch say --attention`.\n\
-- If jazari says that the usage limit is near, finish the step. Then put what is done, what is left and the file paths in your report to the lead. The lead writes one handoff for the team, so you do not write one.\n\
+- If jazari says that the usage limit is near, keep working on your task. If jazari refuses a heavy call and the rest of your task needs it, stop and put what is done, what is left and the file paths in your report to the lead. The lead writes one handoff for the team when one is needed, so you do not write one.\n\
 - When the task is done, send a final report: what changed, which tests you ran, and what is left. If the lead then sends a shutdown request, approve it.\n";
 
 /// The lead's instructions: hand the teammates' file to each teammate it spawns, and with
@@ -742,8 +742,9 @@ fn team_section(teammates: Option<&Path>, coordination: bool) -> String {
          the parser change\". Replies reach you by themselves, so do not poll or sleep to wait for one.\n\
          10. A teammate can ask for a file that is not on its list. It names the file and the exact change. \
          Answer at once: allow it, or say no and why.\n\
-         11. When jazari says that the usage limit is near, the handoff that you write covers the whole \
-         team. Teammates put their state in their reports to you instead of writing handoffs.\n",
+         11. Near the usage limit, the team keeps working. When jazari asks you for a handoff, the handoff \
+         that you write covers the whole team. Teammates put their state in their reports to you instead \
+         of writing handoffs.\n",
     );
     if let Some(path) = teammates {
         out.push_str(&format!(

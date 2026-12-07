@@ -167,14 +167,18 @@ next compact.
 
 ```sh
 jazari watch usage-guard                 # the 5-hour and 7-day usage, when each resets, and the guard levels
-jazari watch usage-guard --format json   # windows: window / used_pct / resets_at / reported_at, warn_pct, block_pct, resume
+jazari watch usage-guard --format json   # windows: window / used_pct / resets_at / reported_at, warn_pct, block_pct, handoff_left_tokens, resume
 ```
 
 The 5-hour and 7-day usage limits belong to the whole Claude account. jazari reads the newest
 figures that any session's status line reported. When a window reaches `warn_pct` (default 90),
-jazari adds a note once: "The Claude usage limit is at 92% (5-hour window, resets 3:30pm)". Then
-finish the current step and write a handoff with `--no-launch`, so that no new session starts and
-uses more of the limit:
+jazari adds a note once: "The Claude usage limit is at 92% (5-hour window, resets 3:30pm)". Keep
+working on your task. Do not stop and do not write a handoff because of the limit. If the limit
+stops the session, jazari wakes it after the reset, and it continues in the same session.
+
+The note asks for a handoff only when your context has `handoff_left_tokens` (default 200,000) or
+fewer tokens left. Then write a handoff only if heavy work is left, with `--no-launch`, so that no
+new session starts and uses more of the limit:
 
 ```sh
 "{{JAZARI_EXE}}" build handoff --no-launch <<'EOF'
@@ -182,22 +186,25 @@ Goal: ...
 EOF
 ```
 
-It prints the `jazari build handoff resume <id>` command that continues the work later. Tell the
-user where the work stands. At `block_pct` (default 98), jazari refuses heavy work (builds, test
-runs, installs, containers, new subagents, web research, background jobs); small steps go on, then
-write the handoff. In the handoff reserve (`reserve_points`, default 1, plus 3 minutes of use at the
-current rate; 99% when the rate is unknown), jazari refuses every tool call except reading,
-searching, `git status|diff|log`, `jazari watch context|usage-guard|status|system|say` and the
-handoff. The JSON output has `stage`, `reserve_points` and `pct_per_min`. A subagent that is refused
+It prints the `jazari build handoff resume <id>` command that continues the work later. Say in your
+last message that the work waits for the usage reset. At `block_pct` (default 98), jazari refuses
+heavy work: builds, test runs, installs, containers, new subagents, web research and background
+jobs. Small steps go on. If the rest of the work needs a refused call, stop and say that the work
+waits for the usage reset. The handoff reserve is `reserve_points` (default 1) plus 3 minutes of
+use at the current rate, or 99% when the rate is unknown. In the reserve, jazari refuses every tool
+call except reading, searching, `git status|diff|log`,
+`jazari watch context|usage-guard|status|system|say` and the handoff. Then stop. Write a handoff first only if the refusal asks for one. The JSON output has
+`stage`, `reserve_points`, `handoff_left_tokens` and `pct_per_min`. A subagent that is refused
 should stop and report back. The block ends when the window resets or the user switches to another
 Claude account. Only the user changes the levels (`--warn <pct|off>`, `--block <pct|off>`,
-`--reserve <points>`).
+`--reserve <points>`, `--handoff-left <tokens>`).
 
 When `resume` is true (the default), jazari continues the work of a session that stopped at the limit
-after the reset. Sometimes the session's context is at the handoff warning or higher, and it saved a
-handoff. Then jazari starts a fresh session from that handoff and ends the old one. Otherwise you get
-a short line that asks for a tool call, then the note "[jazari] The usage limit has reset (...). Go on
-with the work from where you stopped". Read your handoff and continue from its next step. If the note
+after the reset. When the session's context was nearly full and it saved a handoff, jazari starts a
+fresh session from that handoff and ends the old one. Otherwise you get the prompt "jazari: the
+Claude usage limit has reset. Go on with your work from where you stopped.", with the note
+"[jazari] The usage limit has reset (...). Go on with the work in this session". Continue in the same
+session. You need no handoff for this. If the work is already done, say so in one line. If the note
 says that your context is nearly full and you have no saved handoff, write the handoff first. If you
 lead an agent team, tell your teammates to continue. Only the user turns this off (`--resume off`).
 The user can also cancel it for one session (`jazari watch usage-guard --cancel <session>`).

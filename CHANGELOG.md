@@ -3,6 +3,15 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- Near the usage limit, sessions keep working; the note no longer makes every session stop and write a handoff
+- jazari asks for a handoff only when a session's context has 200,000 tokens left or fewer and heavy work is left
+- `jazari watch usage-guard --handoff-left <tokens>` sets that level
+- A session that the usage limit stopped is woken after the reset and goes on in the same session, also after the real limit
+- A session that got the usage note and then finished its work is not woken after the reset
+- A background watcher from an older jazari now restarts by itself after an update, so the wake after the reset works
+
 ## 1.1.22 - 2026-12-07
 
 - At the usage block, jazari now refuses only heavy work: builds, test runs, installs, containers, new subagents and web research. Small steps go on until the handoff reserve; then only reading, searching and the handoff run
