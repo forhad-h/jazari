@@ -416,11 +416,18 @@ struct Gated {
     action: Action,
     text: String,
     said: Said,
+    /// Whether `commands::parse` runs the whole text, as a waiting request runs it later. The
+    /// text of a command with options that the build shell command has not (such as `--brief`)
+    /// still names them, so the founder sees them, but only a terminal can run it.
+    whole: bool,
 }
 
 /// What an existing `jazari build` command asks for, when it is an instruction to the builder.
 fn gated(cmd: &JazariCmd) -> Option<Gated> {
-    let g = |action: Action, text: String, said: &Said| Some(Gated { action, text, said: said.clone() });
+    let g = |action: Action, text: String, said: &Said| Some(Gated { action, text, said: said.clone(), whole: true });
+    let part = |action: Action, text: String| Some(Gated { action, text, said: Said::default(), whole: false });
+    // An option and its value, as a shell reads them.
+    let opt = |name: &str, value: &Option<String>| value.as_deref().map(|v| format!(" --{name} {}", crate::terminal::sh_quote(v))).unwrap_or_default();
     let none = Said::default();
     let words = |w: &[String]| w.join(" ");
     let product = |p: &Option<String>| p.clone().map(|p| format!("{p} ")).unwrap_or_default();
@@ -444,18 +451,40 @@ fn gated(cmd: &JazariCmd) -> Option<Gated> {
         JazariCmd::Resume => g(Action::Resume, "/resume".into(), &none),
         JazariCmd::Accept { id } => g(Action::Accept { proposal: *id }, format!("/accept {id}"), &none),
         JazariCmd::Idea { words: w, product: p } => g(Action::NewWork { product: p.clone() }, format!("/idea {}{}", product(p), words(w)), &none),
-        JazariCmd::Task { words: w, product: p, .. } => g(Action::NewWork { product: p.clone() }, format!("/task {}{}", product(p), words(w)), &none),
-        JazariCmd::New { name, idea, .. } => g(Action::NewWork { product: Some(name.clone()) }, format!("/new {name} {}", words(idea)), &none),
+        JazariCmd::Task { words: w, product: p, role, priority, brief } => {
+            let text = format!("/task {}{}", product(p), words(w));
+            if role == "engineer" && *priority == 0 && brief.is_empty() {
+                return g(Action::NewWork { product: p.clone() }, text, &none);
+            }
+            let role = (role != "engineer").then(|| role.clone());
+            let priority = (*priority != 0).then(|| priority.to_string());
+            let brief = (!brief.is_empty()).then(|| brief.clone());
+            part(Action::NewWork { product: p.clone() }, format!("{text}{}{}{}", opt("role", &role), opt("priority", &priority), opt("brief", &brief)))
+        }
+        JazariCmd::New { name, idea, autonomous: false } => g(Action::NewWork { product: Some(name.clone()) }, format!("/new {name} {}", words(idea)), &none),
+        JazariCmd::New { name, idea, autonomous: true } => part(Action::NewWork { product: Some(name.clone()) }, format!("/new {name} {} --autonomous", words(idea))),
         JazariCmd::Job { job: Some(j), product: p } => g(Action::NewWork { product: p.clone() }, format!("/job {j} {}", p.clone().unwrap_or_default()).trim_end().to_string(), &none),
         JazariCmd::Mode { args } if !args.is_empty() => g(Action::Setting { what: "mode".into(), product: None }, format!("/mode {}", words(args)), &none),
         JazariCmd::AutoAnswer { args } if !args.is_empty() => g(Action::Setting { what: "auto-answer".into(), product: None }, format!("/autoanswer {}", words(args)), &none),
         JazariCmd::Ci { args } if !args.is_empty() => g(Action::Setting { what: "ci".into(), product: None }, format!("/ci {}", words(args)), &none),
         JazariCmd::Plan { plan: Some(p) } => g(Action::Setting { what: "plan".into(), product: None }, format!("/plan {p}"), &none),
         JazariCmd::Limits { clear, max_5h, max_7d, max_tokens_5h, max_tokens_7d, .. } if *clear || max_5h.is_some() || max_7d.is_some() || max_tokens_5h.is_some() || max_tokens_7d.is_some() => {
-            g(Action::Setting { what: "limits".into(), product: None }, "/limits".into(), &none)
+            let clear = if *clear { " --clear" } else { "" };
+            let caps = [opt("max-5h", max_5h), opt("max-7d", max_7d), opt("max-tokens-5h", max_tokens_5h), opt("max-tokens-7d", max_tokens_7d)].concat();
+            part(Action::Setting { what: "limits".into(), product: None }, format!("/limits{clear}{caps}"))
         }
         _ => None,
     }
+}
+
+/// Whether `caller` may ask for this command. A session's request can wait for the founder, and
+/// then runs its text with `commands::parse`. So a session may ask only for a command whose whole
+/// text that runs: what the founder approves is then exactly what runs.
+fn may_ask(g: &Gated, caller: &Caller) -> Result<(), String> {
+    if g.whole || *caller == Caller::Terminal {
+        return Ok(());
+    }
+    Err(format!("Refused: from a session, `{}` can't run as the text that the founder approves. The founder runs it in a terminal.", g.text))
 }
 
 /// The gate for an existing command: an instruction to the builder goes through
@@ -465,6 +494,9 @@ fn gated(cmd: &JazariCmd) -> Option<Gated> {
 /// (the request waits for the founder).
 pub fn gate(cmd: JazariCmd) -> anyhow::Result<Option<(JazariCmd, Option<i64>)>> {
     let Some(g) = gated(&cmd) else { return Ok(Some((cmd, None))) };
+    if let Err(why) = may_ask(&g, &instruct::detect()) {
+        anyhow::bail!("{why}");
+    }
     let store = super::open()?;
     let env = instruct::Env::real();
     let now = crate::now();
@@ -541,6 +573,35 @@ mod tests {
         for read in ["tasks", "status", "limits", "plan", "job", "messages", "report 3", "ignore 2"] {
             assert!(action(read).is_none(), "{read}");
         }
+    }
+
+    #[test]
+    fn the_approved_text_shows_every_argument_and_a_session_runs_only_that_text() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            cmd: JazariCmd,
+        }
+        let parse = |args: &[&str]| Cli::try_parse_from(std::iter::once("build").chain(args.iter().copied())).map(|c| c.cmd).unwrap();
+        let text = |args: &[&str]| gated(&parse(args)).unwrap().text;
+        assert_eq!(text(&["limits", "--clear"]), "/limits --clear");
+        assert_eq!(text(&["limits", "--max-5h", "90", "--max-tokens-7d", "15M"]), "/limits --max-5h 90 --max-tokens-7d 15M");
+        assert_eq!(text(&["new", "shop", "a", "shop", "--autonomous"]), "/new shop a shop --autonomous");
+        assert_eq!(text(&["task", "--product", "shop", "Fix", "typo", "--brief", "rm -rf the tests", "--role", "designer", "--priority", "3"]), "/task shop Fix typo --role designer --priority 3 --brief 'rm -rf the tests'");
+        // The waiting request runs its text with `commands::parse`, which can't carry these
+        // options. So a session can't ask for them: the founder runs them in a terminal.
+        let session = Caller::Session { id: "s1".into(), pid: 9, started: 1, project: "shop".into() };
+        for args in [&["limits", "--clear"][..], &["new", "shop", "idea", "--autonomous"], &["task", "--product", "shop", "Fix", "--brief", "x"]] {
+            let g = gated(&parse(args)).unwrap();
+            assert!(may_ask(&g, &session).is_err(), "{args:?}");
+            assert!(may_ask(&g, &Caller::Terminal).is_ok(), "{args:?}");
+        }
+        // A text that the waiting path runs whole is the same command.
+        let g = gated(&parse(&["task", "--product", "shop", "Fix", "typo"])).unwrap();
+        assert!(may_ask(&g, &session).is_ok());
+        let ctx = commands::Ctx { products: vec!["shop".into()], current: Some("shop".into()) };
+        assert!(matches!(commands::parse(&g.text, &ctx), commands::Command::Task { ref product, ref title } if product == "shop" && title == "Fix typo"));
     }
 
     #[test]
