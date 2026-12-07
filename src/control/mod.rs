@@ -250,7 +250,7 @@ impl Env for Live {
 /// Every `setting.*` action is also on it. An action that the registry doesn't have yet is left
 /// out until its row exists.
 const PROPOSABLE: &[&str] = &[
-    "checks.run",
+    "checks",
     "branch.update",
     "supervisor.wake",
     "service.restart",
