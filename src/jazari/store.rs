@@ -245,6 +245,35 @@ CREATE TABLE IF NOT EXISTS chat_links (
     at REAL NOT NULL,
     PRIMARY KEY (bot, chat_message_id)
 );
+CREATE TABLE IF NOT EXISTS build_events (
+    id INTEGER PRIMARY KEY,
+    at REAL NOT NULL,
+    kind TEXT NOT NULL,
+    product TEXT,
+    task INTEGER,
+    detail TEXT NOT NULL DEFAULT '',
+    data TEXT NOT NULL DEFAULT '{}',
+    audited INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS build_events_audit ON build_events(audited) WHERE audited = 0;
+";
+
+/// Writes a build event (`feed.rs`) for each change of a task's status, from any code that
+/// changes it. It is created after the later columns exist, because it reads `question` and
+/// `approval`. A changed trigger gets a new name, and the old one is dropped.
+const STATUS_TRIGGER: &str = "
+CREATE TRIGGER IF NOT EXISTS build_events_status_v1 AFTER UPDATE OF status ON tasks
+WHEN OLD.status IS NOT NEW.status
+BEGIN
+    INSERT INTO build_events (at, kind, product, task, detail, data)
+    VALUES (
+        CASE WHEN NEW.updated > OLD.updated THEN NEW.updated ELSE (julianday('now') - 2440587.5) * 86400.0 END,
+        'task.' || NEW.status, NEW.product, NEW.id, NEW.title,
+        json_object('from', OLD.status, 'to', NEW.status, 'reason', substr(CASE
+            WHEN NEW.status = 'blocked' THEN COALESCE(NEW.question, NEW.approval, NULLIF(NEW.summary, ''))
+            WHEN NEW.status IN ('failed', 'done', 'cancelled') THEN NULLIF(NEW.summary, '') END, 1, 300))
+    );
+END;
 ";
 
 /// Telegram counts message ids per bot, so a new bot's low ids can equal an old bot's. Cards,
@@ -335,6 +364,19 @@ const NEW_COLUMNS: [(&str, &str); 15] = [
     ("effort", "TEXT"),
     ("model_why", "TEXT"),
 ];
+
+/// The highest priority [`Store::set_priority`] takes, and the lowest is its negative.
+#[allow(dead_code)] // No caller in the binary yet. The priority command and the chat will call it.
+pub const PRIORITY_LIMIT: i64 = 10_000;
+
+/// A priority that [`Store::set_priority`] set.
+#[allow(dead_code)] // No caller in the binary yet. The priority command and the chat will call it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PriorityChange {
+    pub task: i64,
+    pub from: i64,
+    pub to: i64,
+}
 
 /// What a task is: `work` builds; `eval`, `review` and `security` judge a branch before it merges.
 pub const KINDS: [&str; 4] = ["work", "eval", "review", "security"];
@@ -840,6 +882,7 @@ impl Store {
         conn.execute_batch("CREATE INDEX IF NOT EXISTS messages_session ON messages(channel, peer, direction, status)")?;
         // The saved Telegram bot beside each stored message id.
         add_bot_columns(&conn)?;
+        conn.execute_batch(STATUS_TRIGGER)?;
         Ok(Store { conn })
     }
 
@@ -893,15 +936,124 @@ impl Store {
         anyhow::ensure!(!t.title.trim().is_empty(), "the task needs a title");
         let kind = if t.kind.is_empty() { "work" } else { t.kind };
         anyhow::ensure!(KINDS.contains(&kind), "not a task kind: {kind}");
+        // A follow-up never outranks its milestone task.
+        let follow_up = kind == "work" && t.branch.is_none();
+        let cap = match t.parent {
+            Some(parent) if follow_up => self.milestone_of(parent)?.map(|m| m.priority),
+            _ => None,
+        };
+        let priority = cap.map_or(t.priority, |c| t.priority.min(c));
         self.conn.execute(
             "INSERT INTO tasks (product, role, title, brief, priority, parent, kind, branch, owner_role, round, after_task, spec, head, created, updated)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
             params![
-                t.product, t.role, plain_title(t.title), t.brief.trim(), t.priority, t.parent, kind, t.branch, t.owner_role, t.round, t.after,
+                t.product, t.role, plain_title(t.title), t.brief.trim(), priority, t.parent, kind, t.branch, t.owner_role, t.round, t.after,
                 if t.spec.trim().is_empty() { t.brief.trim() } else { t.spec.trim() }, t.head, now
             ],
         )?;
-        Ok(self.conn.last_insert_rowid())
+        let id = self.conn.last_insert_rowid();
+        if follow_up {
+            super::dupes::note_new(self, id, now)?;
+        }
+        Ok(id)
+    }
+
+    /// The milestone task that a new child of `parent` belongs to: the task under the nearest
+    /// planning task (a role that can queue a whole milestone, [`super::personas`]) on the way up
+    /// from `parent`. None when `parent` is itself the planning task, so the child is a milestone
+    /// task, or when no planning task is above it.
+    pub fn milestone_of(&self, parent: i64) -> anyhow::Result<Option<Task>> {
+        let planner = |role: &str| super::personas::find(role).tier == super::personas::Tier::Lead;
+        let mut below: Option<Task> = None;
+        let Some(mut cur) = self.task(parent)? else { return Ok(None) };
+        // A parent chain is short. The limit only stops a loop in a broken database.
+        for _ in 0..64 {
+            if planner(&cur.role) {
+                return Ok(below);
+            }
+            let Some(up) = cur.parent else { return Ok(None) };
+            let Some(next) = self.task(up)? else { return Ok(None) };
+            below = Some(std::mem::replace(&mut cur, next));
+        }
+        Ok(None)
+    }
+
+    /// Sets a task's priority and records the change as a build event, which the supervisor
+    /// copies into the audit record. `by` is where the change came from, such as `terminal`,
+    /// `telegram` or `chat`. A follow-up can't get a higher priority than its milestone task. A
+    /// milestone task can't get a lower priority than an open follow-up. The error names the task
+    /// to change first.
+    #[allow(dead_code)] // No caller in the binary yet. The priority command and the chat will call it.
+    pub fn set_priority(&self, id: i64, priority: i64, by: &str, now: f64) -> anyhow::Result<PriorityChange> {
+        anyhow::ensure!((-PRIORITY_LIMIT..=PRIORITY_LIMIT).contains(&priority), "a priority is a whole number from -{PRIORITY_LIMIT} to {PRIORITY_LIMIT}");
+        anyhow::ensure!(!by.trim().is_empty(), "the change needs a source");
+        let t = self.task(id)?.ok_or_else(|| anyhow::anyhow!("no task #{id}"))?;
+        anyhow::ensure!(!matches!(t.status.as_str(), "done" | CANCELLED), "task #{id} is {}, so its priority no longer matters", t.status);
+        let change = PriorityChange { task: id, from: t.priority, to: priority };
+        if t.priority == priority {
+            return Ok(change);
+        }
+        if t.kind == "work"
+            && t.branch.is_none()
+            && let Some(parent) = t.parent
+            && let Some(m) = self.milestone_of(parent)?
+        {
+            anyhow::ensure!(
+                priority <= m.priority,
+                "task #{id} is a follow-up of milestone task #{} (priority {}), so it can't rank above it. Raise #{} first",
+                m.id,
+                m.priority,
+                m.id
+            );
+        }
+        let above: Vec<i64> = self.open_follow_ups(id)?.into_iter().filter(|f| f.priority > priority).map(|f| f.id).collect();
+        anyhow::ensure!(
+            above.is_empty(),
+            "task #{id} is a milestone task, and its follow-ups {} would rank above it. Lower them first",
+            above.iter().map(|f| format!("#{f}")).collect::<Vec<_>>().join(", ")
+        );
+        self.nested(|| {
+            self.conn.execute("UPDATE tasks SET priority = ?2, updated = ?3 WHERE id = ?1", params![id, priority, now])?;
+            self.record_priority(&t, priority, by, now)
+        })?;
+        Ok(change)
+    }
+
+    /// The open follow-ups whose milestone task is `id`, when `id` is a milestone task: its parent
+    /// is a planning task.
+    #[allow(dead_code)] // No caller in the binary yet. The priority command and the chat will call it.
+    fn open_follow_ups(&self, id: i64) -> anyhow::Result<Vec<Task>> {
+        let Some(parent) = self.task(id)?.and_then(|t| t.parent) else { return Ok(vec![]) };
+        let Some(planner) = self.task(parent)? else { return Ok(vec![]) };
+        if super::personas::find(&planner.role).tier != super::personas::Tier::Lead {
+            return Ok(vec![]);
+        }
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::from([id]);
+        let mut next = vec![id];
+        while let Some(cur) = next.pop() {
+            for c in self.children(cur)? {
+                // A new planning task below starts its own milestone.
+                if !seen.insert(c.id) || super::personas::find(&c.role).tier == super::personas::Tier::Lead {
+                    continue;
+                }
+                next.push(c.id);
+                if c.kind == "work" && c.branch.is_none() && matches!(c.status.as_str(), "queued" | "blocked" | "running" | PAUSED) {
+                    out.push(c);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The build event of a priority change, kept for the audit record.
+    fn record_priority(&self, t: &Task, to: i64, by: &str, now: f64) -> anyhow::Result<()> {
+        let data = serde_json::json!({ "task": t.id, "from": t.priority, "to": to, "by": by.trim() });
+        self.conn.execute(
+            "INSERT INTO build_events (at, kind, product, task, detail, data, audited) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+            params![now, super::feed::PRIORITY, t.product, t.id, t.title, data.to_string()],
+        )?;
+        Ok(())
     }
 
     /// Sets a task aside until the founder answers a question or decides on an approval.
@@ -1174,7 +1326,10 @@ impl Store {
             |r| r.get(0),
         )?;
         let priority = highest.map_or(t.priority, |h| (h + 1).max(t.priority));
-        self.conn.execute("UPDATE tasks SET priority = ?2, updated = ?3 WHERE id = ?1", params![id, priority, now])?;
+        self.nested(|| {
+            self.conn.execute("UPDATE tasks SET priority = ?2, updated = ?3 WHERE id = ?1", params![id, priority, now])?;
+            if priority == t.priority { Ok(()) } else { self.record_priority(&t, priority, &answer_source(), now) }
+        })?;
         Ok(priority)
     }
 
@@ -1332,6 +1487,22 @@ impl Store {
             }
             Err(e) => {
                 let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
+    /// Runs `f` in a savepoint, so all of its changes are kept or none are. It also works inside a
+    /// transaction that is already open, and [`Store::atomically`] does not.
+    fn nested<T>(&self, f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+        self.conn.execute_batch("SAVEPOINT nested")?;
+        match f() {
+            Ok(v) => {
+                self.conn.execute_batch("RELEASE nested")?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK TO nested; RELEASE nested");
                 Err(e)
             }
         }
@@ -1695,6 +1866,110 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn set_priority_writes_one_audit_entry() {
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        let id = s.add_task(&NewTask { product: "shop", role: "engineer", title: "Add OAuth login", priority: 2, ..Default::default() }, 0.0).unwrap();
+        let change = s.set_priority(id, 7, "terminal", 5.0).unwrap();
+        assert_eq!(change, PriorityChange { task: id, from: 2, to: 7 });
+        assert_eq!(s.task(id).unwrap().unwrap().priority, 7);
+        assert_eq!(s.set_priority(id, 7, "terminal", 6.0).unwrap(), PriorityChange { task: id, from: 7, to: 7 }, "the same priority changes nothing");
+
+        let pending = super::super::feed::unaudited(&s).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!((pending[0].audit_kind(), pending[0].task), ("priority", Some(id)));
+        assert_eq!(pending[0].audit_data(), serde_json::json!({ "task": id, "from": 2, "to": 7, "by": "terminal", "at": 5.0 }));
+        super::super::feed::mark_audited(&s, &[pending[0].id]).unwrap();
+        assert!(super::super::feed::unaudited(&s).unwrap().is_empty(), "each change reaches the audit record once");
+
+        assert!(s.set_priority(id, PRIORITY_LIMIT + 1, "terminal", 7.0).is_err());
+        assert!(s.set_priority(id, 1, " ", 7.0).is_err(), "a change says where it came from");
+        assert!(s.set_priority(99, 1, "terminal", 7.0).is_err());
+        s.set_status(id, "done", None, None, 8.0).unwrap();
+        assert!(s.set_priority(id, 1, "terminal", 9.0).is_err(), "done work has no place in the queue");
+
+        s.add_task(&NewTask { product: "shop", role: "engineer", title: "Write the billing report", priority: 3, ..Default::default() }, 0.0).unwrap();
+        let other = s.add_task(&NewTask { product: "shop", role: "engineer", title: "Clean up the logs", ..Default::default() }, 0.0).unwrap();
+        assert_eq!(s.top(other, 10.0).unwrap(), 4);
+        assert_eq!(super::super::feed::unaudited(&s).unwrap().iter().map(|e| e.task).collect::<Vec<_>>(), [Some(other)], "top is audited too");
+    }
+
+    #[test]
+    fn a_follow_up_never_outranks_its_milestone_task() {
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        let add = |role: &str, title: &str, priority: i64, parent: Option<i64>| {
+            s.add_task(&NewTask { product: "shop", role, title, priority, parent, ..Default::default() }, 0.0).unwrap()
+        };
+        let plan = add("chief-of-staff", "Plan: notes", 100, None);
+        let m1 = add("engineer", "Notes skeleton", 99, Some(plan));
+        let m2 = add("engineer", "Notes search engine", 99, Some(plan));
+        assert_eq!(s.task(m1).unwrap().unwrap().priority, 99, "a milestone task keeps its priority");
+        assert_eq!(s.milestone_of(plan).unwrap(), None, "a child of the planning task is a milestone task");
+        assert_eq!(s.milestone_of(m1).unwrap().map(|m| m.id), Some(m1));
+
+        // A worker asks for more than its milestone task has; the queue keeps it below.
+        let f = add("qa-engineer", "Test the skeleton", 150, Some(m1));
+        assert_eq!(s.task(f).unwrap().unwrap().priority, 99);
+        let ff = add("engineer", "Speed up the skeleton tests", 120, Some(f));
+        assert_eq!((s.task(ff).unwrap().unwrap().priority, s.milestone_of(ff).unwrap().map(|m| m.id)), (99, Some(m1)), "a follow-up of a follow-up has the same milestone task");
+        let low = add("engineer", "Document the skeleton", 3, Some(m1));
+        assert_eq!(s.task(low).unwrap().unwrap().priority, 3, "a lower priority stays");
+        // Judgments and fixes of a branch keep running first.
+        let review = s.add_task(&NewTask { product: "shop", role: "reviewer", title: "Review: Notes skeleton", priority: 100, parent: Some(m1), kind: "review", ..Default::default() }, 0.0).unwrap();
+        assert_eq!(s.task(review).unwrap().unwrap().priority, 100);
+        let queue: Vec<i64> = s.ready_tasks_except(&[]).unwrap().into_iter().map(|t| t.id).collect();
+        assert!(queue.iter().position(|&i| i == m1) < queue.iter().position(|&i| i == f), "{queue:?}");
+        assert!(queue.iter().position(|&i| i == m2) < queue.iter().position(|&i| i == f), "the milestone tasks start before the follow-ups: {queue:?}");
+
+        let err = s.set_priority(f, 120, "chat", 1.0).unwrap_err().to_string();
+        assert!(err.contains(&format!("milestone task #{m1}")), "{err}");
+        let err = s.set_priority(m1, 50, "chat", 1.0).unwrap_err().to_string();
+        assert!(err.contains(&format!("#{f}")) && err.contains(&format!("#{ff}")), "{err}");
+        s.set_priority(m1, 120, "chat", 1.0).unwrap();
+        s.set_priority(f, 110, "chat", 1.0).unwrap();
+        assert_eq!(s.task(f).unwrap().unwrap().priority, 110, "with the milestone task raised first, it can move up");
+        // A task with no planning task above it has no cap.
+        let alone = add("engineer", "Add OAuth login", 1, None);
+        let child = add("engineer", "Add OAuth login tests", 40, Some(alone));
+        assert_eq!(s.task(child).unwrap().unwrap().priority, 40);
+    }
+
+    #[test]
+    fn a_database_from_before_build_events_gains_them() {
+        let dir = std::env::temp_dir().join(format!("jazari-store-events-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("jazari.db");
+        {
+            // The first schema of the two tables, with one task in it.
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(
+                "CREATE TABLE products (name TEXT PRIMARY KEY, repo TEXT NOT NULL, created REAL NOT NULL);
+                 CREATE TABLE tasks (id INTEGER PRIMARY KEY, product TEXT NOT NULL REFERENCES products(name), role TEXT NOT NULL, title TEXT NOT NULL,
+                     brief TEXT NOT NULL DEFAULT '', priority INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'queued', attempts INTEGER NOT NULL DEFAULT 0,
+                     parent INTEGER, summary TEXT NOT NULL DEFAULT '', branch TEXT, created REAL NOT NULL, updated REAL NOT NULL);
+                 INSERT INTO products VALUES ('shop', '/r', 0);
+                 INSERT INTO tasks (product, role, title, created, updated) VALUES ('shop', 'engineer', 'Add OAuth login', 0, 0);",
+            )
+            .unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        s.set_status(1, "failed", Some("The checks failed."), None, 3.0).unwrap();
+        s.set_priority(1, 4, "terminal", 4.0).unwrap();
+        let events = super::super::feed::of_task(&s, 1).unwrap();
+        assert_eq!(events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), ["task.failed", super::super::feed::PRIORITY]);
+        assert_eq!(events[0].data["reason"], "The checks failed.");
+        drop(s);
+        // Opening it again keeps the table and adds no second trigger.
+        let s = Store::open(&path).unwrap();
+        s.set_status(1, "queued", None, None, 5.0).unwrap();
+        assert_eq!(super::super::feed::of_task(&s, 1).unwrap().len(), 3);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_paused_task_does_not_start_until_it_is_resumed() {
