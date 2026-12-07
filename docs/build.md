@@ -534,6 +534,11 @@ jazari build limits --clear                    # remove all caps
   a token count such as `500k` or `2M`, or `off` to remove the cap. Add `until 13:00` or `for 2h` to make the
   change temporary, and the row then shows `95% until 13:00, then 80%`. A higher cap, or `off` on a token cap,
   asks for Touch ID or your password. The view has no way to remove all caps at once.
+- You can also change a cap with a plain-English request in the dashboard, for example `set the weekly cap to 90%
+  for 2h`, or with `/setting max_7d 90 until 13:00`. Both run the same code as the Settings row and ask for Touch ID
+  in the same cases. `jazari build limits` stays the command line for the same change.
+- `off` on a percent cap goes back to the plan's reserve, for example 70% for the 5-hour window. That is stricter
+  when the cap was above the reserve, so it asks for Touch ID only when the cap was below it.
 - The window percentages count the whole account: your own sessions and jazari's runs together. So a percent cap
   limits the total. It replaces the plan's share for that window, and the weekly pace spreads that cap over the week.
 - A token cap counts all of jazari's own use, and nothing of your own sessions. It adds up the input and output

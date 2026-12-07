@@ -133,7 +133,7 @@ impl Snapshot {
 }
 
 /// The percent of a window at which the plan's reserve stops work.
-fn plan_stop(reserve: f64) -> u32 {
+pub(crate) fn plan_stop(reserve: f64) -> u32 {
     (100.0 - reserve).round().clamp(0.0, 100.0) as u32
 }
 
@@ -359,18 +359,9 @@ impl Cap {
     }
 }
 
-/// Whether a new cap lets jazari use more than now. A percent cap that is removed falls back to
-/// the plan's reserve, so it is compared as the point where work stops; a token cap that is
-/// removed is no cap at all.
+/// Whether a new cap lets jazari use more than now: the rule that requests use too.
 fn cap_looser(cap: Cap, new: Option<u64>, s: &Snapshot) -> bool {
-    match cap.plan_stop(s) {
-        Some(stop) => new.unwrap_or(stop) > cap.set_now(s).unwrap_or(stop),
-        None => match (cap.set_now(s), new) {
-            (None, _) => false,
-            (Some(_), None) => true,
-            (Some(a), Some(b)) => b > a,
-        },
-    }
+    crate::request::settings::cap_looser(cap.set_now(s), new, cap.plan_stop(s))
 }
 
 /// Reads what is typed in a cap form: a value, and for a temporary change `until 13:00` or

@@ -136,7 +136,7 @@ pub const ACTIONS: &[ActionSpec] = &[
     a("setting.max_5h", "cap jazari's share of the 5-hour window, a percent, or off", &["5-hour cap", "5h cap", "five hour cap", "cap 5h"]),
     a("setting.max_7d", "cap jazari's share of the 7-day window, a percent, or off", &["7-day cap", "7d cap", "seven day cap", "weekly cap", "cap 7d"]),
     a("setting.max_tokens_5h", "cap jazari's tokens per 5 hours, such as 4M, or off", &["5-hour token cap", "tokens per 5 hours", "5h token cap"]),
-    a("setting.max_tokens_7d", "cap jazari's tokens per 7 days, such as 15M, or off", &["7-day token cap", "tokens per 7 days", "weekly token cap"]),
+    a("setting.max_tokens_7d", "cap jazari's tokens per 7 days, such as 15M, or off", &["7-day token cap", "tokens per 7 days", "tokens per week"]),
     a("setting.chat_budget_5h", "cap the chat's own tokens per 5 hours, such as 400k, or off", &["chat budget 5h", "chat 5-hour budget", "chat tokens per 5 hours"]),
     a("setting.chat_budget_7d", "cap the chat's own tokens per 7 days, such as 1.5M, or off", &["chat budget 7d", "chat 7-day budget", "chat weekly budget"]),
     a("setting.chat_auto", "let the chat run its small, undoable fixes on its own, on or off", &["chat auto", "chat auto fixes", "chat fixes on its own"]),
@@ -236,7 +236,10 @@ pub fn question(action: &str) -> (String, Vec<(String, String)>) {
 
 /// Whether going from `from` to `to` makes the setting looser, so that it asks for Touch ID or
 /// the password first.
-pub fn looser(s: &Setting, from: &Value, to: &Value) -> bool {
+///
+/// `plan_stop` is where the plan's reserve stops work, for the two percent caps. A cap that is
+/// removed falls back to it, so removing a cap above it is stricter. See [`cap_looser`].
+pub fn looser(s: &Setting, from: &Value, to: &Value, plan_stop: Option<u64>) -> bool {
     let num = |v: &Value| match v {
         Value::Pct(p) => p.map(u64::from),
         Value::Tokens(n) => *n,
@@ -248,15 +251,28 @@ pub fn looser(s: &Setting, from: &Value, to: &Value) -> bool {
         (Looser::Any, _) => from != to,
         (Looser::Never, _) => false,
         // Off is looser than any number, and a higher number is looser than a lower one.
-        (Looser::Later, _) => match (num(from), num(to)) {
-            (_, None) => num(from).is_some(),
-            (None, Some(_)) => false,
-            (Some(a), Some(b)) => b > a,
-        },
+        (Looser::Later, _) => cap_looser(num(from), num(to), plan_stop),
         (Looser::Smaller, Value::Points(p)) => matches!(from, Value::Points(f) if p < f),
         (Looser::Earlier, Value::Level(l)) => *l == crate::disk::Level::Notice,
         (Looser::NotOn, Value::Desk(step)) => *step != Step::On,
         _ => false,
+    }
+}
+
+/// Whether a new number (`None` is off) lets jazari use more than the old one. The Settings view
+/// and the requests both ask this, so Touch ID is asked in the same cases.
+///
+/// With a `plan_stop` (a percent cap), off means the plan's reserve, so each side is compared as
+/// the point where work stops. Without one, off is no limit: it is looser than any number, and
+/// the first number set is stricter.
+pub fn cap_looser(from: Option<u64>, to: Option<u64>, plan_stop: Option<u64>) -> bool {
+    match plan_stop {
+        Some(stop) => to.unwrap_or(stop) > from.unwrap_or(stop),
+        None => match (from, to) {
+            (_, None) => from.is_some(),
+            (None, Some(_)) => false,
+            (Some(a), Some(b)) => b > a,
+        },
     }
 }
 
@@ -281,6 +297,10 @@ pub trait Backend {
     fn save_temporary(&self, all: &[Temp]) -> anyhow::Result<()>;
     /// When the 5-hour usage window resets, when jazari knows it.
     fn window_reset(&self) -> Option<f64>;
+    /// Where the plan's reserve stops work for a percent cap, as a percent of its window.
+    fn plan_stop(&self, _s: &Setting) -> Option<u64> {
+        None
+    }
 }
 
 /// When a temporary change ends, from the words after "until" or "for": a clock time (`13:00`),
@@ -376,7 +396,7 @@ pub fn what(spec: &ActionSpec, args: &Args, now: f64, backend: Option<&dyn Backe
 pub fn risk(spec: &ActionSpec, args: &Args, now: f64, backend: Option<&dyn Backend>) -> Risk {
     let (Some(s), Some(b)) = (find(spec.name), backend) else { return spec.risk };
     match (change_of(s, args, now, backend), b.get(s)) {
-        (Ok((to, _)), Ok(from)) if looser(s, &from, &to) => Risk::Act,
+        (Ok((to, _)), Ok(from)) if looser(s, &from, &to, b.plan_stop(s)) => Risk::Act,
         _ => spec.risk,
     }
 }
@@ -592,6 +612,15 @@ impl Backend for Real {
         Ok(())
     }
 
+    fn plan_stop(&self, s: &Setting) -> Option<u64> {
+        let profile = crate::jazari::limits::plan().profile();
+        match s.key() {
+            "max_5h" => Some(u64::from(crate::settings_view::plan_stop(profile.reserve_5h))),
+            "max_7d" => Some(u64::from(crate::settings_view::plan_stop(profile.reserve_7d))),
+            _ => None,
+        }
+    }
+
     fn window_reset(&self) -> Option<f64> {
         let store = crate::jazari::open().ok()?;
         let now = crate::now();
@@ -631,6 +660,8 @@ pub(crate) mod tests {
         pub values: RefCell<HashMap<&'static str, Value>>,
         pub temps: RefCell<Vec<Temp>>,
         pub reset: Option<f64>,
+        /// The plan's stop point for both percent caps.
+        pub plan_stop: Option<u64>,
     }
 
     impl Fake {
@@ -656,6 +687,9 @@ pub(crate) mod tests {
         }
         fn window_reset(&self) -> Option<f64> {
             self.reset
+        }
+        fn plan_stop(&self, s: &Setting) -> Option<u64> {
+            self.plan_stop.filter(|_| matches!(s.key(), "max_5h" | "max_7d"))
         }
     }
 
@@ -700,6 +734,38 @@ pub(crate) mod tests {
         assert!(asks("setting.disk_guard", "off") && !asks("setting.disk_guard", "on"));
         assert!(asks("setting.max_5h", "85%") && !asks("setting.max_5h", "60%"), "a higher cap is looser");
         assert!(asks("setting.desk", "today") && !asks("setting.desk", "on"));
+    }
+
+    #[test]
+    fn off_for_a_percent_cap_is_the_plan_reserve_so_it_is_looser_only_below_the_reserve() {
+        let mut b = Fake::with(&[("setting.max_5h", Value::Pct(Some(90))), ("setting.max_7d", Value::Pct(Some(60)))]);
+        b.plan_stop = Some(70);
+        let asks = |name: &str, value: &str| needs_presence(spec(name), &args(&[("value", value)]), NOW, Some(&b));
+        assert!(!asks("setting.max_5h", "off"), "a 90% cap above the 70% reserve: off is stricter");
+        assert!(asks("setting.max_7d", "off"), "a 60% cap below the 70% reserve: off is looser");
+        // The same rule as the Settings view uses.
+        assert!(!cap_looser(Some(90), None, Some(70)) && cap_looser(Some(60), None, Some(70)));
+        assert!(cap_looser(None, Some(85), Some(70)) && !cap_looser(None, Some(50), Some(70)));
+        // A token cap has no reserve: off is the loosest, and the first cap is stricter.
+        assert!(cap_looser(Some(2_000_000), None, None) && !cap_looser(None, Some(2_000_000), None));
+    }
+
+    #[test]
+    fn a_typed_request_changes_the_weekly_cap_and_the_settings_row_shows_it() {
+        use crate::request::tests::{Fake as Machine, req};
+        use crate::request::{From, View, confirm, gate, handle};
+        let mut f = Machine::new(&["shop"]);
+        f.settings = Fake::with(&[("setting.max_7d", Value::Pct(Some(60)))]);
+        f.settings.plan_stop = Some(75);
+        let t = handle(&req("set the weekly cap to 90% for 2h", From::Dashboard, View::Settings), &f);
+        let crate::request::Turn::Confirm { key, .. } = t else { panic!("a higher cap asks first: {t:?}") };
+        let done = confirm(&key, gate::Proof::Presence(true), &f);
+        assert!(matches!(done, crate::request::Turn::Done { .. }), "{done:?}");
+        assert_eq!(f.settings.values.borrow()["setting.max_7d"], Value::Pct(Some(90)));
+        let temps = f.settings.temps.borrow().clone();
+        assert_eq!((temps[0].action.as_str(), temps[0].restore.as_str()), ("setting.max_7d", "60%"));
+        let snap = crate::settings_view::Snapshot { caps: crate::jazari::limits::Caps { max_7d_pct: Some(90), ..Default::default() }, plan_stop_7d: 75, temporary: temps.clone(), ..Default::default() };
+        assert_eq!(crate::settings_view::value(crate::settings_view::Id::Cap7d, &snap), format!("90% until {}, then 60%", clock(temps[0].until)));
     }
 
     #[test]
