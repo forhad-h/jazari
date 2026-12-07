@@ -2032,6 +2032,34 @@ pub(crate) fn stop_supervisor() -> Result<String, String> {
     service::stop_supervisor(&e, &service::terminate).map_err(|e| e.to_string())
 }
 
+/// Makes the running supervisor decide again within 5 seconds, by writing the time to the key that
+/// its budget decision watches. Without a supervisor, nothing would read it, so it says so.
+pub(crate) fn wake_supervisor() -> Result<String, String> {
+    let store = open().map_err(|e| format!("{e:#}"))?;
+    wake_in(&store, crate::now())
+}
+
+fn wake_in(store: &store::Store, now: f64) -> Result<String, String> {
+    if !supervisor_running(store, now) {
+        return Err("The supervisor is not running, so there is nothing to wake. Start it first.".into());
+    }
+    store.put(limits::WAKE_KEY, &now.to_string()).map_err(|e| format!("{e:#}"))?;
+    Ok("The supervisor decides again within 5 seconds.".into())
+}
+
+/// Restarts the installed services on this binary, with the safe unload, wait and load of
+/// [`service::refresh`]. It can take a while, so only a worker thread calls it.
+pub(crate) fn restart_services() -> Result<String, String> {
+    let e = service::Env::real().map_err(|e| e.to_string())?;
+    restart_with(&e)
+}
+
+fn restart_with(e: &service::Env) -> Result<String, String> {
+    let mut lines = Vec::new();
+    service::refresh(e, &mut |l| lines.push(l)).map_err(|e| format!("{e:#}"))?;
+    Ok(if lines.is_empty() { "The services restart on this version.".to_string() } else { lines.join("\n") })
+}
+
 /// Prints a card, and sends it to the founder on Telegram when Telegram is set up. Returns the
 /// Telegram message id, or the error when Telegram did not take the card, so the supervisor keeps
 /// it in its outbox and tries again.
@@ -2617,6 +2645,49 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         assert_eq!(super::rest(600.0, &stop, &never), super::Rested::Stopped, "a stop ends a long rest");
         assert!(t.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_wake_writes_its_key_and_changes_the_budget_fingerprint() {
+        let store = super::store::Store::memory();
+        let before = super::limits::budget_fingerprint(&store);
+        let none = super::wake_in(&store, 1000.0).unwrap_err();
+        assert!(none.contains("not running"), "{none}");
+        assert_eq!(store.get(super::limits::WAKE_KEY).unwrap(), None, "nothing is written without a supervisor");
+        assert_eq!(super::limits::budget_fingerprint(&store), before);
+        store.put("supervisor:alive", "990").unwrap();
+        super::wake_in(&store, 1000.0).unwrap();
+        assert_eq!(store.get(super::limits::WAKE_KEY).unwrap().as_deref(), Some("1000"));
+        let woken = super::limits::budget_fingerprint(&store);
+        assert_ne!(before, woken);
+        super::wake_in(&store, 1001.0).unwrap();
+        assert_ne!(woken, super::limits::budget_fingerprint(&store), "each wake is a new change");
+    }
+
+    #[test]
+    fn a_restart_with_no_service_installed_changes_nothing() {
+        let dir = std::env::temp_dir().join(format!("jazari-restart-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let calls = std::cell::Cell::new(0);
+        let launchctl = |_: &[String]| {
+            calls.set(calls.get() + 1);
+            (true, String::new())
+        };
+        let task_running = || false;
+        let act = |_: &crate::act::Action, f: &mut dyn FnMut() -> anyhow::Result<()>| f();
+        let e = super::service::Env {
+            agents: dir.join("agents"),
+            data: dir.join("data"),
+            exe: dir.join("jazari"),
+            env: Vec::new(),
+            domain: "gui/501".into(),
+            launchctl: &launchctl,
+            task_running: &task_running,
+            act: &act,
+        };
+        assert_eq!(super::restart_with(&e).unwrap(), "The services restart on this version.");
+        assert_eq!(calls.get(), 0, "no service file, no launchctl call");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

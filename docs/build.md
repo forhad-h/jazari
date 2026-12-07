@@ -79,6 +79,9 @@ the task that runs now. When no task runs, it says why the supervisor waits. It 
 that has taken. The background
 service writes to a log, so it shows no status line.
 
+The chat can wake the supervisor (`supervisor.wake`): it decides again within 5 seconds, for example after a cap changed. With no supervisor running, it says so and changes nothing.
+The chat can restart the background services (`service.restart`): each one stops, waits and loads again on this version of jazari. A supervisor in the middle of a task is left alone.
+
 **The build shell.** `jazari build` with no command opens the build shell in the terminal. It works
 like Claude Code: the messages scroll, and the input line stays at the bottom.
 

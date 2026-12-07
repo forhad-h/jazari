@@ -189,11 +189,16 @@ pub fn set_caps(caps: &Caps) -> anyhow::Result<()> {
 /// What the supervisor's budget decision reads from outside its own runs: the `jazari` settings
 /// (the plan, the caps, the saved tokens and whether to switch between them, the desk hours and
 /// the desk override) and each product's mode. The supervisor takes it before it decides and compares it while it sleeps, so a change
-/// from the CLI, the dashboard or Telegram makes it decide again at once.
+/// from the CLI, the dashboard or Telegram makes it decide again at once. The `supervisor:wake`
+/// key is part of it, so a wake from the chat does the same.
 pub fn budget_fingerprint(store: &Store) -> String {
     let modes: Vec<(String, String)> = store.products().unwrap_or_default().into_iter().map(|p| (p.name, p.mode)).collect();
-    fingerprint(&jazari_settings(), &modes)
+    let wake = store.get(WAKE_KEY).ok().flatten().unwrap_or_default();
+    format!("{}|{wake}", fingerprint(&jazari_settings(), &modes))
 }
+
+/// The store key that holds the time of the last wake of the supervisor.
+pub const WAKE_KEY: &str = "supervisor:wake";
 
 fn fingerprint(settings: &Value, modes: &[(String, String)]) -> String {
     format!("{settings}|{modes:?}")

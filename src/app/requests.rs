@@ -706,6 +706,19 @@ impl App {
                 });
                 Some(if update { format!("Updating the branch of #{task}: main is merged in and the checks run. This takes a few minutes.") } else { format!("Running the checks on the branch of #{task}. This takes a few minutes.") })
             }
+            ("supervisor.wake" | "service.restart", Some(_)) => {
+                let tx = self.turn_tx.clone();
+                let wake = action == "supervisor.wake";
+                // A restart waits for each service to stop, so both run on a thread.
+                std::thread::spawn(move || {
+                    let text = if wake { crate::jazari::wake_supervisor() } else { crate::jazari::restart_services() };
+                    let _ = tx.send(match text {
+                        Ok(text) => Turn::Done { text, choices: Vec::new() },
+                        Err(why) => Turn::Refused { why },
+                    });
+                });
+                Some(if wake { "Waking the supervisor." } else { "Restarting the services. This takes a few seconds." }.into())
+            }
             ("supervisor.start" | "supervisor.stop", Some(_)) => {
                 if self.view != View::Build {
                     self.open_build();

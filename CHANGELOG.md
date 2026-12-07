@@ -5,6 +5,7 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- The chat can wake the supervisor so that it decides again at once, and restart the background services on this version. The auto list runs both with no tap
 - Ask a question in any window, such as "why is #119 blocked?". The chat reads jazari's state and answers with the cause and numbered questions
 - While the chat reads, the strip over the input field shows each step, such as "reading the report of #119…"
 - Answer the chat's numbered questions with "1 yes 2 no" or "yes to both". A yes runs the action with the same checks as a typed request

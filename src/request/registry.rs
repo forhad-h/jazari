@@ -296,6 +296,9 @@ const OWN: &[ActionSpec] = &[
     // the dashboard, because the checks take minutes.
     w("checks.run", "run main's checks on a task's branch in its container; it changes nothing", &["run the checks on", "check the branch of", "run checks for"], &[View::Build], &[Task], &[], Act, Reach::Computer),
     w("branch.update", "merge main into a task's branch when nothing conflicts and the checks pass, then move the branch", &["update the branch", "update branch", "merge main into"], &[View::Build], &[Task], &[], Act, Reach::Computer),
+    // The chat's names for waking the supervisor and restarting the services on this version.
+    w("supervisor.wake", "make the running supervisor decide again at once, after a limit or a plan changed", &["wake the supervisor", "wake supervisor", "supervisor wake"], &[View::Build], &[], &[], Act, Reach::Computer),
+    w("service.restart", "restart jazari's background services on this version of the binary", &["restart the services", "restart services", "restart the supervisor"], &[View::Build], &[], &[], Act, Reach::Computer),
     w("notes.list", "list the notes of this dashboard: blocked tasks, waits and sessions that wait for you", &["what happened", "show notes", "notes", "what did i miss"], &[], &[], &[], Read, Reach::Window),
     w("rules.list", "list the chat's standing rules", &["standing rules", "show standing rules", "list rules", "chat rules"], &[], &[], &[], Read, Reach::Window),
     w("rules.remove", "remove one of the chat's standing rules", &["remove rule", "remove standing rule", "delete rule", "drop rule"], &[], &[Id], &[], Change, Reach::Window),
@@ -364,6 +367,8 @@ pub fn same_as(spec: &ActionSpec, args: &Args) -> String {
         "priority" => format!("/priority {} {}", a("task"), a("value")),
         "checks.run" => format!("/checks {}", a("task")),
         "branch.update" => format!("update the branch of #{}", a("task")),
+        "supervisor.wake" => "wake the supervisor".into(),
+        "service.restart" => "restart the services".into(),
         "messages" => args.get("id").map_or("/messages".into(), |id| format!("/messages {id}")),
         "plan" => args.get("plan").map_or("/plan".into(), |p| format!("/plan {p}")),
         "tasks" | "reports" => args.get("product").map_or(format!("/{}", spec.name), |p| format!("/{} {p}", spec.name)),
@@ -415,6 +420,8 @@ pub fn what(spec: &ActionSpec, args: &Args, session_name: &dyn Fn(&str) -> Strin
         "priority" => format!("set the priority of task #{} to {}", a("task"), a("value")),
         "checks.run" => format!("run main's checks on the branch of task #{}", a("task")),
         "branch.update" => format!("merge main into the branch of task #{}, run the checks, and move the branch if they pass", a("task")),
+        "supervisor.wake" => "make the running supervisor decide again at once".into(),
+        "service.restart" => "restart jazari's background services on this version".into(),
         "approve" => format!("approve the request of task #{}", a("task")),
         "deny" => format!("deny the request of task #{}", a("task")),
         "answer" => format!("answer task #{}: {}", a("task"), a("text")),
@@ -452,6 +459,15 @@ mod tests {
         }
         for r in BUILD {
             assert!(commands::find(r.name).is_some(), "{} is a command", r.name);
+        }
+    }
+
+    #[test]
+    fn the_wake_and_the_restart_act_on_this_computer() {
+        for name in ["supervisor.wake", "service.restart"] {
+            let row = find(name).unwrap_or_else(|| panic!("no row for {name}"));
+            assert_eq!((row.risk, row.reach), (Risk::Act, Reach::Computer), "{name}");
+            assert!(row.slots.is_empty(), "{name} takes no argument");
         }
     }
 

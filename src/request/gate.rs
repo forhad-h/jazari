@@ -492,6 +492,13 @@ mod tests {
             let p = M { spec, auto: true, ..m(name) }.with("task", "119");
             assert_eq!(asks(p.rule()), Ask::Nothing, "{name} runs with no tap while chat_auto is on");
         }
+        // So are the wake and the restart, which take no argument; Telegram refuses both.
+        for name in ["supervisor.wake", "service.restart"] {
+            let spec = registry::find(name).unwrap_or_else(|| panic!("{name} has a registry row"));
+            assert_eq!(group(spec, &Args::new(), floor(spec, &Args::new(), true)), Some(Group::Auto), "{name}");
+            assert_eq!(asks(M { spec, auto: true, ..m(name) }.rule()), Ask::Nothing, "{name} runs with no tap while chat_auto is on");
+            assert!(matches!(M { spec, auto: true, ..m(name) }.from(From::Telegram).rule(), Ruling::Refuse(_)), "{name}: never from Telegram");
+        }
         // A retry is auto only when the caller says it follows the chat's own branch update; it
         // runs with no tap then, even though a typed retry asks for Touch ID.
         assert_eq!(asks(M { auto: true, presence: true, ..m("retry").with("task", "119") }.rule()), Ask::Nothing);
