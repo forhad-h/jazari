@@ -5,6 +5,7 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- The Settings view has rows for the 5-hour and 7-day caps and the token caps in the Build area. They show the plan default, take a value or `off`, and ask for Touch ID for a higher cap
 - The chat is now told the details that each action needs, so a question such as "is the queue in the right order?" gives a priority change that a yes can run
 - `o` and `ctrl+o` show the last reply in the session box, grown upward, and no longer draw over the session list's header
 - A blocked or failed task whose branch is behind main gets main merged in, checked and run again, with no tap and with the dashboard closed

@@ -527,6 +527,13 @@ jazari build limits --max-7d off               # remove one cap
 jazari build limits --clear                    # remove all caps
 ```
 
+- The Settings view (`,`) has four rows for the caps in the Build area, under "Claude plan": 5-hour cap (%),
+  7-day cap (%), Tokens per 5 hours and Tokens per 7 days. Each row shows the value in effect. A percent cap that
+  is not set shows the plan's stop point, for example `70% (plan reserve)`. A token cap that is not set shows
+  `no cap`. Enter opens a field for the value. It checks the value as the command does: a percent from 1 to 100,
+  a token count such as `500k` or `2M`, or `off` to remove the cap. Add `until 13:00` or `for 2h` to make the
+  change temporary, and the row then shows `95% until 13:00, then 80%`. A higher cap, or `off` on a token cap,
+  asks for Touch ID or your password. The view has no way to remove all caps at once.
 - The window percentages count the whole account: your own sessions and jazari's runs together. So a percent cap
   limits the total. It replaces the plan's share for that window, and the weekly pace spreads that cap over the week.
 - A token cap counts all of jazari's own use, and nothing of your own sessions. It adds up the input and output

@@ -391,6 +391,12 @@ pub fn needs_presence(spec: &ActionSpec, args: &Args, now: f64, backend: Option<
 pub fn apply(b: &dyn Backend, spec: &ActionSpec, args: &Args, now: f64) -> Result<String, String> {
     let s = find(spec.name).ok_or("That setting is not known.")?;
     let (to, until) = change_of(s, args, now, Some(b))?;
+    change(b, s, to, until)
+}
+
+/// Makes a change to a value that is already read. `until` is when a temporary change ends; see
+/// [`apply`].
+pub fn change(b: &dyn Backend, s: &Setting, to: Value, until: Option<f64>) -> Result<String, String> {
     let from = b.get(s).map_err(|e| format!("Couldn't read {}: {e:#}", s.name))?;
     let mut temps = b.temporary();
     // The value to put back is the one from before the first temporary change.
