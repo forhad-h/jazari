@@ -5,6 +5,7 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- `jazari build limits` shows the share of the 5-hour window of each model (Haiku, Sonnet, Opus, Fable): what one run takes, whether it fits, and when the window resets; the JSON has a `models` list
 - Every box that scrolls shows a scrollbar on its right edge when its content doesn't fit
 - Every dashboard window has an input field at the bottom: type what you want in your own words, such as "stop this" or "usage"
 - jazari matches most requests with no model call, asks for each missing detail, and asks before it changes anything

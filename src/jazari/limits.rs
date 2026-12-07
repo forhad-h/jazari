@@ -372,6 +372,51 @@ pub fn room_5h(l: &Limits, p: &Profile, caps: &Caps, desk_stop: Option<f64>, now
     Some((stop - w.used_pct, w.resets_at))
 }
 
+/// One model's share of the 5-hour window. A reading holds only the 5-hour and the 7-day window
+/// of the account, so a model's share is what one run of that model takes from the 5-hour
+/// window ([`super::model_choice::room`]), next to the points that are left before work stops.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelShare {
+    /// `Fable`, `Opus`, `Sonnet` or `Haiku`.
+    pub model: &'static str,
+    /// The points of the window that one run takes.
+    pub run_pct: f64,
+    /// The points left before work stops; None without a current reading.
+    pub left_pct: Option<f64>,
+    /// When the 5-hour window resets; None without a current reading.
+    pub resets_at: Option<f64>,
+}
+
+impl ModelShare {
+    /// Whether a run fits in the points that are left; None without a reading.
+    pub fn fits(&self) -> Option<bool> {
+        self.left_pct.map(|left| left >= self.run_pct)
+    }
+
+    /// `Fable 6% (waits for the reset in 2h 9m, 5% left)`.
+    pub fn describe(&self, now: f64) -> String {
+        let run = format!("{} {:.0}%", self.model, self.run_pct);
+        match (self.fits(), self.left_pct, self.resets_at) {
+            (Some(true), ..) => format!("{run} (fits)"),
+            (Some(false), Some(left), Some(at)) => format!("{run} (waits for the reset in {}, {:.0}% left)", super::model_choice::wait_text(at - now), left.max(0.0)),
+            _ => run,
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({ "model": self.model, "run_pct": self.run_pct, "left_pct": self.left_pct, "fits": self.fits(), "resets_at": self.resets_at })
+    }
+}
+
+/// The share of the 5-hour window of each model that the token can use. `room`: the points left
+/// and the reset time from [`room_5h`].
+pub fn model_shares(store: &Store, plan: Plan, token: &str, room: Option<(f64, f64)>, now: f64) -> Vec<ModelShare> {
+    super::model_choice::allowed(store, plan, token, now)
+        .into_iter()
+        .map(|m| ModelShare { model: super::model_choice::short(m), run_pct: super::model_choice::room(store, m), left_pct: room.map(|r| r.0), resets_at: room.map(|r| r.1) })
+        .collect()
+}
+
 /// One usage window as a run last reported it.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Window {
@@ -628,6 +673,23 @@ mod tests {
         // A hard limit stops the token either way.
         save_reading(&store, "work", &limits(0.0, 80.0, now + 6.0 * 86_400.0)).unwrap();
         assert!(matches!(check_token(&store, &reading_on(&store, "work"), &p, &Caps::default(), "work", false, None, now), Decision::Sleep { reason, .. } if reason.contains("7-day usage is 80%")));
+    }
+
+    #[test]
+    fn a_models_share_of_the_5_hour_window_shows_its_run_cost_and_reset() {
+        let store = Store::memory();
+        let (now, p) = (1_000.0, Plan::Max5.profile());
+        // 66% used, and work stops at 70%: 4 points are left, and the window resets in 2h 9m.
+        let l = Limits { five_hour: Some(Window { used_pct: 66.0, resets_at: now + 7_740.0, allowed: true }), seven_day: None };
+        let room = room_5h(&l, &p, &Caps::default(), None, now);
+        let shares = model_shares(&store, Plan::Max5, "default", room, now);
+        let line: Vec<String> = shares.iter().map(|s| s.describe(now)).collect();
+        assert_eq!(line, ["Haiku 1% (fits)", "Sonnet 3% (fits)", "Opus 6% (waits for the reset in 2h 9m, 4% left)", "Fable 6% (waits for the reset in 2h 9m, 4% left)"]);
+        let fable = shares.iter().find(|s| s.model == "Fable").unwrap();
+        assert_eq!(fable.to_json(), json!({ "model": "Fable", "run_pct": 6.0, "left_pct": 4.0, "fits": false, "resets_at": now + 7_740.0 }));
+        // Pro has no Opus and no Fable; without a reading there is nothing to wait for.
+        let none: Vec<String> = model_shares(&store, Plan::Pro, "default", None, now).iter().map(|s| s.describe(now)).collect();
+        assert_eq!(none, ["Haiku 1%", "Sonnet 3%"]);
     }
 
     #[test]

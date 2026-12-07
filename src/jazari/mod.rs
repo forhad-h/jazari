@@ -1789,6 +1789,9 @@ fn limits_report(store: &store::Store, tokens: &schedule::Tokens, now: f64) -> a
             });
             out.push_str(&format!("{indent}{name}: {usage}, {stop} · {own}\n"));
         }
+        let shares = limits::model_shares(store, profile.plan, &t.id, limits::room_5h(&l, profile, caps, desk.as_ref().map(|d| d.stop_5h), now), now);
+        let shares: Vec<String> = shares.iter().map(|m| m.describe(now)).collect();
+        out.push_str(&format!("{indent}Models, share of the 5-hour window that one run takes: {}\n", shares.join(", ")));
     }
     if tokens.list.iter().any(|t| t.caps.max_tokens_5h.is_some() || t.caps.max_tokens_7d.is_some()) {
         out.push_str("Token caps count jazari's task runs and its own model calls. Before a task starts, jazari compares its estimated cost with the tokens left.\n");
@@ -1828,6 +1831,13 @@ fn temporary_caps(temps: &[crate::request::settings::Temp]) -> String {
 /// windows are the token in use; `tokens` has every token.
 fn limits_json(store: &store::Store, tokens: &schedule::Tokens, now: f64) -> anyhow::Result<serde_json::Value> {
     let o = schedule::outlook(store, tokens, now)?;
+    // The share of the 5-hour window of each model that the token can use.
+    let models = |t: &schedule::Token| -> serde_json::Value {
+        let l = limits::reading_on(store, &t.id);
+        let desk = schedule::desk_now(store, t, now);
+        let room = limits::room_5h(&l, &t.profile, &t.caps, desk.as_ref().map(|d| d.stop_5h), now);
+        limits::model_shares(store, t.profile.plan, &t.id, room, now).iter().map(limits::ModelShare::to_json).collect()
+    };
     let windows = |t: &schedule::Token| -> anyhow::Result<(serde_json::Value, serde_json::Value)> {
         let (profile, caps) = (&t.profile, &t.caps);
         let l = limits::reading_on(store, &t.id);
@@ -1853,7 +1863,7 @@ fn limits_json(store: &store::Store, tokens: &schedule::Tokens, now: f64) -> any
         let waits_until = on.gate.as_ref().map(|g| g.0);
         list.push(serde_json::json!({
             "id": on.token.id, "name": on.token.name, "plan": on.token.profile.plan.key(), "in_use": o.chosen.token == Some(i),
-            "five_hour": five, "seven_day": seven, "waits_until": waits_until,
+            "five_hour": five, "seven_day": seven, "models": models(on.token), "waits_until": waits_until,
         }));
     }
     let (five, seven) = match o.in_use() {
@@ -1867,6 +1877,7 @@ fn limits_json(store: &store::Store, tokens: &schedule::Tokens, now: f64) -> any
     Ok(serde_json::json!({
         "five_hour": five,
         "seven_day": seven,
+        "models": o.in_use().map_or(serde_json::Value::Null, models),
         "would_start": go,
         "wait_reason": reason,
         "token_in_use": o.in_use().map(|t| t.id.clone()),
@@ -2283,22 +2294,42 @@ mod tests {
         let text = super::limits_report(&store, &one(caps), 1000.0).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
-            lines[..3],
+            lines[..4],
             [
                 "5-hour: reset since the last reading, stops at 40% (your cap) · jazari 0 tokens, no cap",
                 "7-day : 20% used, stops at 75% (plan reserve) · jazari 0 of 1M tokens",
+                "Models, share of the 5-hour window that one run takes: Haiku 1%, Sonnet 3%",
                 "Token caps count jazari's task runs and its own model calls. Before a task starts, jazari compares its estimated cost with the tokens left.",
             ]
         );
         // The scheduler's budget: what is left and when the window resets.
-        assert!(lines[3].starts_with("jazari's budget: 7-day 1M of 1M left (resets "), "{text}");
-        assert_eq!(lines[4], "10% of each token cap is kept for fixes that unblock a merge and for tasks you answered.");
-        assert_eq!(lines[5..], ["jazari would start a task now."]);
+        assert!(lines[4].starts_with("jazari's budget: 7-day 1M of 1M left (resets "), "{text}");
+        assert_eq!(lines[5], "10% of each token cap is kept for fixes that unblock a merge and for tasks you answered.");
+        assert_eq!(lines[6..], ["jazari would start a task now."]);
         // Early in the week the pace stops work before the cap.
         let early = Limits { seven_day: Some(Window { used_pct: 5.0, resets_at: 1000.0 + 6.0 * 86_400.0, allowed: true }), ..l };
         store.put("limits", &serde_json::to_string(&early).unwrap()).unwrap();
         let text = super::limits_report(&store, &one(Caps { max_7d_pct: Some(30), ..Default::default() }), 1000.0).unwrap();
         assert!(text.contains("7-day : 5% used, stops at 30% (your cap), 14% for now (weekly pace)"), "{text}");
+    }
+
+    #[test]
+    fn the_limits_report_and_json_show_the_share_of_each_model_with_its_reset() {
+        use super::limits::{Caps, Limits, Plan, Window};
+        let store = super::store::Store::memory();
+        let (now, resets) = (1000.0, 1000.0 + 7_740.0);
+        // Work stops at 70% on Max 5x. 66% is used, so a run of Opus or Fable (6 points) waits.
+        let l = Limits { five_hour: Some(Window { used_pct: 66.0, resets_at: resets, allowed: true }), seven_day: None };
+        store.put("limits", &serde_json::to_string(&l).unwrap()).unwrap();
+        let tokens = super::schedule::Tokens::single(Caps::default(), Plan::Max5.profile());
+        let text = super::limits_report(&store, &tokens, now).unwrap();
+        let want = "Models, share of the 5-hour window that one run takes: Haiku 1% (fits), Sonnet 3% (fits), Opus 6% (waits for the reset in 2h 9m, 4% left), Fable 6% (waits for the reset in 2h 9m, 4% left)";
+        assert!(text.lines().any(|l| l == want), "{text}");
+        let json = super::limits_json(&store, &tokens, now).unwrap();
+        let fable = &json["models"][3];
+        assert_eq!((fable["model"].as_str(), fable["run_pct"].as_f64(), fable["left_pct"].as_f64(), fable["fits"].as_bool(), fable["resets_at"].as_f64()), (Some("Fable"), Some(6.0), Some(4.0), Some(false), Some(resets)));
+        assert_eq!(json["tokens"][0]["models"], json["models"], "the token in use and the list agree");
+        assert_eq!(json["models"][0]["fits"], true);
     }
 
     #[test]
@@ -2314,8 +2345,9 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], "Claude token personal (Pro ($20)):");
         assert!(lines[1].starts_with("  5-hour: 100% used (refused), stops at 70% (plan reserve)"), "{text}");
-        assert_eq!(lines[3], "Claude token work (Max 20x ($200)):");
-        assert!(lines[4].starts_with("  5-hour: no reading yet, stops at 95% (only jazari uses it) · jazari 0 of 200k tokens"), "{text}");
+        assert!(lines[3].starts_with("  Models, share of the 5-hour window that one run takes: Haiku 1% (waits for the reset in 1h 7m"), "{text}");
+        assert_eq!(lines[4], "Claude token work (Max 20x ($200)):");
+        assert!(lines[5].starts_with("  5-hour: no reading yet, stops at 95% (only jazari uses it) · jazari 0 of 200k tokens"), "{text}");
         assert!(text.contains("Claude token in use: work, because the tokens before it are at a limit (automatic switching on)"), "{text}");
         assert!(text.contains("  personal: 5h 100% (resets ") && text.contains("  ▸ work: 5h no reading · 7d no reading · budget 5-hour 200k of 200k left"), "{text}");
         assert!(text.ends_with("jazari would start a task now on work.\n"), "{text}");
