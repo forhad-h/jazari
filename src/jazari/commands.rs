@@ -82,6 +82,7 @@ pub const SPECS: &[Spec] = &[
     spec("ci", "[product] on|off", "run the product's GitHub CI on each task branch before it merges; on only at your computer", "/ci on", Scope::Both, "Settings"),
     spec("pause", "[30m|2h|1d]", "start no new task; a running task finishes", "/pause 2h", Scope::Both, "Settings"),
     spec("resume", "", "start tasks again after /pause", "/resume", Scope::Both, "Settings"),
+    spec("lock", "", "lock Telegram control at once: away mode ends, and only your computer can unlock it", "/lock", Scope::Both, "Settings"),
     spec("clean", "[free]", "what can be freed on this computer's disk; free removes only caches that rebuild themselves", "/clean", Scope::Terminal, "Settings"),
     spec("plan", "[pro|max5|max20]", "show your Claude plan; set it at your computer", "/plan", Scope::Both, "Settings"),
     spec("claude", "tokens|use|order|skip|remove|auto-switch", "the Claude tokens that jazari's work runs on, and their order", "/claude use work", Scope::Terminal, "Settings"),
@@ -193,6 +194,8 @@ pub enum Command {
     Ci { product: String, on: bool },
     Pause(Option<String>),
     Resume,
+    /// The panic lock for Telegram control (`instruct::lock`).
+    Lock,
     Limits,
     /// The founder's messages in the ledger, or one message's trail.
     Messages(Option<i64>),
@@ -253,6 +256,7 @@ impl Command {
             Command::Ci { .. } => "ci",
             Command::Pause(_) => "pause",
             Command::Resume => "resume",
+            Command::Lock => "lock",
             Command::Limits => "limits",
             Command::Messages(_) => "messages",
             Command::Plan(_) => "plan",
@@ -468,6 +472,7 @@ pub fn parse(text: &str, ctx: &Ctx) -> Command {
         }),
         "pause" => Command::Pause(arg(rest)),
         "resume" => Command::Resume,
+        "lock" => Command::Lock,
         "limits" => Command::Limits,
         "messages" | "message" => match rest {
             "" => Command::Messages(None),
@@ -564,6 +569,8 @@ pub trait Ops {
     fn use_product(&self, product: &str) -> anyhow::Result<String>;
     fn pause(&self, duration: Option<&str>) -> anyhow::Result<String>;
     fn resume(&self) -> anyhow::Result<String>;
+    /// Locks Telegram control and ends away mode.
+    fn lock(&self) -> anyhow::Result<String>;
     fn idea(&self, product: &str, text: &str) -> anyhow::Result<String>;
     fn new_product(&self, name: &str, idea: &str) -> anyhow::Result<String>;
     fn add_product(&self, name: &str, repo: &str) -> anyhow::Result<String>;
@@ -859,6 +866,7 @@ fn run(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> Result<St
         Command::Ci { product, on } => about(&product, ops.ci(&product, on)),
         Command::Pause(d) => done(ops.pause(d.as_deref())),
         Command::Resume => done(ops.resume()),
+        Command::Lock => done(ops.lock()),
         Command::Limits => done(ops.limits()),
         Command::Messages(id) => done(ops.messages(id)),
         Command::Plan(p) => done(ops.plan(p.as_deref())),
@@ -1229,6 +1237,12 @@ impl Ops for Machine {
 
     fn resume(&self) -> anyhow::Result<String> {
         Ok(if crate::act::resume_in(&super::dir(), "jazari.paused")? { "Product work is back on." } else { "Product work wasn't paused." }.into())
+    }
+
+    fn lock(&self) -> anyhow::Result<String> {
+        let channel = crate::act::origin().key();
+        let fresh = crate::instruct::lock(&super::open()?, channel, "/lock", crate::now())?;
+        Ok(if fresh { "Telegram control is locked, and away mode is off. Unlock it at the computer with `jazari build unlock`." } else { "Telegram control was locked already." }.into())
     }
 
     fn idea(&self, product: &str, text: &str) -> anyhow::Result<String> {
@@ -1606,6 +1620,9 @@ pub(crate) mod tests {
         }
         fn resume(&self) -> anyhow::Result<String> {
             anyhow::bail!("nothing to resume")
+        }
+        fn lock(&self) -> anyhow::Result<String> {
+            self.note("lock".into())
         }
         fn idea(&self, p: &str, t: &str) -> anyhow::Result<String> {
             self.note(format!("idea {p} {t}"))

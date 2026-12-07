@@ -1131,6 +1131,7 @@ mod tests {
             | Command::Use(_)
             | Command::Pause(_)
             | Command::Resume
+            | Command::Lock
             | Command::Idea { .. }
             | Command::New { .. }
             | Command::Task { .. }
