@@ -47,6 +47,8 @@ const FAILURES_COUNT_FOR: f64 = 7.0 * DAY;
 const CHECKS: &str = "team/checks.sh";
 /// The option of a stuck task's question that runs the task again as it is.
 const TRY_AGAIN: &str = "Try again";
+/// What the worker's brief says when the auto list queues a blocked task again.
+const RETRY_NOTE: &str = "the branch was behind main. Main is merged into it now, and main's checks pass on it, so the task runs again as it is.";
 
 /// What started the auto action.
 #[derive(Clone, Debug, PartialEq)]
@@ -81,6 +83,10 @@ pub trait Hands {
     fn now(&self) -> f64 {
         crate::now()
     }
+    /// The auto list is on: the setting `chat_auto`, on by default.
+    fn on(&self) -> bool {
+        super::chat_settings().auto
+    }
     /// `branch::update`: merges main into the task's branch, runs the checks, and moves the
     /// branch only from `expected`.
     fn update(&self, ticket: &gate::Ticket, task: i64, expected: &str) -> anyhow::Result<branch::Update>;
@@ -113,7 +119,7 @@ impl Hands for Live {
         crate::jazari::with_deps(|d| branch::update(d, task, expected))?
     }
     fn check(&self, ticket: &gate::Ticket, task: i64, merged: bool) -> anyhow::Result<branch::Checked> {
-        ticket_for(ticket, "checks.run")?;
+        ticket_for(ticket, "checks")?;
         crate::jazari::with_deps(|d| branch::check_branch(d, task, merged))?
     }
 }
@@ -149,16 +155,16 @@ impl Report {
 /// Runs a proposal of the chat when its action is on the auto list. None: the action is not on
 /// the list, so the caller asks the founder as usual. A `branch.update` is a [`fix`], so a stuck
 /// task is queued again after its branch moves.
-pub fn run(h: &dyn Hands, on: bool, trigger: &Trigger, p: &Proposal, question: &str) -> Option<Report> {
-    if !matches!(p.action.as_str(), "branch.update" | "checks.run") {
+pub fn run(h: &dyn Hands, trigger: &Trigger, p: &Proposal, question: &str) -> Option<Report> {
+    if !matches!(p.action.as_str(), "branch.update" | "checks" | "checks.run") {
         return None;
     }
     let Some(task) = p.args.get("task").and_then(|t| t.trim().trim_start_matches('#').parse::<i64>().ok()) else {
         return Some(Report::note(format!("The proposal of {} names no task.", p.action)));
     };
     Some(match p.action.as_str() {
-        "branch.update" => fix(h, on, trigger, task, question),
-        _ => checks(h, on, trigger, task, p.args.get("merged").is_some_and(|m| m == "true"), question),
+        "branch.update" => fix(h, trigger, task, question),
+        _ => checks(h, trigger, task, p.args.get("merged").is_some_and(|m| m == "true"), question),
     })
 }
 
@@ -203,12 +209,13 @@ fn stuck(t: &Task) -> bool {
     }
 }
 
-/// Queues a stuck task again.
+/// Queues a stuck task again. A blocked task gets jazari's own note in its brief, and no answer
+/// is recorded, so nothing says that the founder chose to try again.
 fn requeue(store: &Store, t: &Task, now: f64) -> anyhow::Result<()> {
-    match t.status.as_str() {
-        "failed" => store.retry(t.id, now).map(|_| ()),
-        "blocked" if stuck(t) => store.reply(t.id, TRY_AGAIN, now).map(|_| ()),
-        s => anyhow::bail!("task #{} is {s}, so the auto list doesn't queue it again", t.id),
+    match (t.status.as_str(), t.question.as_deref()) {
+        ("failed", _) => store.retry(t.id, now).map(|_| ()),
+        ("blocked", Some(q)) if stuck(t) => store.retry_blocked(t.id, q, RETRY_NOTE, now).map(|_| ()),
+        (s, _) => anyhow::bail!("task #{} is {s}, so the auto list doesn't queue it again", t.id),
     }
 }
 
@@ -360,14 +367,14 @@ fn short(rev: &str) -> &str {
 
 /// Brings a task's branch up to date with main when that is safe, and queues the task again one
 /// time when it was stuck. See the module notes for every condition and limit.
-pub fn fix(h: &dyn Hands, on: bool, trigger: &Trigger, task: i64, question: &str) -> Report {
-    match try_fix(h, on, trigger, task, question) {
+pub fn fix(h: &dyn Hands, trigger: &Trigger, task: i64, question: &str) -> Report {
+    match try_fix(h, trigger, task, question) {
         Ok(r) => r,
         Err(e) => Report::note(format!("jazari couldn't check the branch of #{task}: {e:#}")),
     }
 }
 
-fn try_fix(h: &dyn Hands, on: bool, trigger: &Trigger, task: i64, question: &str) -> anyhow::Result<Report> {
+fn try_fix(h: &dyn Hands, trigger: &Trigger, task: i64, question: &str) -> anyhow::Result<Report> {
     if trigger.from() == From::Telegram {
         return Ok(Report::note("jazari updates a branch on its own only from the computer, never from Telegram."));
     }
@@ -416,6 +423,7 @@ fn try_fix(h: &dyn Hands, on: bool, trigger: &Trigger, task: i64, question: &str
         return Ok(r);
     }
 
+    let on = h.on();
     let Some(ticket) = ticket("branch.update", task, on, trigger, format!("Update the branch of #{task} from {}? The checks run on the result first.", p.base), &mut r) else {
         return Ok(r);
     };
@@ -508,14 +516,14 @@ fn retry(h: &dyn Hands, on: bool, trigger: &Trigger, t: &Task, question: &str, r
 
 /// Runs main's checks on a task's branch, or on main merged into it. Nothing is written to the
 /// branch, so a failure of the checks is a result, not a failed fix.
-pub fn checks(h: &dyn Hands, on: bool, trigger: &Trigger, task: i64, merged: bool, question: &str) -> Report {
-    match try_checks(h, on, trigger, task, merged, question) {
+pub fn checks(h: &dyn Hands, trigger: &Trigger, task: i64, merged: bool, question: &str) -> Report {
+    match try_checks(h, trigger, task, merged, question) {
         Ok(r) => r,
         Err(e) => Report::note(format!("jazari couldn't run the checks of #{task}: {e:#}")),
     }
 }
 
-fn try_checks(h: &dyn Hands, on: bool, trigger: &Trigger, task: i64, merged: bool, question: &str) -> anyhow::Result<Report> {
+fn try_checks(h: &dyn Hands, trigger: &Trigger, task: i64, merged: bool, question: &str) -> anyhow::Result<Report> {
     if trigger.from() == From::Telegram {
         return Ok(Report::note("jazari runs the checks on its own only from the computer, never from Telegram."));
     }
@@ -531,21 +539,21 @@ fn try_checks(h: &dyn Hands, on: bool, trigger: &Trigger, task: i64, merged: boo
     let used = used_this_hour(store, h.now())?;
     if used >= PER_HOUR {
         r.notes.push(format!("jazari ran {used} automatic actions in the last hour, and the limit is {PER_HOUR}."));
-        r.ask(format!("Run main's checks on the branch of #{task}?"), "checks.run", task_args(task), "the hourly limit of the auto list");
+        r.ask(format!("Run main's checks on the branch of #{task}?"), "checks", task_args(task), "the hourly limit of the auto list");
         return Ok(r);
     }
-    let Some(ticket) = ticket("checks.run", task, on, trigger, format!("Run main's checks on the branch of #{task}?"), &mut r) else {
+    let Some(ticket) = ticket("checks", task, h.on(), trigger, format!("Run main's checks on the branch of #{task}?"), &mut r) else {
         return Ok(r);
     };
     match h.check(&ticket, task, merged) {
         Ok(c) => {
             let text = branch::checked_text(&c);
-            record(h, trigger, question, &t, Entry { action: "checks.run", ran: true, failed: false, result: &text, extra: json!({"rev": c.rev, "merged_with": c.merged_with, "passed": c.checks.passed}) }, &mut r);
-            r.ran("checks.run", text);
+            record(h, trigger, question, &t, Entry { action: "checks", ran: true, failed: false, result: &text, extra: json!({"rev": c.rev, "merged_with": c.merged_with, "passed": c.checks.passed}) }, &mut r);
+            r.ran("checks", text);
         }
         Err(e) => {
             let text = format!("The checks of #{task} didn't run: {e:#}");
-            record(h, trigger, question, &t, Entry { action: "checks.run", ran: true, failed: false, result: &text, extra: json!({}) }, &mut r);
+            record(h, trigger, question, &t, Entry { action: "checks", ran: true, failed: false, result: &text, extra: json!({}) }, &mut r);
             r.notes.push(text);
         }
     }
@@ -555,7 +563,8 @@ fn try_checks(h: &dyn Hands, on: bool, trigger: &Trigger, task: i64, merged: boo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jazari::git::tests::{commit, repo};
+    use crate::jazari::branch::tests::World as Repo;
+    use crate::jazari::git::tests::commit;
     use crate::jazari::store::NewTask;
     use std::cell::{Cell, RefCell};
     use std::path::Path;
@@ -568,49 +577,49 @@ mod tests {
     /// The question of a task that keeps failing its checks, as the supervisor asks it.
     const STUCK: &str = "Task #1 keeps failing its checks (3 tries). How should the team go on?\nWhy: main's checks have new stages.\n1. Try again: The team runs the task again as it is.\n2. Smaller steps: The team splits the task.\nRecommended: Try again";
 
-    /// A product repo with checks on main, and task #1 blocked on its branch. The fake hands do
-    /// what `branch::update` does in git, and answer the checks with the next exit code.
+    /// A product repo with checks on main, and task #1 blocked on its branch with the question
+    /// of a task that keeps failing its checks. The hands are the real `branch::update` and
+    /// `branch::check_branch`, with a fake container that answers the checks with the next exit
+    /// code (0 when none is left).
     struct World {
-        repo: PathBuf,
-        store: Store,
+        b: Repo,
         now: Cell<f64>,
-        codes: RefCell<Vec<i32>>,
-        updates: RefCell<Vec<String>>,
-        checks_run: Cell<usize>,
+        on: Cell<bool>,
+        updates: Cell<usize>,
         fail_with: RefCell<Option<String>>,
     }
 
     impl World {
         fn new(name: &str) -> World {
-            let repo = repo(&format!("auto-{name}"));
-            commit(&repo, CHECKS, "#!/bin/sh\nmake test\n");
-            git_in(&repo, &["branch", "jazari/task-1"]);
-            let store = Store::memory();
-            store.add_product("shop", &repo.to_string_lossy(), 0.0).unwrap();
-            let id = store.add_task(&NewTask { product: "shop", role: "backend-engineer", title: "Rate-limit login", ..Default::default() }, 0.0).unwrap();
-            store.set_status(id, "blocked", None, Some("jazari/task-1"), 1.0).unwrap();
-            store.wait_for_founder(id, Some(STUCK), None, 1.0).unwrap();
-            World { repo, store, now: Cell::new(100_000.0), codes: RefCell::default(), updates: RefCell::default(), checks_run: Cell::new(0), fail_with: RefCell::default() }
+            let b = Repo::new(&format!("auto-{name}"));
+            b.store.wait_for_founder(1, Some(STUCK), None, 1.0).unwrap();
+            World { b, now: Cell::new(100_000.0), on: Cell::new(true), updates: Cell::new(0), fail_with: RefCell::default() }
+        }
+
+        fn repo(&self) -> &Path {
+            &self.b.repo
         }
 
         /// The task branch gets a commit, and main moves on: the branch is behind main.
         fn behind(&self) {
-            self.on_branch(&format!("task-{}.txt", self.now.get()), "task\n");
-            commit(&self.repo, &format!("main-{}.txt", self.now.get()), "main\n");
-        }
-
-        fn on_branch(&self, file: &str, text: &str) {
-            git_in(&self.repo, &["switch", "-q", "jazari/task-1"]);
-            commit(&self.repo, file, text);
-            git_in(&self.repo, &["switch", "-q", "main"]);
+            self.b.on_branch(&format!("task-{}.txt", self.now.get()), "task\n");
+            commit(self.repo(), &format!("main-{}.txt", self.now.get()), "main\n");
         }
 
         fn head(&self, rev: &str) -> String {
-            git::head(&self.repo, rev).unwrap()
+            self.b.head(rev)
         }
 
         fn task(&self) -> Task {
-            self.store.task(1).unwrap().unwrap()
+            self.b.store.task(1).unwrap().unwrap()
+        }
+
+        fn checks_run(&self) -> usize {
+            self.b.runner.runs.borrow().len()
+        }
+
+        fn fail_checks(&self, codes: &[i32]) {
+            self.b.runner.codes.borrow_mut().extend(codes);
         }
 
         fn later(&self, secs: f64) {
@@ -618,65 +627,45 @@ mod tests {
         }
 
         fn audited(&self) -> Vec<Value> {
-            entries(&self.store, 0.0).unwrap().into_iter().map(|(_, d)| d).collect()
+            entries(&self.b.store, 0.0).unwrap().into_iter().map(|(_, d)| d).collect()
         }
 
         fn fix(&self) -> Report {
-            fix(self, true, &Trigger::Event, 1, "")
+            fix(self, &Trigger::Event, 1, "")
+        }
+
+        fn checks(&self) -> Report {
+            checks(self, &Trigger::Event, 1, false, "")
         }
 
         /// The task is stuck again, as after a retried run that failed.
         fn stuck_again(&self) {
-            self.store.set_status(1, "blocked", None, None, self.now.get()).unwrap();
-            self.store.wait_for_founder(1, Some(STUCK), None, self.now.get()).unwrap();
-        }
-    }
-
-    impl Drop for World {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.repo);
+            self.b.store.set_status(1, "blocked", None, None, self.now.get()).unwrap();
+            self.b.store.wait_for_founder(1, Some(STUCK), None, self.now.get()).unwrap();
         }
     }
 
     impl Hands for World {
         fn store(&self) -> &Store {
-            &self.store
+            &self.b.store
         }
         fn now(&self) -> f64 {
             self.now.get()
         }
-        fn update(&self, ticket: &gate::Ticket, _task: i64, expected: &str) -> anyhow::Result<branch::Update> {
+        fn on(&self) -> bool {
+            self.on.get()
+        }
+        fn update(&self, ticket: &gate::Ticket, task: i64, expected: &str) -> anyhow::Result<branch::Update> {
             assert_eq!(ticket.action(), "branch.update");
-            self.updates.borrow_mut().push(expected.to_string());
+            self.updates.set(self.updates.get() + 1);
             if let Some(e) = self.fail_with.borrow().clone() {
                 anyhow::bail!(e);
             }
-            let base_head = self.head("main");
-            let git::MergeTree::Clean { tree } = git::merge_tree(&self.repo, expected, &base_head)? else { panic!("the auto list checked for conflicts") };
-            let new = git::commit_tree(&self.repo, &tree, &[expected, &base_head], "Merge main")?;
-            self.checks_run.set(self.checks_run.get() + 1);
-            let code = { let mut c = self.codes.borrow_mut(); if c.is_empty() { 0 } else { c.remove(0) } };
-            if code != 0 {
-                let mut failed = branch::Update::ChecksFailed(Default::default());
-                if let branch::Update::ChecksFailed(c) = &mut failed {
-                    c.log = format!("not ok 3 - markdown links\nexit code {code}");
-                }
-                return Ok(failed);
-            }
-            git::move_branch(&self.repo, "jazari/task-1", &new, expected)?;
-            let mut done = branch::Update::Updated { branch: "jazari/task-1".into(), old: expected.into(), new, base: "main".into(), base_head, checks: Default::default() };
-            if let branch::Update::Updated { checks, .. } = &mut done {
-                checks.passed = true;
-            }
-            Ok(done)
+            self.b.with(|d| branch::update(d, task, expected))
         }
-        fn check(&self, ticket: &gate::Ticket, _task: i64, merged: bool) -> anyhow::Result<branch::Checked> {
-            assert_eq!(ticket.action(), "checks.run");
-            self.checks_run.set(self.checks_run.get() + 1);
-            let rev = self.head("jazari/task-1");
-            let mut c = branch::Checked { branch: "jazari/task-1".into(), rev, merged_with: merged.then(|| self.head("main")), checks: Default::default() };
-            c.checks.passed = true;
-            Ok(c)
+        fn check(&self, ticket: &gate::Ticket, task: i64, merged: bool) -> anyhow::Result<branch::Checked> {
+            assert_eq!(ticket.action(), "checks");
+            self.b.with(|d| branch::check_branch(d, task, merged))
         }
     }
 
@@ -692,40 +681,55 @@ mod tests {
         w.behind();
         let old = w.head("jazari/task-1");
         let main = w.head("main");
+        assert!(super::super::chat_settings().auto, "the auto list is on by default");
         let r = w.fix();
         assert!(r.asks.is_empty() && r.notes.is_empty() && r.stopped.is_none(), "{r:?}");
         let done = texts(&r.done);
         assert_eq!(done.len(), 2, "{done:?}");
         assert!(done[0].starts_with("Updated jazari/task-1 from main (no conflicts). The checks pass in the worker container."), "{done:?}");
         assert_eq!(done[1], "Queued #1 again.");
-        assert_eq!(w.checks_run.get(), 1, "the checks ran one time");
+        assert_eq!(w.checks_run(), 1, "the checks ran one time, in the product's container");
         let new = w.head("jazari/task-1");
-        assert!(git::is_ancestor(&w.repo, &main, &new) && git::is_ancestor(&w.repo, &old, &new));
+        assert!(git::is_ancestor(w.repo(), &main, &new) && git::is_ancestor(w.repo(), &old, &new));
         let t = w.task();
         assert_eq!((t.status.as_str(), t.question.as_deref(), t.attempts), ("queued", None, 0));
+        assert!(t.brief.ends_with(&format!("jazari: {RETRY_NOTE}")) && !t.brief.contains("founder"), "{}", t.brief);
+        assert!(w.b.store.last_answer(1).unwrap().is_none(), "nothing says that the founder chose it");
         let a = w.audited();
         assert_eq!(a.len(), 2);
         assert_eq!((a[0]["action"].as_str(), a[0]["old"].as_str(), a[0]["new"].as_str(), a[0]["by"].as_str()), (Some("branch.update"), Some(old.as_str()), Some(new.as_str()), Some("event")));
         assert_eq!((a[1]["action"].as_str(), a[1]["was"].as_str(), a[1]["ran"].as_bool()), (Some("retry"), Some("blocked"), Some(true)));
-        // The entries wait for the audit record, under their own kind.
-        let waiting = feed::unaudited(&w.store).unwrap();
-        assert!(waiting.iter().filter(|e| e.kind == KIND).count() == 2 && waiting.iter().all(|e| e.kind != KIND || e.task == Some(1)));
-        assert_eq!(used_this_hour(&w.store, w.now.get()).unwrap(), 2);
+        assert_eq!(used_this_hour(&w.b.store, w.now.get()).unwrap(), 2);
+    }
+
+    /// The supervisor copies the events that wait for the audit record with their audit kind, so
+    /// an auto action keeps the kind `control.auto` in `audit.jsonl`.
+    #[test]
+    fn an_auto_action_keeps_its_kind_in_the_audit_record() {
+        let w = World::new("audit-kind");
+        w.behind();
+        w.fix();
+        let waiting: Vec<feed::Event> = feed::unaudited(&w.b.store).unwrap().into_iter().filter(|e| e.kind == KIND).collect();
+        assert_eq!(waiting.len(), 2);
+        for e in &waiting {
+            assert_eq!((e.audit_kind(), e.task), (KIND, Some(1)));
+            assert_eq!(e.audit_data()["at"].as_f64(), Some(w.now.get()));
+        }
     }
 
     #[test]
     fn a_failed_task_is_queued_again_and_a_task_that_waits_for_other_answers_is_not() {
         let w = World::new("failed");
         w.behind();
-        w.store.set_status(1, "failed", None, None, 2.0).unwrap();
+        w.b.store.set_status(1, "failed", None, None, 2.0).unwrap();
         assert_eq!(texts(&w.fix().done).last().map(String::as_str), Some("Queued #1 again."));
         assert_eq!(w.task().status, "queued");
 
         // A question with no "Try again", or an approval: the branch moves, the task waits.
-        for (question, approval) in [(Some("Which payment provider?\n1. Stripe: x\n2. Paddle: y"), None), (None, Some("deploy: production"))] {
-            let w = World::new("waits");
+        for (i, (question, approval)) in [(Some("Which payment provider?\n1. Stripe: x\n2. Paddle: y"), None), (None, Some("deploy: production"))].into_iter().enumerate() {
+            let w = World::new(&format!("waits-{i}"));
             w.behind();
-            w.store.wait_for_founder(1, question, approval, 2.0).unwrap();
+            w.b.store.wait_for_founder(1, question, approval, 2.0).unwrap();
             let r = w.fix();
             assert_eq!(r.done.len(), 1, "only the update: {r:?}");
             assert_eq!(w.task().status, "blocked");
@@ -733,7 +737,7 @@ mod tests {
         // A task that the founder cancelled stays cancelled.
         let w = World::new("cancelled");
         w.behind();
-        w.store.cancel(1, 2.0).unwrap();
+        w.b.store.cancel(1, 2.0).unwrap();
         let r = w.fix();
         assert_eq!((r.done.len(), w.task().status.as_str()), (1, "cancelled"));
     }
@@ -744,40 +748,39 @@ mod tests {
         w.behind();
         let old = w.head("jazari/task-1");
         let telegram = Trigger::Chat(From::Telegram);
-        let r = fix(&w, true, &telegram, 1, "q1");
+        let r = fix(&w, &telegram, 1, "q1");
         assert!(r.done.is_empty() && r.asks.is_empty() && r.notes[0].contains("never from Telegram"), "{r:?}");
-        let r = checks(&w, true, &telegram, 1, false, "q1");
+        let r = checks(&w, &telegram, 1, false, "q1");
         assert!(r.done.is_empty() && r.notes[0].contains("never from Telegram"), "{r:?}");
-        assert_eq!((w.updates.borrow().len(), w.checks_run.get(), w.head("jazari/task-1")), (0, 0, old));
+        assert_eq!((w.updates.get(), w.checks_run(), w.head("jazari/task-1")), (0, 0, old));
         // A chat at the computer runs it.
-        assert_eq!(fix(&w, true, &Trigger::Chat(From::Dashboard), 1, "q2").done.len(), 2);
+        assert_eq!(fix(&w, &Trigger::Chat(From::Dashboard), 1, "q2").done.len(), 2);
 
         let w = World::new("running");
         w.behind();
         let old = w.head("jazari/task-1");
-        w.store.set_status(1, "running", None, None, 2.0).unwrap();
+        w.b.store.set_status(1, "running", None, None, 2.0).unwrap();
         assert!(w.fix().notes[0].contains("Task #1 of shop runs now"));
-        w.store.set_status(1, "blocked", None, None, 3.0).unwrap();
-        let other = w.store.add_task(&NewTask { product: "shop", role: "designer", title: "Logo", ..Default::default() }, 0.0).unwrap();
-        w.store.set_status(other, "running", None, None, 3.0).unwrap();
+        w.b.store.set_status(1, "blocked", None, None, 3.0).unwrap();
+        let other = w.b.store.add_task(&NewTask { product: "shop", role: "designer", title: "Logo", ..Default::default() }, 0.0).unwrap();
+        w.b.store.set_status(other, "running", None, None, 3.0).unwrap();
         let r = w.fix();
         assert!(r.notes[0].contains(&format!("Task #{other} of shop runs now")), "{r:?}");
-        assert!(checks(&w, true, &Trigger::Event, 1, false, "").notes[0].contains("runs now"));
-        assert_eq!((w.updates.borrow().len(), w.checks_run.get(), w.head("jazari/task-1")), (0, 0, old));
+        assert!(w.checks().notes[0].contains("runs now"));
+        assert_eq!((w.updates.get(), w.checks_run(), w.head("jazari/task-1")), (0, 0, old));
         assert!(w.audited().is_empty(), "nothing ran, so nothing is recorded");
     }
 
     #[test]
     fn a_branch_that_changes_the_checks_or_the_hosts_is_left_to_the_founder() {
-        for file in branch::PROTECTED {
-            let w = World::new(&format!("protected-{}", file.replace('/', "-")));
-            w.on_branch(file, "changed\n");
+        for (i, file) in branch::PROTECTED.iter().enumerate() {
+            let w = World::new(&format!("protected-{i}"));
+            w.b.on_branch(file, "changed\n");
             w.behind();
             let old = w.head("jazari/task-1");
             let r = w.fix();
             assert!(r.done.is_empty() && r.asks.is_empty() && r.notes[0].contains(&format!("changes {file}")), "{r:?}");
-            assert_eq!(w.head("jazari/task-1"), old);
-            assert!(w.updates.borrow().is_empty());
+            assert_eq!((w.head("jazari/task-1"), w.updates.get()), (old, 0));
         }
         assert!(branch::PROTECTED.contains(&CHECKS));
     }
@@ -785,10 +788,10 @@ mod tests {
     #[test]
     fn a_conflict_becomes_a_proposed_task_for_a_worker() {
         let w = World::new("conflict");
-        w.on_branch("README.md", "# task side\n");
-        commit(&w.repo, "README.md", "# main side\n");
+        w.b.on_branch("README.md", "# task side\n");
+        commit(w.repo(), "README.md", "# main side\n");
         let r = w.fix();
-        assert!(r.done.is_empty() && w.updates.borrow().is_empty(), "{r:?}");
+        assert!(r.done.is_empty() && w.updates.get() == 0, "{r:?}");
         assert_eq!(r.asks.len(), 1);
         let p = &r.asks[0].propose;
         assert_eq!((p.action.as_str(), p.args["product"].as_str()), ("task", "shop"));
@@ -801,35 +804,36 @@ mod tests {
         let w = World::new("checks-fail");
         w.behind();
         let old = w.head("jazari/task-1");
-        w.codes.borrow_mut().push(1);
+        w.fail_checks(&[1]);
         let r = w.fix();
-        assert!(r.done.is_empty() && r.notes[0].contains("The checks failed") && r.notes[0].contains("not ok 3 - markdown links"), "{r:?}");
+        assert!(r.done.is_empty() && r.notes[0].contains("The checks failed") && r.notes[0].contains("exit code 1"), "{r:?}");
         assert_eq!((w.head("jazari/task-1"), w.task().status), (old, "blocked".to_string()));
         let a = w.audited();
         assert_eq!((a.len(), a[0]["failed"].as_bool(), a[0]["ran"].as_bool()), (1, Some(true), Some(true)));
 
         let w = World::new("no-checks");
-        git_in(&w.repo, &["rm", "-q", CHECKS]);
-        git_in(&w.repo, &["commit", "-qm", "no checks"]);
+        git_in(w.repo(), &["rm", "-q", CHECKS]);
+        git_in(w.repo(), &["commit", "-qm", "no checks"]);
         w.behind();
         let r = w.fix();
         assert!(r.done.is_empty() && r.notes[0].contains("has no team/checks.sh"), "{r:?}");
-        assert_eq!(r.asks[0].propose.action, "branch.update");
+        assert_eq!((r.asks[0].propose.action.as_str(), w.updates.get()), ("branch.update", 0));
         // Up to date: nothing to do.
         let w = World::new("up-to-date");
-        w.on_branch("task.txt", "task\n");
+        w.b.on_branch("task.txt", "task\n");
         assert!(w.fix().notes[0].contains("already has every commit of main"));
     }
 
     #[test]
     fn with_the_auto_list_off_every_step_becomes_an_ask() {
         let w = World::new("off");
+        w.on.set(false);
         w.behind();
-        let r = fix(&w, false, &Trigger::Event, 1, "");
-        assert!(r.done.is_empty() && w.updates.borrow().is_empty(), "{r:?}");
+        let r = w.fix();
+        assert!(r.done.is_empty() && w.updates.get() == 0, "{r:?}");
         assert_eq!((r.asks.len(), r.asks[0].propose.action.as_str(), r.asks[0].propose.args["task"].as_str()), (1, "branch.update", "1"));
-        let r = checks(&w, false, &Trigger::Event, 1, false, "");
-        assert_eq!((r.asks[0].propose.action.as_str(), w.checks_run.get()), ("checks.run", 0));
+        let r = w.checks();
+        assert_eq!((r.asks[0].propose.action.as_str(), w.checks_run()), ("checks", 0));
         assert!(w.audited().is_empty());
     }
 
@@ -838,18 +842,19 @@ mod tests {
         let w = World::new("hourly");
         // 6 checks in the hour use the limit.
         for _ in 0..PER_HOUR {
-            assert_eq!(checks(&w, true, &Trigger::Event, 1, false, "").done.len(), 1);
+            let r = w.checks();
+            assert_eq!(r.done.len(), 1, "{r:?}");
             w.later(60.0);
         }
-        let r = checks(&w, true, &Trigger::Event, 1, false, "");
+        let r = w.checks();
         assert!(r.done.is_empty() && r.notes[0].contains("limit is 6"), "{r:?}");
-        assert_eq!((r.asks[0].propose.action.as_str(), w.checks_run.get()), ("checks.run", PER_HOUR));
+        assert_eq!((r.asks[0].propose.action.as_str(), w.checks_run()), ("checks", PER_HOUR));
         w.behind();
         let r = w.fix();
-        assert!(r.done.is_empty() && r.asks[0].propose.action == "branch.update" && w.updates.borrow().is_empty(), "{r:?}");
+        assert!(r.done.is_empty() && r.asks[0].propose.action == "branch.update" && w.updates.get() == 0, "{r:?}");
         // A fix of a stuck task needs room for both of its actions.
         w.later(3300.0);
-        assert_eq!(used_this_hour(&w.store, w.now.get()).unwrap(), 5);
+        assert_eq!(used_this_hour(&w.b.store, w.now.get()).unwrap(), 5);
         assert!(w.fix().done.is_empty(), "1 left, and the fix needs 2");
         w.later(60.0);
         assert_eq!(w.fix().done.len(), 2);
@@ -860,7 +865,7 @@ mod tests {
         let w = World::new("daily");
         w.behind();
         assert_eq!(w.fix().done.len(), 2);
-        // The run fails again before main moves on; the next fix updates but asks before a retry.
+        // The run fails again; main moves on, so the next fix updates but asks before a retry.
         w.stuck_again();
         w.later(2.0 * HOUR);
         w.behind();
@@ -870,16 +875,16 @@ mod tests {
         assert_eq!((r.asks[0].propose.action.as_str(), w.task().status.as_str()), ("retry", "blocked"));
         // The ask's retry runs through the founder's own yes and Touch ID, not the auto list.
         assert!(matches!(ruling("retry", 1, false, &Trigger::Event), gate::Ruling::Confirm { ask: gate::Ask::Presence, .. }));
-        assert_eq!(retries_today(&w.store, 1, w.now.get()).unwrap(), 1);
+        assert_eq!(retries_today(&w.b.store, 1, w.now.get()).unwrap(), 1);
         w.later(DAY);
-        assert_eq!(retries_today(&w.store, 1, w.now.get()).unwrap(), 0);
+        assert_eq!(retries_today(&w.b.store, 1, w.now.get()).unwrap(), 0);
     }
 
     #[test]
     fn two_failed_fixes_stop_the_auto_list_for_the_task_and_ask_once() {
         let w = World::new("stop");
         w.behind();
-        w.codes.borrow_mut().extend([1, 1]);
+        w.fail_checks(&[1, 1]);
         let r = w.fix();
         assert!(r.stopped.is_none() && r.asks.is_empty(), "one failure: {r:?}");
         w.later(HOUR);
@@ -891,8 +896,8 @@ mod tests {
         w.later(HOUR);
         let r = w.fix();
         assert!(r.done.is_empty() && r.asks.is_empty() && r.stopped.is_none() && r.notes[0].contains("stopped them"), "{r:?}");
-        assert_eq!(w.updates.borrow().len(), 2);
-        assert!(stopped(&w.store, 1, w.now.get()).unwrap());
+        assert_eq!(w.updates.get(), 2);
+        assert!(stopped(&w.b.store, 1, w.now.get()).unwrap());
         assert_eq!(w.audited().iter().filter(|a| a["action"] == "stop").count(), 1);
 
         // A fix that worked but did not hold counts too: the task is stuck again the next day.
@@ -914,15 +919,15 @@ mod tests {
         w.behind();
         let p = |action: &str, args: Args| Proposal { action: action.into(), args, why: "w".into() };
         let chat = Trigger::Chat(From::Dashboard);
-        assert!(run(&w, true, &chat, &p("cancel", task_args(1)), "q").is_none(), "not on the auto list");
-        assert!(run(&w, true, &chat, &p("retry", task_args(1)), "q").is_none(), "a retry runs only after the list's own update");
-        assert!(run(&w, true, &chat, &p("branch.update", Args::new()), "q").unwrap().notes[0].contains("names no task"));
-        let r = run(&w, true, &chat, &p("checks.run", Args::from([("task".to_string(), "#1".to_string()), ("merged".to_string(), "true".to_string())])), "q7").unwrap();
-        assert!(r.done[0].text.contains("The checks passed") && r.done[0].text.contains("with"), "{r:?}");
-        let r = run(&w, true, &chat, &p("branch.update", task_args(1)), "q8").unwrap();
+        assert!(run(&w, &chat, &p("cancel", task_args(1)), "q").is_none(), "not on the auto list");
+        assert!(run(&w, &chat, &p("retry", task_args(1)), "q").is_none(), "a retry runs only after the list's own update");
+        assert!(run(&w, &chat, &p("branch.update", Args::new()), "q").unwrap().notes[0].contains("names no task"));
+        let r = run(&w, &chat, &p("checks", Args::from([("task".to_string(), "#1".to_string()), ("merged".to_string(), "true".to_string())])), "q7").unwrap();
+        assert!(r.done[0].text.contains("The checks passed") && r.done[0].text.contains("merged in"), "{r:?}");
+        let r = run(&w, &chat, &p("branch.update", task_args(1)), "q8").unwrap();
         assert_eq!(r.done.len(), 2, "{r:?}");
         let a = w.audited();
-        assert_eq!(a.iter().map(|e| (e["question"].as_str().unwrap(), e["action"].as_str().unwrap(), e["by"].as_str().unwrap())).collect::<Vec<_>>(), [("q7", "checks.run", "chat"), ("q8", "branch.update", "chat"), ("q8", "retry", "chat")]);
+        assert_eq!(a.iter().map(|e| (e["question"].as_str().unwrap(), e["action"].as_str().unwrap(), e["by"].as_str().unwrap())).collect::<Vec<_>>(), [("q7", "checks", "chat"), ("q8", "branch.update", "chat"), ("q8", "retry", "chat")]);
     }
 
     #[test]
