@@ -18,6 +18,10 @@ call except these:
 - Tools that read and search files (Read, Grep, Glob and similar tools).
 - `git status`, `git diff` and `git log`.
 - `jazari watch context`, `usage-guard`, `status`, `system` and `say`.
+- Messages, which spend no tokens: `jazari watch tell|say`, and `jazari build answer`,
+  `approve`, `deny`, `cancel`, `pause` and `messages`. Text in quotes
+  can be anything, but the command can hold no other shell syntax. The command check still asks
+  you where it would at other times, and an approval still needs your own step.
 - The handoff itself: `jazari build handoff <<'EOF'`, with the delimiter in quotes.
 
 The refusal tells Claude what to do next, with the exact commands. Subagents are not blocked,
@@ -88,7 +92,7 @@ window and its reset time. It says that small steps can go on, and then asks for
 
 When only the **handoff reserve** is left, jazari refuses every tool call except the ones that the
 context block allows. These are reading, searching, `git status|diff|log`, jazari's own read
-commands and the handoff. By default the reserve is 1 point of the window. The guard adds the
+commands, messages and the handoff. By default the reserve is 1 point of the window. The guard adds the
 points that the account uses in 3 minutes at the current rate. The guard measures the rate from
 the figures of the last 10 minutes of the window. For example, at 0.1 points a minute the reserve
 starts at 98.7%. At 1 point a minute it starts at once at the block level. When the guard cannot

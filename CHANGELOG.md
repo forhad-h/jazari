@@ -7,6 +7,7 @@ GitHub release. Keep each bullet to one short line.
 
 - A session now asks you before it runs `jazari build approve`, `answer`, `accept`, `retry`, `task`, `idea`, `new`, `job`, `mode` or `auto-answer`
 - In the `bypassPermissions` and `dontAsk` modes, where no question would show, jazari refuses those commands from a session
+- Messages (`jazari watch tell|say`, and `jazari build answer`, `approve`, `deny`, `cancel`, `pause`, `messages`) still run at the usage limit and past the context block
 
 ## Unreleased
 
