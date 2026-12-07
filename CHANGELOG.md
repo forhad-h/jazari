@@ -3,7 +3,7 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## Unreleased
+## 1.1.23 - 2026-12-07
 
 - A failed task run keeps its commits, so the next run continues from them
 
