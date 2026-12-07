@@ -683,8 +683,11 @@ that report, so the run does not count as failed.
 or fail. When the worker made commits before that, jazari keeps them on the task branch:
 1. jazari fetches the commits aside. The task branch does not move yet.
 2. jazari keeps the oldest commits up to the first commit that it can't keep. It can't keep a commit that
-   changes `team/checks.sh` or `team/EGRESS`, adds a credential, or does not build on the branch. jazari
-   keeps a change to those two files only from a run that finished, because that run then gets the full review.
+   adds a credential or does not build on the branch.
+   - The kept commits can change `team/checks.sh` or `team/EGRESS`, like the commits of a run that finished.
+     Then the branch gets the full code review and security review, and the checks still come from `main`.
+   - The audit record, the task report and the next run's prompt name each of those two files that the kept
+     commits change.
 3. The branch moves to the last kept commit, but only if it still points where the run started. So jazari
    never overwrites a branch that moved during the run.
 

@@ -1700,6 +1700,9 @@ struct Kept {
     left: Option<String>,
     /// Why jazari did not keep some of its commits.
     refused: Option<String>,
+    /// The protected files (`team/checks.sh`, `team/EGRESS`) that the kept commits change.
+    #[serde(default)]
+    protected: Vec<String>,
 }
 
 fn kept(store: &Store, task: i64) -> Option<Kept> {
@@ -1718,6 +1721,13 @@ fn kept_section(store: &Store, task: i64) -> String {
             out += &format!("\n- {} {}", &sha[..sha.len().min(10)], crate::hook::truncate(subject, 120));
         }
     }
+    if !k.protected.is_empty() {
+        out += &format!(
+            "\nThese commits change {}. That change gets the full code review and security review before it merges. Don't change {} again unless the task needs it.",
+            k.protected.join(" and "),
+            if k.protected.len() == 1 { "that file" } else { "those files" }
+        );
+    }
     if let Some(why) = &k.refused {
         out += &format!("\njazari did not keep its other commits: {why}. Do that part again.");
     }
@@ -1730,7 +1740,9 @@ fn kept_section(store: &Store, task: i64) -> String {
 /// Keeps the commits of a run that ended without finishing (it reached its turn limit, crashed,
 /// timed out or failed), so that the task's next run starts on them instead of from the start.
 /// The commits are fetched aside first. jazari keeps the oldest of them up to the first one that
-/// changes a protected file, adds a credential or does not build on the branch ([`safe_prefix`]).
+/// adds a credential or does not build on the branch ([`safe_prefix`]). Like a finished run's
+/// commits, they can change `team/checks.sh` or `team/EGRESS`: the branch then gets the full
+/// review, and the audit record and the next run's prompt name the file.
 /// The branch then moves to the last kept commit only while it is still where the run started, so
 /// a branch that moved meanwhile is never overwritten. A run that made no commits changes nothing.
 #[allow(clippy::too_many_arguments)]
@@ -1748,10 +1760,12 @@ fn keep_unfinished(d: &Deps, task: &Task, o: &Outcome, container: &str, workdir:
     };
     let (commits, mut refused) = safe_prefix(d, repo, since, &fetched);
     let mut kept_now = Vec::new();
+    let mut protected: Vec<String> = Vec::new();
     if let Some(new) = commits.last().and_then(|c| c.split(' ').next()) {
         match d.repo.set_branch(repo, branch, new, earlier) {
             Ok(()) => {
-                (d.audit)("task.kept", json!({ "task": task.id, "branch": branch, "old": earlier, "new": new, "commits": commits.len() }));
+                protected = d.repo.changed_files(repo, since, new).into_iter().filter(|f| super::branch::PROTECTED.contains(&f.as_str())).collect();
+                (d.audit)("task.kept", json!({ "task": task.id, "branch": branch, "old": earlier, "new": new, "commits": commits.len(), "protected": protected }));
                 kept_now = commits;
             }
             Err(e) => refused = Some(format!("{branch} moved while the run worked, so jazari left the branch as it was ({})", crate::hook::truncate(&e.to_string(), 200))),
@@ -1766,6 +1780,11 @@ fn keep_unfinished(d: &Deps, task: &Task, o: &Outcome, container: &str, workdir:
     }
     let mut k = kept(d.store, task.id).unwrap_or_default();
     k.commits.extend(kept_now);
+    for f in protected {
+        if !k.protected.contains(&f) {
+            k.protected.push(f);
+        }
+    }
     k.why = if o.turn_limit { "it reached its turn limit".into() } else { format!("it ended with \"{}\"", crate::hook::truncate(&o.summary, 200)) };
     k.left = o.left.clone();
     k.refused = refused;
@@ -1773,10 +1792,8 @@ fn keep_unfinished(d: &Deps, task: &Task, o: &Outcome, container: &str, workdir:
 }
 
 /// The oldest commits from `since` to `fetched` that jazari may keep from a run that did not
-/// finish: each one up to the first that does not build on `since`, changes `team/checks.sh` or
-/// `team/EGRESS`, or adds a credential. Returns them (`<sha> <subject>`) and why the rest are not
-/// kept. A finished run's change to a protected file gets the full review; an unfinished run's
-/// change is not kept.
+/// finish: each one up to the first that does not build on `since` or adds a credential. Returns
+/// them (`<sha> <subject>`) and why the rest are not kept.
 fn safe_prefix(d: &Deps, repo: &Path, since: &str, fetched: &str) -> (Vec<String>, Option<String>) {
     let mut keep = Vec::new();
     for line in d.repo.chain(repo, since, fetched) {
@@ -1784,10 +1801,6 @@ fn safe_prefix(d: &Deps, repo: &Path, since: &str, fetched: &str) -> (Vec<String
         let short = &sha[..sha.len().min(10)];
         if !d.repo.is_ancestor(repo, since, &sha) {
             return (keep, Some(format!("commit {short} does not build on the branch")));
-        }
-        let touched: Vec<String> = d.repo.changed_files(repo, since, &sha).into_iter().filter(|f| super::branch::PROTECTED.contains(&f.as_str())).collect();
-        if !touched.is_empty() {
-            return (keep, Some(format!("commit {short} changes {}, and jazari keeps such a change only from a run that finished", touched.join(", "))));
         }
         let secrets = d.repo.secrets(repo, since, &sha);
         if !secrets.is_empty() {
@@ -2548,6 +2561,8 @@ mod tests {
         fetched: RefCell<Vec<String>>,
         /// The changed files up to a commit, by its sha; `files` for any other.
         files_at: RefCell<HashMap<String, Vec<String>>>,
+        /// The files with credentials up to a commit, by its sha; `secrets` for any other.
+        secrets_at: RefCell<HashMap<String, Vec<String>>>,
         /// Each branch move: (branch, new, old).
         moves: RefCell<Vec<(String, String, Option<String>)>>,
         forgotten: Cell<usize>,
@@ -2608,8 +2623,8 @@ mod tests {
         fn changed_files(&self, _r: &Path, _b: &str, rev: &str) -> Vec<String> {
             self.files_at.borrow().get(rev).cloned().unwrap_or_else(|| self.files.borrow().clone())
         }
-        fn secrets(&self, _r: &Path, _b: &str, _br: &str) -> Vec<String> {
-            self.secrets.borrow().clone()
+        fn secrets(&self, _r: &Path, _b: &str, rev: &str) -> Vec<String> {
+            self.secrets_at.borrow().get(rev).cloned().unwrap_or_else(|| self.secrets.borrow().clone())
         }
         fn conflicts(&self, _r: &Path, _b: &str, _br: &str) -> Vec<String> {
             self.conflicting.borrow().clone()
@@ -2969,25 +2984,29 @@ mod tests {
     }
 
     #[test]
-    fn an_unfinished_run_keeps_its_commits_only_up_to_one_that_changes_a_protected_file() {
+    fn an_unfinished_run_keeps_a_change_to_a_protected_file_and_names_it_but_stops_at_a_secret() {
         let w = World::new(vec![turn_limit(&[])]);
-        *w.repo.bundles.borrow_mut() = vec![vec!["c1aaaaaaaaaaaa Add the folders".into(), "c2bbbbbbbbbbbb Add the e2e hook".into(), "c3cccccccccccc Write the README".into()]];
+        *w.repo.bundles.borrow_mut() = vec![vec!["c1aaaaaaaaaaaa Add the folders".into(), "c2bbbbbbbbbbbb Add the e2e hook".into(), "c3cccccccccccc Add the API key".into()]];
         w.repo.files_at.borrow_mut().insert("c2bbbbbbbbbbbb".into(), vec!["src/a.rs".into(), CHECKS.into()]);
-        w.repo.files_at.borrow_mut().insert("c3cccccccccccc".into(), vec![CHECKS.into(), "README.md".into()]);
+        w.repo.secrets_at.borrow_mut().insert("c3cccccccccccc".into(), vec!["config.py".into()]);
         w.add("Build login");
         w.tick();
-        assert_eq!(w.repo.heads.borrow()["jazari/task-1"], "c1aaaaaaaaaaaa", "only the commit before the change to checks.sh");
+        assert_eq!(w.repo.heads.borrow()["jazari/task-1"], "c2bbbbbbbbbbbb", "the change to checks.sh is kept, the commit with a credential is not");
+        let kept = w.records.borrow().iter().find(|(k, _)| k == "task.kept").map(|(_, v)| v.clone()).expect("recorded");
+        assert_eq!(kept["protected"], json!([CHECKS]), "the audit entry names the protected file");
         let section = kept_section(&w.store, 1);
-        assert!(section.contains("- c1aaaaaaaa Add the folders") && !section.contains("Add the e2e hook"), "{section}");
-        assert!(section.contains("commit c2bbbbbbbb changes team/checks.sh") && section.contains("Do that part again"), "{section}");
-        // A first commit that changes it keeps nothing.
+        assert!(section.contains("- c1aaaaaaaa Add the folders\n- c2bbbbbbbb Add the e2e hook") && !section.contains("Add the API key"), "{section}");
+        assert!(section.contains("These commits change team/checks.sh. That change gets the full code review") && section.contains("Don't change that file again"), "{section}");
+        assert!(section.contains("credentials in commit c3cccccccc (config.py)") && section.contains("Do that part again"), "{section}");
+        // A first commit that changes team/EGRESS is kept too.
         let w = World::new(vec![turn_limit(&[])]);
         *w.repo.bundles.borrow_mut() = vec![vec!["c1aaaaaaaaaaaa Allow a host".into()]];
         w.repo.files_at.borrow_mut().insert("c1aaaaaaaaaaaa".into(), vec!["team/EGRESS".into()]);
         w.add("Build login");
         w.tick();
-        assert!(w.repo.moves.borrow().is_empty() && !w.repo.heads.borrow().contains_key("jazari/task-1"));
-        assert!(w.audit.borrow().iter().any(|k| k == "task.kept_refused"));
+        assert_eq!(w.repo.heads.borrow()["jazari/task-1"], "c1aaaaaaaaaaaa");
+        assert!(kept_section(&w.store, 1).contains("These commits change team/EGRESS"));
+        assert!(!w.audit.borrow().iter().any(|k| k == "task.kept_refused"));
     }
 
     #[test]
