@@ -384,20 +384,72 @@ pub fn lock_held(lock: &Path) -> bool {
     std::fs::OpenOptions::new().read(true).write(true).open(lock).is_ok_and(|f| f.try_lock().is_err())
 }
 
+/// How long [`install`] waits for a service that is loaded to exit before it loads the new one.
+/// A little longer than the [`EXIT_TIMEOUT_SECS`] that launchd gives it.
+pub const GONE_SECS: u32 = 150;
+
+/// Whether `part` is gone from the service manager: not loaded on macOS, not running on Linux
+/// (a stopped unit is still known there). The supervisor also has to have let go of its lock.
+fn gone(e: &Env, part: Part) -> bool {
+    let (loaded, s) = state(e, part);
+    let stopped = if SYSTEMD { !s.running && s.pid.is_none() } else { !loaded };
+    stopped && (part != Part::Supervisor || lock_holder(&lock_path(&e.data)).is_none())
+}
+
 /// Writes and loads the LaunchAgents for `parts`. A service that is already loaded is replaced, so
-/// a new jazari binary or PATH takes effect.
+/// a new jazari binary or PATH takes effect: it is unloaded, jazari waits until it is gone, and
+/// then loads the new one. See [`install_with`].
 pub fn install(e: &Env, parts: &[Part], out: &mut dyn FnMut(String)) -> anyhow::Result<()> {
+    install_with(e, parts, out, &|| std::thread::sleep(std::time::Duration::from_secs(1)), 1)
+}
+
+/// [`install`] with its own clock: `wait` pauses for `step_secs` seconds, and the wait for an old
+/// service to exit gives up after [`GONE_SECS`].
+///
+/// launchd answers `bootout` at once, but the service goes on running until it has finished its
+/// task or the exit timeout has passed, and a `bootstrap` in that time fails with "Bootstrap
+/// failed: 5". So the new service is loaded only when the old one is gone. When that doesn't
+/// happen, or the load fails, the service file is not left behind for the next login to load, and
+/// the error says what is left running.
+pub fn install_with(e: &Env, parts: &[Part], out: &mut dyn FnMut(String), wait: &dyn Fn(), step_secs: u32) -> anyhow::Result<()> {
     unsupported(e)?;
     std::fs::create_dir_all(&e.agents)?;
     std::fs::create_dir_all(e.data.join("logs"))?;
+    let checks = (GONE_SECS / step_secs.max(1)).max(1);
     for &part in parts {
         let path = plist_path(&e.agents, part);
         let log = log_path(&e.data, part);
-        let _ = unload(e, part, true);
+        let name = part.name();
+        let retry = format!("Run `jazari build service install {name}` again to retry.");
+        if part == Part::Supervisor {
+            // Only one supervisor can run. A copy started by hand holds the lock, and the service
+            // would stop at once with "already running".
+            if let Some(held) = lock_holder(&lock_path(&e.data)).filter(|h| Some(*h) != state(e, part).1.pid) {
+                anyhow::bail!("a supervisor that you started by hand runs (process {held}). Stop it first, then install the service: only one supervisor can run at a time.");
+            }
+        }
+        if !gone(e, part) {
+            out(format!("The {name} runs: stopping it before it is installed again…"));
+            let _ = unload(e, part, true);
+            let mut left = checks;
+            while !gone(e, part) {
+                anyhow::ensure!(left > 0, "the {name} is still stopping after {GONE_SECS} seconds, so the new service was not loaded. {retry}");
+                left -= 1;
+                wait();
+            }
+        }
         std::fs::write(&path, service_file(part, &e.exe, &log, &e.env))?;
-        load(e, part, &path)?;
-        out(format!("Installed the {}: it runs now, and again at each login. Log: {}", part.name(), log.display()));
-        out(format!("Stop any {} you started by hand first: only one can run at a time.", part.name()));
+        if let Err(err) = load(e, part, &path) {
+            // No half state: not loaded, and no file that the next login would load.
+            let _ = unload(e, part, true);
+            let _ = std::fs::remove_file(&path);
+            if SYSTEMD {
+                let _ = (e.launchctl)(&["daemon-reload".into()]);
+            }
+            anyhow::bail!("{err}. The {name} is not installed and none runs. {retry}");
+        }
+        out(format!("Installed the {name}: it runs now, and again at each login. Log: {}", log.display()));
+        out(format!("Stop any {name} you started by hand first: only one can run at a time."));
     }
     Ok(())
 }
@@ -557,7 +609,8 @@ enum Launched {
 pub fn start_supervisor(e: &Env, alive: &dyn Fn() -> bool, wait: &dyn Fn()) -> anyhow::Result<String> {
     let log = log_path(&e.data, Part::Supervisor);
     let mut launched = if supported(e) {
-        install(e, &[Part::Supervisor], &mut |_| {})?;
+        // The dashboard's `wait` is 2 seconds long.
+        install_with(e, &[Part::Supervisor], &mut |_| {}, wait, 2)?;
         Launched::Service
     } else {
         Launched::Process(spawn_detached(e, &log)?)
@@ -732,21 +785,69 @@ mod tests {
         f()
     }
 
+    /// A fake launchd. `bootout` answers at once, but the service stays listed for `lag` more
+    /// `print` calls, and a `bootstrap` in that time fails as the real one does.
+    #[cfg(target_os = "macos")]
+    struct Launchd {
+        loaded: std::cell::Cell<bool>,
+        stopping: std::cell::Cell<u32>,
+        lag: u32,
+        /// What `bootstrap` says when it fails, or None to let it succeed.
+        refuse: std::cell::RefCell<Option<String>>,
+        print: std::cell::RefCell<String>,
+        calls: std::cell::RefCell<Vec<String>>,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Launchd {
+        fn new(loaded: bool, lag: u32) -> Launchd {
+            Launchd { loaded: loaded.into(), stopping: 0.into(), lag, refuse: None.into(), print: "\tstate = running\n\tpid = 77\n".to_string().into(), calls: Default::default() }
+        }
+
+        fn run(&self, args: &[String]) -> (bool, String) {
+            self.calls.borrow_mut().push(args.join(" "));
+            match args[0].as_str() {
+                "print" if self.stopping.get() > 0 => {
+                    self.stopping.set(self.stopping.get() - 1);
+                    (true, "\tstate = running\n\tpid = 77\n".into())
+                }
+                "print" if self.loaded.get() => (true, self.print.borrow().clone()),
+                "print" => (false, "Could not find service".into()),
+                "bootout" => {
+                    let was = self.loaded.replace(false);
+                    self.stopping.set(if was { self.lag } else { 0 });
+                    (was, String::new())
+                }
+                "bootstrap" if self.loaded.get() || self.stopping.get() > 0 => (false, "Bootstrap failed: 5: Input/output error".into()),
+                "bootstrap" => match self.refuse.borrow().clone() {
+                    Some(said) => (false, said),
+                    None => {
+                        self.loaded.set(true);
+                        (true, String::new())
+                    }
+                },
+                _ => (true, String::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.borrow().clone()
+        }
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn refresh_restarts_services_on_the_new_binary_but_leaves_a_busy_supervisor() {
         let root = std::env::temp_dir().join(format!("jazari-service-refresh-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let calls = std::cell::RefCell::new(Vec::<String>::new());
-        let fake = |args: &[String]| {
-            calls.borrow_mut().push(args.join(" "));
-            (true, String::new())
-        };
+        let sim = Launchd::new(false, 0);
+        let calls = &sim.calls;
+        let fake = |args: &[String]| sim.run(args);
         let busy = std::cell::Cell::new(true);
         let task_running = || busy.get();
         let mk = |exe: &str| Env { agents: root.join("LaunchAgents"), data: root.join("data"), exe: exe.into(), env: vec![], domain: "gui/501".into(), launchctl: &fake, task_running: &task_running, act: &pass };
         let old = mk("/old/jazari");
-        install(&old, &Part::ALL, &mut |_| {}).unwrap();
+        install_with(&old, &Part::ALL, &mut |_| {}, &|| {}, 1).unwrap();
         calls.borrow_mut().clear();
 
         // Same binary path: the bridge is restarted in place; the busy supervisor is left alone.
@@ -783,21 +884,15 @@ mod tests {
     fn install_status_and_uninstall_use_launchctl_in_the_user_domain() {
         let root = std::env::temp_dir().join(format!("jazari-service-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let calls = std::cell::RefCell::new(Vec::<String>::new());
-        let fake = |args: &[String]| {
-            calls.borrow_mut().push(args.join(" "));
-            match args[0].as_str() {
-                "print" => (true, "\tstate = running\n\tpid = 77\n".to_string()),
-                _ => (true, String::new()),
-            }
-        };
+        let sim = Launchd::new(false, 0);
+        let fake = |args: &[String]| sim.run(args);
         let e = Env { agents: root.join("LaunchAgents"), data: root.join("data"), exe: "/bin/jazari".into(), env: vec![], domain: "gui/501".into(), launchctl: &fake, task_running: &|| false, act: &pass };
         let mut lines = Vec::new();
-        install(&e, &[Part::Bridge], &mut |l| lines.push(l)).unwrap();
+        install_with(&e, &[Part::Bridge], &mut |l| lines.push(l), &|| {}, 1).unwrap();
         assert!(plist_path(&e.agents, Part::Bridge).exists() && !plist_path(&e.agents, Part::Supervisor).exists());
         assert!(e.data.join("logs").is_dir());
         let bootstrap = format!("bootstrap gui/501 {}", plist_path(&e.agents, Part::Bridge).display());
-        assert_eq!(*calls.borrow(), ["bootout gui/501/jazari.bridge".to_string(), bootstrap]);
+        assert_eq!(sim.calls(), ["print gui/501/jazari.bridge".to_string(), bootstrap], "a service that isn't loaded is not unloaded first");
 
         status(&e, &mut |l| lines.push(l)).unwrap();
         assert!(lines.iter().any(|l| l.starts_with("bridge: running (pid 77)")), "{lines:?}");
@@ -824,6 +919,102 @@ mod tests {
         uninstall(&e, &Part::ALL, &mut |l| lines.push(l)).unwrap();
         assert!(!plist_path(&e.agents, Part::Bridge).exists());
         assert!(lines.contains(&"Removed the bridge.".to_string()), "{lines:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A service environment on `root` for the install tests.
+    #[cfg(target_os = "macos")]
+    fn install_env<'a>(root: &Path, fake: Launchctl<'a>) -> Env<'a> {
+        Env { agents: root.join("LaunchAgents"), data: root.join("data"), exe: "/bin/jazari".into(), env: vec![], domain: "gui/501".into(), launchctl: fake, task_running: &|| false, act: &pass }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn installing_a_loaded_service_waits_until_it_is_gone_and_then_loads_it() {
+        let root = std::env::temp_dir().join(format!("jazari-service-reinstall-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // launchd lists the old service for 4 more checks after `bootout`.
+        let sim = Launchd::new(true, 4);
+        let fake = |args: &[String]| sim.run(args);
+        let e = install_env(&root, &fake);
+        let waits = std::cell::Cell::new(0);
+        let mut lines = Vec::new();
+        install_with(&e, &[Part::Supervisor], &mut |l| lines.push(l), &|| waits.set(waits.get() + 1), 1).unwrap();
+        let target = "gui/501/jazari.supervisor";
+        let plist = plist_path(&e.agents, Part::Supervisor).display().to_string();
+        let calls = sim.calls();
+        let first_bootstrap = calls.iter().position(|c| c.starts_with("bootstrap")).unwrap();
+        assert_eq!(calls[0], format!("print {target}"));
+        assert!(calls.contains(&format!("bootout {target}")), "{calls:?}");
+        assert_eq!(calls[first_bootstrap], format!("bootstrap gui/501 {plist}"));
+        assert_eq!(calls.iter().filter(|c| c.starts_with("bootstrap")).count(), 1, "one load: {calls:?}");
+        assert!(calls[..first_bootstrap].iter().rev().take(2).all(|c| c.starts_with("print")), "the last checks before the load: {calls:?}");
+        assert_eq!(waits.get(), 4, "it waited for the 4 checks that still listed the service");
+        assert!(sim.loaded.get() && plist_path(&e.agents, Part::Supervisor).exists());
+        assert!(lines[0].contains("stopping it") && lines.iter().any(|l| l.starts_with("Installed the supervisor")), "{lines:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn installing_gives_up_when_the_old_service_does_not_exit_and_loads_nothing() {
+        let root = std::env::temp_dir().join(format!("jazari-service-stuck-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sim = Launchd::new(true, u32::MAX);
+        let fake = |args: &[String]| sim.run(args);
+        let e = install_env(&root, &fake);
+        let waits = std::cell::Cell::new(0);
+        let err = install_with(&e, &[Part::Supervisor], &mut |_| {}, &|| waits.set(waits.get() + 1), 2).unwrap_err().to_string();
+        assert!(err.contains("still stopping after 150 seconds") && err.contains("jazari build service install supervisor"), "{err}");
+        assert_eq!(waits.get(), GONE_SECS / 2, "the timeout counts the steps");
+        assert!(!sim.calls().iter().any(|c| c.starts_with("bootstrap")), "{:?}", sim.calls());
+        assert!(!plist_path(&e.agents, Part::Supervisor).exists(), "no service file written");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_failed_load_leaves_no_service_file_and_says_so() {
+        let root = std::env::temp_dir().join(format!("jazari-service-refused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sim = Launchd::new(true, 1);
+        *sim.refuse.borrow_mut() = Some("Bootstrap failed: 5: Input/output error".into());
+        let fake = |args: &[String]| sim.run(args);
+        let e = install_env(&root, &fake);
+        let err = install_with(&e, &[Part::Supervisor], &mut |_| {}, &|| {}, 1).unwrap_err().to_string();
+        assert!(err.contains("Bootstrap failed: 5") && err.contains("is not installed and none runs") && err.contains("jazari build service install supervisor"), "{err}");
+        assert!(!plist_path(&e.agents, Part::Supervisor).exists(), "the next login must not load a service that was refused");
+        assert!(!sim.loaded.get());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_supervisor_started_by_hand_blocks_the_install_but_the_services_own_does_not() {
+        let root = std::env::temp_dir().join(format!("jazari-service-hand-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sim = Launchd::new(false, 0);
+        let fake = |args: &[String]| sim.run(args);
+        let e = install_env(&root, &fake);
+        let lock = lock_path(&e.data);
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        std::fs::write(&lock, "4242").unwrap();
+        let held = std::fs::OpenOptions::new().write(true).open(&lock).unwrap();
+        held.try_lock().unwrap();
+        // launchd knows no service, so the lock belongs to a copy started by hand.
+        let err = install_with(&e, &[Part::Supervisor], &mut |_| {}, &|| {}, 1).unwrap_err().to_string();
+        assert!(err.contains("started by hand") && err.contains("4242"), "{err}");
+        assert!(!sim.calls().iter().any(|c| c.starts_with("bootstrap")) && !plist_path(&e.agents, Part::Supervisor).exists());
+        // The loaded service holds the lock itself (pid 77): it is replaced, once it lets go.
+        std::fs::write(&lock, "77").unwrap();
+        sim.loaded.set(true);
+        let waits = std::cell::Cell::new(0);
+        let release = || {
+            waits.set(waits.get() + 1);
+            let _ = held.unlock();
+        };
+        install_with(&e, &[Part::Supervisor], &mut |_| {}, &release, 1).unwrap();
+        assert!(waits.get() >= 1 && sim.loaded.get());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -864,15 +1055,11 @@ mod tests {
     fn the_service_starts_and_waits_for_the_heartbeat_and_stops_with_sigterm() {
         let root = std::env::temp_dir().join(format!("jazari-service-start-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let calls = std::cell::RefCell::new(Vec::<String>::new());
-        let state = std::cell::RefCell::new("\tstate = running\n\tlast exit code = (never exited)\n".to_string());
-        let fake = |args: &[String]| {
-            calls.borrow_mut().push(args.join(" "));
-            match args[0].as_str() {
-                "print" => (true, state.borrow().clone()),
-                _ => (true, String::new()),
-            }
-        };
+        let sim = Launchd::new(false, 0);
+        *sim.print.borrow_mut() = "\tstate = running\n\tlast exit code = (never exited)\n".to_string();
+        let calls = &sim.calls;
+        let state = &sim.print;
+        let fake = |args: &[String]| sim.run(args);
         let e = Env { agents: root.join("LaunchAgents"), data: root.join("data"), exe: "/bin/jazari".into(), env: vec![], domain: "gui/501".into(), launchctl: &fake, task_running: &|| false, act: &pass };
         let beats = std::cell::Cell::new(0);
         let alive = || beats.get() >= 2;
