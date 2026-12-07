@@ -38,6 +38,7 @@ use super::personas::{self, Tier};
 use super::routine;
 use super::schedule;
 use super::ledger;
+use crate::control::notes;
 use super::store::{NewTask, Run, Store, Task};
 use super::worker::{self, Kind, Outcome, Runner, Setup};
 use serde_json::json;
@@ -85,6 +86,10 @@ pub trait Repo {
         Vec::new()
     }
     fn secrets(&self, repo: &Path, base: &str, rev: &str) -> Vec<String>;
+    /// The files that conflict when `base` is merged into `rev`; empty when none do.
+    fn conflicts(&self, _repo: &Path, _base: &str, _rev: &str) -> Vec<String> {
+        Vec::new()
+    }
     fn show(&self, repo: &Path, rev: &str, path: &str) -> Option<String>;
     fn stage(&self, repo: &Path, base: &str, commit: &str, message: &str) -> anyhow::Result<Stage>;
     fn advance(&self, repo: &Path, base: &str, staged: &Staged) -> anyhow::Result<String>;
@@ -123,6 +128,15 @@ impl Repo for Git {
     }
     fn secrets(&self, repo: &Path, base: &str, rev: &str) -> Vec<String> {
         super::git::secrets(repo, base, rev)
+    }
+    fn conflicts(&self, repo: &Path, base: &str, rev: &str) -> Vec<String> {
+        match (super::git::head(repo, rev), super::git::head(repo, base)) {
+            (Some(head), Some(base_head)) => match super::git::merge_tree(repo, &head, &base_head) {
+                Ok(super::git::MergeTree::Conflict { files }) => files,
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
     }
     fn show(&self, repo: &Path, rev: &str, path: &str) -> Option<String> {
         super::git::show(repo, rev, path)
@@ -303,11 +317,23 @@ fn deliver(d: &Deps, id: i64) {
 /// longer waits for the founder is closed instead, because its question was answered some other
 /// way in the meantime.
 fn flush_outbox(d: &Deps) -> anyhow::Result<()> {
+    flush_outbox_with(d, &|c, now| notes::pushes(&notes::Note::card(c.task, now)))
+}
+
+/// [`flush_outbox`], with `pushes` deciding whether Telegram may get a card, as the bridge does
+/// with [`notes::pushes`]. A card that it refuses is dropped.
+fn flush_outbox_with(d: &Deps, pushes: &dyn Fn(&ledger::Outgoing, f64) -> bool) -> anyhow::Result<()> {
     ledger::close_answered(d.store)?;
-    for c in ledger::outbox(d.store, (d.now)())? {
+    let now = (d.now)();
+    for c in ledger::outbox(d.store, now)? {
         if c.task.is_some() && !c.open {
-            ledger::card_dropped(d.store, c.id, (d.now)())?;
+            ledger::card_dropped(d.store, c.id, now)?;
             (d.audit)("card.dropped", json!({ "card": c.id, "task": c.task, "why": "closed before Telegram took it" }));
+            continue;
+        }
+        if !pushes(&c, now) {
+            ledger::card_dropped(d.store, c.id, now)?;
+            (d.audit)("card.dropped", json!({ "card": c.id, "task": c.task, "why": "it does not need the founder's decision" }));
             continue;
         }
         deliver(d, c.id);
@@ -322,6 +348,17 @@ fn announce_sleep(d: &Deps, until: f64, reason: &str, key: &str) {
     if d.store.get(&format!("told:sleep:{key}")).ok().flatten().is_none() {
         let _ = d.store.put(&format!("told:sleep:{key}"), "1");
         note(&Card::new("😴", "jazari is paused for usage", format!("It starts again at {}.", clock(until))).why(format!("{}.", capital(reason))));
+        let line = format!("jazari is paused: {reason}. It starts again at {}.", clock(until));
+        note_paused(d, key, &line, limits::is_token_cap_key(key));
+    }
+}
+
+/// Writes the note that the supervisor waits. `state` names the cause and the window, so one
+/// cause gives one note. `cap_only`: only a change of jazari's token cap ends the wait early.
+fn note_paused(d: &Deps, state: &str, line: &str, cap_only: bool) {
+    let data = json!({ "reason": state, "cap_only": cap_only });
+    if let Err(e) = ledger::note_event(d.store, notes::PAUSED, "supervisor", state, None, None, line, data, (d.now)()) {
+        eprintln!("jazari: can't write the note that jazari waits: {e:#}");
     }
 }
 
@@ -333,6 +370,9 @@ fn announce_wait(d: &Deps, until: f64, reason: &str) {
         let _ = d.store.put(&key, "1");
         (d.audit)("budget.wait", json!({ "until": until, "reason": reason }));
         note(&Card::new("⏳", "The next task waits for jazari's budget", format!("It can start at {}.", clock(until))).why(format!("{}.", capital(reason))));
+        let line = format!("The next task waits: {reason}. It can start at {}.", clock(until));
+        let cap_only = schedule::is_budget_wait(reason);
+        note_paused(d, &format!("budget:{until:.0}{}", if cap_only { ":cap" } else { "" }), &line, cap_only);
     }
 }
 
@@ -900,6 +940,9 @@ fn merge(d: &Deps, task: &Task, branch: &str, head: &str, title: &str) -> anyhow
             Ok(Merged::Done)
         }
         Stage::Conflict => {
+            if let Some(base_head) = d.repo.head(&repo, &base) {
+                note_main_moved(d, task, &base_head, &[], (d.now)());
+            }
             let findings = format!("`{branch}` no longer merges cleanly into `{base}`. Merge `{base}` into the branch, resolve the conflicts keeping both sides' intent, and make the checks pass.");
             fix(d, task, branch, title, &findings)?;
             Ok(Merged::Handled)
@@ -1059,6 +1102,82 @@ pub fn hold_lines(store: &super::store::Store, now: f64) -> anyhow::Result<Vec<S
 /// jazari's last run there and the status line of the founder's newest session, when that report
 /// is from the same account ([`schedule::reading`]). From these readings the tracker learns how
 /// much of the 7-day window one office day uses.
+/// Writes the note that a window of a token is on its way to the stop, once for each window.
+fn note_rising(d: &Deps, on: &[schedule::OnToken], named: bool, now: f64) {
+    for o in on {
+        for r in limits::rising(&o.reading, &o.token.profile, &o.token.caps, o.desk.as_ref(), now) {
+            let state = format!("{}:{}:{:.0}", o.token.id, r.name, r.resets_at);
+            let who = if named { format!(" on {}", o.token.name) } else { String::new() };
+            let line = format!("The {} usage{who} is {:.0}%. Work stops at {:.0}%, and the window resets {}.", r.name, r.used, r.stop, clock(r.resets_at));
+            let subject = format!("{}:{}", o.token.id, r.name);
+            if let Err(e) = ledger::note_event(d.store, notes::USAGE_RISING, &subject, &state, None, None, &line, json!({ "window": state }), now) {
+                eprintln!("jazari: can't write the note about the rising usage: {e:#}");
+            }
+        }
+    }
+}
+
+/// Writes the note that a follow-up starts while a milestone task of its product still waits in
+/// the queue. A follow-up is a work task that a worker queued below a milestone task.
+fn note_order(store: &Store, ready: &[Task], id: i64, now: f64) {
+    let milestone = |t: &Task| t.kind == "work" && t.branch.is_none() && t.parent.is_some() && store.milestone_of(t.id).ok().flatten().is_some_and(|m| m.id == t.id);
+    let Some(task) = ready.iter().find(|t| t.id == id) else { return };
+    let (Some(parent), "work", None) = (task.parent, task.kind.as_str(), &task.branch) else { return };
+    if !store.milestone_of(parent).ok().flatten().is_some_and(|m| m.id != task.id) {
+        return;
+    }
+    let Some(first) = ready.iter().filter(|t| t.product == task.product && t.id != id && milestone(t)).min_by_key(|t| t.id) else { return };
+    let line = format!("#{id} {} starts before the milestone task #{} {}.", crate::hook::truncate(&task.title, 50), first.id, crate::hook::truncate(&first.title, 50));
+    if let Err(e) = ledger::note_event(store, notes::ORDER, &id.to_string(), &format!("before:{}", first.id), Some(&task.product), Some(id), &line, json!({ "milestone": first.id }), now) {
+        eprintln!("jazari: can't write the note about the order of tasks: {e:#}");
+    }
+}
+
+/// Writes the note that main moved and a branch that waits now conflicts with it. A task waits
+/// when it is blocked, queued or paused and has a branch. Git is asked only after main moved.
+/// The first look at a product only remembers main's commit.
+fn watch_main(d: &Deps, now: f64) {
+    let Ok(products) = d.store.products() else { return };
+    for p in products {
+        let Ok(tasks) = d.store.tasks(Some(&p.name), 1000) else { continue };
+        let waiting: Vec<&Task> = tasks.iter().filter(|t| matches!(t.status.as_str(), "blocked" | "queued" | "paused")).collect();
+        if waiting.is_empty() {
+            continue;
+        }
+        let repo = PathBuf::from(&p.repo);
+        let Ok(base) = d.repo.default_branch(&repo) else { continue };
+        let Some(base_head) = d.repo.head(&repo, &base) else { continue };
+        let key = format!("main_head:{}", p.name);
+        let seen = d.store.get(&key).ok().flatten();
+        if seen.as_deref() == Some(base_head.as_str()) {
+            continue;
+        }
+        if d.store.put(&key, &base_head).is_err() || seen.is_none() {
+            continue;
+        }
+        for t in waiting {
+            let branch = worker::branch(t);
+            if d.repo.head(&repo, &format!("refs/heads/{branch}")).is_none() {
+                continue;
+            }
+            let files = d.repo.conflicts(&repo, &base, &format!("refs/heads/{branch}"));
+            if !files.is_empty() {
+                note_main_moved(d, t, &base_head, &files, now);
+            }
+        }
+    }
+}
+
+/// Writes the note that main moved and the branch of a task now conflicts with it. One main
+/// commit gives one note for a task. `files`: the conflicting files, when they are known.
+fn note_main_moved(d: &Deps, task: &Task, base_head: &str, files: &[String], now: f64) {
+    let what = if files.is_empty() { String::new() } else { format!(" in {}", crate::hook::truncate(&files.join(", "), 80)) };
+    let line = format!("Main moved, and the branch of #{} {} now conflicts with it{what}.", task.id, crate::hook::truncate(&task.title, 50));
+    if let Err(e) = ledger::note_event(d.store, notes::MAIN_MOVED, &task.id.to_string(), &format!("conflict:{base_head}"), Some(&task.product), Some(task.id), &line, json!({ "files": files }), now) {
+        eprintln!("jazari: can't write the note that main moved: {e:#}");
+    }
+}
+
 fn measure_desk_use(d: &Deps, tokens: &schedule::Tokens, now: f64) {
     let setting = desk::settings();
     if !setting.on {
@@ -1070,7 +1189,15 @@ fn measure_desk_use(d: &Deps, tokens: &schedule::Tokens, now: f64) {
     }
 }
 
+/// One pass of the supervisor. It keeps what it decided, so the check for an out-of-date decision
+/// ([`schedule::note_stale`]) can compare it with the settings.
 pub fn tick(d: &Deps) -> anyhow::Result<Tick> {
+    let tick = decide_tick(d)?;
+    schedule::record_decision(d.store, matches!(tick, Tick::Sleeping { .. }), (d.now)());
+    Ok(tick)
+}
+
+fn decide_tick(d: &Deps) -> anyhow::Result<Tick> {
     audit_replies(d)?;
     audit_events(d)?;
     audit_messages(d)?;
@@ -1086,6 +1213,7 @@ pub fn tick(d: &Deps) -> anyhow::Result<Tick> {
     retry_merges(d)?;
     poll_ci(d)?;
     let now = (d.now)();
+    watch_main(d, now);
     // Each saved token's own stop (Claude's usage windows, a refusal, a full token cap) and
     // budget. A stopped token starts only work that needs no tokens.
     let tokens = (d.tokens)();
@@ -1093,6 +1221,7 @@ pub fn tick(d: &Deps) -> anyhow::Result<Tick> {
     measure_desk_use(d, &tokens, now);
     model_choice::migrate(d.store)?;
     let mut on: Vec<schedule::OnToken> = tokens.list.iter().map(|t| schedule::on_token(d.store, t, named, tokens.pace(), now)).collect();
+    note_rising(d, &on, named, now);
     // jazari's own calls on the host use the token in use, so they wait while it is stopped.
     let host = schedule::choose(&[], &on, tokens.auto_switch, named, now).token.map(|i| &on[i]);
     if let Some(t) = host.filter(|t| t.gate.is_none()) {
@@ -1127,7 +1256,10 @@ pub fn tick(d: &Deps) -> anyhow::Result<Tick> {
             None => Some((now + HOLD_SECS, schedule::NO_TOKEN.to_string(), format!("no-token:{:.0}", (now / 3600.0).floor()))),
         };
         let (task, estimate) = match chosen.plan.choice {
-            schedule::Choice::Run { id, estimate } => (ready.into_iter().find(|t| t.id == id).expect("the picked task is ready"), estimate),
+            schedule::Choice::Run { id, estimate } => {
+                note_order(d.store, &ready, id, now);
+                (ready.into_iter().find(|t| t.id == id).expect("the picked task is ready"), estimate)
+            }
             schedule::Choice::Wait { until, reason } => {
                 return Ok(match &gate {
                     Some((until, reason, key)) => {
@@ -2139,6 +2271,10 @@ mod tests {
         discarded: Cell<usize>,
         clones: RefCell<Vec<PathBuf>>,
         broken: RefCell<Vec<String>>,
+        /// The commit of `main`; `base0` when None.
+        main: RefCell<Option<String>>,
+        /// The files that conflict with `main` in every branch.
+        conflicting: RefCell<Vec<String>>,
     }
 
     impl Repo for FakeRepo {
@@ -2147,7 +2283,7 @@ mod tests {
         }
         fn head(&self, _r: &Path, rev: &str) -> Option<String> {
             if rev == "main" {
-                return Some("base0".into());
+                return Some(self.main.borrow().clone().unwrap_or_else(|| "base0".into()));
             }
             self.heads.borrow().get(rev.trim_start_matches("refs/heads/")).cloned()
         }
@@ -2173,6 +2309,9 @@ mod tests {
         }
         fn secrets(&self, _r: &Path, _b: &str, _br: &str) -> Vec<String> {
             self.secrets.borrow().clone()
+        }
+        fn conflicts(&self, _r: &Path, _b: &str, _br: &str) -> Vec<String> {
+            self.conflicting.borrow().clone()
         }
         fn show(&self, _r: &Path, rev: &str, path: &str) -> Option<String> {
             let key = format!("{rev}:{path}");
@@ -2313,6 +2452,11 @@ mod tests {
 
         /// One tick with another runner, for a run that changes the store while it goes on.
         fn tick_with(&self, runner: &dyn Runner) -> Tick {
+            self.with_deps(runner, |d| tick(d).unwrap())
+        }
+
+        /// Runs `f` with the supervisor's surroundings.
+        fn with_deps<R>(&self, runner: &dyn Runner, f: impl FnOnce(&Deps) -> R) -> R {
             let now = || self.now.get();
             let paused = || self.paused.get();
             let work = |p: &str| PathBuf::from(format!("/data/jazari/work/{p}"));
@@ -2365,7 +2509,7 @@ mod tests {
                 audit: &audit,
                 build_dir: self.build_dir.as_deref(),
             };
-            tick(&d).unwrap()
+            f(&d)
         }
 
         fn add(&self, title: &str) -> i64 {
@@ -3852,5 +3996,154 @@ mod tests {
             assert_eq!(audit.iter().filter(|k| *k == kind).count(), 2, "{kind}: {audit:?}");
         }
         assert!(ledger::unaudited(&w.store).unwrap().is_empty(), "each event reaches the audit record once");
+    }
+
+    /// The notes that the build events of one kind give, oldest first.
+    fn notes_of(w: &World, kind: &str) -> Vec<notes::Note> {
+        super::super::feed::recent(&w.store, 500).unwrap().iter().filter(|e| e.kind == kind).filter_map(|e| notes::from_event(e, false)).collect()
+    }
+
+    #[test]
+    fn a_pause_from_jazari_s_token_cap_is_noted_once_and_reaches_telegram() {
+        let w = World::new(vec![done(json!({}))]);
+        spent_before(&w, 100_000, 100_000);
+        w.add("Build login");
+        assert!(matches!(w.tick(), Tick::Sleeping { .. }));
+        w.now.set(1060.0);
+        assert!(matches!(w.tick(), Tick::Sleeping { .. }));
+        let n = notes_of(&w, notes::PAUSED);
+        assert_eq!(n.len(), 1, "two ticks, one pause: {n:?}");
+        assert_eq!(n[0].kind, notes::Kind::Paused { cap_only: true });
+        assert!(notes::pushes(&n[0]) && n[0].lines[0].contains("your cap is"), "{:?}", n[0]);
+    }
+
+    #[test]
+    fn a_pause_from_the_account_s_usage_is_noted_once_and_stays_in_the_dashboard() {
+        let w = World::new(vec![done(json!({}))]);
+        w.store.put("limits", &json!({ "five_hour": { "used_pct": 45.0, "resets_at": 9000.0, "allowed": true }, "seven_day": null }).to_string()).unwrap();
+        w.add("Build login");
+        w.caps.set(limits::Caps { max_5h_pct: Some(40), ..Default::default() });
+        w.tick();
+        w.tick();
+        let n = notes_of(&w, notes::PAUSED);
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert!(n[0].kind == notes::Kind::Paused { cap_only: false } && !notes::pushes(&n[0]), "{:?}", n[0]);
+    }
+
+    #[test]
+    fn a_wait_for_jazari_s_budget_is_noted_once_for_a_window() {
+        let w = World::new(vec![approve()]);
+        spent_before(&w, 60_000, 100_000);
+        w.add("Build login");
+        w.add("Build signup");
+        w.repo.heads.borrow_mut().insert("jazari/task-1".into(), "sha-1".into());
+        let review = w.store.add_task(&NewTask { priority: 0, ..judge_task("review", "Review: Login", "sha-1") }, 0.0).unwrap();
+        assert_eq!(w.tick(), Tick::Ran { task: review, kind: Kind::Done });
+        reading_resets_at_9000(&w);
+        assert_eq!(w.tick(), Tick::Sleeping { until: 9000.0 });
+        assert_eq!(w.tick(), Tick::Sleeping { until: 9000.0 });
+        let n = notes_of(&w, notes::PAUSED);
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert!(n[0].kind == notes::Kind::Paused { cap_only: true } && n[0].lines[0].contains("window"), "{:?}", n[0]);
+    }
+
+    #[test]
+    fn usage_that_rises_toward_the_stop_is_noted_once_for_each_window() {
+        let w = World::new(vec![]);
+        let reading = |used: f64, resets: f64| limits::save_reading(&w.store, limits::DEFAULT_TOKEN, &limits::Limits { five_hour: Some(limits::Window { used_pct: used, resets_at: resets, allowed: true }), seven_day: None }).unwrap();
+        // Work stops at 70% of the 5-hour window, and 80% of that is 56%.
+        reading(50.0, 9000.0);
+        w.tick();
+        assert!(notes_of(&w, notes::USAGE_RISING).is_empty());
+        reading(58.0, 9000.0);
+        w.tick();
+        reading(62.0, 9000.0);
+        w.tick();
+        let n = notes_of(&w, notes::USAGE_RISING);
+        assert_eq!(n.len(), 1, "one note for the window: {n:?}");
+        assert!(n[0].kind == notes::Kind::UsageRising && !notes::pushes(&n[0]) && n[0].lines[0].contains("58%"), "{:?}", n[0]);
+        // The window resets, and the next one rises again.
+        w.now.set(9500.0);
+        reading(57.0, 27_000.0);
+        w.tick();
+        assert_eq!(notes_of(&w, notes::USAGE_RISING).len(), 2);
+    }
+
+    #[test]
+    fn a_follow_up_that_starts_before_a_milestone_task_is_noted_once() {
+        let w = World::new(vec![done(json!({}))]);
+        let add = |role: &str, title: &str, priority: i64, parent: Option<i64>| w.store.add_task(&NewTask { product: "shop", role, title, priority, parent, ..Default::default() }, 0.0).unwrap();
+        let plan = add("chief-of-staff", "Plan: notes", 100, None);
+        let m1 = add("backend-engineer", "Notes skeleton", 99, Some(plan));
+        let m2 = add("backend-engineer", "Notes search", 50, Some(plan));
+        let f = add("backend-engineer", "Test the skeleton", 90, Some(m1));
+        w.store.set_status(plan, "done", None, None, 1.0).unwrap();
+        w.store.set_status(m1, "done", None, None, 1.0).unwrap();
+        assert!(matches!(w.tick(), Tick::Ran { task, .. } if task == f), "the follow-up has the higher priority");
+        let n = notes_of(&w, notes::ORDER);
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert!(n[0].kind == notes::Kind::Order && n[0].task == Some(f) && !notes::pushes(&n[0]) && n[0].lines[0].contains(&format!("milestone task #{m2}")), "{:?}", n[0]);
+        // The same pair again writes nothing, and a milestone task that starts first writes nothing.
+        let ready = w.store.ready_tasks_except(&[]).unwrap();
+        w.store.set_status(f, "queued", None, None, 2.0).unwrap();
+        let ready_f = w.store.ready_tasks_except(&[]).unwrap();
+        note_order(&w.store, &ready_f, f, 3.0);
+        note_order(&w.store, &ready, m2, 3.0);
+        assert_eq!(notes_of(&w, notes::ORDER).len(), 1);
+    }
+
+    #[test]
+    fn main_that_moves_under_a_waiting_branch_is_noted_only_for_a_conflict_and_once_for_each_commit() {
+        let w = World::new(vec![]);
+        let id = w.add("Build login");
+        w.store.wait_for_founder(id, Some("Which provider?"), None, 1.0).unwrap();
+        w.repo.heads.borrow_mut().insert("jazari/task-1".into(), "h".into());
+        w.tick();
+        assert!(notes_of(&w, notes::MAIN_MOVED).is_empty(), "the first look only remembers main");
+        // Main moves, and the branch only falls behind.
+        *w.repo.main.borrow_mut() = Some("base1".into());
+        w.tick();
+        assert!(notes_of(&w, notes::MAIN_MOVED).is_empty());
+        // Main moves again, and now it conflicts.
+        *w.repo.main.borrow_mut() = Some("base2".into());
+        *w.repo.conflicting.borrow_mut() = vec!["src/login.rs".into()];
+        w.tick();
+        w.tick();
+        let n = notes_of(&w, notes::MAIN_MOVED);
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert!(n[0].kind == notes::Kind::MainMoved && n[0].task == Some(id) && !notes::pushes(&n[0]) && n[0].lines[0].contains("src/login.rs"), "{:?}", n[0]);
+        *w.repo.main.borrow_mut() = Some("base3".into());
+        w.tick();
+        assert_eq!(notes_of(&w, notes::MAIN_MOVED).len(), 2, "a new main commit is a new state");
+    }
+
+    #[test]
+    fn a_conflict_in_the_merge_queue_gives_the_main_moved_note() {
+        let w = World::new(vec![approve()]);
+        w.repo.heads.borrow_mut().insert("jazari/task-1".into(), "h".into());
+        w.repo.stages.borrow_mut().push(Ok(Stage::Conflict));
+        w.store.add_task(&judge_task("security", "Security review: Login", "h"), 0.0).unwrap();
+        w.tick();
+        let n = notes_of(&w, notes::MAIN_MOVED);
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert_eq!((n[0].task, n[0].state.as_str()), (Some(1), "conflict:base0"));
+    }
+
+    #[test]
+    fn the_supervisor_drops_an_outbox_card_that_telegram_may_not_get() {
+        let w = World::new(vec![]);
+        let id = w.add("Build login");
+        w.store.wait_for_founder(id, Some("Which provider?"), None, 1.0).unwrap();
+        let card = || ledger::store_card(&w.store, Some("q:1"), Some(id), Some("Which provider?"), "Which provider?", &[], 1000.0).unwrap().unwrap();
+        // A card that the push rule refuses never goes out, and it leaves the outbox.
+        let first = card();
+        w.with_deps(&w.runner, |d| flush_outbox_with(d, &|_, _| false)).unwrap();
+        assert!(w.sent.borrow().is_empty() && ledger::outbox(&w.store, f64::MAX).unwrap().is_empty());
+        assert!(w.records.borrow().iter().any(|(k, v)| k == "card.dropped" && v["card"] == first));
+        // The rule of notes::pushes takes a card about a waiting task.
+        w.store.conn().execute("DELETE FROM cards", []).unwrap();
+        card();
+        w.with_deps(&w.runner, flush_outbox).unwrap();
+        assert_eq!(w.sent.borrow().len(), 1);
     }
 }

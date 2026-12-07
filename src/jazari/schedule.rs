@@ -651,6 +651,63 @@ pub fn would(store: &Store, tokens: &Tokens, now: f64) -> anyhow::Result<Decisio
     Ok(outlook(store, tokens, now)?.decision())
 }
 
+/// Whether the reason of a wait for a task ([`Choice::Wait`]) comes only from jazari's own token
+/// budget: the reason names a capped window of jazari's tokens. A wait that comes from the
+/// account's usage, or from a model that a token can't use, names no such window.
+pub fn is_budget_wait(reason: &str) -> bool {
+    reason.contains("-hour window") || reason.contains("7-day window")
+}
+
+/// The store key of the supervisor's last decision.
+const DECISION: &str = "supervisor:decision";
+/// The store key of the time when the supervisor's decision and the current settings first
+/// disagreed.
+const DISAGREE: &str = "supervisor:disagree";
+/// How long the supervisor's last decision may disagree with the current settings before the
+/// founder gets a note: 5 minutes, which is one long sleep of the supervisor loop.
+#[allow(dead_code)]
+pub const STALE_SECS: f64 = 300.0;
+
+/// Keeps what the supervisor decided at the end of a tick: `sleeping` is true when it decided to
+/// wait for usage or budget. [`note_stale`] compares it with the settings.
+pub fn record_decision(store: &Store, sleeping: bool, now: f64) {
+    if let Err(e) = store.put(DECISION, &serde_json::json!({ "at": now, "sleeping": sleeping }).to_string()) {
+        eprintln!("jazari: can't keep the supervisor's last decision: {e:#}");
+    }
+}
+
+/// Writes the note `supervisor.stale` when the supervisor runs, its last decision was to wait, and
+/// the current settings say that a task can start, for more than [`STALE_SECS`]. This is the
+/// dashboard's "jazari would start a task now" ([`Outlook::decision`]) against the supervisor's
+/// own last decision. One event for one decision: the state is the decision's time. True when it
+/// wrote the event.
+#[allow(dead_code)] // the supervisor's heartbeat will call it
+pub fn note_stale(store: &Store, tokens: &Tokens, now: f64) -> anyhow::Result<bool> {
+    let last: Option<(f64, bool)> = store.get(DECISION)?.and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).map(|v| (v["at"].as_f64().unwrap_or(0.0), v["sleeping"].as_bool().unwrap_or(false)));
+    let disagree = match last {
+        Some((_, true)) if super::supervisor_running(store, now) => {
+            let o = outlook(store, tokens, now)?;
+            matches!(o.chosen.plan.choice, Choice::Run { .. }) && o.decision() == Decision::Go
+        }
+        _ => false,
+    };
+    let (Some((at, _)), true) = (last, disagree) else {
+        store.put(DISAGREE, "")?;
+        return Ok(false);
+    };
+    // A newer decision that still disagrees starts the time again.
+    let since = store.get(DISAGREE)?.and_then(|t| t.parse::<f64>().ok()).filter(|since| *since >= at);
+    let Some(since) = since else {
+        store.put(DISAGREE, &now.to_string())?;
+        return Ok(false);
+    };
+    if now - since < STALE_SECS {
+        return Ok(false);
+    }
+    let line = format!("The supervisor decided at {} to wait, but a task can start now. It may not know about a change of settings.", super::supervisor::clock(at));
+    super::ledger::note_event(store, crate::control::notes::STALE, "supervisor", &format!("{at:.0}"), None, None, &line, serde_json::json!({}), now)
+}
+
 /// One token on one line: its name, its last usage with the 5-hour reset, its budget left with
 /// the resets, and until when it waits.
 pub fn token_line(store: &Store, o: &OnToken, in_use: bool, now: f64) -> String {
@@ -885,6 +942,86 @@ mod tests {
         let Choice::Wait { until, reason } = pick(&[cand(1, 0, 50)], &rolling, None, false, NOW).choice else { panic!() };
         assert_eq!(until, NOW + UNKNOWN_RESET_WAIT);
         assert!(reason.ends_with("tokens free up as older runs leave the window"), "{reason}");
+    }
+
+    #[test]
+    fn only_a_wait_for_jazari_s_own_budget_is_named_as_one() {
+        let b = Budget { five_hour: Some(Room { cap: 900_000, used: 900_000, resets: Some(9_000.0) }), seven_day: None };
+        let Choice::Wait { reason, .. } = pick(&[cand(1, 0, 40_000)], &b, None, false, NOW).choice else { panic!() };
+        assert!(is_budget_wait(&reason), "{reason}");
+        let with_model = Candidate { model: Some("Opus"), ..cand(1, 0, 40_000) };
+        let Choice::Wait { reason, .. } = pick(&[with_model], &b, None, false, NOW).choice else { panic!() };
+        assert!(is_budget_wait(&reason), "{reason}");
+        // The account's usage and a token that can't use the model are not the budget.
+        for reason in ["#1 paused: Opus needed, 5h window resets in 2h 9m", "#1 paused: Opus needed, work can't use it", "#1 waits behind #2, which has waited 5 hours for the budget"] {
+            assert!(!is_budget_wait(reason), "{reason}");
+        }
+    }
+
+    fn running_supervisor(s: &Store, now: f64) {
+        s.put("supervisor:alive", &now.to_string()).unwrap();
+    }
+
+    fn stale_events(s: &Store) -> usize {
+        super::super::feed::recent(s, 50).unwrap().iter().filter(|e| e.kind == crate::control::notes::STALE).count()
+    }
+
+    #[test]
+    fn a_decision_to_wait_that_the_settings_no_longer_give_is_noted_once_after_five_minutes() {
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        s.add_task(&NewTask { product: "shop", role: "engineer", title: "Add login", ..Default::default() }, 0.0).unwrap();
+        let tokens = Tokens::single(Caps::default(), limits::Plan::Max5.profile());
+        let now = 10_000.0;
+        // The supervisor decided to wait. A task can start under the current settings.
+        record_decision(&s, true, now);
+        running_supervisor(&s, now);
+        assert!(!note_stale(&s, &tokens, now + 60.0).unwrap(), "the disagreement starts now");
+        running_supervisor(&s, now + 200.0);
+        assert!(!note_stale(&s, &tokens, now + 200.0).unwrap(), "less than 5 minutes");
+        running_supervisor(&s, now + 400.0);
+        assert!(note_stale(&s, &tokens, now + 400.0).unwrap());
+        for t in [430.0, 460.0, 900.0] {
+            running_supervisor(&s, now + t);
+            assert!(!note_stale(&s, &tokens, now + t).unwrap(), "the same decision gives one note");
+        }
+        assert_eq!(stale_events(&s), 1);
+        let e = super::super::feed::recent(&s, 50).unwrap().into_iter().find(|e| e.kind == crate::control::notes::STALE).unwrap();
+        let note = crate::control::notes::from_event(&e, false).unwrap();
+        assert!(note.kind == crate::control::notes::Kind::Stale && !crate::control::notes::pushes(&note));
+        // A newer decision that is wrong again gives a new note after 5 more minutes.
+        record_decision(&s, true, now + 1000.0);
+        running_supervisor(&s, now + 1100.0);
+        assert!(!note_stale(&s, &tokens, now + 1100.0).unwrap());
+        running_supervisor(&s, now + 1500.0);
+        assert!(note_stale(&s, &tokens, now + 1500.0).unwrap());
+        assert_eq!(stale_events(&s), 2);
+    }
+
+    #[test]
+    fn no_stale_note_when_the_supervisor_agrees_stopped_or_has_nothing_to_start() {
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        let tokens = Tokens::single(Caps::default(), limits::Plan::Max5.profile());
+        let now = 10_000.0;
+        let long_after = |s: &Store| {
+            running_supervisor(s, now + 400.0);
+            note_stale(s, &tokens, now + 60.0).unwrap();
+            running_supervisor(s, now + 1000.0);
+            note_stale(s, &tokens, now + 1000.0).unwrap()
+        };
+        // No task is ready, so nothing could start.
+        record_decision(&s, true, now);
+        assert!(!long_after(&s));
+        s.add_task(&NewTask { product: "shop", role: "engineer", title: "Add login", ..Default::default() }, 0.0).unwrap();
+        // The supervisor did not decide to wait.
+        record_decision(&s, false, now);
+        assert!(!long_after(&s));
+        // The supervisor does not run.
+        record_decision(&s, true, now);
+        s.put("supervisor:alive", "0").unwrap();
+        assert!(!note_stale(&s, &tokens, now + 60.0).unwrap() && !note_stale(&s, &tokens, now + 1000.0).unwrap());
+        assert_eq!(stale_events(&s), 0);
     }
 
     #[test]

@@ -372,6 +372,47 @@ pub fn room_5h(l: &Limits, p: &Profile, caps: &Caps, desk_stop: Option<f64>, now
     Some((stop - w.used_pct, w.resets_at))
 }
 
+/// Whether the key of a stop (the key of a [`Decision::Sleep`], with the token's id in front when
+/// the tokens have names) belongs to jazari's own token cap. Only a change of that cap, or the
+/// window's reset, ends such a stop: the account's usage has no part in it.
+pub fn is_token_cap_key(key: &str) -> bool {
+    key.starts_with("tokens-") || key.contains(":tokens-")
+}
+
+/// The share of the way to a window's stop at which usage starts to rise toward it, in percent.
+pub const RISING_PCT: f64 = 80.0;
+
+/// A window whose usage is on its way to the stop.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rising {
+    /// `5-hour` or `7-day`.
+    pub name: &'static str,
+    pub used: f64,
+    /// The percent at which work stops.
+    pub stop: f64,
+    pub resets_at: f64,
+}
+
+/// The windows of a token that crossed [`RISING_PCT`] of the way to their stop but did not reach
+/// it yet, for the same stops that [`check_token`] uses. A window at its stop is a pause, which
+/// has its own note. A window without a current reading is left out.
+pub fn rising(l: &Limits, p: &Profile, caps: &Caps, desk: Option<&Ceiling>, now: f64) -> Vec<Rising> {
+    let stop = |cap: Option<u32>, reserve: f64, desk_stop: Option<f64>| match desk_stop {
+        Some(d) => cap.map_or(d, |c| f64::from(c).min(d)),
+        None => cap.map_or(100.0 - reserve, f64::from),
+    };
+    [
+        ("5-hour", l.five_hour, stop(caps.max_5h_pct, p.reserve_5h, desk.map(|d| d.stop_5h))),
+        ("7-day", l.seven_day, stop(caps.max_7d_pct, p.reserve_7d, desk.map(|d| d.stop_7d))),
+    ]
+    .into_iter()
+    .filter_map(|(name, w, stop)| {
+        let w = w.filter(|w| w.resets_at > now)?;
+        (w.used_pct >= stop * RISING_PCT / 100.0 && w.used_pct < stop).then_some(Rising { name, used: w.used_pct, stop, resets_at: w.resets_at })
+    })
+    .collect()
+}
+
 /// One model's share of the 5-hour window. A reading holds only the 5-hour and the 7-day window
 /// of the account, so a model's share is what one run of that model takes from the 5-hour
 /// window ([`super::model_choice::room`]), next to the points that are left before work stops.
@@ -673,6 +714,28 @@ mod tests {
         // A hard limit stops the token either way.
         save_reading(&store, "work", &limits(0.0, 80.0, now + 6.0 * 86_400.0)).unwrap();
         assert!(matches!(check_token(&store, &reading_on(&store, "work"), &p, &Caps::default(), "work", false, None, now), Decision::Sleep { reason, .. } if reason.contains("7-day usage is 80%")));
+    }
+
+    #[test]
+    fn usage_rises_toward_the_stop_only_between_80_percent_of_it_and_the_stop() {
+        let p = Plan::Max5.profile();
+        let now = 5_000.0;
+        let late_week = now + 3600.0;
+        // Work stops at 70% in the 5-hour window and at 75% in the 7-day window.
+        assert!(rising(&limits(50.0, 40.0, late_week), &p, &Caps::default(), None, now).is_empty());
+        let r = rising(&limits(56.0, 61.0, late_week), &p, &Caps::default(), None, now);
+        assert_eq!(r.iter().map(|r| (r.name, r.stop)).collect::<Vec<_>>(), [("5-hour", 70.0), ("7-day", 75.0)]);
+        assert!(rising(&limits(70.0, 90.0, late_week), &p, &Caps::default(), None, now).is_empty(), "at the stop it is a pause");
+        assert!(rising(&limits(60.0, 61.0, late_week), &p, &Caps::default(), None, 10_001.0).iter().all(|r| r.name != "5-hour"), "a window that reset counts for nothing");
+        // The founder's cap moves the stop.
+        let caps = Caps { max_5h_pct: Some(40), ..Caps::default() };
+        assert_eq!(rising(&limits(33.0, 0.0, late_week), &p, &caps, None, now).len(), 1);
+    }
+
+    #[test]
+    fn only_a_token_cap_stop_is_named_as_one() {
+        assert!(is_token_cap_key("tokens-5-hour:10000") && is_token_cap_key("work:tokens-7-day:10000"));
+        assert!(!is_token_cap_key("5-hour:10000") && !is_token_cap_key("cap-5-hour:10000") && !is_token_cap_key("pace:1"));
     }
 
     #[test]
