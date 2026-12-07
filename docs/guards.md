@@ -324,7 +324,9 @@ first. With no terminal to ask in, it names the choices and asks you to pass an 
 
 jazari finds the session of a handoff from the process tree, not from `CLAUDE_CODE_SESSION_ID`. If that
 variable names another session, `jazari handoff` saves nothing and says so. After a usage reset, jazari
-starts a fresh session only from a handoff that the stopped session itself saved.
+starts a fresh session only from a handoff that the stopped session itself saved. A session can name
+only itself with `--session`, in `jazari handoff` and in `jazari handoff close`. Your own terminal can
+name any session.
 
 `jazari resume <id> --account <token>` from a session asks you first. From anything other than your own terminal,
 it starts only on the account that jazari would pick itself before a reset. That account needs
