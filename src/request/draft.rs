@@ -245,7 +245,8 @@ fn check(slot: Slot, value: &str, env: &Env) -> Result<String, String> {
         Slot::Period => one_of("a period"),
         Slot::Duration => {
             let ok = value.len() > 1 && matches!(value.chars().last(), Some('m' | 'h' | 'd')) && value[..value.len() - 1].chars().all(|c| c.is_ascii_digit());
-            if ok { Ok(lower) } else { Err(format!("'{value}' is not a time such as 30m, 2h or 1d.")) }
+            // "until friday" and the like are read when the setting changes (`settings::parse_until`).
+            if ok || lower.starts_with("until ") { Ok(lower) } else { Err(format!("'{value}' is not a time such as 30m, 2h or 1d.")) }
         }
         // The setting reads its own value when the request is ready (`settings::parse`).
         Slot::Text | Slot::Idea | Slot::Reply | Slot::Value => Ok(value.to_string()),

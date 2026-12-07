@@ -527,6 +527,22 @@ jazari build limits --max-7d off               # remove one cap
 jazari build limits --clear                    # remove all caps
 ```
 
+- The Settings view (`,`) has four rows for the caps in the Build area, under "Claude plan": 5-hour cap (%),
+  7-day cap (%), Tokens per 5 hours and Tokens per 7 days. Each row shows the value in effect. A percent cap that
+  is not set shows the plan's stop point, for example `70% (plan reserve)`. A token cap that is not set shows
+  `no cap`. Enter opens a field for the value. It checks the value as the command does: a percent from 1 to 100,
+  a token count such as `500k` or `2M`, or `off` to remove the cap. Add `until 13:00` or `for 2h` to make the
+  change temporary, and the row then shows `95% until 13:00, then 80%`. A higher cap, or `off` on a token cap,
+  asks for Touch ID or your password. The view has no way to remove all caps at once.
+- You can also change a cap with a plain-English request in the dashboard, for example `set the weekly cap to 90%
+  until Friday`, or with `/setting max_7d 90 until 13:00`. Both run the same code as the Settings row and ask for Touch ID
+  in the same cases. `jazari build limits` stays the command line for the same change.
+- A temporary change ends at `for 2h`, `until 13:00`, `until 6pm`, `until tomorrow`, `until Friday` or
+  `until reset`. A clock time that has passed means the next day. A day, such as `tomorrow` or a weekday, means
+  the start of that day (00:00, local time), and a weekday is the next time it comes. A time that is not today
+  shows with its weekday, for example `90% until Fri 00:00, then 60%`.
+- `off` on a percent cap goes back to the plan's reserve, for example 70% for the 5-hour window. That is stricter
+  when the cap was above the reserve, so it asks for Touch ID only when the cap was below it.
 - The window percentages count the whole account: your own sessions and jazari's runs together. So a percent cap
   limits the total. It replaces the plan's share for that window, and the weekly pace spreads that cap over the week.
 - A token cap counts all of jazari's own use, and nothing of your own sessions. It adds up the input and output
