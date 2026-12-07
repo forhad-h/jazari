@@ -3,6 +3,11 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- A waiting supervisor decides again within 5 seconds when you change a cap, the plan, a saved token or a product's mode, instead of sleeping until its old wake time
+- `jazari build service install supervisor` on a loaded service waits until the old one has exited, then loads the new one, instead of failing with "Bootstrap failed: 5"; a failed load leaves no service file behind
+
 ## 1.1.22 - 2026-12-07
 
 - At the usage block, jazari now refuses only heavy work: builds, test runs, installs, containers, new subagents and web research. Small steps go on until the handoff reserve; then only reading, searching and the handoff run

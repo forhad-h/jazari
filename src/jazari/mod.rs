@@ -2052,18 +2052,35 @@ mod stop_signal {
     pub fn catch() {}
 }
 
-/// Sleeps `secs` in slices of at most 5 seconds. Returns false as soon as `stop` is set.
-fn rest(secs: f64, stop: &std::sync::atomic::AtomicBool) -> bool {
+/// Why a rest ended.
+#[derive(Debug, PartialEq)]
+enum Rested {
+    Done,
+    Stopped,
+    /// `woke()` returned true: something that the decision depends on changed.
+    Woke,
+}
+
+/// Sleeps `secs` in slices of at most 5 seconds. It ends as soon as `stop` is set, or when `woke`
+/// returns true. `woke` is asked once per slice, so a change is seen within 5 seconds.
+fn rest(secs: f64, stop: &std::sync::atomic::AtomicBool, woke: &dyn Fn() -> bool) -> Rested {
+    rest_in(secs, std::time::Duration::from_secs(5), stop, woke)
+}
+
+fn rest_in(secs: f64, slice: std::time::Duration, stop: &std::sync::atomic::AtomicBool, woke: &dyn Fn() -> bool) -> Rested {
     let end = std::time::Instant::now() + std::time::Duration::from_secs_f64(secs.max(0.0));
     loop {
         if stop.load(std::sync::atomic::Ordering::SeqCst) {
-            return false;
+            return Rested::Stopped;
         }
         let left = end.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
-            return true;
+            return Rested::Done;
         }
-        std::thread::sleep(left.min(std::time::Duration::from_secs(5)));
+        std::thread::sleep(left.min(slice));
+        if woke() {
+            return Rested::Woke;
+        }
     }
 }
 
@@ -2079,6 +2096,9 @@ fn supervise(deps: &supervisor::Deps, once: bool, replaced: &dyn Fn() -> bool) -
             spinner::line("The jazari binary was updated: restarting on the new version.");
             return Ok(Stopped::NewBinary);
         }
+        // What the decision reads that the founder can change: the plan, the caps, the tokens and
+        // the modes. It is taken before the decision, so a change during the tick is not lost.
+        let inputs = limits::budget_fingerprint(deps.store);
         // A task's start sets its own label, through the audit record.
         let tick = supervisor::tick(deps);
         spinner::set(&match &tick {
@@ -2120,7 +2140,9 @@ fn supervise(deps: &supervisor::Deps, once: bool, replaced: &dyn Fn() -> bool) -
                 (30.0 * f64::from(errors)).min(600.0)
             }
         };
-        rest(wait, &stop_signal::ASKED);
+        if rest(wait, &stop_signal::ASKED, &|| limits::budget_fingerprint(deps.store) != inputs) == Rested::Woke {
+            spinner::line("Settings changed: deciding again.");
+        }
     }
 }
 
@@ -2207,10 +2229,31 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         let stop = AtomicBool::new(false);
         let t = std::time::Instant::now();
-        assert!(super::rest(0.05, &stop), "a short rest runs to its end");
+        let never = || false;
+        assert_eq!(super::rest(0.05, &stop, &never), super::Rested::Done, "a short rest runs to its end");
         stop.store(true, Ordering::SeqCst);
-        assert!(!super::rest(600.0, &stop), "a stop ends a long rest");
+        assert_eq!(super::rest(600.0, &stop, &never), super::Rested::Stopped, "a stop ends a long rest");
         assert!(t.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn rest_ends_early_when_the_budget_inputs_change() {
+        use std::sync::atomic::AtomicBool;
+        let stop = AtomicBool::new(false);
+        let slice = std::time::Duration::from_millis(10);
+        // The decision slept for 10 minutes. After 3 checks, the caps differ from the ones it used.
+        let checks = std::cell::Cell::new(0);
+        let changed = || {
+            checks.set(checks.get() + 1);
+            checks.get() >= 3
+        };
+        let t = std::time::Instant::now();
+        assert_eq!(super::rest_in(600.0, slice, &stop, &changed), super::Rested::Woke);
+        assert_eq!(checks.get(), 3, "one check per slice");
+        assert!(t.elapsed() < std::time::Duration::from_secs(2));
+        // With nothing changed, it rests the whole time.
+        let same = || false;
+        assert_eq!(super::rest_in(0.05, slice, &stop, &same), super::Rested::Done);
     }
 
     #[test]

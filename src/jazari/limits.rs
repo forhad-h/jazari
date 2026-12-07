@@ -185,6 +185,19 @@ pub fn set_caps(caps: &Caps) -> anyhow::Result<()> {
     crate::settings::set("jazari", j)
 }
 
+/// What the supervisor's budget decision reads from outside its own runs: the `jazari` settings
+/// (the plan, the caps, the saved tokens and whether to switch between them) and each product's
+/// mode. The supervisor takes it before it decides and compares it while it sleeps, so a change
+/// from the CLI, the dashboard or Telegram makes it decide again at once.
+pub fn budget_fingerprint(store: &Store) -> String {
+    let modes: Vec<(String, String)> = store.products().unwrap_or_default().into_iter().map(|p| (p.name, p.mode)).collect();
+    fingerprint(&jazari_settings(), &modes)
+}
+
+fn fingerprint(settings: &Value, modes: &[(String, String)]) -> String {
+    format!("{settings}|{modes:?}")
+}
+
 const FIVE_HOURS: f64 = 5.0 * 3600.0;
 const SEVEN_DAYS: f64 = 7.0 * 86_400.0;
 
@@ -610,6 +623,27 @@ mod tests {
         // A hard limit stops the token either way.
         save_reading(&store, "work", &limits(0.0, 80.0, now + 6.0 * 86_400.0)).unwrap();
         assert!(matches!(check_token(&store, &p, &Caps::default(), "work", false, now), Decision::Sleep { reason, .. } if reason.contains("7-day usage is 80%")));
+    }
+
+    #[test]
+    fn the_budget_fingerprint_changes_with_a_cap_the_plan_or_a_mode_and_with_nothing_else() {
+        let store = Store::memory();
+        let modes = |s: &Store| s.products().unwrap().into_iter().map(|p| (p.name, p.mode)).collect::<Vec<_>>();
+        let mut j = json!({"plan": "max5", "max_tokens_5h": 2_000_000});
+        let before = fingerprint(&j, &modes(&store));
+        assert_eq!(before, fingerprint(&j.clone(), &modes(&store)), "the same inputs give the same print");
+        let mut caps = Caps::from_settings(&j);
+        caps.max_tokens_5h = Some(4_000_000);
+        caps.write(&mut j);
+        let raised = fingerprint(&j, &modes(&store));
+        assert_ne!(before, raised, "a raised cap");
+        j["plan"] = json!("max20");
+        let plan = fingerprint(&j, &modes(&store));
+        assert_ne!(raised, plan, "a new plan");
+        store.add_product("shop", "/tmp/shop", 1.0).unwrap();
+        let added = fingerprint(&j, &modes(&store));
+        store.set_mode("shop", "autonomous").unwrap();
+        assert_ne!(added, fingerprint(&j, &modes(&store)), "a new mode");
     }
 
     #[test]
