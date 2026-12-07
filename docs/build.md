@@ -706,6 +706,18 @@ A run can reach its turn limit. Then the next run of the task gets half as many 
 For example, it gets 45 turns instead of 30 on Max 5x. A task gets these extra turns only once, and no other
 failure gives extra turns. The task report shows the kept commits and the extra turns.
 
+**Smaller steps.** When you answer a blocked task with **Smaller steps**, the next run gets a short
+section named "Smaller steps" in its prompt. It tells the worker to:
+- do one step only: the smallest part of the task that can pass `team/checks.sh` on its own. The worker
+  takes it from the open items of the evaluator or the reviewer, or else the first open item of the task.
+- not read the whole project again, but use the "Work from an earlier run" section and the files of that
+  step only.
+- skip docs and README changes in this step.
+- commit and write the structured result as soon as that one step passes, with the status `done`. What is
+  left goes in one follow-up, so the rest of the task stays open for the next run.
+
+A later answer with another option ends this section.
+
 **What jazari tries first.** When a task becomes blocked or fails, the supervisor first tries to
 help on its own. The supervisor does this when the dashboard is closed too. It runs only while the
 chat's automatic fixes are on (`chat_auto`, on by default):

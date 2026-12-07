@@ -8,6 +8,7 @@ GitHub release. Keep each bullet to one short line.
 - A builder run that stops before it finishes keeps its commits, and the next run starts on top of them
 - The next run's prompt lists those commits and what the earlier run had not done yet
 - After a run that reached its turn limit, the next run gets half as many turns again (at most 75), once
+- After you answer "Smaller steps", the next run does one small step, skips the docs and does not read the whole project again
 - A temporary setting can end `until 6pm`, `until tomorrow` or `until Friday`, in plain English and in `/setting`
 - The chat is now told the details that each action needs, so a question such as "is the queue in the right order?" gives a priority change that a yes can run
 - Ask a question in any window, such as "why is #119 blocked?". The chat reads jazari's state and answers with the cause and numbered questions

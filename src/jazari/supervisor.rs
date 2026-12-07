@@ -1607,7 +1607,8 @@ fn run_task(d: &Deps, task: &Task, now: f64, estimate: Option<u64>, on: Option<&
     let started = (d.now)();
     note_token(d, on, task.id);
     // The run keeps this token to its end, whatever changes in the saved tokens meanwhile.
-    let with_notes = Task { brief: format!("{}{notes}{}", task.brief, kept_section(d.store, task.id)), ..task.clone() };
+    let smaller = if judge { String::new() } else { smaller_steps_section(task) };
+    let with_notes = Task { brief: format!("{}{notes}{}{smaller}", task.brief, kept_section(d.store, task.id)), ..task.clone() };
     let outcome = worker::run_with(d.runner, &with_notes, &setup, &on.secret);
     refused_hosts(d, task, started);
     // Cancelled or paused while it ran: the run counts toward the usage, and nothing of it is
@@ -1735,6 +1736,24 @@ fn kept_section(store: &Store, task: i64) -> String {
         out += &format!("\nWhat it had not done yet. {left}");
     }
     out + "\nDon't read the whole project again, and don't redo the work above. Check what the task still needs, do only that, and end with the structured result."
+}
+
+/// The part of a run's prompt for a task whose last answer from the founder was "Smaller steps":
+/// one step only, and no reading of the whole project again. Empty for any other task. The
+/// answer is in the task's brief, so a later answer with another option ends the section.
+fn smaller_steps_section(task: &Task) -> String {
+    let chose = task.brief.lines().rev().find(|l| l.starts_with("The founder chose option "));
+    if !chose.is_some_and(|l| l.contains("\"Smaller steps\"")) {
+        return String::new();
+    }
+    format!(
+        "\n\n# Smaller steps\n\nThe founder chose \"Smaller steps\" for this task, so this run does one step only.\n\
+         - Pick the one smallest part of the task that can pass `{CHECKS}` on its own. Take it from the open items of the evaluator or the reviewer in this brief. If there are none, take the first open item of the task. Name that step in your first message.\n\
+         - Don't read the whole project again. Use the \"Work from an earlier run\" section, if there is one, and the files of this step only.\n\
+         - Skip docs and README changes in this step.\n\
+         - As soon as that step passes the checks, commit it and write the structured result. Don't start a second step.\n\
+         - In the result, use the status \"done\" and name the step in the summary. Put what is left in one follow-up for your own role, with a title that names the remaining work. The rest of the task stays open for the next run."
+    )
 }
 
 /// Keeps the commits of a run that ended without finishing (it reached its turn limit, crashed,
@@ -2936,6 +2955,72 @@ mod tests {
         assert_eq!(runs[2].0, "30", "more turns only once");
         assert!(runs[2].1.contains("Add the e2e hook"));
         assert_eq!(w.store.get(&kept_key(id)).unwrap().as_deref(), Some(""), "a finished task drops the note");
+    }
+
+    #[test]
+    fn a_run_cut_off_by_the_turn_limit_after_its_commits_but_before_its_result_keeps_them() {
+        // The result line as Claude Code writes it at the limit: an error, no `result` text and no
+        // structured output. The run ended after its commits, on a plain message.
+        let at_limit = json!({
+            "type": "result", "subtype": "error_max_turns", "is_error": true, "terminal_reason": "max_turns",
+            "errors": ["Reached maximum number of turns (30)"], "num_turns": 31, "session_id": "s-1"
+        });
+        let words = json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Now the docs."}]}});
+        let w = World::new(vec![vec![limit_line(0.1, "allowed"), words.to_string(), at_limit.to_string()]]);
+        *w.repo.bundles.borrow_mut() = vec![vec!["c1aaaaaaaaaaaa Add the smaller step".into(), "c2bbbbbbbbbbbb Document the kit".into()]];
+        let id = w.add("Build the load test kit");
+        assert_eq!(w.tick(), Tick::Ran { task: id, kind: Kind::Failed });
+        assert_eq!(*w.repo.moves.borrow(), [("jazari/task-1".to_string(), "c2bbbbbbbbbbbb".to_string(), None)]);
+        let k = kept(&w.store, id).expect("the commits are noted for the next run");
+        assert_eq!((k.commits.len(), k.why.as_str()), (2, "it reached its turn limit"));
+        assert_eq!(k.left.as_deref(), Some("Its last words before it stopped: Now the docs."));
+        assert!(kept_section(&w.store, id).contains("- c1aaaaaaaa Add the smaller step"));
+    }
+
+    #[test]
+    fn a_task_answered_with_smaller_steps_gets_a_brief_for_one_step_and_other_answers_do_not() {
+        let section = |answer: &str| {
+            let w = World::new(vec![]);
+            let id = w.add("Build the load test kit");
+            w.store.wait_for_founder(id, Some(&failed_ask(id, 3, "cargo test failed").stored()), None, 1.0).unwrap();
+            w.store.reply(id, answer, 2.0).unwrap();
+            smaller_steps_section(&w.store.task(id).unwrap().unwrap())
+        };
+        let brief = section("Smaller steps");
+        assert!(brief.contains("# Smaller steps") && brief.contains("one step only"), "{brief}");
+        assert!(brief.contains("smallest part of the task that can pass `team/checks.sh` on its own"), "{brief}");
+        assert!(brief.contains("open items of the evaluator or the reviewer") && brief.contains("first open item of the task"), "{brief}");
+        assert!(brief.contains("Don't read the whole project again") && brief.contains("\"Work from an earlier run\" section"), "{brief}");
+        assert!(brief.contains("Skip docs and README changes"), "{brief}");
+        assert!(brief.contains("commit it and write the structured result") && brief.contains("The rest of the task stays open"), "{brief}");
+        // The recommended option comes first, and here that is Smaller steps.
+        assert_eq!(section("1"), brief, "the option's number picks it too");
+        assert_eq!(section("Try again"), "");
+        assert_eq!(section("do it your way"), "");
+    }
+
+    #[test]
+    fn a_later_answer_ends_the_smaller_steps_brief() {
+        let w = World::new(vec![]);
+        let id = w.add("Build the load test kit");
+        let ask = failed_ask(id, 3, "cargo test failed").stored();
+        w.store.wait_for_founder(id, Some(&ask), None, 1.0).unwrap();
+        w.store.reply(id, "Smaller steps", 2.0).unwrap();
+        assert!(!smaller_steps_section(&w.store.task(id).unwrap().unwrap()).is_empty());
+        w.store.wait_for_founder(id, Some(&ask), None, 3.0).unwrap();
+        w.store.reply(id, "Try again", 4.0).unwrap();
+        assert_eq!(smaller_steps_section(&w.store.task(id).unwrap().unwrap()), "");
+    }
+
+    #[test]
+    fn the_run_of_a_task_answered_with_smaller_steps_is_told_to_do_one_step() {
+        let w = World::new(vec![done(json!({}))]);
+        let id = w.add("Build the load test kit");
+        w.store.wait_for_founder(id, Some(&failed_ask(id, 3, "cargo test failed").stored()), None, 1.0).unwrap();
+        w.store.reply(id, "Smaller steps", 2.0).unwrap();
+        w.tick();
+        let prompt = &turns_and_prompts(&w)[0].1;
+        assert!(prompt.contains("The founder chose option") && prompt.contains("# Smaller steps"), "{prompt}");
     }
 
     #[test]
