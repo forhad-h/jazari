@@ -2,12 +2,12 @@
 
 What jazari watches on your machine and what it does to protect it.
 
-## Handoff warning and `jazari build handoff`
+## Handoff warning and `jazari handoff`
 
 When a session's context passes **80%** of the auto-compact point, jazari tells Claude once that
 the context is nearly full. It asks Claude to hand off. Claude writes a handoff prompt that a
 fresh session can start from. The prompt has the goal, what is done and what is left. It also has decisions,
-files changed, dead ends, and how to check the work. Claude passes it to `jazari build handoff`.
+files changed, dead ends, and how to check the work. Claude passes it to `jazari handoff`.
 `install` registers this as a synchronous hook (`jazari watch context --hook`, a few ms) on
 `UserPromptSubmit` and `PostToolUse`. So the note also reaches a long turn between tool calls. The
 warning comes back after a compact or `/clear` brings the context under the threshold.
@@ -22,7 +22,7 @@ call except these:
   `approve`, `deny`, `cancel`, `pause` and `messages`. Text in quotes
   can be anything, but the command can hold no other shell syntax. The command check still asks
   you where it would at other times, and an approval still needs your own step.
-- The handoff itself: `jazari build handoff <<'EOF'`, with the delimiter in quotes.
+- The handoff itself: `jazari handoff <<'EOF'`, with the delimiter in quotes. `--open` is allowed with it.
 
 The refusal tells Claude what to do next, with the exact commands. Subagents are not blocked,
 because their context is their own. If you want the session to keep going, tell it so. It then
@@ -81,9 +81,9 @@ note asks for a handoff only when both of these are true:
 - The session's own context has **200,000 tokens** left or fewer before the auto-compact point.
 - Heavy work is left. The session decides this itself.
 
-Then the session writes a handoff with `jazari build handoff --no-launch`. Its last message says
+Then the session writes a handoff with `jazari handoff`. Its last message says
 that the work waits for the usage reset. This command saves the handoff and prints the
-`jazari build handoff resume <id>` command. After the reset, jazari starts a fresh session from
+`jazari resume <id>` command. After the reset, jazari starts a fresh session from
 the handoff. When only small steps are left, the session finishes them in place.
 `jazari watch usage-guard --handoff-left <tokens>` changes the 200,000 tokens.
 
@@ -203,7 +203,7 @@ As soon as a session waits at its prompt, jazari chooses what it will do after t
 
 | The session | After the reset |
 |---|---|
-| Its context is nearly full, and it saved a handoff for this stop | jazari starts a fresh session from the handoff, as `jazari build handoff resume <id>` does. The old session ends when "Handoff ends old session" is on. |
+| Its context is nearly full, and it saved a handoff for this stop | jazari starts a fresh session from the handoff, as `jazari resume <id>` does. The old session ends when "Handoff ends old session" is on. |
 | Its context is nearly full, and it saved no handoff | The session continues. Its note asks it to write a handoff first. |
 | Any other case | The session continues in the same session. A saved handoff stays as a fallback. |
 
@@ -238,7 +238,7 @@ jazari watch usage-guard --cancel <session>   # the session id, or its first cha
 
 After a cancel, the session waits at its prompt until you write to it.
 
-The fresh session opens in a new terminal, in the same way as after `jazari build handoff`. The
+The fresh session opens in a new terminal, in the same way as after `jazari handoff --open`. The
 list of terminals is at the end of this section. If no terminal opens, jazari tells the old
 session to continue instead.
 
@@ -289,8 +289,8 @@ grep -E '"JazariUsage(Stop|Plan|Resumed)"' ~/.jazari/claude/events.jsonl | grep 
 The background watcher runs the code of the jazari binary that started it. After `jazari update`
 it exits at its next check, and the next hook of any session starts it again from the new binary.
 
-`jazari build handoff` saves the prompt and opens a new terminal. The terminal starts `claude` with
-the prompt, in the session's folder. It tries these options in order:
+`jazari handoff` saves the prompt. `jazari handoff --open` also opens a new terminal that starts
+`claude` with the prompt, in the folder of the session. It tries these options in order:
 
 1. The terminal the session runs in. Inside tmux, a new tmux window opens. Otherwise a new tab or
    window opens. It opens in Warp (through a launch configuration), iTerm2, Terminal.app,
@@ -300,19 +300,33 @@ the prompt, in the session's folder. It tries these options in order:
 3. A detached tmux session. jazari prints the `tmux attach` command.
 
 ```sh
-jazari build handoff <<'EOF'          # the prompt on stdin (or --file handoff.md)
+jazari handoff <<'EOF'                # save the prompt on stdin (or --file handoff.md)
 Goal: ...
 EOF
-jazari build handoff --terminal tmux  # only this terminal (warp, iterm, terminal, ghostty, wezterm, kitty, windows-terminal, default)
-jazari build handoff --keep           # keep this session running (by default it ends 5 s after the new one opens)
-jazari build handoff --auto-close off # keep the old session by default (`--close` ends it once)
-jazari build handoff --no-launch      # only save it
-jazari build handoff list             # saved handoffs, newest first
-jazari build handoff resume <id>      # start a saved handoff in this terminal
-jazari build handoff resume <id> --no-pick  # start it with the old set and your defaults only
-jazari build handoff resume <id> --account work  # start it on a saved Claude account (`jazari build claude tokens`)
-jazari build handoff --pick off       # never let the model add prompts or skills
+jazari handoff --task 12              # record the builder task it comes from (`JAZARI_TASK` does the same)
+jazari handoff --open                 # also open a new terminal that starts it
+jazari handoff --open --terminal tmux # only this terminal (warp, iterm, terminal, ghostty, wezterm, kitty, windows-terminal, default)
+jazari handoff --open --keep          # keep this session running (by default it ends 5 s after the new one opens)
+jazari handoff --auto-close off       # keep the old session by default (`--close` ends it once)
+jazari handoff --pick off             # never let the model add prompts or skills
+jazari resume                         # start the newest handoff of this folder in this terminal
+jazari resume <id>                    # start this handoff, in the folder it was written for
+jazari resume --list                  # list the handoffs of this folder, newest first
+jazari resume --all                   # choose among the handoffs of every folder
+jazari resume <id> --no-pick          # start it with the old set and your defaults only
+jazari resume <id> --account work     # start it on a saved Claude account (`jazari build claude tokens`)
 ```
+
+Every handoff records where it came from: the session, the folder and, for a builder task, the
+task number. `jazari resume` with no id starts the newest handoff that was written for the current
+folder. When several fit, it shows the newest five and asks which one to start. Enter starts the
+first. With no terminal to ask in, it names the choices and asks you to pass an id.
+
+In the dashboard or in `jazari ask`, "resume my last handoff" opens a new terminal that starts the
+newest handoff of any folder. It works only at the computer.
+
+`jazari build handoff` is the old name of `jazari handoff` and `jazari resume`. It still works for
+one release. Unlike `jazari handoff`, it opens a terminal unless you pass `--no-launch`.
 
 The new session starts with prompts and skills from your library:
 
