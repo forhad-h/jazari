@@ -194,11 +194,12 @@ pub fn run(words: &[String]) -> anyhow::Result<()> {
     use std::io::{IsTerminal, Write};
     let text = words.join(" ");
     anyhow::ensure!(!text.trim().is_empty(), "say what you want, such as: jazari ask \"pause the build work for 2h\"");
-    let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let from = super::cli_from_here(std::io::stdin().is_terminal() && std::io::stdout().is_terminal());
+    let tty = from == (From::Cli { tty: true });
     let live = crate::live::load_sessions(true);
     let mut env = Local::new(known(&live));
     env.place = "the command line".into();
-    let mut req = Request { text, from: From::Cli { tty }, place: Place::default(), images: Vec::new() };
+    let mut req = Request { text, from, place: Place::default(), images: Vec::new() };
     // An answer to the chat's numbered asks, such as "1 yes 2 no". Only the founder at a terminal
     // answers them, so a session's `jazari ask` never confirms one.
     if tty && let Some(said) = answer_asks(&req.text, &env, &live)? {

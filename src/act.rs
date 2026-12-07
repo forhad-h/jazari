@@ -764,7 +764,8 @@ fn redirect_targets(words: &[String]) -> Vec<&str> {
 }
 
 /// Words that run the command after them: `sudo jazari update` runs jazari.
-pub(crate) const WRAPPERS: [&str; 9] = ["sudo", "env", "exec", "command", "nohup", "time", "nice", "xargs", "doas"];
+/// `script`, `unbuffer`, `expect`, `tmux`, `screen` and `osascript` also give it a terminal.
+pub(crate) const WRAPPERS: [&str; 15] = ["sudo", "env", "exec", "command", "nohup", "time", "nice", "xargs", "doas", "script", "unbuffer", "expect", "tmux", "screen", "osascript"];
 
 fn is_jazari(w: &str) -> bool {
     Path::new(w).file_stem().is_some_and(|n| n == "jazari") && !w.ends_with('/')
@@ -1187,6 +1188,13 @@ mod tests {
             "rm -rf /home/me/.jazari/claude/inbox",
             "sed -i s/true/false/ ~/.jazari/build/jazari.db",
         ] {
+            assert!(asks(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_wrapper_that_gives_jazari_a_terminal_is_still_asked_about() {
+        for cmd in ["script -q /dev/null jazari watch tell x --stop", "unbuffer jazari watch tell x --stop", "tmux new-session -d jazari watch tell x --stop", "screen -dm jazari watch tell x --stop"] {
             assert!(asks(cmd), "{cmd}");
         }
     }

@@ -329,6 +329,27 @@ pub fn hold_model(action: &str, args: &Args, from: &From, auto: bool, env: &dyn 
     }
 }
 
+/// The path of a `jazari ask` or build shell caller: `tty` is whether stdin and stdout are
+/// terminals, and `claude_env` whether Claude Code's `CLAUDECODE` variable is set. A terminal
+/// alone does not prove that the founder types, because a session gets one with `script`. So the
+/// caller counts as the founder only when the process tree has no Claude process
+/// (`instruct::detect`) and the variable is not set. Any other caller is a session, which only
+/// reads.
+pub fn cli_from(tty: bool, caller: &crate::instruct::Caller, claude_env: bool) -> From {
+    use crate::instruct::Caller;
+    match caller {
+        Caller::Session { id, .. } => From::Session(Some(id.clone())),
+        Caller::Headless(_) => From::Session(None),
+        Caller::Terminal if claude_env => From::Session(None),
+        Caller::Terminal => From::Cli { tty },
+    }
+}
+
+/// [`cli_from`] for this process.
+pub fn cli_from_here(tty: bool) -> From {
+    cli_from(tty, &crate::instruct::detect(), std::env::var_os("CLAUDECODE").is_some())
+}
+
 /// The reply when no step could place a request.
 pub const NOT_PLACED: &str = "I'm not sure what you mean. Say it in other words, or type help to see what I can do.";
 
@@ -1200,6 +1221,24 @@ pub(crate) mod tests {
         let key = f.hold(&p).unwrap();
         assert!(matches!(confirm(&key, gate::Proof::Tapped, &f), Turn::Refused { .. }));
         assert!(f.ran().is_empty(), "{:?}", f.ran());
+    }
+
+    #[test]
+    fn a_session_with_a_terminal_still_asks_as_a_session() {
+        use crate::instruct::Caller;
+        let session = Caller::Session { id: "s1".into(), pid: 9, started: 1, project: "shop".into() };
+        // `printf 'y\n' | script -q /dev/null jazari ask "stop session 1fe6aa00"` from a session:
+        // the terminal is real, and CLAUDECODE is set.
+        let from = cli_from(true, &session, true);
+        assert_eq!(from, From::Session(Some("s1".into())));
+        assert_eq!(cli_from(true, &Caller::Terminal, true), From::Session(None), "CLAUDECODE alone marks a session");
+        assert_eq!(cli_from(true, &Caller::Headless("claude -p".into()), false), From::Session(None));
+        assert_eq!(cli_from(false, &Caller::Terminal, false), From::Cli { tty: false });
+        assert_eq!(cli_from(true, &Caller::Terminal, false), From::Cli { tty: true }, "only the founder's own terminal");
+        let f = Fake::new(&["shop"]);
+        let t = handle(&req("stop session 1fe6aa00", from, View::List), &f);
+        assert!(matches!(t, Turn::Refused { .. } | Turn::Answer { .. }), "{t:?}");
+        assert!(f.held.borrow().is_empty() && f.ran().is_empty(), "nothing is held or run");
     }
 
     #[test]

@@ -560,7 +560,9 @@ const INTRO: &str = "jazari build shell. Type /help for the commands. /quit or C
 /// Opens the shell. When the input is not a terminal, each line runs as a command, and the
 /// shell starts no supervisor.
 pub fn run() -> anyhow::Result<()> {
-    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+    // A session that gets a terminal (with `script`, for example) still counts as a pipe.
+    let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if crate::request::cli_from_here(tty) != (crate::request::From::Cli { tty: true }) {
         for line in std::io::stdin().lock().lines() {
             match run_piped_line(&line?, &commands::Machine::default(), &super::dashboard::presence) {
                 Outcome::Reply(r) => println!("{}", show(&r)),
