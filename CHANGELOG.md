@@ -73,14 +73,26 @@ GitHub release. Keep each bullet to one short line.
 - `jazari build checks <task> [--merged]` runs main's checks on a task's branch; `priority <task> <n>` reorders the queue with an audit entry
 - `task` and `idea` say when an open task of the same product looks the same
 - In the dashboard, "run the checks on #119" and "update the branch of #119" run on their own and report when done
+- A task report says when the task's branch is behind the base branch by N commits, and which files conflict with it
+- At the computer, jazari's chat can message, wake and stop your sessions: one `y` on a card acts on each session that the card lists, and the card shows the full text and marks text that came from a log or a report
+- The limits text in the Build view wraps to the box width, so the reason jazari would wait is no longer cut off
+- A waiting supervisor decides again within 5 seconds when you change a cap, the plan, a saved token or a product's mode, instead of sleeping until its old wake time
+- `jazari build service install supervisor` on a loaded service waits until the old one has exited, then loads the new one, instead of failing with "Bootstrap failed: 5"; a failed load leaves no service file behind; the restart after `jazari update` uses the same steps
+- Near the usage limit, sessions keep working; the note no longer makes every session stop and write a handoff
+- jazari asks for a handoff only when a session's context has 200,000 tokens left or fewer and heavy work is left
+- `jazari watch usage-guard --handoff-left <tokens>` sets that level
+- A session that the usage limit stopped is woken after the reset and goes on in the same session, also after the real limit
+- A session that got the usage note and then finished its work is not woken after the reset
+- A background watcher from an older jazari now restarts by itself after an update, so the wake after the reset works
+
+## 1.1.22 - 2026-12-07
+
 - At the usage block, jazari now refuses only heavy work: builds, test runs, installs, containers, new subagents and web research. Small steps go on until the handoff reserve; then only reading, searching and the handoff run
 - `jazari watch usage-guard --reserve <points>` sets the handoff reserve (default 1 point, plus 3 minutes of use at the current rate); also in Settings
 - A limit reset on claude.ai ends the usage block at the next status line report, and sessions that stopped at the limit go on without waiting for the old reset time
 - After you switch Claude accounts with /login, the dashboard and the usage guard drop the old account's usage limits within a second, without a restart
 - `jazari watch carry <session>` copies a session without its thinking and resumes it, after a switch to another Claude account; such a session gets a note with the command
 - `jazari watch status --format json` has a `note` field for each session
-- A task report says when the task's branch is behind the base branch by N commits, and which files conflict with it
-- At the computer, jazari's chat can message, wake and stop your sessions: one `y` on a card acts on each session that the card lists, and the card shows the full text and marks text that came from a log or a report
 
 ## 1.1.21 - 2026-12-06
 

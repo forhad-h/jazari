@@ -1,14 +1,21 @@
 //! What jazari does for a session that stopped at the Claude usage limit, after the window resets.
 //!
+//! Only a session that waits for the reset counts as stopped (see [`crate::usage_guard::Cause`]):
+//! the real limit or a refusal ended its turn, or it ended its turn after the usage note to wait
+//! for the reset. A session that got the note and finished its work is not stopped, and jazari
+//! leaves it alone.
+//!
 //! The background watcher chooses for each stopped session as soon as it waits at its prompt, and
-//! logs that choice ([`PLAN_EVENT`]), so the dashboard and the Build view show it before it happens:
-//! - The context is at or above the handoff warning and the session saved a handoff: jazari starts
-//!   a new session from that handoff, as `jazari build handoff resume <id>` does, and ends the old
-//!   one when "Handoff ends old session" is on ([`How::Fresh`]).
-//! - The context is at or above the handoff warning and no handoff is saved: the session goes on,
-//!   and its note asks it to write a handoff first ([`How::HandoffFirst`]).
-//! - Otherwise the session goes on with a short note ([`How::Continue`]). A saved handoff stays as
-//!   a fallback.
+//! logs that choice ([`PLAN_EVENT`]), so the dashboard and the Build view show it before it happens.
+//! The context is nearly full when it has [`crate::usage_guard::handoff_left`] tokens left or fewer
+//! (200,000 by default):
+//! - The context is nearly full and the session saved a handoff: jazari starts a new session from
+//!   that handoff, as `jazari build handoff resume <id>` does, and ends the old one when "Handoff
+//!   ends old session" is on ([`How::Fresh`]).
+//! - The context is nearly full and no handoff is saved: the session goes on, and its note asks it
+//!   to write a handoff first ([`How::HandoffFirst`]).
+//! - Otherwise the session goes on in place with a short prompt ([`How::Continue`]). A saved
+//!   handoff stays as a fallback.
 //!
 //! A fresh session does not wait for the reset when automatic switching is on and another saved
 //! Claude account can take work now: it starts at once on that account ([`Plan::account`]). A
@@ -58,15 +65,48 @@ impl How {
     }
 }
 
-/// Chooses how a stopped session goes on. `warning` is the handoff warning level from the
-/// settings (None when it is off), `handoff` the session's saved handoff, and `lead` whether the
-/// session leads an agent team.
-pub fn choose(context_pct: Option<f64>, warning: Option<u32>, handoff: Option<String>, lead: bool) -> How {
-    let near = matches!((context_pct, warning), (Some(pct), Some(w)) if pct >= w as f64);
-    match handoff {
-        Some(h) if near && !lead => How::Fresh(h),
+/// What the watcher knows about a stopped session when it chooses how the session goes on.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Facts {
+    /// How full the context is, in percent of the auto-compact point. Only the dashboard shows it.
+    pub context_pct: Option<f64>,
+    /// The tokens that the context has left before the auto-compact point.
+    pub context_left: Option<u64>,
+    /// The context is nearly full with this many tokens left or fewer: the setting
+    /// [`crate::usage_guard::handoff_left`].
+    pub handoff_left: u64,
+    /// The handoff that the session saved for the stop.
+    pub handoff: Option<String>,
+    /// The session leads an agent team.
+    pub lead: bool,
+}
+
+impl Facts {
+    /// Whether the context is nearly full. An unknown context is not: the session goes on in place.
+    pub fn low(&self) -> bool {
+        self.context_left.is_some_and(|left| left <= self.handoff_left)
+    }
+}
+
+/// The facts for session `id` and its stop, from its status line report or its transcript, the
+/// settings and the saved handoffs.
+pub fn facts(id: &str, transcript: Option<&Path>, lead: bool, stop: &LimitStop) -> Facts {
+    Facts {
+        context_pct: crate::context::pct_of(id, transcript),
+        context_left: crate::context::left_of(id, transcript),
+        handoff_left: crate::usage_guard::handoff_left(),
+        handoff: handoff_for(id, stop).map(|h| h.id),
+        lead,
+    }
+}
+
+/// Chooses how a stopped session goes on. Only a session whose context is nearly full starts
+/// fresh from its handoff, and never the lead of a team. Every other session goes on in place.
+pub fn choose(f: &Facts) -> How {
+    match &f.handoff {
+        Some(h) if f.low() && !f.lead => How::Fresh(h.clone()),
         Some(_) => How::Continue,
-        None if near => How::HandoffFirst,
+        None if f.low() => How::HandoffFirst,
         None => How::Continue,
     }
 }
@@ -358,18 +398,22 @@ mod tests {
     }
 
     #[test]
-    fn the_choice_follows_the_context_and_the_handoff() {
-        let h = || Some("20261205-101010-abcd1234".to_string());
-        assert_eq!(choose(Some(87.0), Some(80), h(), false), How::Fresh("20261205-101010-abcd1234".into()));
-        assert_eq!(choose(Some(80.0), Some(80), h(), false), How::Fresh("20261205-101010-abcd1234".into()), "at the level counts");
-        assert_eq!(choose(Some(79.0), Some(80), h(), false), How::Continue, "below it the handoff stays a fallback");
-        assert_eq!(choose(Some(87.0), Some(80), None, false), How::HandoffFirst);
-        assert_eq!(choose(Some(40.0), Some(80), None, false), How::Continue);
-        // The level comes from the settings: a lower warning changes the choice.
-        assert_eq!(choose(Some(60.0), Some(50), h(), false), How::Fresh("20261205-101010-abcd1234".into()));
-        assert_eq!(choose(Some(95.0), None, h(), false), How::Continue, "the warning off");
-        assert_eq!(choose(None, Some(80), h(), false), How::Continue, "the context unknown");
-        assert_eq!(choose(Some(95.0), Some(80), h(), true), How::Continue, "a team's lead goes on in place");
+    fn the_choice_follows_the_context_left_and_the_handoff() {
+        let h = Some("20261205-101010-abcd1234".to_string());
+        let f = |left: Option<u64>, handoff: Option<String>, lead: bool| Facts { context_pct: None, context_left: left, handoff_left: 200_000, handoff, lead };
+        let fresh = How::Fresh("20261205-101010-abcd1234".into());
+        // The real limit stopped a session with plenty of context: it goes on in place.
+        assert_eq!(choose(&f(Some(800_000), None, false)), How::Continue);
+        assert_eq!(choose(&f(Some(800_000), h.clone(), false)), How::Continue, "a saved handoff stays a fallback");
+        // The context is nearly full.
+        assert_eq!(choose(&f(Some(150_000), h.clone(), false)), fresh);
+        assert_eq!(choose(&f(Some(200_000), h.clone(), false)), fresh, "at the level counts");
+        assert_eq!(choose(&f(Some(200_001), h.clone(), false)), How::Continue);
+        assert_eq!(choose(&f(Some(150_000), None, false)), How::HandoffFirst);
+        // The level comes from the settings.
+        assert_eq!(choose(&Facts { handoff_left: 100_000, ..f(Some(150_000), h.clone(), false) }), How::Continue);
+        assert_eq!(choose(&f(None, h.clone(), false)), How::Continue, "the context unknown");
+        assert_eq!(choose(&f(Some(50_000), h, true)), How::Continue, "a team's lead goes on in place");
     }
 
     #[test]

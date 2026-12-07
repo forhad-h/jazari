@@ -145,6 +145,11 @@ impl Desk {
         })
     }
 
+    /// Puts this setting into the `jazari` settings object, at the key that [`settings`] reads.
+    pub fn write_to(&self, j: &mut Value) {
+        j[SETTINGS_KEY] = self.settings_json();
+    }
+
     fn day_of(&self, t: f64) -> i64 {
         ((t + f64::from(self.offset) * 60.0) / DAY).floor() as i64
     }
@@ -654,7 +659,7 @@ pub fn set_for_tests(desk: Desk) {
 
 pub fn save(desk: &Desk) -> anyhow::Result<()> {
     let mut j = super::limits::jazari_settings();
-    j[SETTINGS_KEY] = desk.settings_json();
+    desk.write_to(&mut j);
     crate::settings::set("jazari", j)
 }
 

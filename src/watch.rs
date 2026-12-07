@@ -79,8 +79,7 @@ type Halted = Box<dyn FnMut(&str, &Reading)>;
 type Interrupt = Box<dyn FnMut(u32, &str) -> bool>;
 type Resume = Box<dyn FnMut(&str, &crate::usage_guard::LimitStop, Option<f64>) -> crate::channel::Woke>;
 type Resumed = Box<dyn FnMut(&str, &crate::usage_guard::LimitStop, &str, Option<&str>)>;
-type Context = Box<dyn FnMut(&Live) -> Option<f64>>;
-type HandoffFor = Box<dyn FnMut(&Live, &crate::usage_guard::LimitStop) -> Option<String>>;
+type Facts = Box<dyn FnMut(&Live, &crate::usage_guard::LimitStop) -> crate::after_reset::Facts>;
 type Planned = Box<dyn FnMut(&str, &crate::after_reset::Plan)>;
 type Fresh = Box<dyn FnMut(&str, &str, Option<&str>) -> bool>;
 
@@ -127,12 +126,9 @@ pub struct Env {
     /// Records what became of a stop: `sent`, `fresh` (with the handoff), `teammate` or
     /// `unreachable`.
     pub resumed: Resumed,
-    /// The handoff warning level from the settings; None when it is off.
-    pub handoff_warning: Box<dyn FnMut() -> Option<u32>>,
-    /// How full the session's context is, in percent of the auto-compact point.
-    pub context: Context,
-    /// The id of the handoff that the session saved for the stop.
-    pub handoff: HandoffFor,
+    /// What the plan for a stop depends on: the session's context, the handoff level from the
+    /// settings and the handoff that the session saved for the stop.
+    pub facts: Facts,
     /// Records the plan for the dashboard.
     pub planned: Planned,
     /// Starts a new session from the handoff, on the saved account when one is given, and ends the
@@ -301,10 +297,10 @@ impl Watcher {
         let plan = if (env.is_teammate)(s) {
             None
         } else {
-            let context_pct = (env.context)(s);
-            let how = crate::after_reset::choose(context_pct, (env.handoff_warning)(), (env.handoff)(s, stop), s.lead);
+            let facts = (env.facts)(s, stop);
+            let how = crate::after_reset::choose(&facts);
             let account = if matches!(how, crate::after_reset::How::Fresh(_)) { (env.account)() } else { None };
-            Some(crate::after_reset::Plan { stop: *stop, how, context_pct, account })
+            Some(crate::after_reset::Plan { stop: *stop, how, context_pct: facts.context_pct, account })
         };
         if let Some(p) = plan.as_ref().filter(|p| s.plan.as_ref() != Some(*p)) {
             (env.planned)(&s.id, p);
@@ -656,9 +652,7 @@ impl Env {
             }),
             resume: Box::new(resume_session),
             resumed: Box::new(crate::usage_guard::log_resumed),
-            handoff_warning: Box::new(crate::settings::context_warning),
-            context: Box::new(|s| crate::context::pct_of(&s.id, s.transcript.as_deref())),
-            handoff: Box::new(|s, stop| crate::after_reset::handoff_for(&s.id, stop).map(|h| h.id)),
+            facts: Box::new(|s, stop| crate::after_reset::facts(&s.id, s.transcript.as_deref(), s.lead, stop)),
             planned: Box::new(crate::after_reset::log_plan),
             fresh: Box::new(crate::after_reset::start_fresh),
             account: Box::new(crate::after_reset::usable_account),
@@ -717,11 +711,30 @@ pub fn run() -> anyhow::Result<()> {
     let mut env = Env::real();
     let mut w = Watcher::default();
     let mut carry = crate::carry::Watch::default();
+    let exe = std::env::current_exe().ok();
+    let built = exe.as_deref().and_then(binary_stamp);
     while w.tick(&mut env) {
         carry.tick(crate::now());
         std::thread::sleep(EVERY);
+        // After an update, the next hook starts the watcher again from the new binary.
+        if replaced(built, exe.as_deref().and_then(binary_stamp)) {
+            break;
+        }
     }
     Ok(())
+}
+
+/// The modified time and the size of the binary at `path`.
+fn binary_stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+/// Whether the binary changed since the watcher started. A watcher runs as long as any session
+/// runs, so without this check it would keep the code of the version that started it. A binary
+/// that can't be read now (in the middle of an update) is no change yet.
+fn replaced(started: Option<(std::time::SystemTime, u64)>, now: Option<(std::time::SystemTime, u64)>) -> bool {
+    matches!((started, now), (Some(a), Some(b)) if a != b)
 }
 
 /// What `jazari watch disk` shows about the watcher.
@@ -789,9 +802,9 @@ mod tests {
         usage: Rc<RefCell<Option<crate::model::StatusSnapshot>>>,
         /// What a wake-up does.
         woke: Rc<Cell<crate::channel::Woke>>,
-        /// The handoff warning from the settings.
-        warning: Rc<Cell<Option<u32>>>,
-        /// Each session's context percent.
+        /// The handoff level from the settings: tokens of context left.
+        handoff_left: Rc<Cell<u64>>,
+        /// Each session's context percent, of a 1,000,000-token window.
         context: Rc<RefCell<std::collections::HashMap<String, f64>>>,
         /// Each session's saved handoff.
         saved: Rc<RefCell<std::collections::HashMap<String, String>>>,
@@ -814,7 +827,7 @@ mod tests {
             resume_level: Rc::new(Cell::new(Some(90))),
             usage: Rc::new(RefCell::new(None)),
             woke: Rc::new(Cell::new(crate::channel::Woke::Sent)),
-            warning: Rc::new(Cell::new(Some(80))),
+            handoff_left: Rc::new(Cell::new(200_000)),
             context: Rc::new(RefCell::new(std::collections::HashMap::new())),
             saved: Rc::new(RefCell::new(std::collections::HashMap::new())),
             fresh_ok: Rc::new(Cell::new(true)),
@@ -822,7 +835,7 @@ mod tests {
             builder: Rc::new(Cell::new(0)),
         };
         let builder = f.builder.clone();
-        let (warning, context, saved, fresh_ok, account) = (f.warning.clone(), f.context.clone(), f.saved.clone(), f.fresh_ok.clone(), f.account.clone());
+        let (handoff_left, context, saved, fresh_ok, account) = (f.handoff_left.clone(), f.context.clone(), f.saved.clone(), f.fresh_ok.clone(), f.account.clone());
         let (s9, s10) = (f.seen.clone(), f.seen.clone());
         let p = f.pressure.clone();
         let (level, usage, woke, s7, s8) = (f.resume_level.clone(), f.usage.clone(), f.woke.clone(), f.seen.clone(), f.seen.clone());
@@ -872,9 +885,16 @@ mod tests {
                     seen.handoffs.push(handoff.map(String::from));
                 }
             }),
-            handoff_warning: Box::new(move || warning.get()),
-            context: Box::new(move |s| context.borrow().get(&s.id).copied()),
-            handoff: Box::new(move |s, _| saved.borrow().get(&s.id).cloned()),
+            facts: Box::new(move |s, _| {
+                let pct = context.borrow().get(&s.id).copied();
+                crate::after_reset::Facts {
+                    context_pct: pct,
+                    context_left: pct.map(|p| ((100.0 - p) * 10_000.0) as u64),
+                    handoff_left: handoff_left.get(),
+                    handoff: saved.borrow().get(&s.id).cloned(),
+                    lead: s.lead,
+                }
+            }),
             planned: Box::new(move |id, p| s9.borrow_mut().planned.push((id.to_string(), p.describe(id)))),
             fresh: Box::new(move |id, h, account| {
                 if fresh_ok.get() {
@@ -898,6 +918,17 @@ mod tests {
         f.sessions.borrow_mut().push(live("s1", Some(10)));
         w.tick(&mut env);
         assert_eq!(f.builder.get(), 1);
+    }
+
+    #[test]
+    fn the_watcher_stops_after_its_binary_changed() {
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1000);
+        let later = t + std::time::Duration::from_secs(60);
+        assert!(!replaced(Some((t, 10)), Some((t, 10))));
+        assert!(replaced(Some((t, 10)), Some((later, 10))), "a newer binary");
+        assert!(replaced(Some((t, 10)), Some((t, 11))), "another size");
+        assert!(!replaced(Some((t, 10)), None), "in the middle of an update");
+        assert!(!replaced(None, Some((t, 10))));
     }
 
     fn live(id: &str, pid: Option<u32>) -> Live {
@@ -1022,10 +1053,10 @@ mod tests {
     }
 
     #[test]
-    fn the_handoff_warning_from_the_settings_decides_and_a_team_lead_stays() {
+    fn the_handoff_level_from_the_settings_decides_and_a_team_lead_stays() {
         let (f, mut env) = fake(temp("resume-level").join("ballast"));
         let reset = 10_000.0;
-        f.warning.set(Some(90));
+        f.handoff_left.set(100_000);
         let lead = Live { lead: true, ..stopped("lead", reset) };
         f.sessions.borrow_mut().extend([stopped("s1", reset), lead]);
         f.context.borrow_mut().extend([("s1".to_string(), 87.0), ("lead".to_string(), 95.0)]);
@@ -1034,7 +1065,7 @@ mod tests {
         f.now.set(reset + 120.0);
         w.tick(&mut env);
         let seen = f.seen.borrow();
-        assert!(seen.fresh.is_empty(), "87% is below a 90% warning, and a lead keeps its team");
+        assert!(seen.fresh.is_empty(), "130,000 tokens left is more than the level, and a lead keeps its team");
         let mut woken = seen.woken.clone();
         woken.sort();
         assert_eq!(woken, ["lead", "s1"]);

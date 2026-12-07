@@ -69,10 +69,23 @@ count, so the old account's usage does not hold the new account. A report with n
 only when their reset times are less than 1 minute apart. After you switch accounts, the next
 status line report of any session replaces the old figures.
 
-At **90%** of either window, jazari tells each session once to finish the current step and write a
-handoff with `jazari build handoff --no-launch`. This command saves the handoff and prints the
-`jazari build handoff resume <id>` command, so the work can go on after the reset or on another
-account. A session is warned again only for a new window, or after the usage dropped below the level.
+At **90%** of either window, each session gets a note from jazari once. The note says that the
+session keeps working on its task. It does not stop and it does not write a handoff because of the
+limit. If the limit stops the session later, jazari wakes it after the reset, and it continues in
+the same session. A session gets the note again only for a new window, or after the usage dropped
+below the level.
+
+A handoff is useful only for a session that could not do much more work after the reset. So the
+note asks for a handoff only when both of these are true:
+
+- The session's own context has **200,000 tokens** left or fewer before the auto-compact point.
+- Heavy work is left. The session decides this itself.
+
+Then the session writes a handoff with `jazari build handoff --no-launch`. Its last message says
+that the work waits for the usage reset. This command saves the handoff and prints the
+`jazari build handoff resume <id>` command. After the reset, jazari starts a fresh session from
+the handoff. When only small steps are left, the session finishes them in place.
+`jazari watch usage-guard --handoff-left <tokens>` changes the 200,000 tokens.
 
 At **98%** (the block level), jazari refuses only heavy work. So a session can finish the step that
 it is on, and it does not stop with the work half done. Heavy work is:
@@ -88,7 +101,9 @@ it is on, and it does not stop with the work half done. Heavy work is:
 Every other call is a small step and still runs: reading, searching, editing files, git and short
 shell commands. An unknown command counts as a small step. Text in quotes and in here-documents
 does not count, so `git commit -m "make the tests pass"` is a small step. The refusal names the
-window and its reset time. It says that small steps can go on, and then asks for the handoff.
+window and its reset time. It says that small steps can go on. If the rest of the work needs the
+refused call, the session stops and says that the work waits for the usage reset. jazari wakes it
+after the reset. A session whose context is nearly full writes a handoff before it stops.
 
 When only the **handoff reserve** is left, jazari refuses every tool call except the ones that the
 context block allows. These are reading, searching, `git status|diff|log`, jazari's own read
@@ -99,8 +114,10 @@ starts at 98.7%. At 1 point a minute it starts at once at the block level. When 
 measure the rate, the reserve starts at 99%. For example, the rate is unknown right after the
 first reading of a window. The reserve never starts before the block level.
 
-The refusal in the reserve names the window and its reset time. It also says how to go on: wait for
-the reset, or switch to another account with `/login`. Subagents are refused in both stages,
+The reserve keeps the last part of the window for sessions that must write a handoff. The refusal
+in the reserve names the window and its reset time, and it asks the session to stop now. A session
+with enough context stops without a handoff, and jazari wakes it after the reset. A session whose
+context is nearly full writes its handoff first. Subagents are refused in both stages,
 because they use the same account. At the block level, a subagent is told to finish with small
 steps and report to the main agent. In the reserve, it is told to stop at once. The block never
 applies after the window resets.
@@ -139,27 +156,32 @@ jazari watch usage-guard --warn 85    # warn at 85% instead of 90%
 jazari watch usage-guard --block 95   # refuse heavy work at 95% instead of 98%
 jazari watch usage-guard --block off  # never refuse tool calls; only warn
 jazari watch usage-guard --reserve 3  # keep 3 points instead of 1 for the handoff
+jazari watch usage-guard --handoff-left 150000  # ask for a handoff only with 150,000 tokens of context left or fewer
 ```
 
 The table output says which stage is on now. The JSON output has `stage` (`open`,
-`no_heavy_work` or `handoff_only`), `reserve_points`, and `pct_per_min` for each window (`null`
-when the rate is unknown).
+`no_heavy_work` or `handoff_only`), `reserve_points`, `handoff_left_tokens`, and `pct_per_min` for
+each window (`null` when the rate is unknown). In settings.json the handoff level is the key
+`usage_handoff_left`.
 
-A session that runs `--warn`, `--block` or `--reserve` is asked for your yes first. In the Settings view, a
+A session that runs `--warn`, `--block`, `--reserve` or `--handoff-left` is asked for your yes first. In the Settings view, a
 later level or `off` asks for Touch ID or your password.
 
 ### Going on after the reset
 
 A session that stopped at the usage limit continues by itself after the reset. jazari counts a
-session as stopped at the limit in these cases:
+session as stopped at the limit only in this case: its turn ended, and it waits at its prompt.
+Before that, a cause from this table happened:
 
-1. The warning note reached the main agent, or the block refused one of its tool calls in the
-   handoff reserve.
-2. After that, the turn ended with a Stop, and the session waits at its prompt.
+| Cause | When it counts |
+|---|---|
+| `limit` | The real usage limit ended the turn. Claude Code runs the `StopFailure` hook with the error `rate_limit`, and a window is at the warning level or above. |
+| `reserve` | The block refused a tool call of the main agent in the handoff reserve. |
+| `hold` | The block refused a heavy call of the main agent, and then the turn ended. The work needed the call, so the session waits for the reset. |
+| `note` | The main agent got the note, and then the turn ended. The last reply mentions the usage limit, the reset or a handoff. A handoff that the session saved after the note counts too. |
 
-A heavy call that the block refused before the reserve does not count. The session can go on with
-small steps, and it can finish its work before the reset. If jazari counted that refusal, it could
-wake a session after the reset that did not wait for the reset.
+A session that got the note and then finished its work does not count. jazari does not wake it.
+Each stop is a `JazariUsageStop` line in the hook log, with its `cause`.
 
 The background watcher (`jazari guard`) checks these sessions every 20 seconds. The first
 `SessionStart` hook starts the watcher, and every Stop hook starts it again if it is not running.
@@ -181,15 +203,16 @@ As soon as a session waits at its prompt, jazari chooses what it will do after t
 
 | The session | After the reset |
 |---|---|
-| Its context is at the handoff warning or above, and it saved a handoff for this stop | jazari starts a fresh session from the handoff, as `jazari build handoff resume <id>` does. The old session ends when "Handoff ends old session" is on. |
-| Its context is at the handoff warning or above, and it saved no handoff | The session continues. Its note asks it to write a handoff first. |
-| Any other case | The session continues. A saved handoff stays as a fallback. |
+| Its context is nearly full, and it saved a handoff for this stop | jazari starts a fresh session from the handoff, as `jazari build handoff resume <id>` does. The old session ends when "Handoff ends old session" is on. |
+| Its context is nearly full, and it saved no handoff | The session continues. Its note asks it to write a handoff first. |
+| Any other case | The session continues in the same session. A saved handoff stays as a fallback. |
 
-The handoff warning is the "Handoff warning" level in the Settings view. It is 80% by default,
-and `jazari watch context --warn <pct>` changes it. A handoff counts for the stop when the session saved
-it at most 10 minutes before the stop, or later. The usage warning asks the session to save one
-with `jazari build handoff --no-launch`. The lead of an agent team always continues in the same
-session. A fresh session would leave its teammates without a lead.
+The context is nearly full when it has 200,000 tokens or fewer left before the auto-compact
+point. The same level decides when the usage note asks for a handoff, and
+`jazari watch usage-guard --handoff-left <tokens>` changes it. When jazari cannot read the
+context, the session continues in place. A handoff counts for the stop when the session saved it
+at most 10 minutes before the stop, or later. The lead of an agent team always continues in the
+same session. A fresh session would leave its teammates without a lead.
 
 A fresh session can also start before the reset, on another saved Claude account. This happens
 only when all of these are true:
@@ -219,11 +242,12 @@ The fresh session opens in a new terminal, in the same way as after `jazari buil
 list of terminals is at the end of this section. If no terminal opens, jazari tells the old
 session to continue instead.
 
-To tell a session to go on, jazari sends it one short line through Claude Code's cross-session
-socket. This line starts a new turn and asks for any tool call. At that tool call, the guard hook adds jazari's
-note: "The usage limit has reset (5-hour window, 2:10pm). Go on with the work from where you
-stopped; your handoff note has the next step." The note is dropped if no tool call or prompt takes
-it within 1 hour.
+To tell a session to go on, jazari sends it one short prompt through Claude Code's cross-session
+socket: "jazari: the Claude usage limit has reset. Go on with your work from where you stopped."
+The guard hook adds jazari's note to this prompt: "The usage limit has reset (5-hour window,
+2:10pm). Go on with the work in this session, from where you stopped. You need no handoff for
+this. If the work is already done, say so in one line and stop." The note is dropped if no tool
+call or prompt takes it within 1 hour.
 
 jazari sends one message per stop. If the session stops at the limit again, that is a new stop.
 jazari does not resume a session in these cases:
@@ -248,6 +272,22 @@ jazari watch usage-guard --resume on    # the default
 The Settings view has the same switch: "Resume after the reset". In settings.json the key is
 `usage_resume`. Each wake-up, fresh session and cancel is in the action log
 (`jazari watch actions`).
+
+To check by hand what jazari did for a session, read its lines in the hook log:
+
+```sh
+grep -E '"JazariUsage(Stop|Plan|Resumed)"' ~/.jazari/claude/events.jsonl | grep <session id>
+```
+
+- `JazariUsageStop`: the session stopped at the limit. `cause` says why: `limit`, `reserve`,
+  `hold` or `note`.
+- `JazariUsagePlan`: what jazari will do after the reset. `how` is `continue`, `handoff_first`
+  or `fresh`.
+- `JazariUsageResumed`: what jazari did. `outcome` is `sent` (woken in place), `fresh`,
+  `teammate`, `unreachable` or `cancelled`.
+
+The background watcher runs the code of the jazari binary that started it. After `jazari update`
+it exits at its next check, and the next hook of any session starts it again from the new binary.
 
 `jazari build handoff` saves the prompt and opens a new terminal. The terminal starts `claude` with
 the prompt, in the session's folder. It tries these options in order:

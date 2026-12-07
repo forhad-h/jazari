@@ -69,6 +69,10 @@ A product name that does not exist gets the list of products, for example:
 `status`, `new`, `idea`, `task`, `job` and `retry` say so. To start it, run `jazari build supervisor`.
 To start it at login, run `jazari build service install supervisor`. `S` in the Build view also starts
 and stops it. See "Starting the supervisor from the Build view".
+Running `jazari build service install supervisor` again is safe. If the service is loaded, jazari unloads it,
+waits until it has exited (up to 150 seconds, because it finishes its task first), and loads the new one. If it
+can't load it, jazari removes the service file, says that no supervisor runs, and names the command to try
+again. It refuses to install while a supervisor that you started by hand runs, because only one can run.
 
 In a terminal, `jazari build supervisor` shows a status line under its messages. The line has a spinner and
 the task that runs now. When no task runs, it says why the supervisor waits. It also shows how long
@@ -539,6 +543,10 @@ jazari build limits --clear                    # remove all caps
   can go past a token cap, and the next task waits. The audit record gets `budget.overshoot` with the numbers.
 - When a cap stops work, the sleep reason names that cap. For example: "5-hour usage is 41%, and your 5-hour cap
   is 40%".
+- A sleeping supervisor decides again at once when you change a cap, the plan, a saved token or a product's
+  mode, from the CLI, the dashboard or Telegram. It compares those settings every 5 seconds and writes
+  `Settings changed: deciding again.` to its log. A queue that was idle because of the old caps starts without
+  waiting for the old wake time.
 
 **Desk hours.** Desk hours keep your own Claude account free for you while you work at the desk. They
 are off until you turn them on.
