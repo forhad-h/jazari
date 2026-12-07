@@ -851,9 +851,11 @@ pub fn run_tell(a: TellArgs) -> anyhow::Result<()> {
         request_stop(&s.id)?;
         println!("{name} stops before its next tool call; `claude --resume {}` continues it.", s.id);
     } else {
-        // A session that messages another session: the loop and repeat limits. The sender is found
-        // from the process tree, so a session can't pass as another one.
-        if let crate::instruct::Caller::Session { id: from, .. } = crate::instruct::detect() {
+        // The loop and repeat limits apply to every caller of this command. The dashboard sends
+        // its messages in its own process, so they don't come here. The sender is found from the
+        // process tree, so a session can't pass as another one.
+        {
+            let from = tell_sender(&crate::instruct::detect());
             let store = crate::jazari::store::Store::open(&crate::jazari::dir().join("jazari.db"))?;
             let mut attention = |s: &str, text: &str| log(json!({ "ts": crate::now(), "session_id": s, "hook_event_name": SAID_EVENT, "message": text, "attention": true }));
             if let Some(why) = tell_limit(&store, &from, &s.id, &a.message.join(" "), crate::now(), &mut attention)? {
@@ -895,6 +897,16 @@ pub const TELL_PER_SENDER: i64 = 30;
 pub const TELL_PER_TARGET: i64 = 10;
 /// How long the same text from a session to the same session is refused: 60 minutes.
 pub const TELL_REPEAT_SECS: f64 = 3600.0;
+
+/// The sender that the limits of `jazari watch tell` count: a session by its id. A caller with no
+/// session can still be one, such as a session that set jazari's run marker or that detached from
+/// its parent. So every such caller is limited too, and all of them count as one sender.
+fn tell_sender(caller: &crate::instruct::Caller) -> String {
+    match caller {
+        crate::instruct::Caller::Session { id, .. } => id.clone(),
+        _ => "not-a-session".into(),
+    }
+}
 
 /// The loop and repeat limits for a message from the session `from` to the session `to`: the
 /// reason it is refused, or None after it was counted. When a limit is reached, messages to `to`
@@ -1086,6 +1098,16 @@ mod tests {
         let marks = marks.borrow();
         assert_eq!(marks.iter().filter(|(id, _)| id == "e").count(), 1, "one mark per halt: {marks:?}");
         assert_eq!(marks.iter().filter(|(id, _)| id == "g").count(), 1, "{marks:?}");
+    }
+
+    #[test]
+    fn the_tell_limits_count_every_caller_and_unknown_callers_together() {
+        use crate::instruct::Caller;
+        let session = Caller::Session { id: "s1".into(), pid: 9, started: 1, project: "shop".into() };
+        assert_eq!(tell_sender(&session), "s1");
+        // A session that set jazari's run marker counts as headless, and one that detached from
+        // its parent can count as a terminal. Both are limited, and counted as one sender.
+        assert_eq!(tell_sender(&Caller::Terminal), tell_sender(&Caller::Headless("x".into())));
     }
 
     #[test]
