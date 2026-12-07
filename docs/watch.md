@@ -153,7 +153,10 @@ The input field stays at the bottom. `↑↓` scroll by one line, `shift+↑↓`
 wheel scrolls too. `esc` with an empty field closes it. The conversation stays until you quit the
 dashboard.
 
-A question, such as "how do I connect a Telegram bot?", gets its answer from jazari's own docs.
+A question about jazari's work, such as "why is #119 blocked?", goes to the chat. It reads the
+state of the work and answers with numbered questions (see [The chat](control.md)).
+
+A question about how to use jazari, such as "how do I connect a Telegram bot?", gets its answer from jazari's own docs.
 jazari finds the parts of the docs that match. Claude Code (`claude`) answers from those parts
 only, and it takes your earlier questions into account. Each question is one `claude -p` run with
 no tools and no saved session, so the run does not show in the session list.
@@ -360,7 +363,7 @@ four parts, always in this order:
 3. A numbered "Waiting for you" list. It has the permission prompt or the question that waits. It
    also has the questions that the last reply ends with.
 4. How to go on. After a usage stop, it shows the reset time and says that jazari wakes the session
-   by itself. For a handoff, it shows the `resume` command of jazari with the id of the handoff.
+   by itself. For a handoff, it shows the command `jazari resume <id>` with the id of the handoff.
 
 The summary shows in four places:
 

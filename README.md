@@ -87,6 +87,10 @@ Type what you want in the input field at the bottom of every window, in your own
 example: `stop this`, `pause the build work for 2h`, `usage` or `how do I connect Telegram?`. jazari finds
 the action, asks for each missing detail, and asks before it changes anything.
 
+A question such as `why is #119 blocked?` goes to jazari's chat. It reads the state of the work,
+answers with the cause, and asks numbered questions that you answer with `1 yes 2 no`. It works
+in every window, in Telegram and with `jazari ask`. See [docs/control.md](docs/control.md).
+
 | Key | What it does |
 |---|---|
 | `enter` | send the request. With an empty field: open the selected session's screen |
@@ -110,6 +114,7 @@ such as `u`, `B` and `D`, are now requests, such as `usage` or `build`. The full
 | [docs/watch.md](docs/watch.md) | The dashboard, keys, alerts, updates, context and usage limits, messages to sessions |
 | [docs/guards.md](docs/guards.md) | Handoff warning, disk and memory guards, disk cleanup, command check, safety net |
 | [docs/build.md](docs/build.md) | `jazari build`: products, tasks, roles, the Build view and the team rows |
+| [docs/control.md](docs/control.md) | The chat: questions, numbered answers, notes, fixes that need no tap, and what Telegram can do |
 | [docs/telegram.md](docs/telegram.md) | Telegram bot and background services |
 | [docs/skills.md](docs/skills.md) | Skills, and prompts and skills for each project |
 | [docs/usage-history.md](docs/usage-history.md) | Usage history, retention, export, import and reports |

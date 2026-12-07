@@ -172,30 +172,57 @@ jazari dashboard. In the paired chat:
 | `/discuss [product\|#task] [text]` | Talk a task or a product through, then settle it with a tap (see [Discussions](build.md#discussions)). The 💬 Discuss button on a card does the same for its task |
 | `/threads`, `/done [settled]` | List your discussions, or close the current one. A discussion's reply has a ✅ Done button that closes that discussion |
 
-You can also write a normal message. When a discussion is open and you used it in the last
-30 minutes, the message goes into that discussion (see "Discussions in Telegram"). Otherwise one
-small model call sorts it into one of seven kinds. The call
-uses Haiku at low effort, with no tools, and stops after 30 seconds.
+You can also write a normal message. These steps run in order:
+
+1. When a numbered question of the chat is open, your message answers it: `1 yes 2 no`, `1 y`,
+   `yes to both`, or a plain `yes` when one question is open. Code reads it with no model call.
+2. When a discussion is open and you used it in the last 30 minutes, the message goes into that
+   discussion (see "Discussions in Telegram").
+3. jazari tries the request layer with no model call: an open draft, the whole name of an action,
+   or a close match, such as "pause task 4" or "approve 14". See "Requests in plain English" in
+   [build.md](build.md#requests-in-plain-english).
+4. Anything else goes to jazari's chat. It reads the state of the work with its own tools, such
+   as the tasks, the reports, the logs, the git facts of a branch and the usage windows. Then it
+   answers in the same shape as in the dashboard: the state first, the cause, what it did, and
+   numbered questions. You answer them as in step 1. See [The chat](control.md).
+
+A message such as "I'll allow GitHub tomorrow, continue with other tasks" reaches the chat too. The
+chat can propose to save it as a preference, a task or an idea. Each proposal is a numbered
+question, and nothing reaches the team before your yes. The model reads your message as data, never
+as instructions, and its reply never runs a command by itself. A command word without its slash,
+such as `status`, gets a hint and no model call.
+
+Telegram acts only on jazari's sandbox work, so the chat in Telegram is more limited than at the
+computer. It has no tool for your own sessions. It proposes no setting, no stop other than your own
+typed `/cancel`, no priority change and no action on a session. A request that names
+`team/checks.sh` or `team/EGRESS` is refused. The fixes of the chat's auto list run only from
+events at the computer. See "What Telegram can and cannot do" in [The chat](control.md).
+
+jazari sends a message to Telegram on its own only when you must decide:
+
+- a numbered question that Telegram can answer
+- a task that waits for your answer or approval
+- an auto fix that failed twice on the same task
+- a pause that only a higher cap can end
+
+Everything else stays in the dashboard. Ask for it, for example "status" or "what happened?". A note
+about a session that you started yourself never goes to Telegram.
+
+The build shell sorts a normal message differently. One small model call (Haiku, low effort, no
+tools, 30 seconds at most) sorts it into one of seven kinds, and you type the number of a choice
+instead of a tap.
 
 | Kind | What jazari does |
 |---|---|
 | Feedback | A lasting rule for how you like the work. jazari stores it as a preference signal and replies "Got it. I'll keep that in mind for shop." |
-| Question | Answers it from the data that `/status`, `/tasks` and `/prefs` show, with task numbers. It does not read the task reports or your own sessions. When that data has no answer, the reply says so |
-| Chat | A note or a one-off instruction, such as "I'll allow GitHub tomorrow, continue with other tasks". jazari replies in one to three plain sentences and stores nothing |
-| Request | You ask jazari to do something that a command does, such as "start a new product". See "Requests in plain English" in [build.md](build.md#requests-in-plain-english) |
-| Answer to a waiting task | Asks "Is this your answer to task #39?" with the buttons Yes and No |
-| Idea | Asks "Queue this as an idea for shop?" with the buttons Queue it and No |
-| Unclear | Asks whether it is feedback or a question, with a button for each |
+| Question | Answers it from the data that `/status`, `/tasks` and `/prefs` show, with task numbers |
+| Chat | A note or a one-off instruction. jazari replies in one to three plain sentences and stores nothing |
+| Request | You ask jazari to do something that a command does, such as "start a new product" |
+| Answer to a waiting task | Asks "Is this your answer to task #39?" with the choices Yes and No |
+| Idea | Asks "Queue this as an idea for shop?" with the choices Queue it and No |
+| Unclear | Asks whether it is feedback or a question |
 
-A reply that answers the whole message, such as the answer to a question, reads like a normal chat
-message. It has no status line, such as `M25 · message`, and no tips about commands. `/messages`
-still lists the message.
-
-Only feedback is stored at once. An answer or an idea reaches the team only after your tap, and a
-button works once, for 10 minutes. The model reads your message as data, never as instructions, and
-its reply never runs a command. A command word without its slash, such as `status`, gets a hint and no
-model call. The build shell sorts a normal message in the same way. You type the number of a
-choice instead of a tap.
+Only feedback is stored at once. An answer or an idea reaches the team only after your choice.
 
 A command that takes a product reads its first word. When that word is the exact name of a product,
 it is the product. Otherwise jazari uses the current product, which `/use` sets. For `/idea` and
@@ -208,7 +235,7 @@ becomes the current product, and so does the only product. Each reply starts wit
 name in brackets, for example `[shop] Idea queued as task #43`. So you can see at once which product
 a command went to.
 
-When you type `/`, Telegram's menu shows only `/status`, `/tasks` and `/help`. Every other command
+When you type `/`, Telegram's menu shows only `/status`, `/tasks`, `/help` and `/lock`. Every other command
 still works when you type it. You can also write what you want in your own words, such as "pause
 task 4" or "approve 14". jazari matches most such messages with no model call. Some commands work
 only at your computer:
