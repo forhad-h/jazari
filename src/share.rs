@@ -1257,7 +1257,7 @@ mod tests {
         let s = acme();
         let program = fake(&dir, &answer("  I planned and shipped an invoice parser,\nusing users and projects data. "));
         let d = draft_with(&s, &program, Duration::from_secs(10), &never());
-        assert_eq!(d, Draft::line("I planned and shipped an invoice parser, using users and projects data."));
+        assert_eq!(d, Draft::line("I planned and shipped an invoice parser, using users and projects data."), "the fake claude did not run cleanly");
         let args = std::fs::read_to_string(dir.join("args")).unwrap();
         let args: Vec<&str> = args.lines().collect();
         assert_eq!(&args[..11], ["-p", "--safe-mode", "--no-session-persistence", "--tools", "", "--model", "haiku", "--output-format", "stream-json", "--verbose", "--system-prompt"]);

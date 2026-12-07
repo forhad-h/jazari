@@ -771,6 +771,19 @@ fn merge_live(indexed: &DayTotals, all_time: i64, day: &str, live: &HashMap<(Str
     (indexed.values().sum::<i64>() + extra, all_time + extra)
 }
 
+/// What a new [`App`] starts from, so a test can give it nothing of this machine's.
+struct Sources {
+    sessions: HashMap<String, Session>,
+    hooks_installed: bool,
+    compact_window: Option<u64>,
+    alerts_on: bool,
+    mouse_wheel: bool,
+    log: JsonlTail,
+    account: crate::account::Watcher,
+    update_rx: std::sync::mpsc::Receiver<crate::update::Notice>,
+    clean_hint_rx: Option<std::sync::mpsc::Receiver<u64>>,
+}
+
 impl App {
     fn new() -> Self {
         let dir = crate::claude_data_dir();
@@ -784,9 +797,48 @@ impl App {
         }
         let hooks_installed = std::fs::read_to_string(crate::claude_dir().join("settings.json"))
             .is_ok_and(|s| s.contains("jazari") && s.contains(" hook"));
+        Self::assemble(Sources {
+            sessions,
+            hooks_installed,
+            compact_window: crate::model::auto_compact_window(),
+            alerts_on: crate::settings::alerts(),
+            mouse_wheel: crate::settings::mouse_wheel(),
+            log: JsonlTail::new(dir.join("events.jsonl")),
+            account: crate::account::Watcher::new(crate::account::config_path()),
+            update_rx: crate::update::background(),
+            clean_hint_rx: crate::clean::daily_scan(),
+        })
+    }
+
+    /// An app that reads nothing from this machine: no sessions, no settings, no account file, no
+    /// update check, no store. Tests build their app from here.
+    #[cfg(test)]
+    fn for_tests() -> Self {
+        Self::for_tests_in(&std::env::temp_dir().join("jazari-app-for-tests-never-created"))
+    }
+
+    /// [`App::for_tests`] beside a data folder that it must not read, so a test can fill that
+    /// folder and check that nothing of it shows up. The paths the app watches are in `nowhere`.
+    #[cfg(test)]
+    fn for_tests_in(_data: &Path) -> Self {
+        let nowhere = std::env::temp_dir().join("jazari-app-for-tests-never-created");
+        Self::assemble(Sources {
+            sessions: HashMap::new(),
+            hooks_installed: false,
+            compact_window: None,
+            alerts_on: true,
+            mouse_wheel: false,
+            log: JsonlTail::new(nowhere.join("events.jsonl")),
+            account: crate::account::Watcher::new(nowhere.join(".claude.json")),
+            update_rx: std::sync::mpsc::channel().1,
+            clean_hint_rx: None,
+        })
+    }
+
+    fn assemble(src: Sources) -> Self {
         let (turn_tx, turn_rx) = std::sync::mpsc::channel();
         Self {
-            sessions,
+            sessions: src.sessions,
             selected: None,
             show_ended: false,
             workers_folded: false,
@@ -798,13 +850,13 @@ impl App {
             detail_scroll: 0,
             roles_scroll: 0,
             roles_focus: false,
-            compact_window: crate::model::auto_compact_window(),
+            compact_window: src.compact_window,
             tick: 0,
-            hooks_installed,
+            hooks_installed: src.hooks_installed,
             usage: crate::usage::Usage::new(),
             update: None,
-            alerts_on: crate::settings::alerts(),
-            mouse_wheel: crate::settings::mouse_wheel(),
+            alerts_on: src.alerts_on,
+            mouse_wheel: src.mouse_wheel,
             error: None,
             info: None,
             note_shown: None,
@@ -827,13 +879,13 @@ impl App {
             cell_aspect: crate::ui::DEFAULT_CELL_ASPECT,
             announcement: None,
             alerts: crate::alerts::Detector::default(),
-            update_rx: crate::update::background(),
-            clean_hint_rx: crate::clean::daily_scan(),
-            log: JsonlTail::new(dir.join("events.jsonl")),
+            update_rx: src.update_rx,
+            clean_hint_rx: src.clean_hint_rx,
+            log: src.log,
             readers: HashMap::new(),
             sys: System::new(),
             last_slow_refresh: Instant::now() - Duration::from_secs(60),
-            account: crate::account::Watcher::new(crate::account::config_path()),
+            account: src.account,
             counter: Counter::default(),
             system: None,
             clean: None,
@@ -2341,6 +2393,20 @@ fn step_selection(visible: &[&Session], current: Option<&str>, delta: isize) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_test_app_reads_nothing_from_the_data_folder() {
+        let home = std::env::temp_dir().join(format!("jazari-guard-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let event = r#"{"session_id":"real-one","hook_event_name":"SessionStart","ts":1.0,"cwd":"/x/real"}"#;
+        for log in ["events.1.jsonl", "events.jsonl"] {
+            std::fs::write(home.join(log), format!("{event}\n")).unwrap();
+        }
+        let mut test = App::for_tests_in(&home);
+        assert!(test.sessions.is_empty() && !test.hooks_installed && test.update.is_none(), "App::for_tests reads no session, settings or update state");
+        assert!(test.log.read_new().is_empty(), "the test app's event log is not the data folder's");
+        std::fs::remove_dir_all(&home).ok();
+    }
 
     /// A session in folder `/x/<project>`; a `role` makes it a jazari worker of that product.
     fn listed_session(id: &str, project: &str, status: Status, started: f64, role: Option<&str>) -> Session {
