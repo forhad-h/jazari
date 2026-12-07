@@ -1850,7 +1850,7 @@ mod tests {
         assert_eq!(calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["getUpdates", "sendChatAction", "sendMessage"]);
         let text = calls[2].1.iter().find(|(k, _)| k == "text").map(|(_, v)| v.clone()).unwrap_or_default();
         assert!(!calls[2].1.iter().any(|(k, _)| k == "reply_markup"), "the asks are answered by typing, such as \"1 yes\"");
-        assert_eq!(text, "This sounds like an idea for shop.\nWaiting for your answer:\n1. Queue it as an idea for shop? (yes/no)\n   The text: \"add gift cards\"");
+        assert_eq!(text, "This sounds like an idea for shop.\nWaiting for your answer:\n1. Queue it as an idea for shop? (yes/no)\n   A yes runs: give shop the idea (same as /idea shop)\n   The text: \"add gift cards\"");
         assert_eq!(engine_asked(), ["add gift cards"]);
         assert!(!ops.log.borrow().iter().any(|l| l.starts_with("idea")), "nothing is queued before the yes");
         let asks = crate::control::memory::open_asks(&store, crate::now()).unwrap();
@@ -1929,6 +1929,19 @@ mod tests {
         bot.transport.replies.borrow_mut().extend([json!([own(2, 301, "1 yes")]), json!({"message_id": 901})]);
         serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
         assert!(!ops.log.borrow().iter().any(|l| l.starts_with("decide")), "a yes to \"use\" never approves: {:?}", ops.log.borrow());
+    }
+
+    #[test]
+    fn a_numbered_ask_shows_the_action_that_a_yes_runs() {
+        let store = Store::memory();
+        let ops = FakeOps { ctx: crate::jazari::commands::tests::ctx(&["shop"], Some("shop")), ..FakeOps::default() };
+        engine_answers(json!({"state": "#4 looks stuck.", "asks": [
+            {"question": "Pause #4 while I look?", "propose": {"action": "retry", "args": {"task": 9}, "why": "x"}}
+        ]}));
+        let bot = Bot::new(Fake::default());
+        bot.transport.replies.borrow_mut().extend([json!([own(1, 300, "what is #4 doing?")]), json!({"message_id": 900})]);
+        serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
+        assert_eq!(texts(&bot), ["#4 looks stuck.\nWaiting for your answer:\n1. Pause #4 while I look? (yes/no)\n   A yes runs: queue task #9 again (same as /retry 9)"]);
     }
 
     fn own(id: i64, message_id: i64, text: &str) -> serde_json::Value {

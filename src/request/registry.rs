@@ -440,6 +440,18 @@ pub fn what(spec: &ActionSpec, args: &Args, session_name: &dyn Fn(&str) -> Strin
     }
 }
 
+/// The line that code writes under a numbered ask of the chat model: what a yes runs, made from
+/// the action and its details, never from the model's question. The free text of the action shows
+/// on its own line, so it is left out here. None for an action that is not in the registry and for
+/// a session card, which lists its sessions itself.
+pub fn runs(action: &str, args: &Args) -> Option<String> {
+    let spec = find(action).filter(|s| !s.name.starts_with("session."))?;
+    let args: Args = args.iter().filter(|(k, _)| !matches!(k.as_str(), "text" | "idea" | "reply")).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let short = |id: &str| id.chars().take(8).collect::<String>();
+    let tidy = |t: String| t.trim_end().trim_end_matches(':').trim_end().to_string();
+    Some(format!("   A yes runs: {} (same as {})", tidy(what(spec, &args, &short)), tidy(same_as(spec, &args))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -154,6 +154,7 @@ impl Answer {
             out.push("Waiting for your answer:".into());
             for (i, a) in self.asks.iter().enumerate() {
                 out.push(format!("{}. {} (yes/no)", i + 1, a.question.trim_end_matches(" (yes/no)")));
+                out.extend(crate::request::registry::runs(&a.propose.action, &a.propose.args));
                 // Free text that the action would send shows in full before the yes.
                 for key in ["text", "idea", "reply"] {
                     if let Some(t) = a.propose.args.get(key).filter(|t| !t.trim().is_empty()) {
@@ -191,7 +192,8 @@ mod tests {
             "#119 is blocked: its branch is behind main, so main's newer checks fail on it.\n\
              Cause:\n1. The checks of main have 2 new stages.\n2. jazari/task-96 was made before these stages existed.\n\
              Done:\n- Updated jazari/task-96 from main (no conflicts).\n\
-             Waiting for your answer:\n1. Cancel #104 and #98? They repeat #97. (yes/no)\n2. Answer #7? (yes/no)\n   The text: \"Use Stripe.\""
+             Waiting for your answer:\n1. Cancel #104 and #98? They repeat #97. (yes/no)\n   A yes runs: cancel task #104 (same as /cancel 104)\n\
+             2. Answer #7? (yes/no)\n   A yes runs: answer task #7 (same as /answer 7)\n   The text: \"Use Stripe.\""
         );
         assert_eq!(a.asks[0].propose.args.get("task").map(String::as_str), Some("104"), "numbers come back as text");
     }

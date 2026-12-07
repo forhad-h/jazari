@@ -809,6 +809,7 @@ fn render(answer: &Answer, asks: &[memory::Ask], opened: &[Opened], notes: &[Str
         for (a, o) in asks.iter().zip(opened) {
             let mut lines = a.question.lines();
             out.push(format!("{}. {} (yes/no)", a.number, lines.next().unwrap_or_default().trim_end_matches(" (yes/no)")));
+            out.extend(crate::request::registry::runs(&a.action, &a.args));
             out.extend(lines.map(str::to_string));
             if let Some(t) = &o.text {
                 out.push(format!("   The text: \"{}\"", t.trim()));
@@ -1201,7 +1202,7 @@ mod tests {
             text,
             format!(
                 "#119 is blocked: its branch is behind main.\nCause:\n1. The checks failed.\nWaiting for your answer:\n\
-                 1. Cancel #104? It repeats #97. (yes/no)\n\
+                 1. Cancel #104? It repeats #97. (yes/no)\n   A yes runs: cancel task #104 (same as /cancel 104)\n\
                  2. Send these 2 sessions this message? (yes/no)\n   - login fix · jazari · 1fe6aa00\n   - api tests · jazari · 2b7c0000\n   The text: \"The checks failed at \"plan documents\". Write a handoff.\"\n   It contains text from the report of #119.\n\
                  3. Add the rule? (yes/no)\n   The text: \"When a task is blocked, fix it.\"\n\
                  4. M{request_id}: session 'login fix' asks to run: /approve 3. Confirm it? (yes/no)\n\
@@ -1255,7 +1256,7 @@ mod tests {
         let keep = Keep { store: &store, rows: &[], settings: ChatSettings::default(), hands: Some(&hands) };
         let req = request::Request { text: "is #999 behind main?".into(), from: From::Dashboard, place: Place::default(), images: Vec::new() };
         let request::Turn::Answer { text, choices } = turn(&req, &renv, &env, &keep) else { panic!() };
-        assert_eq!(text, "#999 is behind main.\nWaiting for your answer:\n1. Pause? (yes/no)\njazari couldn't run the checks of #999: no task #999\nThe proposal of branch.update names no task.\nAsk again later.");
+        assert_eq!(text, "#999 is behind main.\nWaiting for your answer:\n1. Pause? (yes/no)\n   A yes runs: start no new task until you resume (same as /pause)\njazari couldn't run the checks of #999: no task #999\nThe proposal of branch.update names no task.\nAsk again later.");
         assert_eq!(choices.len(), 2, "one ask: 1 is yes and 2 is no");
         assert_eq!(memory::open_asks(&store, 1_001.0).unwrap().len(), 1, "the auto list's actions are not asks");
     }
