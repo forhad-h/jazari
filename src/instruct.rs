@@ -879,10 +879,24 @@ pub fn phone_forbidden(command: &str, approval: Option<&str>) -> Option<String> 
     if !PHONE_COMMANDS.contains(&first.as_str()) {
         return Some(format!("Telegram can't run `{first}`. It needs the computer."));
     }
-    let risky = regex::Regex::new(r"(?i)\b(push|merge|force[- ]?push)\b.{0,40}\b(main|master)\b|\b(main|master)\b.{0,20}\b(push|merge)\b|\b(delete|remove|drop|wipe|erase|destroy|rm)\b.{0,30}\b(branch|branches|data|database|db|table|repo|repository|files?|volume|bucket|backups?)\b|\brm\s+-[a-z]*r|\bgit\s+push\b").expect("a valid pattern");
+    let risky = risky_pattern();
     [Some(command), approval].into_iter().flatten().any(|t| risky.is_match(t)).then(|| {
         "From Telegram, jazari never pushes or merges into main, deletes data or a branch, or runs a shell command in your session. Confirm it at the computer.".to_string()
     })
+}
+
+/// The words of a push or a merge into main, of a delete of data or a branch, or of a shell
+/// command that deletes or pushes.
+fn risky_pattern() -> regex::Regex {
+    regex::Regex::new(r"(?i)\b(push|merge|force[- ]?push)\b.{0,40}\b(main|master)\b|\b(main|master)\b.{0,20}\b(push|merge)\b|\b(delete|remove|drop|wipe|erase|destroy|rm)\b.{0,30}\b(branch|branches|data|database|db|table|repo|repository|files?|volume|bucket|backups?)\b|\brm\s+-[a-z]*r|\bgit\s+push\b").expect("a valid pattern")
+}
+
+/// Whether free text that the chat's model wrote into an action needs the founder's own step at
+/// the computer: it names the product's checks (`team/checks.sh`) or its allowed hosts
+/// (`team/EGRESS`), or it would push or merge into main, or delete data or a branch.
+pub fn risky_free_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("team/checks.sh") || lower.contains("team/egress") || risky_pattern().is_match(text)
 }
 
 /// `jazari build totp setup` (and a reset): asks for Touch ID or the password where this computer
@@ -993,6 +1007,12 @@ pub struct Founder<'a> {
     pub factor: Factor,
     /// A request that only reads. It needs no proof.
     pub reads: bool,
+    /// The chat's model proposed the action. A model proposal is never sure, so it always needs
+    /// at least the founder's yes, unless [`Founder::auto`] says that it may run on its own.
+    pub by_model: bool,
+    /// The action is on the chat's auto list, and the list is on (`chat_auto`): mechanical work
+    /// that can be undone. `request::gate` decides this, and it never holds for Telegram.
+    pub auto: bool,
 }
 
 /// What the gate decided.
@@ -1010,6 +1030,9 @@ pub struct Ticket {
     action: String,
     /// Touch ID was not available, and the action runs without it (an answer to a task).
     unchecked: bool,
+    /// The one session that this ticket may act on, for one session of a group ask.
+    #[allow(dead_code)] // for the chat's group asks (control-plane unit 13)
+    target: Option<String>,
 }
 
 impl Ticket {
@@ -1021,6 +1044,12 @@ impl Ticket {
     pub fn unchecked(&self) -> bool {
         self.unchecked
     }
+
+    /// The session that this ticket was made for, when a group ask made one ticket per session.
+    #[allow(dead_code)] // for the chat's group asks (control-plane unit 13)
+    pub fn target(&self) -> Option<&str> {
+        self.target.as_deref()
+    }
 }
 
 /// The reply when the Touch ID or password check failed.
@@ -1029,7 +1058,7 @@ pub const NOT_CONFIRMED: &str = "Not done: Touch ID or the password was not conf
 pub const NO_FACTOR_HERE: &str = "Not done: this needs Touch ID or the code from your authenticator app, and this computer has neither. `jazari build totp setup` sets up the code.";
 
 fn ticket(f: &Founder) -> Ticket {
-    Ticket { action: f.action.to_string(), unchecked: false }
+    Ticket { action: f.action.to_string(), unchecked: false, target: None }
 }
 
 /// Decides what a request from the founder needs. Tier 2 asks for Touch ID, or for the
@@ -1037,6 +1066,18 @@ fn ticket(f: &Founder) -> Ticket {
 pub fn rule(f: &Founder) -> Ruling {
     if f.reads {
         return Ruling::Go(ticket(f));
+    }
+    // A model proposal runs on its own only from the auto list, and never from Telegram. The auto
+    // runner checks each action's conditions in code first (the branch merges with no conflict,
+    // the checks pass, the task does not run). Any other model proposal is treated as a guess: it
+    // needs at least the founder's yes.
+    if f.by_model {
+        if f.auto && !f.telegram && f.tier < Tier::Two {
+            return Ruling::Go(ticket(f));
+        }
+        if f.sure || f.auto {
+            return rule(&Founder { sure: false, auto: false, ..*f });
+        }
     }
     // Telegram can't ask for Touch ID. It reaches only jazari's own work, and a typed command runs
     // there as it does today.
@@ -1080,12 +1121,24 @@ pub fn redeem(f: &Founder, proof: Proof, code: &dyn Fn(&str) -> Result<(), Strin
         (Ruling::Confirm { ask: Ask::Presence, .. }, Proof::Presence(false)) => Err(NOT_CONFIRMED.into()),
         // An answer to a task's question is sent without the check where the computer can't ask,
         // and the actions log records it, as the build shell does today.
-        (Ruling::Confirm { ask: Ask::Presence, tier }, Proof::NoPresence) if tier < Tier::Two && f.action == "answer" => Ok(Ticket { action: f.action.to_string(), unchecked: true }),
+        (Ruling::Confirm { ask: Ask::Presence, tier }, Proof::NoPresence) if tier < Tier::Two && f.action == "answer" && !f.by_model => Ok(Ticket { action: f.action.to_string(), unchecked: true, target: None }),
         (Ruling::Confirm { ask: Ask::Presence, .. }, Proof::NoPresence) => Err("Not done: this computer can't ask for Touch ID or your password.".into()),
         (Ruling::Confirm { ask: Ask::Presence, .. }, _) => Err("Not done: this needs Touch ID or your password.".into()),
         (Ruling::Confirm { ask: Ask::Code, .. }, Proof::Code(c)) => code(&c).map(|()| ticket(f)),
         (Ruling::Confirm { ask: Ask::Code, .. }, _) => Err("Not done: this needs the code from your authenticator app.".into()),
     }
+}
+
+/// Checks the one proof of a group ask, such as "Tell the 3 sessions near the usage limit to write a
+/// handoff?", and makes one ticket for each target. The one yes is the proof for all of them,
+/// and each ticket acts only on its own target.
+#[allow(dead_code)] // for the chat's group asks (control-plane unit 13)
+pub fn redeem_each(f: &Founder, proof: Proof, code: &dyn Fn(&str) -> Result<(), String>, targets: &[String]) -> Result<Vec<Ticket>, String> {
+    if targets.is_empty() {
+        return Err("The ask names no session.".into());
+    }
+    let first = redeem(f, proof, code)?;
+    Ok(targets.iter().map(|t| Ticket { action: first.action.clone(), unchecked: first.unchecked, target: Some(t.clone()) }).collect())
 }
 
 /// Checks an authenticator code for one request, such as a request that the dashboard holds.
@@ -1851,7 +1904,7 @@ mod tests {
     }
 
     fn founder(tier: Tier, factor: Factor) -> Founder<'static> {
-        Founder { action: "close", tier, stops: true, sure: true, presence: true, telegram: false, factor, reads: false }
+        Founder { action: "close", tier, stops: true, sure: true, presence: true, telegram: false, factor, reads: false, by_model: false, auto: false }
     }
 
     fn ask(r: Ruling) -> Ask {

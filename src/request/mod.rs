@@ -510,7 +510,7 @@ fn propose(spec: &'static ActionSpec, args: Args, risk: Risk, sure: bool, presen
     } else {
         spec
     };
-    let p = gate::Proposal { action: spec_for_gate, args: &args, what: &what, same_as: &cli_same_as(&same_as, &req.from), from: &req.from, floor, sure, presence, factor: env.factor(), code: &gate::no_code };
+    let p = gate::Proposal { action: spec_for_gate, args: &args, what: &what, same_as: &cli_same_as(&same_as, &req.from), from: &req.from, floor, sure, presence, factor: env.factor(), code: &gate::no_code, by_model: false, auto: false };
     match gate::rule(&p) {
         gate::Ruling::Go(ticket) => execute(spec, &args, Some(ticket), &req.text, &req.from, env),
         gate::Ruling::Refuse(why) => Turn::Refused { why },
@@ -570,6 +570,8 @@ fn with_proposal<T>(p: &Pending, env: &dyn Env, f: impl FnOnce(&'static ActionSp
         presence,
         factor: env.factor(),
         code: &code,
+        by_model: false,
+        auto: false,
     };
     Some(f(spec, &proposal))
 }
