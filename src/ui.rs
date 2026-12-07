@@ -476,6 +476,9 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App, visible: &[&Session]) {
     if waiting > 0 {
         left.push(Span::styled(format!(" · {waiting} need you"), Style::new().fg(Color::Yellow).bold()));
     }
+    if let Some(w) = app.build_watch.as_ref() {
+        left.extend(gate_spans(w.phone.as_ref(), w.requests));
+    }
     let left = Line::from(left);
     let room = (area.width as usize).saturating_sub(left.width() + 2);
     f.render_widget(Paragraph::new(left), area);
@@ -499,6 +502,24 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App, visible: &[&Session]) {
     };
     let right = (0..=2).map(build).find(|l| l.width() <= room).unwrap_or_else(|| build(2));
     f.render_widget(Paragraph::new(right).alignment(Alignment::Right), area);
+}
+
+/// Telegram control and the requests from sessions, for the header: "Telegram locked" or "away
+/// until 21:40", and how many requests wait for a confirmation in the Build view.
+fn gate_spans(phone: Option<&crate::instruct::Phone>, requests: usize) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    match phone {
+        Some(p) if p.locked.is_some() => spans.push(Span::styled(" · Telegram locked", Style::new().fg(Color::Red).bold())),
+        Some(crate::instruct::Phone { away_until: Some(until), .. }) => {
+            let at = chrono::DateTime::from_timestamp(*until as i64, 0).map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string()).unwrap_or_default();
+            spans.push(Span::styled(format!(" · away until {at}"), Style::new().fg(Color::Yellow)));
+        }
+        _ => {}
+    }
+    if requests > 0 {
+        spans.push(Span::styled(format!(" · {requests} session request{} wait", if requests == 1 { "" } else { "s" }), Style::new().fg(Color::Yellow).bold()));
+    }
+    spans
 }
 
 /// The row above the footer, laid out like Claude Code's own status line: the selected session's
@@ -3309,6 +3330,19 @@ mod tests {
 
     fn line_text(l: &Line) -> String {
         l.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn the_header_shows_the_lock_or_away_mode_and_the_waiting_requests() {
+        use crate::instruct::Phone;
+        let text = |p: Option<&Phone>, n: usize| gate_spans(p, n).iter().map(|s| s.content.to_string()).collect::<String>();
+        let off = Phone { away_until: None, locked: None, failures: 0 };
+        assert_eq!(text(Some(&off), 0), "");
+        assert_eq!(text(None, 1), " · 1 session request wait");
+        let away = Phone { away_until: Some(1_796_600_000.0), ..off.clone() };
+        assert!(text(Some(&away), 2).starts_with(" · away until ") && text(Some(&away), 2).ends_with(" · 2 session requests wait"));
+        let locked = Phone { locked: Some((0.0, "lost phone".into())), ..away };
+        assert_eq!(text(Some(&locked), 0), " · Telegram locked", "the lock wins over away mode");
     }
 
     #[test]

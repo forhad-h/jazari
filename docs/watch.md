@@ -314,7 +314,10 @@ The **CONTEXT LEFT** column shows how many tokens remain before auto-compact. Th
 then yellow at 60%, then red at 85%. The row on top of the footer reads like Claude Code's own
 status line. It shows the selected session's context used and left. Then it shows your 5-hour and
 7-day usage limits with the local time each resets, such as `↻7:20pm`. The limits work with
-claude.ai Pro/Max only. The header keeps today's and all-time token totals.
+claude.ai Pro/Max only. The header keeps today's and all-time token totals. It also says
+`away until 21:40` while Telegram's away mode is on, and `Telegram locked` while Telegram control is
+locked. When requests from your sessions wait for your confirmation, the header counts them, for
+example `2 session requests wait`. The Build view lists them.
 
 Under the list, the left panel shows what the selected session is doing now. It also shows its id
 and model, plus any command check finding or waiting message. Its `reply` line shows the first line of the

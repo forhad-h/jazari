@@ -41,11 +41,15 @@ pub enum Pane {
     Needs,
     Products,
     Tasks,
+    /// The requests from founder sessions that wait for a confirmation.
+    Sessions,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum InputKind {
     Answer { task: i64 },
+    /// The authenticator code that confirms the request `M<id>` from a session.
+    Code { id: i64 },
 }
 
 impl InputKind {
@@ -53,6 +57,7 @@ impl InputKind {
     pub fn label(&self) -> String {
         match self {
             InputKind::Answer { task } => format!("Your answer to #{task} (start with \"override:\" to pick against a hard line)"),
+            InputKind::Code { id } => format!("The code from your authenticator app for M{id}"),
         }
     }
 }
@@ -190,6 +195,8 @@ pub struct BuildView {
     pub sel_needs: usize,
     pub sel_product: usize,
     pub sel_task: usize,
+    /// The selected request in "From sessions".
+    pub sel_sessions: usize,
     pub details: bool,
     /// The task that the open details show. The details stay on it when the lists reload.
     pub shown: Option<i64>,
@@ -278,6 +285,7 @@ impl BuildView {
             sel_needs: 0,
             sel_product: 0,
             sel_task: 0,
+            sel_sessions: 0,
             details: false,
             shown: None,
             more: false,
@@ -491,6 +499,15 @@ impl BuildView {
         self.sel_needs = self.sel_needs.min(last(self.snap.needs_you().len()));
         self.sel_product = self.sel_product.min(last(self.snap.products.len()));
         self.sel_task = self.sel_task.min(last(self.product_tasks().len()));
+        self.sel_sessions = self.sel_sessions.min(last(self.snap.sessions.waiting.len()));
+        if self.focus == Pane::Sessions && self.snap.sessions.waiting.is_empty() {
+            self.focus = Pane::Needs;
+        }
+    }
+
+    /// The selected request from a session that waits for a confirmation.
+    pub fn request(&self) -> Option<&crate::jazari::ledger::Message> {
+        (self.focus == Pane::Sessions).then(|| self.snap.sessions.waiting.get(self.sel_sessions)).flatten()
     }
 
     pub fn product(&self) -> Option<&crate::jazari::dashboard::ProductRow> {
@@ -512,7 +529,7 @@ impl BuildView {
         match self.focus {
             Pane::Needs => self.snap.needs_you().get(self.sel_needs).copied(),
             Pane::Tasks => self.product_tasks().get(self.sel_task).copied(),
-            Pane::Products => None,
+            Pane::Products | Pane::Sessions => None,
         }
     }
 
@@ -521,7 +538,8 @@ impl BuildView {
             self.note = Some(Err(NO_CHECK.into()));
             return;
         }
-        self.busy = Some(if a.needs_presence() && self.checks { PRESENCE.into() } else { "Sending…".into() });
+        let touch_id = matches!(a, Action::ConfirmRequest { code: None, .. }) || a.needs_presence();
+        self.busy = Some(if touch_id && self.checks { PRESENCE.into() } else { "Sending…".into() });
         self.note = None;
         let _ = self.tx.send(a);
     }
@@ -680,11 +698,13 @@ impl BuildView {
             Pane::Needs => self.snap.needs_you().len(),
             Pane::Products => self.snap.products.len(),
             Pane::Tasks => self.product_tasks().len(),
+            Pane::Sessions => self.snap.sessions.waiting.len(),
         };
         let sel = match self.focus {
             Pane::Needs => &mut self.sel_needs,
             Pane::Products => &mut self.sel_product,
             Pane::Tasks => &mut self.sel_task,
+            Pane::Sessions => &mut self.sel_sessions,
         };
         *sel = sel.saturating_add_signed(d).min(len.saturating_sub(1));
         if self.focus == Pane::Products {
@@ -957,10 +977,12 @@ impl BuildView {
             KeyCode::Down | KeyCode::Char('j') => self.move_by(1),
             KeyCode::Up | KeyCode::Char('k') => self.move_by(-1),
             KeyCode::Tab => {
+                // "From sessions" takes the focus only while a request waits there.
                 self.focus = match self.focus {
                     Pane::Needs => Pane::Products,
                     Pane::Products => Pane::Tasks,
-                    Pane::Tasks => Pane::Needs,
+                    Pane::Tasks if !self.snap.sessions.waiting.is_empty() => Pane::Sessions,
+                    Pane::Tasks | Pane::Sessions => Pane::Needs,
                 };
                 self.close_details();
             }
@@ -997,6 +1019,17 @@ impl BuildView {
                     }
                 }
             }
+            // A request from a session: y confirms it with Touch ID, or with the code where this
+            // computer can't ask for Touch ID. n refuses it.
+            KeyCode::Char(c @ ('y' | 'n')) if self.request().is_some() => {
+                let Some(m) = self.request() else { return true };
+                let (id, what) = (m.id, crate::hook::truncate(&m.text, 60));
+                match c {
+                    'y' if self.checks => self.send(Action::ConfirmRequest { id, code: None }),
+                    'y' => self.ask(InputKind::Code { id }),
+                    _ => self.pending = Some(Pending { what: Confirm::Write(Action::RefuseRequest { id }), prompt: format!("Refuse M{id}: {what}? y refuses it") }),
+                }
+            }
             // `d` is the old key for deny, kept for one release.
             KeyCode::Char(c @ ('y' | 'n' | 'd')) => {
                 if let Some(t) = self.task().filter(|t| t.waits())
@@ -1026,6 +1059,7 @@ impl BuildView {
                 }
                 let action = match input.kind.clone() {
                     InputKind::Answer { task } => Action::Answer { task, text },
+                    InputKind::Code { id } => Action::ConfirmRequest { id, code: Some(text.trim().to_string()) },
                 };
                 self.send(action);
             }
@@ -1107,6 +1141,9 @@ impl BuildView {
         let state = self.supervisor();
         if self.job.is_none() && state == SupervisorState::Stopped {
             keys.push(("S", "start supervisor"));
+        }
+        if self.request().is_some() {
+            keys.extend([("y", "confirm"), ("n", "refuse")]);
         }
         if let Some(t) = self.task().filter(|t| t.waits()) {
             if t.question.is_some() {
@@ -1264,11 +1301,23 @@ const NOT_STARTED: &str = "Not started: the presence check failed or was cancell
 /// The reply to `/quit` in the Build view.
 const QUIT: &str = "/quit leaves the build shell. Esc, q or B leaves the Build view.";
 
-/// Counts the build questions and approvals that wait for the founder, for the List view. It
-/// reads the store every [`COUNT_EVERY`] on its own thread, and only when the store exists.
+/// Counts the build questions and approvals that wait for the founder, for the List view, and
+/// reads Telegram control and the requests from sessions, for the header. It reads the store every
+/// [`COUNT_EVERY`] on its own thread, and only when the store exists.
 pub struct Watch {
-    rx: Receiver<usize>,
+    rx: Receiver<Count>,
     pub waiting: usize,
+    /// Away mode and the lock, as of the last reading.
+    pub phone: Option<crate::instruct::Phone>,
+    /// Requests from sessions that wait for the founder's confirmation.
+    pub requests: usize,
+}
+
+/// One reading of [`Watch`].
+struct Count {
+    waiting: usize,
+    phone: Option<crate::instruct::Phone>,
+    requests: usize,
 }
 
 const COUNT_EVERY: Duration = Duration::from_secs(10);
@@ -1282,23 +1331,24 @@ impl Watch {
                 if db.is_none() && Db::exists() {
                     db = Db::open().ok();
                 }
-                let n = db.as_ref().and_then(|d| d.waiting().ok()).unwrap_or(0);
-                if tx.send(n).is_err() {
+                let waiting = db.as_ref().and_then(|d| d.waiting().ok()).unwrap_or(0);
+                let gate = db.as_ref().and_then(|d| d.gate(crate::now()).ok());
+                let count = Count { waiting, requests: gate.as_ref().map_or(0, |g| g.1), phone: gate.map(|g| g.0) };
+                if tx.send(count).is_err() {
                     return;
                 }
                 std::thread::sleep(COUNT_EVERY);
             }
         });
-        Watch { rx, waiting: 0 }
+        Watch { rx, waiting: 0, phone: None, requests: 0 }
     }
 
     pub fn poll(&mut self) {
-        if let Some(n) = self.rx.try_iter().last() {
-            self.waiting = n;
+        if let Some(c) = self.rx.try_iter().last() {
+            (self.waiting, self.phone, self.requests) = (c.waiting, c.phone, c.requests);
         }
     }
 }
-
 
 impl BuildView {
     /// Whether the view holds a box, the command line or a second press that a stray key or wheel
@@ -1417,6 +1467,7 @@ mod tests {
             supervisor: true,
             current: Some("shop".into()),
             exists: true,
+            sessions: Default::default(),
         }
     }
 
@@ -1558,6 +1609,58 @@ mod tests {
         v.on_key(key('y'));
         v.on_key(key('y'));
         assert_eq!(sent(&rx), vec![Action::Approve { task: 3 }]);
+    }
+
+    /// A snapshot with one request from a session that waits for the founder, and one halted thread.
+    fn snap_with_request() -> Snapshot {
+        use crate::jazari::ledger::{self, SessionIncoming};
+        let store = crate::jazari::store::Store::memory();
+        let now = 1_000_000.0;
+        let m = SessionIncoming { direction: "in", peer: "3f2a91c0-1111", thread: "task:3", tier: 2, proof: "none", kind: "approval", product: None, task: Some(3), text: "/approve 3", expires: None, reply_to: None };
+        let id = ledger::session_message(&store, &m, now).unwrap();
+        ledger::awaiting_confirm(&store, id, "waits for your code", now + 900.0, now).unwrap();
+        ledger::halt(&store, "task:9", "10 instructions on task:9 in an hour", now).unwrap();
+        Snapshot { sessions: crate::jazari::dashboard::FromSessions::read(&store, now).unwrap(), ..snap() }
+    }
+
+    #[test]
+    fn a_request_from_a_session_is_confirmed_with_touch_id_or_the_code_and_refused_with_n() {
+        let (mut v, rx, _) = BuildView::for_tests(snap_with_request(), true);
+        assert_eq!(v.snap.sessions.halted.len(), 1);
+        let id = v.snap.sessions.waiting[0].id;
+        // Tab reaches "From sessions" after the tasks, while a request waits there.
+        for _ in 0..3 {
+            v.on_key(code(KeyCode::Tab));
+        }
+        assert_eq!(v.focus, Pane::Sessions);
+        assert!(v.keys().contains(&("y", "confirm")) && v.keys().contains(&("n", "refuse")));
+        v.on_key(key('y'));
+        assert_eq!(sent(&rx), vec![Action::ConfirmRequest { id, code: None }]);
+        assert_eq!(v.status().unwrap().0, PRESENCE);
+        v.busy = None;
+        v.on_key(key('n'));
+        assert!(v.status().unwrap().0.starts_with(&format!("Refuse M{id}: /approve 3?")));
+        v.on_key(key('y'));
+        assert_eq!(sent(&rx), vec![Action::RefuseRequest { id }]);
+        // Without Touch ID, y opens a box for the code from the authenticator app.
+        let (mut v, rx, _) = BuildView::for_tests(snap_with_request(), false);
+        (v.focus, v.sel_sessions) = (Pane::Sessions, 0);
+        v.on_key(key('y'));
+        assert_eq!(v.input.as_ref().map(|i| i.kind.clone()), Some(InputKind::Code { id }));
+        for c in "123456".chars() {
+            v.on_key(key(c));
+        }
+        v.on_key(code(KeyCode::Enter));
+        assert_eq!(sent(&rx), vec![Action::ConfirmRequest { id, code: Some("123456".into()) }]);
+    }
+
+    #[test]
+    fn tab_skips_from_sessions_when_no_request_waits() {
+        let (mut v, _, _) = BuildView::for_tests(snap(), true);
+        for _ in 0..3 {
+            v.on_key(code(KeyCode::Tab));
+        }
+        assert_eq!(v.focus, Pane::Needs);
     }
 
     #[test]

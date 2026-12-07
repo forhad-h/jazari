@@ -284,41 +284,74 @@ fn inbox(store: &super::store::Store, format: crate::act::Format, now: f64) -> a
 /// the code from the authenticator app typed here. Then the request's command runs.
 fn confirm(store: &super::store::Store, env: &instruct::Env, id: i64, now: f64) -> anyhow::Result<()> {
     at_terminal("confirm")?;
-    let confirmed = if (env.presence)() {
-        instruct::confirm_with_presence(store, env, id, now)?
+    let code;
+    let step = if (env.presence)() {
+        Step::Presence(env)
     } else {
-        let code = typed(&format!("Code from your authenticator app for M{id}: "))?;
-        let secret = crate::totp::load();
-        let c = instruct::Code { code: &code, pin: None, via: "totp", secret: secret.as_deref(), pin_record: None, alive: &instruct::alive };
-        instruct::confirm_with_code(store, id, &c, crate::now())?
+        code = typed(&format!("Code from your authenticator app for M{id}: "))?;
+        Step::Code(&code)
     };
-    let m = confirmed.map_err(|e| anyhow::anyhow!(e))?;
+    match confirm_and_run(store, id, step, now)? {
+        Ok(text) => {
+            println!("{text}");
+            Ok(())
+        }
+        Err(text) => anyhow::bail!("{text}"),
+    }
+}
+
+/// How the founder confirms a waiting request at the computer.
+pub enum Step<'a> {
+    /// Touch ID or the password, asked in this process.
+    Presence(&'a instruct::Env),
+    /// The code from the authenticator app, typed in jazari's own prompt.
+    Code(&'a str),
+}
+
+/// Confirms the waiting request `id` from a session, and runs its command. Gives what the command
+/// said, or why nothing ran. `jazari build confirm` and the Build view use it.
+pub fn confirm_and_run(store: &super::store::Store, id: i64, step: Step, now: f64) -> anyhow::Result<Result<String, String>> {
+    let confirmed = match step {
+        Step::Presence(env) => instruct::confirm_with_presence(store, env, id, now)?,
+        Step::Code(code) => {
+            let secret = crate::totp::load();
+            let c = instruct::Code { code, pin: None, via: "totp", secret: secret.as_deref(), pin_record: None, alive: &instruct::alive };
+            instruct::confirm_with_code(store, id, &c, now)?
+        }
+    };
+    let m = match confirmed {
+        Ok(m) => m,
+        Err(why) => return Ok(Err(why)),
+    };
     if m.kind == "link" {
-        println!("Confirmed M{id}: the session is linked.");
-        return Ok(());
+        return Ok(Ok(format!("Confirmed M{id}: the session is linked.")));
     }
     use commands::Ops;
-    let cmd = commands::parse(&m.text, &commands::Machine::default().context());
-    finish(store, Some(id), commands::execute_cli(cmd, &commands::Machine::default(), false))
+    let machine = commands::Machine::default();
+    let result = commands::execute_cli(commands::parse(&m.text, &machine.context()), &machine, false);
+    record(store, Some(id), &result)?;
+    Ok(result)
+}
+
+/// Records on a request's ledger row what came of its command.
+fn record(store: &super::store::Store, message: Option<i64>, result: &Result<String, String>) -> anyhow::Result<()> {
+    let Some(id) = message else { return Ok(()) };
+    let now = crate::now();
+    match result {
+        Ok(text) => ledger::result(store, id, "changed", crate::hook::truncate(text.lines().next().unwrap_or("done"), 100).as_str(), now),
+        Err(text) => ledger::failed(store, id, crate::hook::truncate(text.lines().next().unwrap_or("failed"), 200).as_str(), now),
+    }
 }
 
 /// Prints what came of a command that the gate let through, and records it on its ledger row.
 fn finish(store: &super::store::Store, message: Option<i64>, result: Result<String, String>) -> anyhow::Result<()> {
-    let now = crate::now();
+    record(store, message, &result)?;
     match result {
         Ok(text) => {
-            if let Some(id) = message {
-                ledger::result(store, id, "changed", crate::hook::truncate(text.lines().next().unwrap_or("done"), 100).as_str(), now)?;
-            }
             println!("{text}");
             Ok(())
         }
-        Err(text) => {
-            if let Some(id) = message {
-                ledger::failed(store, id, crate::hook::truncate(text.lines().next().unwrap_or("failed"), 200).as_str(), now)?;
-            }
-            anyhow::bail!("{text}")
-        }
+        Err(text) => anyhow::bail!("{text}"),
     }
 }
 

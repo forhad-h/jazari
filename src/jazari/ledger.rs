@@ -759,7 +759,6 @@ pub fn unlink(store: &Store, session: &str, now: f64) -> anyhow::Result<usize> {
 
 /// The requests from sessions that the founder confirmed from Telegram since `since`, newest first:
 /// the dashboard lists each with its time and its command.
-#[allow(dead_code)] // for the dashboard
 pub fn telegram_confirmed(store: &Store, since: f64) -> anyhow::Result<Vec<Message>> {
     query(store, &format!("channel = '{SESSION}' AND proof LIKE 'telegram:%' AND updated >= ?1 ORDER BY id DESC"), [since])
 }
@@ -778,6 +777,14 @@ pub fn halted(store: &Store, thread: &str, now: f64) -> anyhow::Result<Option<St
         .conn()
         .query_row("SELECT reason FROM threads WHERE thread = ?1 AND state = 'halted' AND halted > ?2", params![thread, now - HALT_SECS], |r| r.get(0))
         .optional()?)
+}
+
+/// The threads that are halted now, oldest halt first: each thread, why it halted, and when it
+/// opens again.
+pub fn halted_threads(store: &Store, now: f64) -> anyhow::Result<Vec<(String, String, f64)>> {
+    let mut st = store.conn().prepare("SELECT thread, reason, halted FROM threads WHERE state = 'halted' AND halted > ?1 ORDER BY halted")?;
+    let rows = st.query_map([now - HALT_SECS], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)? + HALT_SECS)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// Halts `thread` for [`HALT_SECS`]. Returns true when it was open before, so the founder gets

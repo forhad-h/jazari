@@ -965,6 +965,12 @@ questions that workers ask you. Each product's team also shows in the session li
   When no task runs, it says why the next queued task waits, for example a usage limit. It also says when no task is
   queued, when only your answers are missing, and when the supervisor is stopped.
 - **Needs you:** every blocked task with a question or an approval, oldest first.
+- **From sessions:** the high-risk requests from your Claude Code sessions that wait for you. Each
+  row shows the session, the command and the time that the request ends. The next rows show the
+  threads that jazari halted. The last rows show the requests that you confirmed in Telegram in
+  the last 24 hours. The heading also says when away mode is on or Telegram control is locked.
+  This part shows only when it has something to show. See "Instructions from your Claude Code
+  sessions".
 - **Products:** each product's mode, and how many tasks run, wait for you or wait in the queue.
 - **Tasks:** the selected product's tasks, in the same order as `jazari build tasks`. A task whose
   question jazari answered by itself shows "answered by jazari", so you can check the answer.
@@ -989,14 +995,17 @@ with an empty field opens the selected task's details. `esc` with an empty field
 keys:
 
 - `S` start the supervisor when it is stopped, or stop it when it runs. It goes through the same
-  confirmation as the request: starting asks for Touch ID, and stopping asks for Touch ID too.
+  confirmation as the request: starting asks for Touch ID. Stopping asks for Touch ID while tasks
+  wait in the queue, or for the code from your authenticator app on a computer without Touch ID.
+  With no task in the queue, stopping asks y/n.
 - `↑↓`/`jk` select.
-- `tab` switch between Needs you, Products and Tasks.
+- `tab` switch between Needs you, Products and Tasks, and From sessions while a request waits there.
 - `enter` task details.
 - `a` type an answer.
 - `1`–`4` pick an offered option.
-- `y` approve.
-- `n` deny. `d` also denies in this release.
+- `y` approve. In From sessions, `y` confirms the selected request: with Touch ID, or with the code
+  from your authenticator app on a computer without Touch ID. Then its command runs.
+- `n` deny. `d` also denies in this release. In From sessions, `n` refuses the selected request.
 - `/` open the command line.
 - `c` discuss the selected task. `C` discuss the selected product.
 - `L` open the Connections box.

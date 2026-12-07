@@ -102,6 +102,40 @@ pub struct Snapshot {
     pub current: Option<String>,
     /// False when jazari has no store yet (no product was ever made).
     pub exists: bool,
+    /// Instructions from founder sessions, and Telegram control.
+    pub sessions: FromSessions,
+}
+
+/// What the Build view shows about instructions from founder sessions and Telegram control.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FromSessions {
+    /// Away mode and the lock. None when they couldn't be read.
+    pub phone: Option<crate::instruct::Phone>,
+    /// High-risk requests from sessions that wait for the founder's confirmation, oldest first.
+    pub waiting: Vec<super::ledger::Message>,
+    /// Requests that the founder confirmed from Telegram in the last 24 hours, newest first.
+    pub telegram: Vec<super::ledger::Message>,
+    /// Halted threads: the thread, why it halted, and when it opens again.
+    pub halted: Vec<(String, String, f64)>,
+}
+
+impl FromSessions {
+    /// How far back the Telegram confirmations go: 24 hours.
+    pub const TELEGRAM_SECS: f64 = 24.0 * 3600.0;
+
+    pub fn read(s: &store::Store, now: f64) -> anyhow::Result<Self> {
+        Ok(FromSessions {
+            phone: Some(crate::instruct::phone(s, now)?),
+            waiting: super::ledger::waiting_confirms(s, None, now)?,
+            telegram: crate::instruct::telegram_actions(s, now - Self::TELEGRAM_SECS)?,
+            halted: super::ledger::halted_threads(s, now)?,
+        })
+    }
+
+    /// Whether there is anything to show.
+    pub fn is_empty(&self) -> bool {
+        self.waiting.is_empty() && self.telegram.is_empty() && self.halted.is_empty()
+    }
 }
 
 impl Snapshot {
@@ -126,6 +160,11 @@ pub enum Action {
     Pick { task: i64, label: String },
     Approve { task: i64 },
     Deny { task: i64 },
+    /// Confirms a high-risk request from a session, and runs its command: with the code from the
+    /// authenticator app, or with Touch ID when `code` is None.
+    ConfirmRequest { id: i64, code: Option<String> },
+    /// Refuses a request from a session. It only stops something, so it needs no check.
+    RefuseRequest { id: i64 },
 }
 
 impl Action {
@@ -148,6 +187,9 @@ impl Action {
             Action::Answer { task, text } => (task, text.as_str()),
             Action::Pick { task, label } => (task, label.as_str()),
             Action::Approve { task } | Action::Deny { task } => (task, ""),
+            Action::ConfirmRequest { id, .. } | Action::RefuseRequest { id } => {
+                return crate::act::Action::new(crate::act::Kind::Answer, format!("session request M{id}"));
+            }
         };
         crate::act::Action::new(crate::act::Kind::Answer, format!("build task #{task}")).detail(said)
     }
@@ -159,6 +201,8 @@ impl Action {
             Action::Answer { task, .. } | Action::Pick { task, .. } => format!("answer build task #{task}"),
             Action::Approve { task } => format!("approve the request of build task #{task}"),
             Action::Deny { task } => format!("deny the request of build task #{task}"),
+            Action::ConfirmRequest { id, .. } => format!("confirm the request M{id} from a session"),
+            Action::RefuseRequest { id } => format!("refuse the request M{id} from a session"),
         }
     }
 }
@@ -216,6 +260,12 @@ impl Db {
         Ok(self.store.tasks(None, 1000)?.into_iter().map(TaskRow::of).filter(TaskRow::waits).count())
     }
 
+    /// Telegram control, and how many requests from sessions wait for the founder, for the
+    /// dashboard's header.
+    pub fn gate(&self, now: f64) -> anyhow::Result<(crate::instruct::Phone, usize)> {
+        Ok((crate::instruct::phone(&self.store, now)?, super::ledger::waiting_confirms(&self.store, None, now)?.len()))
+    }
+
     /// The products' names and every task, without the usage reading that [`Db::snapshot`] adds.
     pub fn work(&self) -> anyhow::Result<(Vec<String>, Vec<TaskRow>)> {
         let products = self.store.products()?.into_iter().map(|p| p.name).collect();
@@ -261,10 +311,25 @@ impl Db {
 
     fn apply(&self, a: &Action) -> anyhow::Result<String> {
         let s = &self.store;
+        let task = match a {
+            Action::Answer { task, .. } | Action::Pick { task, .. } | Action::Approve { task } | Action::Deny { task } => *task,
+            // The gate in `crate::instruct` checks Touch ID or the code for these itself.
+            Action::ConfirmRequest { id, code } => {
+                let env = crate::instruct::Env::real();
+                let step = match code {
+                    Some(c) => super::session_cli::Step::Code(c),
+                    None => super::session_cli::Step::Presence(&env),
+                };
+                return super::session_cli::confirm_and_run(s, *id, step, crate::now())?.map_err(|e| anyhow::anyhow!(e));
+            }
+            Action::RefuseRequest { id } => {
+                crate::instruct::refuse_request(s, *id, crate::now())?.map_err(|e| anyhow::anyhow!(e))?;
+                return Ok(format!("Refused M{id}. Nothing changed."));
+            }
+        };
         // A task answered meanwhile in another place (Telegram, the shell) says so and changes
         // nothing.
-        let (Action::Answer { task, .. } | Action::Pick { task, .. } | Action::Approve { task } | Action::Deny { task }) = a;
-        s.ensure_waiting(*task)?;
+        s.ensure_waiting(task)?;
         match a {
             Action::Answer { task, text } => {
                 anyhow::ensure!(!text.trim().is_empty(), "type an answer");
@@ -277,6 +342,7 @@ impl Db {
             }
             Action::Approve { task } => super::decide(s, *task, true),
             Action::Deny { task } => super::decide(s, *task, false),
+            Action::ConfirmRequest { .. } | Action::RefuseRequest { .. } => unreachable!("handled above"),
         }
     }
 }
@@ -289,7 +355,9 @@ fn snapshot_with(s: &store::Store, tokens: &super::schedule::Tokens, now: f64) -
         .into_iter()
         .map(|p| ProductRow { running: count(&p.name, "running"), blocked: count(&p.name, "blocked"), queued: count(&p.name, "queued"), name: p.name, mode: p.mode })
         .collect();
-    Ok(Snapshot { products, limits: limits_line(s, tokens, now)?, supervisor: alive(s, now), tasks, current: super::commands::current_product(s), exists: true })
+    // A store from before the session messages can't be read for them; the rest still shows.
+    let sessions = FromSessions::read(s, now).unwrap_or_default();
+    Ok(Snapshot { products, limits: limits_line(s, tokens, now)?, supervisor: alive(s, now), tasks, current: super::commands::current_product(s), exists: true, sessions })
 }
 
 /// The same reading as `jazari build limits`, on one line for the Claude token in use. With
@@ -419,6 +487,25 @@ mod tests {
         assert_eq!(s.needs_you().iter().map(|t| t.id).collect::<Vec<_>>(), vec![a, b]);
         assert_eq!(s.products, vec![ProductRow { name: "shop".into(), mode: "normal".into(), running: 0, blocked: 2, queued: 1 }]);
         assert_eq!(s.current.as_deref(), Some("shop"), "the only product is the current one");
+    }
+
+    #[test]
+    fn the_snapshot_holds_the_requests_from_sessions_and_n_refuses_one() {
+        use super::super::ledger::{self, SessionIncoming};
+        let d = db();
+        let now = crate::now();
+        let m = SessionIncoming { direction: "in", peer: "3f2a91c0-1111", thread: "task:3", tier: 2, proof: "none", kind: "approval", product: None, task: Some(3), text: "/approve 3", expires: None, reply_to: None };
+        let id = ledger::session_message(&d.store, &m, now).unwrap();
+        ledger::awaiting_confirm(&d.store, id, "waits for your code", now + 900.0, now).unwrap();
+        ledger::halt(&d.store, "task:9", "too many", now).unwrap();
+        let s = snapshot_with(&d.store, &one(limits::Caps::default()), now).unwrap();
+        assert_eq!(s.sessions.waiting.iter().map(|m| m.id).collect::<Vec<_>>(), vec![id]);
+        assert_eq!(s.sessions.halted[0].0, "task:9");
+        assert_eq!(s.sessions.phone.as_ref().map(|p| p.away_until), Some(None));
+        assert_eq!(d.gate(now).unwrap().1, 1, "the header counts the waiting request");
+        assert!(d.run(&Action::RefuseRequest { id }, &yes).unwrap().contains(&format!("Refused M{id}")));
+        assert!(ledger::waiting_confirms(&d.store, None, now).unwrap().is_empty());
+        assert!(d.run(&Action::RefuseRequest { id }, &yes).is_err(), "it waits no more");
     }
 
     #[test]

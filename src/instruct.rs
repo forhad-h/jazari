@@ -671,7 +671,6 @@ pub fn phone(store: &Store, now: f64) -> anyhow::Result<Phone> {
 
 /// The requests from sessions that the founder confirmed from Telegram since `since`, newest first,
 /// for the dashboard: each with its time (`updated`) and its command (`text`).
-#[allow(dead_code)] // for the dashboard
 pub fn telegram_actions(store: &Store, since: f64) -> anyhow::Result<Vec<ledger::Message>> {
     ledger::telegram_confirmed(store, since)
 }

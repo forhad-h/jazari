@@ -18,6 +18,8 @@ const TITLE: Style = Style::new().fg(Color::Reset);
 const HIGHLIGHT: Style = Style::new().bg(Color::Indexed(236)).add_modifier(Modifier::BOLD);
 /// The most rows Needs you takes; more scroll.
 const NEEDS_ROWS: usize = 4;
+/// The most rows "From sessions" takes below its heading.
+const SESSION_ROWS: usize = 4;
 /// The Build view shows one row per connection from this height, and one summary row below it.
 const CONN_ROWS_MIN_HEIGHT: u16 = 22;
 
@@ -80,6 +82,7 @@ pub fn draw_with(f: &mut Frame, area: Rect, v: &BuildView, resumes: &[String]) {
 
     let needs = v.snap.needs_you();
     let needs_h = if first.is_some() { 0 } else { needs.len().clamp(1, NEEDS_ROWS) as u16 + 1 };
+    let sessions_h = if first.is_some() { 0 } else { session_rows(v).len().min(SESSION_ROWS) as u16 + u16::from(shows_sessions(v)) };
     let now_h = if first.is_some() { 0 } else { 1 };
     let input_h = if v.input.is_some() || v.line_open { 3 } else { 0 };
     // One row per connection with its mark, or one row for all when the screen is short.
@@ -88,10 +91,11 @@ pub fn draw_with(f: &mut Frame, area: Rect, v: &BuildView, resumes: &[String]) {
         (Some(c), h) if h >= CONN_ROWS_MIN_HEIGHT => c.rows().len() as u16,
         _ => 1,
     };
-    let [now_area, conn_area, needs_area, panes, input_area, status_area] = Layout::vertical([
+    let [now_area, conn_area, needs_area, sessions_area, panes, input_area, status_area] = Layout::vertical([
         Constraint::Length(now_h),
         Constraint::Length(conn_h),
         Constraint::Length(needs_h),
+        Constraint::Length(sessions_h),
         Constraint::Min(3),
         Constraint::Length(input_h),
         // One line per Claude token when there are several (token wiring), then the plans for
@@ -108,6 +112,7 @@ pub fn draw_with(f: &mut Frame, area: Rect, v: &BuildView, resumes: &[String]) {
     } else {
         draw_now(f, now_area, v);
         draw_needs(f, needs_area, v, &needs);
+        draw_sessions(f, sessions_area, v);
         let [left, right] = Layout::horizontal([Constraint::Percentage(30), Constraint::Percentage(70)]).areas(panes);
         draw_products(f, left, v);
         match v.task().filter(|_| v.details) {
@@ -250,6 +255,65 @@ fn draw_needs(f: &mut Frame, area: Rect, v: &BuildView, needs: &[&TaskRow]) {
         let lead = format!("   #{:<4} {:<12} {:<9}", t.id, cut(&t.product, 12), mark);
         let line = Line::from(vec![Span::raw(lead.clone()), Span::raw(cut(what, width.saturating_sub(lead.chars().count() + 1)))]);
         lines.push(if focused && i == v.sel_needs { line.style(HIGHLIGHT) } else { line });
+    }
+    f.render_widget(Paragraph::new(lines), area);
+}
+
+/// Whether "From sessions" shows: a request waits, a thread is halted, Telegram confirmed something
+/// in the last 24 hours, or away mode or the lock is on.
+fn shows_sessions(v: &BuildView) -> bool {
+    let s = &v.snap.sessions;
+    !s.is_empty() || s.phone.as_ref().is_some_and(|p| p.away_until.is_some() || p.locked.is_some())
+}
+
+/// The rows of "From sessions": the requests that wait (selectable, first), the halted threads, and
+/// what Telegram confirmed. Each row is its text and, for a request, its index in `waiting`.
+fn session_rows(v: &BuildView) -> Vec<(Option<usize>, String)> {
+    let s = &v.snap.sessions;
+    let mut rows: Vec<(Option<usize>, String)> = s
+        .waiting
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let who = m.peer.as_deref().map(|p| format!("session {}", crate::jazari::ledger::short(p))).unwrap_or_default();
+            let until = m.expires.map(|e| format!(" · until {}", clock(e))).unwrap_or_default();
+            (Some(i), format!("M{:<5} {who} asks: {}{until}", m.id, m.text.replace('\n', " ")))
+        })
+        .collect();
+    rows.extend(s.halted.iter().map(|(thread, why, until)| (None, format!("{thread} halted until {}: {why}", clock(*until)))));
+    rows.extend(s.telegram.iter().map(|m| (None, format!("{} confirmed in Telegram: {}", clock(m.updated), m.text.replace('\n', " ")))));
+    rows
+}
+
+fn clock(ts: f64) -> String {
+    chrono::DateTime::from_timestamp(ts as i64, 0).map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string()).unwrap_or_default()
+}
+
+/// "From sessions": the high-risk requests from founder sessions that wait for the founder (`y`
+/// confirms, `n` refuses), the halted threads, what Telegram confirmed, and away mode or the lock.
+fn draw_sessions(f: &mut Frame, area: Rect, v: &BuildView) {
+    if area.height == 0 {
+        return;
+    }
+    let s = &v.snap.sessions;
+    let focused = v.focus == Pane::Sessions;
+    let head = Style::new().fg(if s.waiting.is_empty() { MUTED } else { Color::Yellow }).bold();
+    let mut title = vec![Span::styled(format!(" From sessions ({})", s.waiting.len()), if focused { head.fg(ACCENT) } else { head })];
+    if let Some(p) = &s.phone {
+        if p.locked.is_some() {
+            title.push(Span::styled(" · Telegram control locked", Style::new().fg(Color::Red).bold()));
+        } else if let Some(until) = p.away_until {
+            title.push(Span::styled(format!(" · away mode until {}", clock(until)), Style::new().fg(Color::Yellow)));
+        }
+    }
+    let mut lines = vec![Line::from(title)];
+    let width = area.width as usize;
+    let rows = session_rows(v);
+    // The selected request stays in view; the other rows follow it.
+    for (i, text) in rows.iter().skip((v.sel_sessions + 1).saturating_sub(SESSION_ROWS)).take(SESSION_ROWS) {
+        let selected = focused && *i == Some(v.sel_sessions);
+        let line = Line::from(if i.is_some() { Span::raw(format!("   {}", cut(text, width.saturating_sub(4)))) } else { dim(format!("   {}", cut(text, width.saturating_sub(4)))) });
+        lines.push(if selected { line.style(HIGHLIGHT) } else { line });
     }
     f.render_widget(Paragraph::new(lines), area);
 }
