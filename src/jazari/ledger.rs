@@ -588,10 +588,35 @@ pub fn session_message(store: &Store, m: &SessionIncoming, now: f64) -> anyhow::
     })
 }
 
-/// A tier 2 request waits for the founder's own step until `expires`.
+/// Writes the build event of a note, but only when `state` differs from the state last written for
+/// the same kind and subject, so a check that runs on every tick writes one event for one change.
+/// `state` goes into `data.state`. True when an event was written.
+#[allow(clippy::too_many_arguments)]
+pub fn note_event(store: &Store, kind: &str, subject: &str, state: &str, product: Option<&str>, task: Option<i64>, detail: &str, mut data: serde_json::Value, now: f64) -> anyhow::Result<bool> {
+    let key = format!("noted:{kind}:{subject}");
+    if store.get(&key)?.as_deref() == Some(state) {
+        return Ok(false);
+    }
+    data["state"] = serde_json::json!(state);
+    crate::jazari::feed::add(store, kind, product, task, detail, &data, now)?;
+    store.put(&key, state)?;
+    Ok(true)
+}
+
+/// A tier 2 request waits for the founder's own step until `expires`. A request from a session
+/// also gives a note for the dashboard.
 pub fn awaiting_confirm(store: &Store, id: i64, detail: &str, expires: f64, now: f64) -> anyhow::Result<()> {
     store.conn().execute("UPDATE messages SET expires = ?2 WHERE id = ?1", params![id, expires])?;
-    step(store, id, "awaiting_confirm", detail, now)
+    step(store, id, "awaiting_confirm", detail, now)?;
+    if let Some(m) = message(store, id)?.filter(|m| m.channel == SESSION && m.direction == "in") {
+        let peer = m.peer.clone().unwrap_or_default();
+        let line = format!("A session ({}) asks to run: {}", short(&peer), crate::hook::truncate(&m.text.split_whitespace().collect::<Vec<_>>().join(" "), 80));
+        let data = serde_json::json!({ "session": peer, "message": id });
+        if let Err(e) = note_event(store, crate::control::notes::SESSION_REQUEST, &peer, &format!("M{id}"), m.product.as_deref(), m.task, &line, data, now) {
+            eprintln!("jazari: can't write the note of request M{id}: {e:#}");
+        }
+    }
+    Ok(())
 }
 
 /// The founder confirmed a waiting request: what proved it replaces the request's proof.
@@ -1492,6 +1517,31 @@ mod tests {
         drop(s);
         Store::open(&path).expect("opening again changes nothing");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_request_that_waits_in_the_gate_gives_one_note_event() {
+        let s = Store::memory();
+        let ask = |text: &str, now: f64| {
+            let id = session_message(&s, &SessionIncoming { tier: 2, kind: "approval", ..from_session("sess-12345678", "task:14", text, "none") }, now).unwrap();
+            awaiting_confirm(&s, id, "waits", now + 900.0, now).unwrap();
+            id
+        };
+        let first = ask("/approve 14", 1.0);
+        let events = crate::jazari::feed::recent(&s, 10).unwrap();
+        assert_eq!(events.len(), 1);
+        let note = crate::control::notes::from_event(&events[0], false).unwrap();
+        assert_eq!((note.kind, note.session.as_deref(), note.state.as_str()), (crate::control::notes::Kind::SessionRequest, Some("sess-12345678"), format!("M{first}").as_str()));
+        assert!(note.lines[0].contains("/approve 14") && !crate::control::notes::pushes(&note), "{:?}", note.lines);
+        // The same request again writes nothing; a new request is a new state.
+        note_event(&s, crate::control::notes::SESSION_REQUEST, "sess-12345678", &format!("M{first}"), None, None, "again", serde_json::json!({}), 2.0).unwrap();
+        assert_eq!(crate::jazari::feed::recent(&s, 10).unwrap().len(), 1);
+        ask("/deny 14", 3.0);
+        assert_eq!(crate::jazari::feed::recent(&s, 10).unwrap().len(), 2);
+        // A message to a session is not a request.
+        let out = session_message(&s, &SessionIncoming { direction: "out", tier: 2, kind: "question", ..from_session("sess-12345678", "task:14", "Which provider?", "none") }, 4.0).unwrap();
+        awaiting_confirm(&s, out, "waits", 904.0, 4.0).unwrap();
+        assert_eq!(crate::jazari::feed::recent(&s, 10).unwrap().len(), 2);
     }
 
     #[test]
