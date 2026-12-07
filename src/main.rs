@@ -110,6 +110,7 @@ Commands by group:
   Follow:       status, tasks, limits, report, reports, messages, ask
   Preferences:  feedback, prefer, prefs, forget
   Settings:     mode, auto-answer, ci, plan, pause, resume
+  Sessions:     link, note, stop, inbox, confirm, refuse, thread, totp, pin, away, lock, unlock
   Team:         personas, quality, retro, evals, audit
   Setup:        connections, claude, telegram, bridge, service, notify, supervisor
   Your own Claude Code sessions: handoff, rules, prompt, skill, project, coordination
@@ -762,11 +763,11 @@ mod cli_tests {
         for line in ["jazari build autoanswer off", "jazari build auto-answer shop off"] {
             assert!(matches!(build(line), jazari::JazariCmd::AutoAnswer { .. }), "{line}");
         }
-        assert!(matches!(build("jazari build pause --for 2h"), jazari::JazariCmd::Pause { for_: Some(_), duration: None }));
-        assert!(matches!(build("jazari build pause 2h"), jazari::JazariCmd::Pause { duration: Some(_), for_: None }));
+        assert!(matches!(build("jazari build pause --for 2h"), jazari::JazariCmd::Pause { for_: Some(_), duration: None, .. }));
+        assert!(matches!(build("jazari build pause 2h"), jazari::JazariCmd::Pause { duration: Some(_), for_: None, .. }));
         assert!(matches!(build("jazari build idea Add gift cards"), jazari::JazariCmd::Idea { product: None, .. }));
         assert!(matches!(build("jazari build ask why did 40 fail?"), jazari::JazariCmd::Ask { .. }));
-        assert!(matches!(build("jazari build cancel 12"), jazari::JazariCmd::Cancel { task: 12 }));
+        assert!(matches!(build("jazari build cancel 12"), jazari::JazariCmd::Cancel { task: 12, .. }));
         assert!(matches!(build("jazari build status --format json"), jazari::JazariCmd::Status { format: act::Format::Json }));
         for line in ["jazari watch answer --on", "jazari watch answer --hook", "jazari watch answering on", "jazari watch answering"] {
             ok(line);

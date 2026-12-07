@@ -616,6 +616,11 @@ pub fn undelivered(store: &Store, peer: &str, now: f64) -> anyhow::Result<Vec<Me
     )
 }
 
+/// The newest builder messages for `peer`, delivered or not, newest first: at most `limit`.
+pub fn sent_to_session(store: &Store, peer: &str, limit: usize) -> anyhow::Result<Vec<Message>> {
+    query(store, &format!("channel = '{SESSION}' AND direction = 'out' AND peer = ?1 ORDER BY id DESC LIMIT ?2"), params![peer, limit as i64])
+}
+
 /// Builder messages for `peer` that wait since before `before` and are still undelivered,
 /// oldest first. The dashboard marks such a session as needing the founder.
 pub fn late(store: &Store, before: f64, now: f64) -> anyhow::Result<Vec<Message>> {
@@ -650,6 +655,7 @@ pub fn sent_on(store: &Store, thread: &str, since: f64) -> anyhow::Result<i64> {
 }
 
 /// How many builder messages went to `peer` on `thread` since `since`.
+#[allow(dead_code)] // for the supervisor's messages to sessions
 pub fn sent_to(store: &Store, peer: &str, thread: &str, since: f64) -> anyhow::Result<i64> {
     count(store, &format!("channel = '{SESSION}' AND direction = 'out' AND peer = ?1 AND thread = ?2 AND received >= ?3"), params![peer, thread, since])
 }
@@ -754,6 +760,7 @@ pub fn unlink(store: &Store, session: &str, now: f64) -> anyhow::Result<usize> {
 
 /// The requests from sessions that the founder confirmed from Telegram since `since`, newest first:
 /// the dashboard lists each with its time and its command.
+#[allow(dead_code)] // for the dashboard
 pub fn telegram_confirmed(store: &Store, since: f64) -> anyhow::Result<Vec<Message>> {
     query(store, &format!("channel = '{SESSION}' AND proof LIKE 'telegram:%' AND updated >= ?1 ORDER BY id DESC"), [since])
 }
@@ -1540,6 +1547,8 @@ mod tests {
         delivered(&s, o1, 250.0).unwrap();
         assert_eq!(last_delivered(&s, "s1", "task:14").unwrap(), Some(250.0));
         assert_eq!(undelivered(&s, "s1", 300.0).unwrap().iter().map(|m| m.id).collect::<Vec<_>>(), [o2]);
+        assert_eq!(sent_to_session(&s, "s1", 1).unwrap().iter().map(|m| m.id).collect::<Vec<_>>(), [o2]);
+        assert_eq!(sent_to_session(&s, "s1", 10).unwrap().len(), 2);
         assert_eq!(late(&s, 205.0, 300.0).unwrap().len(), 0);
         assert_eq!(late(&s, 215.0, 300.0).unwrap().iter().map(|m| m.id).collect::<Vec<_>>(), [o2]);
     }

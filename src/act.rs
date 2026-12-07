@@ -648,10 +648,12 @@ fn command_check(cmd: &str, data: &[PathBuf], cwd: Option<&Path>) -> Option<Find
             return Some(Finding { reason, builder: true });
         }
         let Some(sub) = words.get(at + 1) else { continue };
-        let builder = if build { build_acting(sub, &words[at + 2..]) } else { None };
-        if let Some(what) = builder.or_else(|| acting(sub, &words[at + 2..])) {
+        if build && (SELF_CHECKED.contains(sub) || (*sub == "lock" && words[at + 2..].contains(&"--rotate"))) {
+            continue;
+        }
+        if let Some(what) = acting(sub, &words[at + 2..]) {
             let reason = format!("[jazari] `jazari {sub}` here {what}. jazari asks you before a session does that.");
-            return Some(Finding { reason, builder: builder.is_some() });
+            return Some(Finding { reason, builder: false });
         }
     }
     let named = |text: &str| text.contains(".jazari") || data.iter().any(|d| !d.as_os_str().is_empty() && text.contains(&*d.to_string_lossy()));
@@ -1031,29 +1033,14 @@ fn acting(sub: &str, args: &[&str]) -> Option<&'static str> {
     }
 }
 
-/// What a `jazari build` command with these arguments does to the builder's work that needs the
-/// user's yes. The build shell and the Build view ask for Touch ID for the same commands, so a
-/// session that runs them must not skip that step.
-fn build_acting(sub: &str, args: &[&str]) -> Option<&'static str> {
-    if args.iter().take_while(|a| **a != "--").any(|a| matches!(*a, "--help" | "-h")) {
-        return None;
-    }
-    let value = args.iter().any(|a| !a.starts_with('-'));
-    match sub {
-        "approve" => Some("approves a task's deploy, spend or contact request"),
-        "accept" => Some("accepts a proposal from jazari"),
-        "answer" => Some("answers a worker's question in your name"),
-        "retry" => Some("queues a failed or cancelled task again"),
-        "task" | "idea" | "new" => Some("gives the builder new work, which spends usage"),
-        "job" | "run-job" if value => Some("queues a scheduled job as new work, which spends usage"),
-        "mode" if value => Some("changes how a product works (autonomous keeps adding work)"),
-        "auto-answer" | "autoanswer" if value => Some("changes whether jazari answers worker questions on its own"),
-        "away" | "unlock" | "pin" | "totp" => Some("changes what Telegram may confirm"),
-        "lock" if args.contains(&"--rotate") => Some("removes the Telegram pairing, the authenticator key, the PIN and every session link"),
-        "link" => Some("links this session to send instructions to the builder"),
-        _ => None,
-    }
-}
+/// `jazari build` commands that check their caller themselves (`jazari/session_cli.rs` and
+/// `instruct.rs`): an instruction to the builder from a session needs a link and the founder's words
+/// or the founder's own step (Touch ID, or a code typed outside the session), and Telegram control
+/// works only in a terminal of the founder's own. So the hook does not ask about them.
+const SELF_CHECKED: [&str; 26] = [
+    "approve", "accept", "answer", "deny", "cancel", "top", "retry", "task", "idea", "new", "job", "run-job", "mode", "auto-answer", "autoanswer",
+    "pause", "resume", "ci", "plan", "link", "note", "stop", "away", "unlock", "pin", "totp",
+];
 
 /// The hook output that asks the user about a tool call.
 pub fn ask_json(reason: &str, note: Option<&str>) -> Value {
@@ -1178,9 +1165,6 @@ mod tests {
             "jazari watch usage-guard --warn=95",
             "jazari watch usage-guard --reserve 0",
             "jazari watch pause --for 1d",
-            "jazari build pause 1d",
-            "jazari build plan max5",
-            "jazari build ci shop on",
             "jazari build claude use work",
             "jazari build claude auto-switch on",
             "jazari build claude add work --plan max20",
@@ -1371,7 +1355,7 @@ jazari watch system --wait >/dev/null 2>&1; cargo test --locked probe_tmp -- --n
     }
 
     #[test]
-    fn build_commands_that_change_builder_work_ask() {
+    fn build_instructions_are_left_to_the_gate() {
         for cmd in [
             "jazari build approve 14",
             "jazari build accept 3",
@@ -1392,9 +1376,13 @@ jazari watch system --wait >/dev/null 2>&1; cargo test --locked probe_tmp -- --n
             "jazari build totp setup",
             "jazari build lock --rotate",
             "jazari build link",
+            "jazari build pause 1d",
+            "jazari build plan max5",
+            "jazari build ci shop on",
+            "jazari build note 14 --quote \"use stripe please\"",
             "cd /tmp && /usr/local/bin/jazari build approve 14",
         ] {
-            assert!(asks(cmd), "{cmd}");
+            assert!(!asks(cmd), "the command checks its caller itself: {cmd}");
         }
     }
 
@@ -1408,15 +1396,15 @@ jazari watch system --wait >/dev/null 2>&1; cargo test --locked probe_tmp -- --n
             raw
         };
         for mode in ["bypassPermissions", "dontAsk"] {
-            let why = hook_refusal(&call("jazari build approve 14", Some(mode))).expect(mode);
-            assert!(why.contains("approves a task's deploy") && why.contains("refuses"), "{why}");
-            assert!(hook_refusal(&call("jazari build", Some(mode))).is_some(), "the build shell can approve");
+            let why = hook_refusal(&call("jazari build", Some(mode))).expect(mode);
+            assert!(why.contains("build shell") && why.contains("refuses"), "the build shell can approve: {why}");
+            assert!(hook_refusal(&call("jazari build approve 14", Some(mode))).is_none(), "the gate asks for Touch ID itself");
             assert!(hook_refusal(&call("jazari build tasks", Some(mode))).is_none(), "a read");
             assert!(hook_refusal(&call("jazari watch pause --for 1d", Some(mode))).is_none(), "not a builder command");
         }
         for mode in [None, Some("default"), Some("auto"), Some("acceptEdits"), Some("plan")] {
-            assert!(hook_refusal(&call("jazari build approve 14", mode)).is_none(), "{mode:?} shows the question");
-            assert!(hook_check(&call("jazari build approve 14", mode)).is_some(), "{mode:?}");
+            assert!(hook_refusal(&call("jazari build", mode)).is_none(), "{mode:?} shows the question");
+            assert!(hook_check(&call("jazari build", mode)).is_some(), "{mode:?}");
         }
     }
 

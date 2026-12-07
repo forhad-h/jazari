@@ -233,22 +233,27 @@ A Claude Code session that you linked can ask for a high-risk step, such as an a
 computer with Touch ID or the password dialog, that dialog confirms it at once. Telegram can confirm
 such a request only when all of these are true:
 
-- Away mode is on. You turn it on at the computer, with Touch ID or your password. It lasts at
-  most 72 hours (12 hours by default), and it ends by itself. When away mode is off, the request
+- Away mode is on. You turn it on at the computer with `jazari build away [12h]`, which asks for
+  Touch ID or your password. It lasts at most 72 hours (12 hours by default), and it ends by
+  itself. `jazari build away off` ends it sooner. When away mode is off, the request
   waits for you at the computer. Telegram then does only the builder work that it always did.
 - Telegram control is not locked.
 - You tap Confirm on the card. Then you type the current 6-digit code from your authenticator app,
-  a space and your PIN, all in one message. jazari reads that message, then deletes it from the
+  a space and your PIN, all in one message. `jazari build totp setup` and `jazari build pin` set
+  them up at the computer. jazari reads that message, then deletes it from the
   chat. The ledger keeps only a note, never the code or the PIN.
 
 The card names only the builder task and the action. A code works once, and only for that one
 request. A wrong code or a wrong PIN counts as a failed try. After 3 failed tries in 24 hours,
 jazari locks all Telegram control. Each try and the lock are in the message list and the audit
 record. While Telegram control is locked, the bot refuses every message, and only your computer can
-unlock it.
+unlock it, with `jazari build unlock`.
 
 `/lock` locks Telegram control at once and ends away mode. It needs no code, because it only takes
 power away. Send it when your phone is lost, or when you think someone else uses your Telegram.
+`jazari build lock` does the same at the computer. `jazari build lock --rotate` also removes the
+Telegram pairing, the authenticator key and the PIN, and ends every session link. After that, set
+them up again at the computer, then run `jazari build unlock`.
 
 Some steps never work from Telegram, even in away mode with the code and the PIN:
 

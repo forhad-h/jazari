@@ -19,10 +19,6 @@
 //! its own a code proves only that someone has the authenticator app or the secret. Telegram and
 //! jazari's own prompt add that a person acted.
 
-// `jazari build` calls the gate (`check`, `confirm_with_code`) and the setup; until that CLI
-// exists, only the bridge and the tests use parts of this module.
-#![allow(dead_code)]
-
 use hmac::{Hmac, KeyInit, Mac};
 
 /// The length of one step, in seconds.
@@ -55,6 +51,7 @@ pub fn code_for(secret: &[u8], step: u64) -> String {
 }
 
 /// The code at the unix time `now`.
+#[cfg(test)]
 pub fn code_at(secret: &[u8], now: f64) -> String {
     code_for(secret, step_of(now))
 }
@@ -376,13 +373,23 @@ pub fn remove_pin() -> anyhow::Result<bool> {
     }
 }
 
-/// What setup shows once: the secret for typing in, and the link for a QR code.
+/// The QR code of `text` as Unicode half blocks, two rows of modules per line of text, with the
+/// quiet zone around it. Light text on a dark terminal shows it in the colors that phones read.
+pub fn qr(text: &str) -> Option<String> {
+    use qrcode::render::unicode::Dense1x2;
+    let code = qrcode::QrCode::new(text.as_bytes()).ok()?;
+    Some(code.render::<Dense1x2>().dark_color(Dense1x2::Light).light_color(Dense1x2::Dark).quiet_zone(true).build())
+}
+
+/// What setup shows once: a QR code to scan with the phone, and the key and the link for typing
+/// in by hand.
 pub fn setup_text(secret: &[u8], account: &str) -> String {
     let grouped: Vec<String> = base32(secret).as_bytes().chunks(4).map(|c| String::from_utf8_lossy(c).into_owned()).collect();
+    let uri = otpauth_uri(secret, account);
+    let qr = qr(&uri).map(|q| format!("Scan this QR code with your authenticator app:\n\n{q}\n")).unwrap_or_default();
     format!(
-        "Add this key to your authenticator app (time-based, 6 digits, 30 seconds):\n\n  {}\n\nOr open this link, or make a QR code of it:\n\n  {}\n\nThe key is shown only now. jazari asks for the current code before it confirms a request from a session.",
+        "{qr}Or add this key by hand (time-based, 6 digits, 30 seconds):\n\n  {}\n\nOr open this link:\n\n  {uri}\n\nThe key is shown only now. jazari asks for the current code before it confirms a request from a session.",
         grouped.join(" "),
-        otpauth_uri(secret, account),
     )
 }
 
@@ -505,6 +512,10 @@ mod tests {
         assert_eq!(uri, "otpauth://totp/jazari:mymac?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=jazari&algorithm=SHA1&digits=6&period=30");
         let text = setup_text(RFC, "mac");
         assert!(text.contains("GEZD GNBV") && text.contains(&otpauth_uri(RFC, "mac")), "{text}");
+        let qr = qr(&otpauth_uri(RFC, "mac")).unwrap();
+        assert!(text.contains(&qr) && qr.lines().count() > 20 && qr.contains('▀'), "a scannable code: {qr}");
+        let widths: std::collections::HashSet<usize> = qr.lines().map(|l| l.chars().count()).collect();
+        assert_eq!(widths.len(), 1, "every line has the same width");
     }
 
     /// A cheap cost, so the tests stay fast; the real cost is [`PIN_COST`].

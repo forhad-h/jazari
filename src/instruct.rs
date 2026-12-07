@@ -16,10 +16,6 @@
 //! command can set it. Every side effect goes through [`Env`], so tests touch no Keychain, dialog,
 //! transcript or process.
 
-// `jazari build` calls the gate (`check`, `confirm_with_code`) and the setup; until that CLI
-// exists, only the bridge and the tests use parts of this module.
-#![allow(dead_code)]
-
 use crate::jazari::ledger::{self, SessionIncoming};
 use crate::jazari::store::Store;
 use crate::transcript::TypedPrompt;
@@ -37,6 +33,7 @@ pub const PER_SESSION: i64 = 30;
 /// Instructions on one thread per hour.
 pub const PER_THREAD: i64 = 10;
 /// Builder messages to one session on one thread per hour.
+#[allow(dead_code)] // for the supervisor's messages to sessions
 pub const OUT_PER_THREAD: i64 = 6;
 /// How long the same text to the same thread is refused: 60 minutes.
 pub const REPEAT_SECS: f64 = 3600.0;
@@ -52,6 +49,7 @@ const HOUR: f64 = 3600.0;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     /// `status`, `tasks`, `messages`, `inbox`, `report`.
+    #[allow(dead_code)] // reads need no gate today; the tier is kept for callers that ask
     Read,
     Note { task: i64 },
     /// An answer to a worker's question. `overrides` is an answer with `override:`, which crosses
@@ -66,6 +64,7 @@ pub enum Action {
     Pause,
     Top { task: i64 },
     /// A reply to a builder message on a thread.
+    #[allow(dead_code)] // for replies to the supervisor's messages
     Reply { thread: String },
     /// Approve a deploy, spend or contact.
     Approve { task: i64 },
@@ -456,6 +455,7 @@ fn mark_linked(session: &str) {
 /// its next tool call, and the watcher wakes an idle session for a question or an approval. At
 /// most [`OUT_PER_THREAD`] messages go to one session on one thread per hour; past that the thread
 /// halts, with one note. Returns the ids of the queued messages.
+#[allow(dead_code)] // for the supervisor's messages to sessions
 pub fn to_sessions(store: &Store, thread: &str, kind: &str, task: Option<i64>, text: &str, now: f64) -> anyhow::Result<Vec<i64>> {
     let mut ids = Vec::new();
     if ledger::halted(store, thread, now)?.is_some() {
@@ -573,6 +573,28 @@ pub fn confirm_with_code(store: &Store, id: i64, c: &Code, now: f64) -> anyhow::
     Ok(Ok(ledger::message(store, id)?.expect("the request")))
 }
 
+/// Confirms a waiting request at the computer with Touch ID or the password, in this process. Gives
+/// the request, whose text is the command to run now, or why it was not confirmed.
+pub fn confirm_with_presence(store: &Store, env: &Env, id: i64, now: f64) -> anyhow::Result<Result<ledger::Message, String>> {
+    let Some(m) = ledger::message(store, id)? else { return Ok(Err(format!("No request M{id}."))) };
+    if m.channel != ledger::SESSION || m.status != "awaiting_confirm" || m.expires.is_none_or(|e| e <= now) {
+        ledger::expire(store, now)?;
+        return Ok(Err(format!("M{id} doesn't wait for a confirmation.")));
+    }
+    if !(env.presence)() {
+        return Ok(Err("This computer can't ask for Touch ID or the password. Type the code from your authenticator app instead.".into()));
+    }
+    let what = if m.kind == "link" { "link a session".to_string() } else { m.text.clone() };
+    if !(env.confirm)(&format!("jazari: confirm M{id}: {what}")) {
+        return Ok(Err("Not confirmed, so nothing changed.".into()));
+    }
+    if m.kind == "link" {
+        link_now(store, &*env.alive, id, m.peer.as_deref().unwrap_or_default(), "presence", now)?;
+    }
+    ledger::confirmed(store, id, "presence", "confirmed with Touch ID or the password", now)?;
+    Ok(Ok(ledger::message(store, id)?.expect("the request")))
+}
+
 // ---------- Telegram control: away mode, the lock, the hard limits ----------
 
 /// How long away mode lasts when the founder names no time: 12 hours.
@@ -611,6 +633,7 @@ pub fn phone(store: &Store, now: f64) -> anyhow::Result<Phone> {
 
 /// The requests from sessions that the founder confirmed from Telegram since `since`, newest first,
 /// for the dashboard: each with its time (`updated`) and its command (`text`).
+#[allow(dead_code)] // for the dashboard
 pub fn telegram_actions(store: &Store, since: f64) -> anyhow::Result<Vec<ledger::Message>> {
     ledger::telegram_confirmed(store, since)
 }
@@ -1340,6 +1363,24 @@ mod tests {
         m.presence.set(true);
         pin_setup(&s, &m.env(), "123456", &save).unwrap();
         assert!(crate::totp::pin_matches(saved.borrow().as_deref().unwrap(), "123456"));
+    }
+
+    #[test]
+    fn touch_id_confirms_a_waiting_request_at_the_computer() {
+        let m = Machine::new();
+        m.presence.set(false);
+        m.totp.set(true);
+        let s = linked(&m);
+        let Outcome::Waiting { message, .. } = check(&s, &m.env(), &req(Action::Approve { task: 14 }, "/approve 14", None)).unwrap() else { panic!() };
+        assert!(confirm_with_presence(&s, &m.env(), message, NOW).unwrap().unwrap_err().contains("can't ask"));
+        m.presence.set(true);
+        m.pass.set(false);
+        assert!(confirm_with_presence(&s, &m.env(), message, NOW).unwrap().is_err());
+        m.pass.set(true);
+        let ok = confirm_with_presence(&s, &m.env(), message, NOW).unwrap().unwrap();
+        assert_eq!((ok.text.as_str(), ok.proof.as_deref()), ("/approve 14", Some("presence")));
+        assert_eq!(m.dialogs.borrow().last().unwrap(), &format!("jazari: confirm M{message}: /approve 14"));
+        assert!(confirm_with_presence(&s, &m.env(), message, NOW).unwrap().is_err(), "once");
     }
 
     #[test]

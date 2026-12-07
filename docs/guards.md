@@ -659,15 +659,16 @@ It removes caches, changes settings and updates itself. Every one of those goes 
   without asking: reading status,
   `say`, `tell` with a message, a handoff of its own session, `jazari watch clean --tier-a`,
   `jazari install` and any command with `--help` or `-h`.
-- **Builder commands ask too.** A session also asks you before it runs a `jazari build` command
-  that changes the builder's work. These commands are `approve`, `accept`, `answer`, `retry`,
-  `task`, `idea`, `new`, and `job`, `mode` or `auto-answer` with a value. The build shell and the Build view ask for
-  Touch ID for the same commands. `deny`, `cancel` and the reads run without asking, because they
-  only stop work or only show it.
+- **Builder commands check their caller.** A `jazari build` command that changes the builder's
+  work checks who runs it, in its own process. From a session it needs a link and your words, or
+  your own Touch ID or code (see "Instructions from your Claude Code sessions" in
+  [build.md](build.md)). This works in every permission mode, because the command itself asks,
+  not Claude Code. The authenticator, PIN and Telegram control commands work only in your own
+  terminal.
 - **No question, no run.** In the `bypassPermissions` and `dontAsk` permission modes, Claude Code
-  might run a call without showing you the question. So jazari refuses those builder commands in
-  these two modes, and the build shell (`jazari build` with no command) as well. Run the command
-  yourself in a terminal, or use the build shell or the dashboard.
+  might run a call without showing you the question. So jazari refuses the build shell
+  (`jazari build` with no command) from a session in these two modes. Run the command yourself in
+  a terminal, or use the build shell or the dashboard.
 - **Install and uninstall.** Earlier versions asked before a session ran `jazari install`, because it
   edits `~/.claude/settings.json`. That prompt is gone. `install` only adds or refreshes jazari's own
   hooks and keeps all other settings, and the prompt stopped autonomous work while it waited for you.

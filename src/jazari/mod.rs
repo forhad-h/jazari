@@ -33,6 +33,8 @@ mod routine;
 pub(crate) mod sandbox;
 mod schedule;
 pub mod secrets;
+// The commands for instructions from founder sessions and for Telegram control.
+mod session_cli;
 pub(crate) mod service;
 mod spinner;
 pub(crate) mod shell;
@@ -108,6 +110,8 @@ pub enum JazariCmd {
     Cancel {
         /// The task's number, such as 12.
         task: i64,
+        #[command(flatten)]
+        said: session_cli::Said,
     },
     /// Queue a failed or cancelled task again, with its attempts reset.
     Retry {
@@ -118,6 +122,8 @@ pub enum JazariCmd {
     Top {
         /// The task's number, such as 12.
         task: i64,
+        #[command(flatten)]
+        said: session_cli::Said,
     },
     /// Answer a blocked task's question; it goes back in the queue with your answer.
     Answer {
@@ -126,6 +132,8 @@ pub enum JazariCmd {
         /// Your answer: an option's label, its number, or your own words.
         #[arg(required = true)]
         answer: Vec<String>,
+        #[command(flatten)]
+        said: session_cli::Said,
     },
     /// Approve a task's deploy, spend or contact request.
     Approve {
@@ -136,6 +144,8 @@ pub enum JazariCmd {
     Deny {
         /// The task's number, such as 14.
         task: i64,
+        #[command(flatten)]
+        said: session_cli::Said,
     },
     /// Accept a proposal from jazari (an automatic check for a recurring problem).
     Accept {
@@ -317,6 +327,8 @@ pub enum JazariCmd {
         /// The same as DURATION, as `jazari watch pause` takes it.
         #[arg(long = "for", value_name = "DURATION", conflicts_with = "duration")]
         for_: Option<String>,
+        #[command(flatten)]
+        said: session_cli::Said,
     },
     /// Start tasks again after `pause`.
     Resume,
@@ -398,6 +410,9 @@ pub enum JazariCmd {
     /// Print the `claude` command that starts a session with the coordination rules.
     #[command(hide = true)]
     Coordination(crate::rules::CoordinationArgs),
+    // Instructions from founder sessions, and Telegram control (`session_cli.rs`).
+    #[command(flatten)]
+    Session(session_cli::SessionCmd),
 }
 
 #[derive(Subcommand)]
@@ -547,7 +562,16 @@ fn chat() -> anyhow::Result<i64> {
 /// `jazari build` alone opens the build shell.
 pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
     let Some(cmd) = cmd else { return shell::run() };
+    // An instruction to the builder goes through the gate first, whoever runs it (`session_cli.rs`).
+    let Some((cmd, message)) = session_cli::gate(cmd)? else { return Ok(()) };
+    let result = run_cmd(cmd);
+    session_cli::done(message, &result);
+    result
+}
+
+fn run_cmd(cmd: JazariCmd) -> anyhow::Result<()> {
     match cmd {
+        JazariCmd::Session(c) => session_cli::run(c),
         JazariCmd::Handoff(a) => crate::handoff::run(a),
         JazariCmd::Rules(a) => crate::rules::run(a),
         JazariCmd::Prompt(c) => crate::prompt_gen::run(c),
@@ -646,10 +670,10 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        JazariCmd::Pause { duration, for_ } => run_command(commands::Command::Pause(duration.or(for_))),
-        JazariCmd::Cancel { task } => run_command(commands::Command::Manage { task, op: commands::TaskOp::Cancel }),
+        JazariCmd::Pause { duration, for_, .. } => run_command(commands::Command::Pause(duration.or(for_))),
+        JazariCmd::Cancel { task, .. } => run_command(commands::Command::Manage { task, op: commands::TaskOp::Cancel }),
         JazariCmd::Retry { task } => run_command(commands::Command::Manage { task, op: commands::TaskOp::Retry }),
-        JazariCmd::Top { task } => run_command(commands::Command::Manage { task, op: commands::TaskOp::Top }),
+        JazariCmd::Top { task, .. } => run_command(commands::Command::Manage { task, op: commands::TaskOp::Top }),
         JazariCmd::Ask { question } => run_command(commands::Command::Ask(question.join(" "))),
         JazariCmd::Idea { words, product } => run_words("idea", product, &words),
         JazariCmd::Feedback { words, product } => run_words("feedback", product, &words),
@@ -827,7 +851,7 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
             println!("{}", proposal(&open()?, id, false)?);
             Ok(())
         }
-        JazariCmd::Answer { task, answer } => {
+        JazariCmd::Answer { task, answer, .. } => {
             answer_task(&open()?, task, &answer.join(" "), true)?;
             println!("Task #{task} is back in the queue with your answer.\nNext: `jazari build tasks` shows the queue.");
             Ok(())
@@ -836,7 +860,7 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
             println!("{}", decide(&open()?, task, true)?);
             Ok(())
         }
-        JazariCmd::Deny { task } => {
+        JazariCmd::Deny { task, .. } => {
             println!("{}", decide(&open()?, task, false)?);
             Ok(())
         }

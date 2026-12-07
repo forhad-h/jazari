@@ -5,13 +5,17 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
-- A session now asks you before it runs `jazari build approve`, `answer`, `accept`, `retry`, `task`, `idea`, `new`, `job`, `mode` or `auto-answer`
-- In the `bypassPermissions` and `dontAsk` modes, where no question would show, jazari refuses those commands from a session
+- Your Claude Code sessions can send the builder instructions: `jazari build link`, then `note`, `answer`, `stop` and more with `--quote` and your own words
+- A high-risk build command from a session (approve, retry, new work, settings) needs your Touch ID, or your authenticator code at the computer
+- `jazari build confirm|refuse <id>` and `jazari build inbox` handle the requests from sessions that wait for you
+- `jazari build totp setup` shows an authenticator key as a QR code; `jazari build pin` sets the PIN for Telegram confirmations
+- `jazari build away [12h]`, `lock`, `unlock` and `lock --rotate` control what Telegram may confirm
+- In the `bypassPermissions` and `dontAsk` modes, jazari refuses the build shell from a session
 - Messages (`jazari watch tell|say`, and `jazari build answer`, `approve`, `deny`, `cancel`, `pause`, `messages`) still run at the usage limit and past the context block
 - `jazari watch tell` between sessions: the same text once an hour, at most 30 messages an hour from a session and 10 to a session
 - A session asks you before it writes Claude Code's transcripts or session files
 - While the supervisor is stopped, the Telegram bridge sends the waiting cards itself
-- `/lock` in Telegram locks Telegram control at once; only the computer can unlock it
+- `/lock` in Telegram (now in its "/" menu) locks Telegram control at once; only the computer can unlock it
 - A request from a session can be confirmed in Telegram only in away mode, with the authenticator code and your PIN in one message
 
 ## Unreleased
