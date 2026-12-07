@@ -473,6 +473,7 @@ mod tests {
             ("settings", View::List, "view.settings"),
             ("please pause", View::Build, "pause"),
             ("pause 2h", View::List, "pause"),
+            ("pause the build work for 2h", View::List, "pause"),
             ("resume the work", View::Build, "resume"),
             ("continue work", View::Build, "resume"),
             ("approve 14", View::Build, "approve"),

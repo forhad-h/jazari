@@ -14,6 +14,7 @@
 //! Steps 1 to 4 only read tables in memory. Every action that changes something goes through
 //! the gate (`gate.rs`), and only the gate makes the ticket that such a run needs.
 
+pub mod cli;
 pub mod draft;
 pub mod gate;
 pub mod matcher;

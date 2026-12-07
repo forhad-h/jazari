@@ -30,7 +30,8 @@ Live data is not in the usage database; use `jazari watch status` for it.
 ## Talking to jazari and to other sessions
 
 jazari has two parts: `jazari watch …` (these commands) and `jazari build …` (products, tasks, handoff, prompts,
-skills). Use the lines below as written.
+skills). Use the lines below as written. Most `jazari build` commands and some `jazari watch` commands are hidden from
+`--help` now, but they still work as written here.
 
 ```sh
 jazari watch say "what this session is doing"            # shown on this session in jazari's dashboard
@@ -56,6 +57,7 @@ jazari build job [<job>] [<product>]                # queue a scheduled job (bug
 jazari build cancel|retry|top <task>                # cancel a task, queue a failed or cancelled one again, or move a queued one to the top; only when the user asks
 jazari manifest [--format json]                     # jazari's build commands, roles, scheduled jobs and team/ files, with exact names
 jazari help "<question>"                            # how to do something with jazari, answered from its docs (one Claude run, no tools)
+jazari ask "<request>"                              # a request in plain English; from a session it only reads: for a change it prints the command line to run, and jazari asks the user before that line runs
 jazari watch tell <session-id> "message"                  # queue a message; an idle session also gets a wake-up
 jazari watch tell <session-id> --stop                     # stop that session before its next tool call
 jazari watch answering [on|off]                           # whether the user answers prompts from the dashboard (--wait <secs>); on also adds a missing answer hook

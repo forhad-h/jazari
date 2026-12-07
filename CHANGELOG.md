@@ -5,6 +5,8 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- `jazari ask "<request>"` does what you ask in plain English, such as `jazari ask "pause the build work for 2h"`; a change asks y/N first
+- Most `jazari build` commands and some `jazari watch` commands are hidden from `--help`; they still work for one release
 - Every key works on a laptop keyboard without PgUp, PgDn, Home, End, Delete or F keys: `J`/`K` scroll boxes, `g`/`G` jump to the top or the bottom, `shift+↑↓` scrolls while you type, and `ctrl+a`, `ctrl+e` and `ctrl+d` edit a text box
 - Desk hours (`jazari build desk`, Settings): on your own account, jazari starts only urgent work while you work at the desk
 - Outside desk hours, jazari works up to 95% of each usage window, and it times its night work so that a fresh 5-hour window starts at desk start
