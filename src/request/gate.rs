@@ -247,7 +247,6 @@ pub fn redeem(p: &Proposal, proof: Proof) -> Result<Ticket, String> {
 
 /// Checks the one proof of a group ask about several of the founder's sessions, and makes one
 /// ticket for each session. Only a session action can be a group ask.
-#[allow(dead_code)] // for the chat's group asks (control-plane unit 13)
 pub fn redeem_group(p: &Proposal, proof: Proof, sessions: &[String]) -> Result<Vec<Ticket>, String> {
     if !p.action.name.starts_with("session.") {
         return Err("Only an ask about sessions can cover several of them.".into());

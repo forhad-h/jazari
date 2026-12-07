@@ -1031,7 +1031,6 @@ pub struct Ticket {
     /// Touch ID was not available, and the action runs without it (an answer to a task).
     unchecked: bool,
     /// The one session that this ticket may act on, for one session of a group ask.
-    #[allow(dead_code)] // for the chat's group asks (control-plane unit 13)
     target: Option<String>,
 }
 
@@ -1046,7 +1045,6 @@ impl Ticket {
     }
 
     /// The session that this ticket was made for, when a group ask made one ticket per session.
-    #[allow(dead_code)] // for the chat's group asks (control-plane unit 13)
     pub fn target(&self) -> Option<&str> {
         self.target.as_deref()
     }
@@ -1132,7 +1130,6 @@ pub fn redeem(f: &Founder, proof: Proof, code: &dyn Fn(&str) -> Result<(), Strin
 /// Checks the one proof of a group ask, such as "Tell the 3 sessions near the usage limit to write a
 /// handoff?", and makes one ticket for each target. The one yes is the proof for all of them,
 /// and each ticket acts only on its own target.
-#[allow(dead_code)] // for the chat's group asks (control-plane unit 13)
 pub fn redeem_each(f: &Founder, proof: Proof, code: &dyn Fn(&str) -> Result<(), String>, targets: &[String]) -> Result<Vec<Ticket>, String> {
     if targets.is_empty() {
         return Err("The ask names no session.".into());

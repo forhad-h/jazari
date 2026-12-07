@@ -94,6 +94,7 @@ pub fn start_order(tasks: &mut [Task]) {
 }
 
 /// A rough count of tokens, high rather than low: one token for each 3 characters.
+#[cfg(test)]
 pub fn tokens(text: &str) -> usize {
     text.chars().count().div_ceil(3)
 }

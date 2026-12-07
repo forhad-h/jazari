@@ -56,6 +56,7 @@ pub enum Trigger {
     /// The chat proposed it, in answer to a question from this path.
     Chat(From),
     /// An event that jazari saw at the computer, such as a task that became blocked.
+    #[allow(dead_code)] // No event starts an auto fix yet; the proactive diagnosis will.
     Event,
 }
 

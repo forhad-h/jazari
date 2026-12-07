@@ -2,7 +2,7 @@
 //! finds, and proposes actions. The dashboard's input field, the Build chat, Telegram and
 //! `jazari ask` use it.
 //!
-//! [`ask`] runs these steps:
+//! A text goes through these steps:
 //! 1. The request layer (`request::quick`) answers exact commands, phrases and open drafts with
 //!    no model call.
 //! 2. When the account's usage block or the chat's own budget forbids a model call, code answers
@@ -16,9 +16,12 @@
 //! 6. Code checks each proposed action against the actions that this path may propose. A
 //!    proposal is data here: nothing runs it.
 //! 7. Code renders the answer shape (`shape.rs`).
-
-// Until the dashboard, the Build chat and Telegram call the engine, only tests use its API.
-#![allow(dead_code)]
+//!
+//! [`turn`] then holds each proposal for the founder's yes: an action of the request layer
+//! goes to the gate as a model proposal (`request::hold_model`), an action on normal sessions
+//! becomes a session card (`sessions.rs`), and a standing rule waits in memory. All of them,
+//! with the requests that sessions wait with in the gate, become the numbered asks of the
+//! chat's memory (`memory.rs`).
 
 pub mod auto;
 pub mod brain;
@@ -34,8 +37,10 @@ pub use brain::Brain;
 pub use shape::Answer;
 
 use crate::jazari::llm;
+use crate::jazari::store::Store;
 use crate::request::{self, From, Place, registry};
 use serde_json::{Value, json};
+use sessions::Source;
 use tools::{Facts, Tool};
 
 /// The chat's own token budget and what it has spent, as counted in jazari's caps.
@@ -217,82 +222,8 @@ pub trait Env {
     }
 }
 
-/// What jazari says back to a text.
-#[derive(Debug)]
-pub enum Reply {
-    /// The request layer placed the text with no model call.
-    Quick(request::Turn),
-    /// The engine's answer.
-    Engine(Answer),
-}
-
-/// Answers a text: the request layer first, then the engine.
-pub fn ask(req: &request::Request, renv: &dyn request::Env, env: &dyn Env) -> Reply {
-    // An image goes to the request layer's own model step.
-    if !req.images.is_empty() {
-        return Reply::Quick(request::handle(req, renv));
-    }
-    match request::quick(req, renv) {
-        request::Turn::Model => Reply::Engine(answer(&req.text, &req.from, &req.place, env)),
-        t => Reply::Quick(t),
-    }
-}
-
-/// A step of an engine that runs on a thread.
-#[derive(Debug)]
-pub enum Event {
-    Step(String),
-    Done(Answer),
-}
-
-/// Runs [`answer`] on a thread. The steps and then the answer come through the channel, which
-/// the dashboard reads in `tick()`.
-pub fn start<E: Env + Send + 'static>(question: String, from: From, place: Place, env: E) -> std::sync::mpsc::Receiver<Event> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let reporting = Reporting { inner: env, tx: tx.clone() };
-        let a = answer(&question, &from, &place, &reporting);
-        let _ = tx.send(Event::Done(a));
-    });
-    rx
-}
-
-/// An [`Env`] that also sends each step through a channel.
-struct Reporting<E> {
-    inner: E,
-    tx: std::sync::mpsc::Sender<Event>,
-}
-
-impl<E: Env> Env for Reporting<E> {
-    fn now(&self) -> f64 {
-        self.inner.now()
-    }
-    fn brain(&self) -> &dyn Brain {
-        self.inner.brain()
-    }
-    fn facts(&self) -> &dyn Facts {
-        self.inner.facts()
-    }
-    fn budget(&self) -> Budget {
-        self.inner.budget()
-    }
-    fn refused(&self) -> Option<String> {
-        self.inner.refused()
-    }
-    fn memory(&self) -> String {
-        self.inner.memory()
-    }
-    fn rules(&self) -> Vec<String> {
-        self.inner.rules()
-    }
-    fn progress(&self, line: &str) {
-        self.inner.progress(line);
-        let _ = self.tx.send(Event::Step(line.to_string()));
-    }
-    fn audit(&self, kind: &str, entry: Value) {
-        self.inner.audit(kind, entry)
-    }
-}
+/// Shows a step of the engine, such as "reading the report of #119…".
+pub type Progress = Box<dyn Fn(&str) + Send + Sync>;
 
 /// The real engine: the model through `claude -p`, the facts of jazari's store, and the chat's
 /// memory and budget.
@@ -301,18 +232,51 @@ pub struct Live {
     facts: tools::StoreFacts,
     /// The store of the memory and the budget: a second connection, because the facts keep
     /// their own.
-    store: crate::jazari::store::Store,
+    store: Store,
     settings: ChatSettings,
+    progress: Option<Progress>,
+    /// What the model reads instead of the chat's thread: a Build chat's discussion and context.
+    memory: Option<String>,
 }
 
 impl Live {
-    pub fn new(facts: crate::jazari::store::Store, store: crate::jazari::store::Store, settings: ChatSettings) -> Live {
-        Live { brain: brain::Claude, facts: tools::StoreFacts::new(facts, crate::now()), store, settings }
+    pub fn new(facts: Store, store: Store, settings: ChatSettings) -> Live {
+        Live { brain: brain::Claude, facts: tools::StoreFacts::new(facts, crate::now()), store, settings, progress: None, memory: None }
     }
 
-    /// The engine on jazari's own store and settings.
-    pub fn open() -> anyhow::Result<Live> {
-        Ok(Live::new(crate::jazari::open()?, crate::jazari::open()?, chat_settings()))
+    /// The engine on jazari's own store, settings and this computer, with the sessions of the
+    /// dashboard.
+    pub fn open(rows: Vec<sessions::Row>) -> anyhow::Result<Live> {
+        let mut live = Live::new(crate::jazari::open()?, crate::jazari::open()?, chat_settings());
+        live.facts = live.facts.with_rows(rows).on_machine();
+        Ok(live)
+    }
+
+    /// The engine with the sessions that run on this computer now, for a place that has no
+    /// session list of its own: Telegram, `jazari ask` and the Build chat.
+    pub fn open_here() -> anyhow::Result<Live> {
+        Live::open(sessions_here())
+    }
+
+    /// Shows each step through `f`.
+    pub fn reporting(mut self, f: Progress) -> Live {
+        self.progress = Some(f);
+        self
+    }
+
+    /// The model reads `memory` instead of the chat's thread.
+    pub fn with_memory(mut self, memory: String) -> Live {
+        self.memory = Some(memory);
+        self
+    }
+
+    /// The store of the chat's memory.
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    pub fn settings(&self) -> ChatSettings {
+        self.settings
     }
 }
 
@@ -334,11 +298,35 @@ impl Env for Live {
         crate::usage_guard::run_refused()
     }
     fn memory(&self) -> String {
-        memory::context(&self.store, self.now()).unwrap_or_default()
+        match &self.memory {
+            Some(m) => m.clone(),
+            None => memory::context(&self.store, self.now()).unwrap_or_default(),
+        }
     }
     fn rules(&self) -> Vec<String> {
         memory::rules(&self.store).unwrap_or_default()
     }
+    fn progress(&self, line: &str) {
+        if let Some(f) = &self.progress {
+            f(line);
+        }
+    }
+    /// The supervisor copies the entry into `audit.jsonl`: only it writes the record.
+    fn audit(&self, kind: &str, entry: Value) {
+        let task = entry["args"]["task"].as_i64().or_else(|| entry["args"]["task"].as_str().and_then(|t| t.parse().ok()));
+        let detail = entry["tool"].as_str().or(entry["action"].as_str()).unwrap_or("dropped").to_string();
+        if let Err(e) = crate::jazari::feed::add_for_audit(&self.store, kind, None, task, &detail, &entry, self.now()) {
+            eprintln!("jazari: can't record {kind}: {e:#}");
+        }
+    }
+}
+
+/// The sessions that run on this computer now, as the chat engine reads them.
+pub fn sessions_here() -> Vec<sessions::Row> {
+    let window = crate::model::auto_compact_window();
+    let mut rows: Vec<sessions::Row> = crate::live::load_sessions(false).values().map(|s| sessions::Row::of(s, window)).collect();
+    rows.sort_by(|a, b| a.id.cmp(&b.id));
+    rows
 }
 
 /// The actions that the model may propose, from section "Tiers" of the control-plane design.
@@ -486,7 +474,8 @@ fn round_schema(actions: &[&str], last: bool) -> String {
 fn head(question: &str, place: &Place, actions: &[&str], snapshot: &str, memory: &str) -> String {
     let tools: Vec<String> = tools::TOOLS.iter().map(|(n, a, w)| format!("- {n} {a}: {w}")).collect();
     let actions = if actions.is_empty() { "none on this path: only answer.".to_string() } else { actions.join(", ") };
-    let mut out = format!("The tools:\n{}\n\nThe actions you may propose: {actions}\n\nThe state of jazari now:\n{snapshot}", tools.join("\n"));
+    let rules = if actions.contains("session.message") { format!("\n{}", sessions::PROPOSE_RULES) } else { String::new() };
+    let mut out = format!("The tools:\n{}\n\nThe actions you may propose: {actions}{rules}\n\nThe state of jazari now:\n{snapshot}", tools.join("\n"));
     if !memory.trim().is_empty() {
         out.push_str(&format!("\n\n{}", memory.trim()));
     }
@@ -506,16 +495,44 @@ fn head(question: &str, place: &Place, actions: &[&str], snapshot: &str, memory:
 
 /// What one run of the loop came to.
 enum Outcome {
-    Answer(Answer),
+    /// The answer, and the tool outputs that the model read.
+    Answer(Box<Answer>, Vec<Source>),
     /// The chat model asked for the diagnosis model. The tokens it used.
     Deeper(i64),
 }
 
+/// The engine's answer, and the text of each tool output that the model read in this question, so
+/// that a session card can name where its text came from.
+#[derive(Debug)]
+pub struct Read {
+    pub answer: Answer,
+    pub sources: Vec<Source>,
+    /// The question's id in the audit record.
+    pub question: String,
+}
+
+impl Read {
+    /// An answer that code wrote, with no model and no tool output.
+    pub fn code(state: &str) -> Read {
+        Read { answer: Answer::code(state), sources: Vec::new(), question: String::new() }
+    }
+}
+
+/// A question's id in the audit record: the time in milliseconds.
+fn question_id(now: f64) -> String {
+    format!("q{}", (now * 1000.0) as i64)
+}
+
 /// The engine's answer to a question that the request layer could not place.
 pub fn answer(question: &str, from: &From, place: &Place, env: &dyn Env) -> Answer {
+    read(question, from, place, env).answer
+}
+
+/// [`answer`], with the tool outputs that the model read.
+pub fn read(question: &str, from: &From, place: &Place, env: &dyn Env) -> Read {
+    let id = question_id(env.now());
+    let only = |answer: Answer| Read { answer, sources: Vec::new(), question: id.clone() };
     let telegram = *from == From::Telegram;
-    let now = env.now();
-    let id = format!("q{}", (now * 1000.0) as i64);
     let mut world = env.facts().world(telegram);
     let budget = env.budget();
     world.chat = budget.capped().then_some(budget);
@@ -523,13 +540,14 @@ pub fn answer(question: &str, from: &From, place: &Place, env: &dyn Env) -> Answ
         world.rules = env.rules();
     }
     if let Some(why) = env.refused() {
-        return code_only(&world, &format!("The usage limit blocks model calls now: {why}"), "The chat runs again when the usage window resets.");
+        return only(code_only(&world, &format!("The usage limit blocks model calls now: {why}"), "The chat runs again when the usage window resets."));
     }
     if let Some(window) = budget.over() {
-        return code_only(&world, &format!("The chat used its {window} budget of tokens."), "The chat runs again when older questions leave that window.");
+        return only(code_only(&world, &format!("The chat used its {window} budget of tokens."), "The chat runs again when older questions leave that window."));
     }
     let actions = proposable(from);
     let snap = snapshot::render(&world, telegram);
+    let state = Source { label: sessions::label(&Tool::State), text: snap.clone() };
     let head = head(question, place, &actions, &snap, &env.memory());
     let mut mode = pick(question, &world);
     let mut spent = 0;
@@ -541,7 +559,8 @@ pub fn answer(question: &str, from: &From, place: &Place, env: &dyn Env) -> Answ
                 env.progress("looking deeper…");
                 mode = Mode::Diagnosis;
             }
-            Ok(Outcome::Answer(mut a)) => {
+            Ok(Outcome::Answer(a, mut sources)) => {
+                let mut a = *a;
                 a.tokens += spent;
                 for ask in &a.asks {
                     env.audit("control.propose", json!({"question": id, "action": ask.propose.action, "args": ask.propose.args, "why": ask.propose.why}));
@@ -549,12 +568,13 @@ pub fn answer(question: &str, from: &From, place: &Place, env: &dyn Env) -> Answ
                 for d in &a.dropped {
                     env.audit("control.propose", json!({"question": id, "dropped": d}));
                 }
-                return a;
+                sources.insert(0, state);
+                return Read { answer: a, sources, question: id };
             }
             Err(e) => {
                 let mut a = code_only(&world, &format!("I couldn't reach the model: {e}"), "Try again in a moment.");
                 a.tokens = spent;
-                return a;
+                return only(a);
             }
         }
     }
@@ -568,6 +588,7 @@ fn run(mode: Mode, head: &str, actions: &[&str], telegram: bool, room: i64, id: 
     let mut input = head.to_string();
     let (mut tokens, mut calls, mut last_round) = (0i64, 0usize, 0i64);
     let mut stop: Option<&str> = None;
+    let mut sources: Vec<Source> = Vec::new();
     for round in 1..=limits.rounds {
         if stop.is_none() && round == limits.rounds {
             stop = Some("the round limit");
@@ -592,7 +613,7 @@ fn run(mode: Mode, head: &str, actions: &[&str], telegram: bool, room: i64, id: 
                 a.stopped = stop.map(str::to_string);
                 a.model = Some(mode.model().to_string());
                 a.tokens = tokens;
-                return Ok(Outcome::Answer(a));
+                return Ok(Outcome::Answer(Box::new(a), sources));
             }
             // Neither calls nor an answer: the next round must answer.
             stop = Some("a round with no answer");
@@ -607,7 +628,9 @@ fn run(mode: Mode, head: &str, actions: &[&str], telegram: bool, room: i64, id: 
                 Ok(tool) => {
                     env.progress(&tool.label());
                     env.audit("control.tool", json!({"question": id, "tool": tool.name(), "args": c["args"]}));
-                    tools::run(&tool, env.facts(), telegram)
+                    let out = tools::run(&tool, env.facts(), telegram);
+                    sources.push(Source::of(&tool, &out));
+                    out
                 }
                 Err(why) => tools::refused(c, &why),
             };
@@ -623,6 +646,144 @@ fn run(mode: Mode, head: &str, actions: &[&str], telegram: bool, room: i64, id: 
         }
     }
     unreachable!("the last round always answers")
+}
+
+// ---------- the founder's asks ----------
+
+/// What the engine's turn holds for one ask of the answer.
+struct Opened {
+    ask: memory::NewAsk,
+    /// The free text that a yes would send, shown in full before the yes. None for a session
+    /// card, whose question already shows it.
+    text: Option<String>,
+}
+
+/// Runs a proposal of the auto list with no tap (`auto::run`). None: the action is not on the
+/// list, or this place has no hands for it, so the proposal waits for the founder's yes.
+fn run_auto(hands: Option<&dyn auto::Hands>, ask: &shape::Ask, from: &From, question: &str) -> Option<auto::Report> {
+    auto::run(hands?, &auto::Trigger::Chat(from.clone()), &ask.propose, question)
+}
+
+/// Whether the gate may count a held proposal on the auto list. A retry counts only after the
+/// chat's own branch update, which the auto list does itself, so a held retry never does.
+fn auto_for(action: &str, settings: &ChatSettings) -> bool {
+    settings.auto && action != "retry"
+}
+
+/// Where the engine's turn keeps and runs what the answer proposes.
+pub struct Keep<'a> {
+    /// The chat's memory: the thread and the numbered asks.
+    pub store: &'a Store,
+    /// The sessions of the place that asked.
+    pub rows: &'a [sessions::Row],
+    pub settings: ChatSettings,
+    /// The steps of the auto list. None: every proposal waits for the founder's yes.
+    pub hands: Option<&'a dyn auto::Hands>,
+}
+
+/// The engine's whole turn: the answer, the auto list's fixes in "Done", then each proposal
+/// held for the founder's yes and each request that a session waits with, as numbered asks.
+/// Both turns go into the chat's thread.
+pub fn turn(req: &request::Request, renv: &dyn request::Env, env: &dyn Env, keep: &Keep) -> request::Turn {
+    let read = read(&req.text, &req.from, &req.place, env);
+    let (store, now) = (keep.store, env.now());
+    let waiting = if req.from == From::Telegram { Vec::new() } else { sessions::waiting(store, now).unwrap_or_default() };
+    let (text, asks) = match hold(read, req, renv, keep, &waiting, now) {
+        Ok(t) => t,
+        Err(e) => return request::Turn::Refused { why: format!("Couldn't keep the questions: {e:#}") },
+    };
+    for (who, t) in [(memory::Who::Founder, req.text.as_str()), (memory::Who::Jazari, text.as_str())] {
+        if let Err(e) = memory::add_turn(store, who, t, now) {
+            eprintln!("jazari: can't keep the chat's turn: {e:#}");
+        }
+    }
+    // With one ask open, 1 answers yes and 2 answers no.
+    let choices = if asks == 1 { vec![("yes".to_string(), "yes".to_string()), ("no".to_string(), "no".to_string())] } else { Vec::new() };
+    request::Turn::Answer { text, choices }
+}
+
+/// Holds the answer's proposals and opens the numbered asks. Gives the text in the answer shape
+/// and the number of asks that it opened.
+fn hold(read: Read, req: &request::Request, renv: &dyn request::Env, keep: &Keep, waiting: &[crate::jazari::ledger::Message], now: f64) -> anyhow::Result<(String, usize)> {
+    let Read { mut answer, sources, question } = read;
+    let (store, rows, settings) = (keep.store, keep.rows, &keep.settings);
+    let mut opened: Vec<Opened> = Vec::new();
+    let mut not_asked: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    // The auto list runs first. What it can't do on its own comes back as asks of its own.
+    let mut asks: Vec<shape::Ask> = Vec::new();
+    let mut from_auto: Vec<shape::Ask> = Vec::new();
+    for ask in std::mem::take(&mut answer.asks) {
+        match run_auto(keep.hands, &ask, &req.from, &question) {
+            Some(r) => {
+                for d in &r.done {
+                    answer.ran(&d.action, &d.text);
+                }
+                notes.extend(r.notes);
+                from_auto.extend(r.asks);
+            }
+            None => asks.push(ask),
+        }
+    }
+    asks.extend(from_auto);
+    for ask in asks {
+        let p = &ask.propose;
+        if p.action == memory::RULE_ADD {
+            let text = p.args.get("text").cloned().filter(|t| !t.trim().is_empty());
+            match text {
+                Some(t) => opened.push(Opened { ask: memory::NewAsk { question: ask.question.clone(), action: p.action.clone(), args: p.args.clone(), held: None }, text: Some(t) }),
+                None => not_asked.push(format!("{}: the rule has no text.", ask.question)),
+            }
+            continue;
+        }
+        if p.action.starts_with("session.") {
+            match sessions::card(&ask, rows, &sources, &req.from) {
+                Ok(card) => opened.push(Opened { ask: card.to_ask(), text: None }),
+                Err(why) => not_asked.push(format!("{}: {why}", ask.question)),
+            }
+            continue;
+        }
+        match request::hold_model(&p.action, &p.args, &req.from, auto_for(&p.action, settings), renv) {
+            Ok((key, args)) => {
+                let text = ["text", "idea", "reply"].iter().find_map(|k| args.get(*k)).filter(|t| !t.trim().is_empty()).cloned();
+                opened.push(Opened { ask: memory::NewAsk { question: ask.question.clone(), action: p.action.clone(), args, held: Some(key) }, text });
+            }
+            Err(why) => not_asked.push(format!("{}: {why}", ask.question)),
+        }
+    }
+    // The requests that sessions wait with join the asks of an answer that asks something, or
+    // open when nothing else is open.
+    if !opened.is_empty() || memory::open_asks(store, now)?.is_empty() {
+        opened.extend(sessions::request_asks(waiting, rows).iter().map(|r| Opened { ask: r.to_ask(), text: None }));
+    }
+    let new: Vec<memory::NewAsk> = opened.iter().map(|o| o.ask.clone()).collect();
+    let asks = if new.is_empty() { Vec::new() } else { memory::open(store, &new, now)? };
+    Ok((render(&answer, &asks, &opened, &notes, &not_asked), asks.len()))
+}
+
+/// The answer shape, with the asks as memory numbered them.
+fn render(answer: &Answer, asks: &[memory::Ask], opened: &[Opened], notes: &[String], not_asked: &[String]) -> String {
+    let mut head = answer.clone();
+    let more = head.more.take();
+    let mut out = vec![head.render()];
+    if !asks.is_empty() {
+        out.push("Waiting for your answer:".into());
+        for (a, o) in asks.iter().zip(opened) {
+            let mut lines = a.question.lines();
+            out.push(format!("{}. {} (yes/no)", a.number, lines.next().unwrap_or_default().trim_end_matches(" (yes/no)")));
+            out.extend(lines.map(str::to_string));
+            if let Some(t) = &o.text {
+                out.push(format!("   The text: \"{}\"", t.trim()));
+            }
+        }
+    }
+    out.extend(notes.iter().cloned());
+    if !not_asked.is_empty() {
+        out.push("Not asked:".into());
+        out.extend(not_asked.iter().map(|n| format!("- {n}")));
+    }
+    out.extend(more);
+    out.join("\n")
 }
 
 /// The answer that code writes from the snapshot, when no model may run.
@@ -914,29 +1075,6 @@ mod tests {
     }
 
     #[test]
-    fn exact_text_takes_the_request_layer_with_no_model_call() {
-        let renv = request::tests::Fake::new(&["shop"]);
-        let env = Fake::new(vec![final_answer("never")], 1_000);
-        let req = request::Request { text: "/pause 2h".into(), from: From::Dashboard, place: Place::default(), images: Vec::new() };
-        assert!(matches!(ask(&req, &renv, &env), Reply::Quick(_)));
-        assert!(env.brain.seen().is_empty());
-        let req = request::Request { text: "why does the supervisor keep waiting after I raised the cap?".into(), from: From::Dashboard, place: Place::default(), images: Vec::new() };
-        match ask(&req, &renv, &env) {
-            Reply::Engine(a) => assert_eq!(a.state, "never"),
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn the_engine_reports_its_steps_through_a_channel() {
-        let env = Fake::new(vec![calls(json!([{"tool": "report", "args": {"task": 119}}])), final_answer("Read it.")], 1_000);
-        let rx = start("why is #119 blocked?".into(), From::Dashboard, Place::default(), env);
-        let events: Vec<Event> = rx.iter().collect();
-        assert!(matches!(&events[0], Event::Step(s) if s == "reading the report of #119…"));
-        assert!(matches!(&events[1], Event::Done(a) if a.state == "Read it."));
-    }
-
-    #[test]
     fn the_budget_counts_the_chat_s_own_calls_in_each_window() {
         use crate::jazari::store::{HostCall, Store};
         let s = Store::memory();
@@ -978,6 +1116,110 @@ mod tests {
         assert!(proposable(&From::Dashboard).contains(&memory::RULE_ADD) && !proposable(&From::Telegram).contains(&memory::RULE_ADD));
     }
 
+    fn row(id: &str, name: &str, status: &str) -> sessions::Row {
+        sessions::Row { id: id.into(), name: name.into(), project: "jazari".into(), status: status.into(), since: 900.0, mine: true, ..Default::default() }
+    }
+
+    #[test]
+    fn a_turn_holds_each_proposal_and_opens_the_numbered_asks() {
+        use crate::jazari::ledger;
+        let store = Store::memory();
+        let m = ledger::SessionIncoming { direction: "in", peer: "1fe6aa00-1111", thread: "task:3", tier: 2, proof: "none", kind: "approval", product: None, task: Some(3), text: "/approve 3", expires: None, reply_to: None };
+        let request_id = ledger::session_message(&store, &m, 1_000.0).unwrap();
+        ledger::awaiting_confirm(&store, request_id, "waits for your code", 1_900.0, 1_000.0).unwrap();
+        let rows = vec![row("1fe6aa00-1111", "login fix", "approve"), row("2b7c0000-2222", "api tests", "idle")];
+        let reply = json!({"calls": [], "deeper": false, "answer": {"state": "#119 is blocked: its branch is behind main.", "cause": ["The checks failed."], "more": null, "asks": [
+            {"question": "Cancel #104? It repeats #97.", "propose": {"action": "cancel", "args": {"task": 104}, "why": "duplicate"}},
+            {"question": "Tell both sessions?", "propose": {"action": "session.message", "args": {"session": "1fe6aa00,2b7c0000", "text": "The checks failed at \"plan documents\". Write a handoff."}, "why": "near the limit"}},
+            {"question": "Add the rule?", "propose": {"action": "rule.add", "args": {"text": "When a task is blocked, fix it."}, "why": "asked"}},
+            {"question": "Message the old one?", "propose": {"action": "session.wake", "args": {"session": "gone"}, "why": "x"}}
+        ]}});
+        let env = Fake::new(vec![calls(json!([{"tool": "report", "args": {"task": 119}}])), reply], 1_000);
+        let renv = request::tests::Fake::new(&["shop"]);
+        let req = request::Request { text: "why is #119 blocked?".into(), from: From::Dashboard, place: Place::default(), images: Vec::new() };
+        let keep = Keep { store: &store, rows: &rows, settings: ChatSettings::default(), hands: None };
+        let request::Turn::Answer { text, choices } = turn(&req, &renv, &env, &keep) else { panic!("not an answer") };
+        assert_eq!(
+            text,
+            format!(
+                "#119 is blocked: its branch is behind main.\nCause:\n1. The checks failed.\nWaiting for your answer:\n\
+                 1. Cancel #104? It repeats #97. (yes/no)\n\
+                 2. Send these 2 sessions this message? (yes/no)\n   - login fix · jazari · 1fe6aa00\n   - api tests · jazari · 2b7c0000\n   The text: \"The checks failed at \"plan documents\". Write a handoff.\"\n   It contains text from the report of #119.\n\
+                 3. Add the rule? (yes/no)\n   The text: \"When a task is blocked, fix it.\"\n\
+                 4. M{request_id}: session 'login fix' asks to run: /approve 3. Confirm it? (yes/no)\n\
+                 Not asked:\n- Message the old one?: No open session is called 'gone'."
+            )
+        );
+        assert!(choices.is_empty(), "several asks are answered by number");
+        assert!(renv.ran().is_empty(), "nothing ran");
+        // The cancel is held as a model proposal; the card, the rule and the request are memory's own.
+        let held = renv.held.borrow();
+        assert_eq!(held.len(), 1);
+        let p = held.values().next().unwrap();
+        assert!(p.by_model && p.action == "cancel" && !p.sure);
+        drop(held);
+        let asks = memory::open_asks(&store, 1_001.0).unwrap();
+        assert_eq!(asks.iter().map(|a| (a.action.as_str(), a.held.is_some())).collect::<Vec<_>>(), [("cancel", true), ("session.message", false), (memory::RULE_ADD, false), (sessions::REQUEST, false)]);
+        // Both turns are in the thread, and the answer "1 yes 3 no" maps to the held actions.
+        assert!(memory::conversation(&store).unwrap().contains("Founder: why is #119 blocked?"));
+        let memory::Answered::Decided(ds) = memory::decide(&store, "1 yes 3 no", &From::Dashboard, 1_002.0).unwrap() else { panic!() };
+        assert_eq!(ds.iter().map(|d| (d.ask.number, d.yes)).collect::<Vec<_>>(), [(1, true), (3, false)]);
+        let key = ds[0].ask.held.clone().unwrap();
+        assert!(matches!(request::confirm(&key, request::gate::Proof::Tapped, &renv), request::Turn::Done { .. }));
+        assert_eq!(renv.ran(), ["cancel 104"]);
+        assert!(memory::rules(&store).unwrap().is_empty(), "a no adds no rule");
+    }
+
+    struct NoHands(Store);
+    impl auto::Hands for NoHands {
+        fn store(&self) -> &Store {
+            &self.0
+        }
+        fn update(&self, _: &request::gate::Ticket, _: i64, _: &str) -> anyhow::Result<crate::jazari::branch::Update> {
+            panic!("nothing may change a branch here")
+        }
+        fn check(&self, _: &request::gate::Ticket, _: i64, _: bool) -> anyhow::Result<crate::jazari::branch::Checked> {
+            panic!("nothing may run the checks here")
+        }
+    }
+
+    #[test]
+    fn the_auto_list_runs_before_the_asks_and_its_notes_go_into_the_answer() {
+        let store = Store::memory();
+        let reply = json!({"calls": [], "deeper": false, "answer": {"state": "#999 is behind main.", "cause": [], "more": "Ask again later.", "asks": [
+            {"question": "Run the checks on #999?", "propose": {"action": "checks", "args": {"task": 999}, "why": "behind"}},
+            {"question": "Update the branch?", "propose": {"action": "branch.update", "args": {}, "why": "behind"}},
+            {"question": "Pause?", "propose": {"action": "pause", "args": {}, "why": "x"}}
+        ]}});
+        let env = Fake::new(vec![reply], 1_000);
+        let renv = request::tests::Fake::new(&["shop"]);
+        let hands = NoHands(Store::memory());
+        let keep = Keep { store: &store, rows: &[], settings: ChatSettings::default(), hands: Some(&hands) };
+        let req = request::Request { text: "is #999 behind main?".into(), from: From::Dashboard, place: Place::default(), images: Vec::new() };
+        let request::Turn::Answer { text, choices } = turn(&req, &renv, &env, &keep) else { panic!() };
+        assert_eq!(text, "#999 is behind main.\nWaiting for your answer:\n1. Pause? (yes/no)\njazari couldn't run the checks of #999: no task #999\nThe proposal of branch.update names no task.\nAsk again later.");
+        assert_eq!(choices.len(), 2, "one ask: 1 is yes and 2 is no");
+        assert_eq!(memory::open_asks(&store, 1_001.0).unwrap().len(), 1, "the auto list's actions are not asks");
+    }
+
+    #[test]
+    fn a_turn_at_the_computer_reads_the_session_rules_and_telegram_does_not() {
+        let env = Fake::new(vec![final_answer("ok")], 1_000);
+        dashboard("how are my sessions?", &env);
+        assert!(env.brain.seen()[0].input.contains(sessions::PROPOSE_RULES));
+        let phone = Fake::new(vec![final_answer("ok")], 1_000);
+        answer("how are my sessions?", &From::Telegram, &Place::default(), &phone);
+        assert!(!phone.brain.seen()[0].input.contains(sessions::PROPOSE_RULES));
+    }
+
+    #[test]
+    fn the_answer_keeps_the_snapshot_and_each_tool_output_as_a_source() {
+        let env = Fake::new(vec![calls(json!([{"tool": "report", "args": {"task": 119}}, {"tool": "nope", "args": {}}])), final_answer("ok")], 1_000);
+        let r = read("why is #119 blocked?", &From::Dashboard, &Place::default(), &env);
+        assert_eq!(r.sources.iter().map(|s| s.label.as_str()).collect::<Vec<_>>(), ["the state of jazari", "the report of #119"], "a refused call reads nothing");
+        assert!(r.sources[1].text.starts_with("Report of #119"));
+    }
+
     #[test]
     fn the_live_memory_and_rules_come_from_the_store() {
         use crate::jazari::store::Store;
@@ -986,5 +1228,16 @@ mod tests {
         assert!(live.memory().contains("Founder: why is #119 blocked?"));
         assert!(live.rules().is_empty());
         assert_eq!(live.budget().spent_5h, 0);
+        // A Build chat reads its own discussion instead, and each step reaches the caller.
+        let steps = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen = steps.clone();
+        let live = live.with_memory("The discussion so far: x".into()).reporting(Box::new(move |l: &str| seen.lock().unwrap().push(l.to_string())));
+        assert_eq!(live.memory(), "The discussion so far: x");
+        live.progress("reading #5…");
+        assert_eq!(*steps.lock().unwrap(), ["reading #5…"]);
+        // A tool call goes into the audit queue that the supervisor copies into `audit.jsonl`.
+        live.audit("control.tool", json!({"question": "q1", "tool": "report", "args": {"task": 119}}));
+        let e = crate::jazari::feed::recent(live.store(), 5).unwrap();
+        assert_eq!((e[0].kind.as_str(), e[0].task), ("control.tool", Some(119)));
     }
 }

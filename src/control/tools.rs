@@ -11,6 +11,7 @@
 //!   `jazari/branch.rs`), its build events (`jazari/feed.rs`), its duplicate check
 //!   (`jazari/dupes.rs`) and its checks. The tools that nothing backs yet answer [`NOT_YET`].
 
+use super::sessions;
 use super::snapshot::{self, World};
 use crate::jazari::git;
 use crate::jazari::store::{Store, Task};
@@ -457,16 +458,78 @@ pub fn fenced(text: &str) -> String {
 }
 
 /// The facts that jazari's store and the products' repos hold: the tasks, the limits, the git
-/// facts of a task's branch, the build events and the duplicates. The other tools answer
-/// [`NOT_YET`] until their parts of jazari back them.
+/// facts of a task's branch, the build events, the duplicates, the sessions and the requests that
+/// sessions wait with. The other tools answer [`NOT_YET`] until their parts of jazari back them.
 pub struct StoreFacts {
     store: std::sync::Mutex<Store>,
     now: f64,
+    /// The sessions, from the dashboard's session list.
+    rows: Vec<sessions::Row>,
+    /// Read the facts outside the store too: the services, the usage windows, the system, the
+    /// temporary settings and the branches. Off in tests, which never read the machine.
+    machine: bool,
 }
+
+/// The most blocked or failed branches that a snapshot compares with the default branch.
+const BRANCHES: usize = 6;
 
 impl StoreFacts {
     pub fn new(store: Store, now: f64) -> Self {
-        StoreFacts { store: std::sync::Mutex::new(store), now }
+        StoreFacts { store: std::sync::Mutex::new(store), now, rows: Vec::new(), machine: false }
+    }
+
+    /// The facts with the sessions of the dashboard.
+    pub fn with_rows(mut self, rows: Vec<sessions::Row>) -> Self {
+        self.rows = rows;
+        self
+    }
+
+    /// The facts that also read this computer: the services, the usage, the system and the
+    /// branches.
+    pub fn on_machine(mut self) -> Self {
+        self.machine = true;
+        self
+    }
+
+    /// The facts of the snapshot that the store holds: the events, the duplicates, the supervisor's
+    /// heartbeat and Telegram control.
+    fn store_world(&self, s: &Store, w: &mut World) -> anyhow::Result<()> {
+        w.events = crate::jazari::feed::recent(s, 10)?.iter().map(|e| e.line()).collect();
+        for p in crate::jazari::dupes::pairs(s, None)? {
+            w.flags.push(format!("{}: #{} and #{} look alike ({:.0}% of the words): {}", p.product, p.older, p.newer, p.score * 100.0, crate::hook::truncate(&p.newer_title, 60)));
+        }
+        w.supervisor = Some(snapshot::Supervisor { running: crate::jazari::supervisor_running(s, self.now), ..Default::default() });
+        let phone = crate::instruct::phone(s, self.now)?;
+        (w.away, w.locked) = (phone.away_until.is_some(), phone.locked.is_some());
+        Ok(())
+    }
+
+    /// The facts of the snapshot outside the store.
+    fn machine_world(&self, w: &mut World) {
+        use crate::jazari::service::{self, Part};
+        let data = crate::data_dir();
+        if let Some(sup) = w.supervisor.as_mut() {
+            sup.installed = service::Env::real().is_ok_and(|e| service::installed(&e).contains(&Part::Supervisor));
+            let log = service::log_path(&data, Part::Supervisor);
+            sup.last_line = std::fs::read_to_string(&log).ok().and_then(|t| t.lines().rev().find(|l| !l.trim().is_empty()).map(str::to_string));
+            sup.log_at = std::fs::metadata(&log).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs_f64());
+        }
+        let _ = self.with(|s| {
+            w.usage = usage(s, self.now)?;
+            Ok(())
+        });
+        let stuck: Vec<i64> = w.tasks.iter().filter(|t| matches!(t.status.as_str(), "blocked" | "failed") && t.branch.is_some()).take(BRANCHES).map(|t| t.id).collect();
+        for id in stuck {
+            let Ok((repo, base, rev)) = self.branch_of(id) else { continue };
+            let Ok(st) = crate::jazari::branch::standing(&repo, &base, &rev) else { continue };
+            if !st.conflicts.is_empty() {
+                w.flags.push(format!("#{id}'s branch conflicts with {}: {}", st.base, st.conflicts.join(", ")));
+            } else if st.behind > 0 {
+                w.flags.push(format!("#{id}'s branch is behind {} by {} commits", st.base, st.behind));
+            }
+        }
+        w.system = Some(system_line());
+        w.temporary = crate::request::settings::temporary().iter().map(|t| format!("{} {} until {}, then {}", t.action.trim_start_matches("setting."), t.value, crate::jazari::store::clock(t.until), t.restore)).collect();
     }
 
     fn with<T>(&self, f: impl FnOnce(&Store) -> anyhow::Result<T>) -> Result<T, String> {
@@ -509,8 +572,40 @@ fn line(t: &Task) -> String {
 }
 
 impl Facts for StoreFacts {
-    fn world(&self, _telegram: bool) -> World {
-        self.with(|s| snapshot::from_store(s, self.now)).unwrap_or_else(|_| World { now: self.now, ..Default::default() })
+    fn world(&self, telegram: bool) -> World {
+        let mut w = self.with(|s| snapshot::from_store(s, self.now)).unwrap_or_else(|_| World { now: self.now, ..Default::default() });
+        if let Err(e) = self.with(|s| self.store_world(s, &mut w)) {
+            w.flags.push(format!("Part of the state could not be read: {e}"));
+        }
+        let open: Vec<&sessions::Row> = self.rows.iter().filter(|r| r.status != "ended").collect();
+        w.sessions_open = open.len();
+        if !telegram {
+            w.sessions_waiting = open.iter().filter(|r| r.mine).filter_map(|r| r.waits_for.as_ref().map(|wf| snapshot::Waiting { name: r.name.clone(), status: r.status.clone(), waits_for: wf.clone() })).collect();
+        }
+        if self.machine {
+            self.machine_world(&mut w);
+        }
+        w
+    }
+
+    fn system(&self) -> Result<String, String> {
+        if !self.machine {
+            return Err(NOT_YET.into());
+        }
+        Ok(system_line())
+    }
+
+    fn sessions(&self, needs_you: bool, telegram: bool) -> Result<String, String> {
+        Ok(sessions::sessions(&self.rows, needs_you, telegram, self.now))
+    }
+
+    fn session(&self, session: &str, telegram: bool) -> Result<String, String> {
+        sessions::session(&self.rows, session, telegram, self.now)
+    }
+
+    fn session_requests(&self, telegram: bool) -> Result<String, String> {
+        let waiting = self.with(|s| sessions::waiting(s, self.now))?;
+        Ok(sessions::session_requests(&waiting, &self.rows, telegram, self.now))
     }
 
     fn queue(&self, product: Option<&str>) -> Result<String, String> {
@@ -632,6 +727,39 @@ impl Facts for StoreFacts {
     }
 }
 
+/// Disk and memory in one line: "ok", or the concerns.
+fn system_line() -> String {
+    let cfg = crate::disk::Config::load();
+    let paths = crate::system::watched_paths(std::iter::empty::<String>());
+    let snap = crate::system::Sampler::default().sample(paths.iter().map(std::path::PathBuf::as_path), &cfg.thresholds);
+    let concerns = snap.concerns(&cfg.thresholds);
+    if concerns.is_empty() { "ok".into() } else { concerns.join("; ") }
+}
+
+/// jazari's usage of the account in use: each window's percent, its cap, and whether a task
+/// would start now.
+fn usage(s: &Store, now: f64) -> anyhow::Result<Option<snapshot::Usage>> {
+    use crate::jazari::{limits, schedule};
+    let tokens = schedule::saved();
+    let o = schedule::outlook(s, &tokens, now)?;
+    let Some(t) = o.in_use() else { return Ok(None) };
+    let l = limits::reading_on(s, &t.id);
+    let pct = |w: Option<limits::Window>| w.filter(|w| w.resets_at > now).map_or(0.0, |w| w.used_pct);
+    let (would_start, wait_reason) = match o.decision() {
+        limits::Decision::Go => (true, None),
+        limits::Decision::Sleep { reason, .. } => (false, Some(reason)),
+    };
+    Ok(Some(snapshot::Usage {
+        pct_5h: pct(l.five_hour),
+        pct_7d: pct(l.seven_day),
+        cap_5h: t.caps.max_5h_pct.map(i64::from),
+        cap_7d: t.caps.max_7d_pct.map(i64::from),
+        would_start,
+        wait_reason,
+        models: Vec::new(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -720,6 +848,23 @@ mod tests {
         assert!(f.task(999).unwrap_err().contains("no task #999"));
         assert_eq!(f.tasks(None, Some("failed"), 10).unwrap(), "No task matches.");
         assert_eq!(f.world(false).tasks.len(), 2);
+    }
+
+    #[test]
+    fn store_facts_back_the_session_tools_and_the_snapshot_s_sessions() {
+        let row = |id: &str, name: &str, waits: Option<&str>, mine: bool| sessions::Row { id: id.into(), name: name.into(), project: "jazari".into(), status: if waits.is_some() { "approve" } else { "active" }.into(), since: 50.0, waits_for: waits.map(String::from), mine, ..Default::default() };
+        let rows = vec![row("1fe6aa00-1111", "login fix", Some("permission prompt: cargo publish"), true), row("4d9e0000-4444", "#119 Add the cart", None, false)];
+        let f = StoreFacts::new(Store::memory(), 100.0).with_rows(rows);
+        assert!(f.sessions(false, false).unwrap().contains("login fix"));
+        assert!(!f.sessions(false, true).unwrap().contains("login fix"), "Telegram sees only a count");
+        assert!(f.session("login fix", false).unwrap().contains("cargo publish"));
+        assert_eq!(f.session_requests(false).unwrap(), "No request from a session waits.");
+        let w = f.world(false);
+        assert_eq!((w.sessions_open, w.sessions_waiting.len()), (2, 1));
+        assert_eq!(w.sessions_waiting[0].waits_for, "permission prompt: cargo publish");
+        assert!(f.world(true).sessions_waiting.is_empty());
+        assert_eq!(w.supervisor.map(|s| s.running), Some(false), "the heartbeat comes from the store");
+        assert_eq!(f.system().unwrap_err(), NOT_YET, "a test never reads the machine");
     }
 
     #[test]

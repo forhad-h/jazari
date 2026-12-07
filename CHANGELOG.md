@@ -5,10 +5,19 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- Ask a question in any window, such as "why is #119 blocked?". The chat reads jazari's state and answers with the cause and numbered questions
+- While the chat reads, the strip over the input field shows each step, such as "reading the report of #119…"
+- Answer the chat's numbered questions with "1 yes 2 no" or "yes to both". A yes runs the action with the same checks as a typed request
+- One yes can send a message to several of your sessions. The question lists each session and the full text
+- Requests from your sessions that wait for you show as numbered questions in the chat
+- "standing rules" lists the chat's rules, and "remove rule 2" removes one
+- The Build chat reads jazari's state in the same way. Its proposals are buttons that you pick with alt+1-3
+
 - `jazari build evals --chat` runs 4 scenarios of the chat on Sonnet and Opus and prints a score for each
 - A plain message in Telegram goes to jazari's chat, which reads jazari's state and answers; reply "1 yes" or "1 no" to its numbered questions
-- The dashboard footer shows a short note when a task is blocked or fails, the supervisor waits, or a session waits for you for 2 minutes
+- The strip over the input field shows a short note when something needs you: a blocked or failed task, a wait of the supervisor, or a session that waits 2 minutes. "what happened?" lists all notes
 - Notes also tell you when usage nears its stop, a follow-up starts before a milestone task, main moves under a waiting branch, a session request waits, or the supervisor's decision is out of date
+- A note about a duplicate task asks "Cancel #104?". A note about the queue order asks to move the task to the top
 - Telegram gets a message only when you must decide: a question, a task that waits for you, a fix that failed twice, or a wait that only a higher cap ends
 - `/setting chat_budget_5h` and `chat_budget_7d` cap the chat's own tokens (400k per 5 hours, 1.5M per 7 days); `chat_auto` turns its own fixes on or off
 - `jazari build limits` shows the share of the 5-hour window of each model (Haiku, Sonnet, Opus, Fable): what one run takes, whether it fits, and when the window resets; the JSON has a `models` list

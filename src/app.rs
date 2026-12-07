@@ -1542,14 +1542,9 @@ impl App {
         if let Some(watch) = self.build_watch.as_mut() {
             watch.poll();
         }
-        if let Some(watch) = self.notes.as_mut() {
-            let waiting = crate::control::notes::waiting(self.sessions.values());
-            if let Some(note) = watch.poll(&waiting, crate::now())
-                && self.info.is_none()
-                && self.error.is_none()
-            {
-                self.info = Some(format!("{} ", note.text().replace('\n', " · ")));
-            }
+        let waiting = crate::control::notes::waiting(self.sessions.values());
+        if let Some(note) = self.notes.as_mut().and_then(|w| w.poll(&waiting, crate::now())) {
+            self.show_note(&note);
         }
         if let Some(Ok(bytes)) = self.clean_hint_rx.as_ref().map(|rx| rx.try_recv()) {
             self.clean_hint_rx = None;

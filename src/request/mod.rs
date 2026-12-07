@@ -112,6 +112,9 @@ pub enum Turn {
     Window { action: &'static str, args: Args, ticket: Option<gate::Ticket> },
     /// Steps 1 to 4 found nothing: the model step comes next (`slow`).
     Model,
+    /// A step of the chat engine while it works, such as "reading the report of #119…". The
+    /// answer comes in a later turn.
+    Step(String),
 }
 
 impl Turn {
@@ -130,6 +133,13 @@ pub struct Pending {
     pub sure: bool,
     /// The text's alias key, kept once the founder confirms an action that the model found.
     pub alias: Option<String>,
+    /// The chat's model proposed the action, so the gate never counts it as sure, also when the
+    /// founder confirms it later.
+    #[serde(default)]
+    pub by_model: bool,
+    /// The chat's auto list was on when the model proposed it (`gate::Proposal::auto`).
+    #[serde(default)]
+    pub auto: bool,
 }
 
 /// How long an action waits for its confirmation.
@@ -232,8 +242,8 @@ pub trait Env {
     }
 }
 
-/// The steps that need no model; [`slow`] then runs the model step. A path that can wait runs
-/// both with [`handle`].
+/// The steps that need no model, then the model step ([`slow`]).
+#[cfg(test)]
 pub fn handle(req: &Request, env: &dyn Env) -> Turn {
     match quick(req, env) {
         Turn::Model => slow(req, env),
@@ -244,9 +254,23 @@ pub fn handle(req: &Request, env: &dyn Env) -> Turn {
 /// The model step, for a text that steps 1 to 4 did not match: one call that names an action,
 /// help, chat or unclear. A question that the model can't place goes to help.
 pub fn slow(req: &Request, env: &dyn Env) -> Turn {
+    slow_to(req, env, None)
+}
+
+/// The most words of a request that the small model sorts. A longer text goes to the chat engine.
+pub const SHORT_WORDS: usize = 8;
+
+/// [`slow`] where the chat engine can answer. A question, a long text, and a text that the sort
+/// finds no action for go to `engine`; a short request still goes to the small sorting call.
+pub fn slow_to(req: &Request, env: &dyn Env, engine: Option<&dyn Fn() -> Turn>) -> Turn {
     let text = req.text.trim();
     if !req.images.is_empty() {
         return Turn::answer(env.help_images(text, &req.images));
+    }
+    if let Some(engine) = engine
+        && (matcher::is_question(text) || text.split_whitespace().count() > SHORT_WORDS)
+    {
+        return engine();
     }
     let ctx = env.ctx();
     let sessions = env.sessions();
@@ -274,9 +298,34 @@ pub fn slow(req: &Request, env: &dyn Env) -> Turn {
             after_draft(d, step, false, alias, req, env)
         }
         model::Sorted::Chat(reply) => Turn::answer(reply),
+        model::Sorted::Help | model::Sorted::Unclear if engine.is_some() => engine.map_or_else(|| Turn::answer(NOT_PLACED), |e| e()),
         model::Sorted::Help => Turn::answer(env.help(text)),
         model::Sorted::Unclear if matcher::is_question(text) => Turn::answer(env.help(text)),
         model::Sorted::Unclear => Turn::answer(NOT_PLACED),
+    }
+}
+
+/// Holds an action that the chat's model proposed, for the founder's yes. Its details are checked
+/// as a draft checks them, and the gate rules on it as a model proposal, which is never sure.
+/// Gives the key of the held action and its details, or why it can't be asked.
+pub fn hold_model(action: &str, args: &Args, from: &From, auto: bool, env: &dyn Env) -> Result<(String, Args), String> {
+    let spec = registry::find(action).ok_or_else(|| format!("'{action}' is not an action."))?;
+    let ctx = env.ctx();
+    let sessions = env.sessions();
+    let place = Place::default();
+    let is_dir = |p: &std::path::Path| env.is_dir(p);
+    let denv = draft::Env { ctx: &ctx, sessions: &sessions, place: &place, is_dir: &is_dir };
+    let (d, step) = draft::start(spec, args, &denv, env.now());
+    match step {
+        draft::Step::Ready => {}
+        draft::Step::Ask { text, .. } => return Err(format!("a detail is missing. {text}")),
+        draft::Step::Stop(text) => return Err(text),
+    }
+    let pending = Pending { action: spec.name.into(), args: d.args.clone(), from: from.clone(), at: env.now(), sure: false, alias: None, by_model: true, auto };
+    match with_proposal(&pending, env, |_, p| gate::rule(p)) {
+        None => Err("That action is no longer known.".into()),
+        Some(gate::Ruling::Refuse(why)) => Err(why),
+        Some(_) => env.hold(&pending).map(|key| (key, d.args)),
     }
 }
 
@@ -331,6 +380,9 @@ pub fn quick(req: &Request, env: &dyn Env) -> Turn {
     let allowed = move |a: &ActionSpec| gate::allowed(a, &from).is_ok() || unattended_read_only(a, &from);
     let mctx = matcher::Ctx { products: &ctx.products, sessions: &sessions, place: &req.place, allowed: &allowed, aliases: &aliases };
     match matcher::find(text, &mctx) {
+        // "tell the 3 sessions near the limit to write a handoff": the chat engine finds the
+        // sessions and asks once for all of them.
+        matcher::Match::One(s) if names_sessions(text, s.action, &s.args) => Turn::Model,
         matcher::Match::One(s) => {
             let (d, step) = draft::start(s.action, &s.args, &denv, now);
             after_draft(d, step, s.exact, None, req, env)
@@ -354,6 +406,14 @@ pub fn quick(req: &Request, env: &dyn Env) -> Turn {
         matcher::Match::Unreachable(s) => Turn::Refused { why: gate::unreachable(s.action, &req.from) },
         matcher::Match::None => Turn::Model,
     }
+}
+
+/// Whether a session action names several sessions and no single one, as "tell all sessions…"
+/// or "wake the 3 sessions…" do.
+fn names_sessions(text: &str, spec: &ActionSpec, args: &Args) -> bool {
+    let lower = text.to_lowercase();
+    let group = lower.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "sessions" | "all" | "every" | "each" | "both"));
+    spec.takes(registry::Slot::Session) && !args.contains_key("session") && group
 }
 
 /// A pipe or a session may name a change: it gets the command line instead of a refusal of
@@ -515,7 +575,7 @@ fn propose(spec: &'static ActionSpec, args: Args, risk: Risk, sure: bool, presen
         gate::Ruling::Go(ticket) => execute(spec, &args, Some(ticket), &req.text, &req.from, env),
         gate::Ruling::Refuse(why) => Turn::Refused { why },
         gate::Ruling::Confirm { ask, .. } => {
-            let pending = Pending { action: spec.name.into(), args: args.clone(), from: req.from.clone(), at: env.now(), sure, alias };
+            let pending = Pending { action: spec.name.into(), args: args.clone(), from: req.from.clone(), at: env.now(), sure, alias, by_model: false, auto: false };
             match env.hold(&pending) {
                 Ok(key) => Turn::Confirm { what: capital(&what), same_as, ask, tap: !(sure && ask == gate::Ask::Presence), key },
                 Err(e) => Turn::Refused { why: format!("Couldn't: {e}") },
@@ -570,8 +630,8 @@ fn with_proposal<T>(p: &Pending, env: &dyn Env, f: impl FnOnce(&'static ActionSp
         presence,
         factor: env.factor(),
         code: &code,
-        by_model: false,
-        auto: false,
+        by_model: p.by_model,
+        auto: p.auto,
     };
     Some(f(spec, &proposal))
 }
@@ -1066,6 +1126,78 @@ pub(crate) mod tests {
         assert!(matches!(handle(&req("thanks a lot", From::Dashboard, View::List), &f), Turn::Answer { ref text, .. } if text == "You're welcome."));
         assert!(matches!(handle(&req("bake me a cake", From::Dashboard, View::List), &f), Turn::Answer { ref text, .. } if text == NOT_PLACED));
         assert!(f.ran().is_empty());
+    }
+
+    #[test]
+    fn questions_and_long_texts_reach_the_engine_and_exact_text_never_does() {
+        let f = Fake::new(&["shop"]);
+        let asked = std::cell::Cell::new(0);
+        let engine = || {
+            asked.set(asked.get() + 1);
+            Turn::answer("engine")
+        };
+        let to = |text: &str| {
+            let r = req(text, From::Dashboard, View::List);
+            match quick(&r, &f) {
+                Turn::Model => slow_to(&r, &f, Some(&engine)),
+                t => t,
+            }
+        };
+        for text in ["status", "pause 2h", "stop this", "/tasks", "approve #14", "sort by tokens"] {
+            let _ = to(text);
+        }
+        assert_eq!((asked.get(), f.calls.get()), (0, 0), "the matcher places exact text with no model call");
+        assert!(matches!(to("why is #119 blocked?"), Turn::Answer { ref text, .. } if text == "engine"));
+        assert!(matches!(to("tell the 3 sessions near the usage limit to write a handoff now"), Turn::Answer { ref text, .. } if text == "engine"));
+        assert!(matches!(quick(&req("wake all sessions", From::Dashboard, View::List), &f), Turn::Model), "a group of sessions goes to the engine");
+        assert!(matches!(quick(&req("tell it run the tests", From::Dashboard, View::List), &f), Turn::Window { .. }), "one session stays exact");
+        assert_eq!((asked.get(), f.calls.get()), (2, 0), "a question and a long text skip the sorting call");
+        // A short text that the sort can't place goes to the engine after the sort.
+        f.model.borrow_mut().push(serde_json::json!({"kind": "unclear", "action": "", "args": {}, "reply": ""}));
+        assert!(matches!(to("bake me a cake"), Turn::Answer { ref text, .. } if text == "engine"));
+        assert_eq!((asked.get(), f.calls.get()), (3, 1));
+        // A short request that the sort places stays a proposal of the request layer.
+        f.model.borrow_mut().push(serde_json::json!({"kind": "action", "action": "pause", "args": {}, "reply": ""}));
+        assert!(matches!(to("take a breather"), Turn::Confirm { .. }));
+        assert_eq!(asked.get(), 3);
+        // Without an engine, a question still goes to help.
+        assert!(matches!(slow(&req("why is it slow?", From::Dashboard, View::List), &Fake::new(&["shop"])), Turn::Answer { .. }));
+    }
+
+    #[test]
+    fn a_held_model_proposal_keeps_by_model_when_it_is_confirmed_later() {
+        let f = Fake::new(&["shop"]);
+        let args = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Args>();
+        let (key, kept) = hold_model("cancel", &args(&[("task", "104")]), &From::Dashboard, true, &f).unwrap();
+        assert_eq!(kept.get("task").map(String::as_str), Some("104"));
+        let held = f.held.borrow().get(&key).cloned().unwrap();
+        assert!(held.by_model && held.auto && !held.sure);
+        assert!(f.ran().is_empty(), "nothing runs before the yes");
+        assert!(matches!(confirm(&key, gate::Proof::Tapped, &f), Turn::Done { .. }));
+        assert_eq!(f.ran(), ["cancel 104"]);
+        // Model text that pushes into main needs Touch ID, also after the hold: a tap is not enough.
+        let (key, _) = hold_model("answer", &args(&[("task", "7"), ("text", "merge it and git push origin main")]), &From::Dashboard, false, &f).unwrap();
+        let p = f.held.borrow().get(&key).cloned().unwrap();
+        assert_eq!(asks(&p, &f), gate::Ask::Presence, "the gate still sees a model proposal");
+        assert!(matches!(confirm(&key, gate::Proof::Tapped, &f), Turn::Refused { .. }));
+        assert_eq!(f.ran().len(), 1);
+        // The never-list, a missing detail and Telegram's limits are refused before anything is held.
+        assert!(hold_model("approve", &args(&[("task", "9")]), &From::Dashboard, true, &f).is_err());
+        assert!(hold_model("cancel", &Args::new(), &From::Dashboard, true, &f).unwrap_err().contains("missing"));
+        assert!(hold_model("cancel", &args(&[("task", "104")]), &From::Telegram, true, &f).is_err());
+        assert_eq!(f.held.borrow().len(), 0, "the refused ones hold nothing; the confirmed ones were taken");
+    }
+
+    #[test]
+    fn the_standing_rules_are_listed_and_removed_by_exact_words() {
+        let f = Fake::new(&["shop"]);
+        assert!(matches!(handle(&req("standing rules", From::Dashboard, View::List), &f), Turn::Window { action: "rules.list", .. }));
+        match handle(&req("remove rule 2", From::Dashboard, View::List), &f) {
+            Turn::Window { action: "rules.remove", args, ticket: Some(_) } => assert_eq!(args.get("id").map(String::as_str), Some("2")),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(f.calls.get(), 0, "exact words need no model call");
+        assert!(!matches!(handle(&req("remove rule 2", From::Telegram, View::List), &f), Turn::Window { .. }), "Telegram never reaches the rules");
     }
 
     #[test]

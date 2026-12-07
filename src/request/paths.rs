@@ -123,7 +123,7 @@ pub fn reply_of(turn: Turn) -> Option<Reply> {
         },
         Turn::Refused { why } => Reply { text: why, buttons: Vec::new(), failed: true },
         Turn::Window { .. } => Reply { text: "That works only in the jazari dashboard.".into(), buttons: Vec::new(), failed: true },
-        Turn::Model => return None,
+        Turn::Model | Turn::Step(_) => return None,
     })
 }
 
@@ -176,6 +176,11 @@ pub fn confirmed(held: &str, surface: Surface, ops: &dyn Ops, presence: Option<&
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_engine_step_is_no_reply() {
+        assert!(reply_of(Turn::Step("reading #4…".into())).is_none());
+    }
     use crate::jazari::commands::tests::FakeOps;
 
     fn ops(products: &[&str]) -> FakeOps {

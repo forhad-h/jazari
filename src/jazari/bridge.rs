@@ -66,7 +66,7 @@ impl Ops for Machine {
     }
 
     fn engine(&self, question: &str, place: &crate::request::Place) -> anyhow::Result<crate::control::Answer> {
-        let live = crate::control::Live::open()?;
+        let live = crate::control::Live::open_here()?;
         Ok(crate::control::answer(question, &crate::request::From::Telegram, place, &live))
     }
 }
