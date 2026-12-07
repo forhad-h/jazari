@@ -96,10 +96,14 @@ pub fn clone_for_task(repo: &Path, dest: &Path, branch: &str, base: &str) -> any
 /// A clone of the repo at `dest` with `commit` checked out (detached), for checks on a merge.
 pub fn clone_at(repo: &Path, dest: &Path, commit: &str) -> anyhow::Result<()> {
     // A clone only carries what refs point at: point a scratch ref at the commit while cloning.
-    let scratch = "refs/heads/jazari/checking";
-    run(repo, &["update-ref", scratch, commit])?;
-    let made = clone_for_task(repo, dest, "jazari/checking", "jazari/checking").and_then(|()| run(dest, &["checkout", "--quiet", "--detach", commit]).map(|_| ()));
-    let _ = run(repo, &["update-ref", "-d", scratch]);
+    // Each call gets its own ref name, so the supervisor's merge check and a check that another
+    // process runs at the same time don't remove each other's ref.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let name = format!("jazari/checking-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let scratch = format!("refs/heads/{name}");
+    run(repo, &["update-ref", &scratch, commit])?;
+    let made = clone_for_task(repo, dest, &name, &name).and_then(|()| run(dest, &["checkout", "--quiet", "--detach", commit]).map(|_| ()));
+    let _ = run(repo, &["update-ref", "-d", &scratch]);
     made
 }
 
@@ -129,6 +133,58 @@ pub fn diff_lines(repo: &Path, base: &str, rev: &str) -> usize {
 
 pub fn log(repo: &Path, base: &str, rev: &str) -> Vec<String> {
     run(repo, &["log", "--format=%h %s", "--no-decorate", &format!("{base}..{rev}")]).map(|o| o.lines().map(String::from).collect()).unwrap_or_default()
+}
+
+/// Whether `ancestor` is in the history of `rev`. With the base branch as `ancestor`, it is true
+/// when the branch has every commit of the base.
+pub fn is_ancestor(repo: &Path, ancestor: &str, rev: &str) -> bool {
+    ok(repo, &["merge-base", "--is-ancestor", ancestor, rev])
+}
+
+/// The result of a merge that git computes in memory, with no checkout and no ref change.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MergeTree {
+    /// The merge has no conflicts. `tree` is the merged tree, for [`commit_tree`].
+    Clean { tree: String },
+    /// The files that conflict, each one only one time.
+    Conflict { files: Vec<String> },
+}
+
+/// Merges `ours` and `theirs` in memory with `git merge-tree --write-tree`. Git writes only
+/// objects, so no checkout, branch or other ref changes. It needs git 2.38 or later.
+pub fn merge_tree(repo: &Path, ours: &str, theirs: &str) -> anyhow::Result<MergeTree> {
+    let args = ["merge-tree", "--write-tree", "--name-only", "--no-messages", ours, theirs];
+    let out = Command::new("git").arg("-C").arg(repo).args(safety()?).args(args).stdin(Stdio::null()).output()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut lines = text.lines();
+    let tree = lines.next().unwrap_or("").trim().to_string();
+    match out.status.code() {
+        Some(0) if !tree.is_empty() => Ok(MergeTree::Clean { tree }),
+        Some(1) if !tree.is_empty() => Ok(MergeTree::Conflict { files: lines.take_while(|l| !l.is_empty()).map(String::from).collect() }),
+        _ => anyhow::bail!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()),
+    }
+}
+
+/// Makes a commit of `tree` with these parents, and returns its id. No branch moves. The caller
+/// moves a branch with [`move_branch`].
+pub fn commit_tree(repo: &Path, tree: &str, parents: &[&str], message: &str) -> anyhow::Result<String> {
+    let mut args = vec!["commit-tree", tree];
+    for p in parents {
+        args.extend(["-p", p]);
+    }
+    args.extend(["-m", message]);
+    run(repo, &args)
+}
+
+/// Moves a task branch from `old` to `new`. Git refuses the move when the branch points at
+/// another commit than `old`. Only `jazari/task-<n>` branches move this way, and only when no
+/// folder has the branch checked out.
+pub fn move_branch(repo: &Path, branch: &str, new: &str, old: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(valid_branch(branch), "refusing to move {branch:?}: not a jazari task branch");
+    if let Some(dir) = checked_out(repo, branch) {
+        anyhow::bail!("{branch} is checked out in {}, so jazari doesn't move it", dir.display());
+    }
+    run(repo, &["update-ref", "-m", "jazari: update from the base branch", &format!("refs/heads/{branch}"), new, old]).map(|_| ())
 }
 
 /// A file's text at a revision, if it is there.
@@ -323,7 +379,9 @@ pub mod tests {
     }
 
     pub fn commit(dir: &Path, file: &str, text: &str) {
-        std::fs::write(dir.join(file), text).unwrap();
+        let path = dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
         run(dir, &["add", file]).unwrap();
         run(dir, &["commit", "-qm", file]).unwrap();
     }
@@ -427,7 +485,7 @@ pub mod tests {
         let check = r.with_extension("work").join("merge");
         clone_at(&r, &check, &staged.new).unwrap();
         assert_eq!(std::fs::read_to_string(check.join("README.md")).unwrap(), "# from the task\n");
-        assert_eq!(head(&r, "refs/heads/jazari/checking"), None, "the scratch ref is gone");
+        assert!(!run(&r, &["for-each-ref", "--format=%(refname)"]).unwrap().contains("checking"), "the scratch ref is gone");
         let sha = advance(&r, "main", &staged).unwrap();
         assert_eq!(run(&r, &["rev-parse", "HEAD"]).unwrap(), sha);
         assert_eq!(std::fs::read_to_string(r.join("README.md")).unwrap(), "# from the task\n");
@@ -481,6 +539,47 @@ pub mod tests {
         for other in ["main", "develop", "refs/heads/main", "jazari/task-7:main"] {
             assert!(push_args(other, None, false).is_err() && push_args(other, Some("x"), true).is_err(), "{other}");
         }
+    }
+
+    #[test]
+    fn a_merge_in_memory_finds_conflicts_and_the_branch_moves_only_from_the_expected_commit() {
+        let r = repo("tree");
+        run(&r, &["branch", "jazari/task-5"]).unwrap();
+        assert!(is_ancestor(&r, "main", "jazari/task-5"), "a new branch has every commit of main");
+        commit(&r, "main.txt", "main\n");
+        assert!(!is_ancestor(&r, "main", "jazari/task-5") && is_ancestor(&r, "jazari/task-5", "main"));
+        run(&r, &["switch", "-q", "jazari/task-5"]).unwrap();
+        commit(&r, "task.txt", "task\n");
+        run(&r, &["switch", "-q", "main"]).unwrap();
+        let old = head(&r, "jazari/task-5").unwrap();
+        let main = head(&r, "main").unwrap();
+        let MergeTree::Clean { tree } = merge_tree(&r, &old, &main).unwrap() else { panic!("no conflict") };
+        assert_eq!(head(&r, "jazari/task-5").unwrap(), old, "merge-tree moves no branch");
+        let new = commit_tree(&r, &tree, &[&old, &main], "Merge main").unwrap();
+        assert!(move_branch(&r, "jazari/task-5", &new, &main).is_err(), "the branch is not at that commit");
+        assert!(move_branch(&r, "main", &new, &main).is_err(), "only task branches move");
+        move_branch(&r, "jazari/task-5", &new, &old).unwrap();
+        assert!(is_ancestor(&r, "main", "jazari/task-5"));
+        assert_eq!(show(&r, "jazari/task-5", "main.txt").as_deref(), Some("main"));
+        run(&r, &["switch", "-q", "jazari/task-5"]).unwrap();
+        commit(&r, "README.md", "# task side\n");
+        run(&r, &["switch", "-q", "main"]).unwrap();
+        commit(&r, "README.md", "# main side\n");
+        assert_eq!(merge_tree(&r, "jazari/task-5", "main").unwrap(), MergeTree::Conflict { files: vec!["README.md".into()] });
+        assert!(merge_tree(&r, "jazari/task-5", "no-such-branch").is_err());
+        std::fs::remove_dir_all(r).ok();
+    }
+
+    #[test]
+    fn a_checked_out_branch_is_never_moved() {
+        let r = repo("checkedout");
+        run(&r, &["switch", "-q", "-c", "jazari/task-6"]).unwrap();
+        let old = head(&r, "jazari/task-6").unwrap();
+        commit(&r, "a.txt", "a\n");
+        let new = head(&r, "HEAD").unwrap();
+        run(&r, &["update-ref", "refs/heads/jazari/task-6", &old]).unwrap();
+        assert!(move_branch(&r, "jazari/task-6", &new, &old).unwrap_err().to_string().contains("checked out"));
+        std::fs::remove_dir_all(r).ok();
     }
 
     #[test]
