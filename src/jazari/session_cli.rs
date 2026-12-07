@@ -473,6 +473,13 @@ fn gated(cmd: &JazariCmd) -> Option<Gated> {
             let caps = [opt("max-5h", max_5h), opt("max-7d", max_7d), opt("max-tokens-5h", max_tokens_5h), opt("max-tokens-7d", max_tokens_7d)].concat();
             part(Action::Setting { what: "limits".into(), product: None }, format!("/limits{clear}{caps}"))
         }
+        // Desk hours decide how much of the founder's own usage the builder leaves free. No build
+        // shell command sets them, so a session can't ask for a change.
+        JazariCmd::Desk { state, hours, utc, days, override_ } if state.is_some() || hours.is_some() || utc.is_some() || days.is_some() || override_.is_some() => {
+            let state = state.as_deref().map(|s| format!(" {}", crate::terminal::sh_quote(s))).unwrap_or_default();
+            let opts = [opt("hours", hours), opt("utc", utc), opt("days", days), opt("override", override_)].concat();
+            part(Action::Setting { what: "desk".into(), product: None }, format!("/desk{state}{opts}"))
+        }
         _ => None,
     }
 }
@@ -602,6 +609,24 @@ mod tests {
         assert!(may_ask(&g, &session).is_ok());
         let ctx = commands::Ctx { products: vec!["shop".into()], current: Some("shop".into()) };
         assert!(matches!(commands::parse(&g.text, &ctx), commands::Command::Task { ref product, ref title } if product == "shop" && title == "Fix typo"));
+    }
+
+    #[test]
+    fn a_change_of_the_desk_hours_goes_through_the_gate() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            cmd: JazariCmd,
+        }
+        let parse = |args: &[&str]| Cli::try_parse_from(std::iter::once("build").chain(args.iter().copied())).map(|c| c.cmd).unwrap();
+        let g = gated(&parse(&["desk", "off"])).expect("desk off is gated");
+        assert_eq!((g.action, g.text.as_str()), (Action::Setting { what: "desk".into(), product: None }, "/desk off"));
+        let g = gated(&parse(&["desk", "--override", "on", "--hours", "09:00-18:00"])).unwrap();
+        assert_eq!(g.text, "/desk --hours 09:00-18:00 --override on");
+        let session = Caller::Session { id: "s1".into(), pid: 9, started: 1, project: "shop".into() };
+        assert!(may_ask(&g, &session).is_err(), "no build shell command runs it later, so a session can't ask");
+        assert!(gated(&parse(&["desk"])).is_none(), "showing the setting only reads");
     }
 
     #[test]

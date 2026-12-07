@@ -1026,6 +1026,7 @@ fn acting(sub: &str, args: &[&str]) -> Option<&'static str> {
         "pause" | "resume" => Some("pauses or resumes what jazari does on its own"),
         "ci" if args.iter().any(|a| !a.starts_with('-')) => Some("turns CI on GitHub on or off, which lets jazari push task branches to the product's GitHub repo"),
         "plan" if args.iter().any(|a| !a.starts_with('-')) => Some("sets the Claude plan, which decides how much usage jazari leaves free"),
+        "desk" if !args.is_empty() => Some("changes the desk hours, which decide how much of your own usage jazari leaves free"),
         "claude" if args.first().is_some_and(|a| !matches!(*a, "tokens" | "list" | "--help" | "-h")) => Some("changes the Claude tokens that jazari's work runs on"),
         "telegram" if matches!(args.first(), Some(&("add" | "token" | "pair" | "use" | "remove" | "unpair"))) => Some("changes the Telegram bot that jazari talks through"),
         "uninstall" => Some("removes jazari's hooks and checks from ~/.claude/settings.json"),
@@ -1197,6 +1198,14 @@ mod tests {
         for cmd in ["script -q /dev/null jazari watch tell x --stop", "unbuffer jazari watch tell x --stop", "tmux new-session -d jazari watch tell x --stop", "screen -dm jazari watch tell x --stop"] {
             assert!(asks(cmd), "{cmd}");
         }
+    }
+
+    #[test]
+    fn a_change_of_the_desk_hours_is_asked_about() {
+        for cmd in ["jazari build desk off", "jazari build desk --override on", "jazari build desk --hours 09:00-17:00"] {
+            assert!(asks(cmd), "{cmd}");
+        }
+        assert!(!asks("jazari build desk"), "showing the setting only reads");
     }
 
     #[test]
