@@ -359,9 +359,13 @@ impl Cap {
     }
 }
 
-/// Whether a new cap lets jazari use more than now: the rule that requests use too.
-fn cap_looser(cap: Cap, new: Option<u64>, s: &Snapshot) -> bool {
-    crate::request::settings::cap_looser(cap.set_now(s), new, cap.plan_stop(s))
+/// Whether a new cap asks for Touch ID: the rule that requests use too
+/// ([`crate::request::settings::needs_touch_id`]). It counts a temporary cap that runs now and the
+/// cap that comes back after it.
+fn cap_needs_touch_id(cap: Cap, new: Option<u64>, until: Option<f64>, s: &Snapshot, now: f64) -> bool {
+    use crate::request::settings::{Value, needs_touch_id};
+    let value = |v: Option<u64>| if cap.is_pct() { Value::Pct(v.map(|n| n as u32)) } else { Value::Tokens(v) };
+    needs_touch_id(cap.setting(), &value(cap.set_now(s)), &value(new), until, &s.temporary, cap.plan_stop(s), now)
 }
 
 /// Reads what is typed in a cap form: a value, and for a temporary change `until 13:00` or
@@ -571,7 +575,7 @@ pub fn needs_presence(w: Write, s: &Snapshot) -> bool {
         // Desk hours keep your usage windows free, so turning them off or overriding them is the
         // looser change.
         Write::DeskHours(step) => step != crate::jazari::desk::Step::On,
-        Write::Cap(cap, v, _) => cap_looser(cap, v, s),
+        Write::Cap(cap, v, until) => cap_needs_touch_id(cap, v, until, s, crate::now()),
         Write::Warn(p) => later(s.warn, p),
         Write::Block(p) => later(s.block, p),
         Write::UsageWarn(p) => later(s.usage_warn, p),
@@ -2007,6 +2011,19 @@ mod tests {
         s.temporary = vec![Temp { action: "setting.max_5h".into(), value: "95%".into(), restore: "80%".into(), until }];
         assert_eq!(value(Id::Cap5h, &s), format!("95% until {}, then 80%", clock(until)));
         assert_eq!(value(Id::Cap7d, &s), "75% (plan reserve)", "another cap is not changed");
+    }
+
+    #[test]
+    fn during_a_looser_temporary_cap_making_it_permanent_or_longer_asks_for_touch_id() {
+        use crate::request::settings::Temp;
+        let now = crate::now();
+        let mut s = with_plan_caps(crate::jazari::limits::Caps { max_7d_pct: Some(95), ..Default::default() });
+        s.temporary = vec![Temp { action: "setting.max_7d".into(), value: "95%".into(), restore: "60%".into(), until: now + 3600.0 }];
+        assert!(needs_presence(Write::Cap(Cap::Pct7d, Some(95), None), &s), "the same cap with no end");
+        assert!(needs_presence(Write::Cap(Cap::Pct7d, Some(90), Some(now + 86_400.0)), &s), "a stricter cap that ends later");
+        assert!(!needs_presence(Write::Cap(Cap::Pct7d, Some(95), Some(now + 600.0)), &s), "an earlier end");
+        assert!(!needs_presence(Write::Cap(Cap::Pct7d, Some(60), None), &s), "the cap that comes back");
+        assert!(needs_presence(Write::Cap(Cap::Pct7d, Some(50), Some(now + 30.0 * 86_400.0)), &s), "more than 7 days");
     }
 
     #[test]

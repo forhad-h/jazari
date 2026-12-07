@@ -540,7 +540,13 @@ jazari build limits --clear                    # remove all caps
 - A temporary change ends at `for 2h`, `until 13:00`, `until 6pm`, `until tomorrow`, `until Friday` or
   `until reset`. A clock time that has passed means the next day. A day, such as `tomorrow` or a weekday, means
   the start of that day (00:00, local time), and a weekday is the next time it comes. A time that is not today
-  shows with its weekday, for example `90% until Fri 00:00, then 60%`.
+  shows with its weekday, for example `90% until Fri 00:00, then 60%`. A time more than 6 days away also shows
+  its date, for example `Tue 2027-01-12 14:00`.
+- A temporary change that ends more than 7 days from now asks for Touch ID or your password. This is also true
+  for a stricter value.
+- While a temporary change runs, jazari also compares the new value with the value that comes back after it. A
+  change asks for Touch ID when its value is looser than the value that comes back, and it ends later or never
+  ends. For example, the row shows `95% until 13:00, then 60%`. A new cap of 95% or 90% with no end asks first.
 - `off` on a percent cap goes back to the plan's reserve, for example 70% for the 5-hour window. That is stricter
   when the cap was above the reserve, so it asks for Touch ID only when the cap was below it.
 - The window percentages count the whole account: your own sessions and jazari's runs together. So a percent cap

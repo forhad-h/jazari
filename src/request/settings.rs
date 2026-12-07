@@ -276,6 +276,25 @@ pub fn cap_looser(from: Option<u64>, to: Option<u64>, plan_stop: Option<u64>) ->
     }
 }
 
+/// The longest temporary change that needs no Touch ID: 7 days.
+pub const TEMP_MAX: f64 = 7.0 * 86_400.0;
+
+/// Whether a change asks for Touch ID or the password. The requests and the Settings view both
+/// ask this, so the rule is the same in both places. A change asks when:
+///
+/// 1. it is looser than the value now ([`looser`]);
+/// 2. it is temporary and ends more than [`TEMP_MAX`] from `now`;
+/// 3. a temporary change of the same setting runs (in `temps`), the new value is looser than the
+///    value that comes back after it, and the new change ends later or never ends. Without this
+///    step, the same looser value with no end would make a temporary value permanent with one tap.
+pub fn needs_touch_id(s: &Setting, from: &Value, to: &Value, until: Option<f64>, temps: &[Temp], plan_stop: Option<u64>, now: f64) -> bool {
+    if looser(s, from, to, plan_stop) || until.is_some_and(|u| u - now > TEMP_MAX) {
+        return true;
+    }
+    // A value to put back that jazari can't read counts as the strictest.
+    temps.iter().find(|t| t.action == s.action).is_some_and(|t| until.is_none_or(|u| u > t.until) && parse(s, &t.restore).map_or(true, |r| looser(s, &r, to, plan_stop)))
+}
+
 /// A change that puts the old value back at `until`.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Temp {
@@ -369,7 +388,8 @@ pub fn parse_until(text: &str, now: f64, reset: Option<f64>) -> Result<f64, Stri
 /// The weekdays, by their full and their short name, from Monday.
 pub const WEEKDAYS: [(&str, &str); 7] = [("monday", "mon"), ("tuesday", "tue"), ("wednesday", "wed"), ("thursday", "thu"), ("friday", "fri"), ("saturday", "sat"), ("sunday", "sun")];
 
-/// A time as 13:00, or with the weekday, such as Fri 00:00, when it is not today.
+/// A time as 13:00, or with the weekday, such as Fri 00:00, when it is not today. A time more
+/// than 6 days away also shows its date, such as Tue 2027-01-12 14:00, so a far end is clear.
 pub fn clock(ts: f64) -> String {
     clock_at(ts, crate::now())
 }
@@ -377,7 +397,14 @@ pub fn clock(ts: f64) -> String {
 fn clock_at(ts: f64, now: f64) -> String {
     let local = |t: f64| chrono::DateTime::from_timestamp(t as i64, 0).map(|t| t.with_timezone(&chrono::Local));
     let (Some(at), Some(today)) = (local(ts), local(now)) else { return String::new() };
-    at.format(if at.date_naive() == today.date_naive() { "%H:%M" } else { "%a %H:%M" }).to_string()
+    let format = if (ts - now).abs() > 6.0 * 86_400.0 {
+        "%a %Y-%m-%d %H:%M"
+    } else if at.date_naive() == today.date_naive() {
+        "%H:%M"
+    } else {
+        "%a %H:%M"
+    };
+    at.format(format).to_string()
 }
 
 /// The value as the Settings view and `/limits` show it: "95% until 13:00, then 98%" while a
@@ -425,12 +452,12 @@ pub fn what(spec: &ActionSpec, args: &Args, now: f64, backend: Option<&dyn Backe
     }
 }
 
-/// How much a change asks for: a looser change is an act that needs Touch ID, a stricter one is a
-/// small change.
+/// How much a change asks for: a change that [`needs_touch_id`] is an act, and any other change is
+/// a small change.
 pub fn risk(spec: &ActionSpec, args: &Args, now: f64, backend: Option<&dyn Backend>) -> Risk {
     let (Some(s), Some(b)) = (find(spec.name), backend) else { return spec.risk };
     match (change_of(s, args, now, backend), b.get(s)) {
-        (Ok((to, _)), Ok(from)) if looser(s, &from, &to, b.plan_stop(s)) => Risk::Act,
+        (Ok((to, until)), Ok(from)) if needs_touch_id(s, &from, &to, until, &b.temporary(), b.plan_stop(s), now) => Risk::Act,
         _ => spec.risk,
     }
 }
@@ -782,6 +809,33 @@ pub(crate) mod tests {
         assert!(cap_looser(None, Some(85), Some(70)) && !cap_looser(None, Some(50), Some(70)));
         // A token cap has no reserve: off is the loosest, and the first cap is stricter.
         assert!(cap_looser(Some(2_000_000), None, None) && !cap_looser(None, Some(2_000_000), None));
+    }
+
+    #[test]
+    fn during_a_looser_temporary_value_a_change_that_keeps_it_longer_asks_for_touch_id() {
+        let b = Fake::with(&[("setting.max_7d", Value::Pct(Some(60)))]);
+        apply(&b, spec("setting.max_7d"), &args(&[("value", "95"), ("until", "2h")]), NOW).unwrap();
+        let asks = |pairs: &[(&str, &str)]| needs_presence(spec("setting.max_7d"), &args(pairs), NOW, Some(&b));
+        assert!(asks(&[("value", "95%")]), "the same value with no end makes the temporary value permanent");
+        assert!(asks(&[("value", "90%")]), "a stricter value with no end still stays above the 60% that comes back");
+        assert!(asks(&[("value", "95%"), ("until", "5h")]), "the same value, ending later");
+        assert!(asks(&[("value", "90%"), ("until", "3d")]), "a stricter value that still keeps 60% away for longer");
+        assert!(!asks(&[("value", "95%"), ("until", "1h")]), "an earlier end is stricter");
+        assert!(!asks(&[("value", "60%")]), "the value that comes back, for good");
+        assert!(!asks(&[("value", "50%"), ("until", "3d")]), "stricter than both values");
+    }
+
+    #[test]
+    fn a_temporary_change_of_more_than_7_days_asks_for_touch_id_and_shows_its_date() {
+        let b = Fake::with(&[("setting.max_7d", Value::Pct(Some(60)))]);
+        let asks = |pairs: &[(&str, &str)]| needs_presence(spec("setting.max_7d"), &args(pairs), NOW, Some(&b));
+        assert!(asks(&[("value", "50%"), ("until", "400d")]), "even a stricter value");
+        assert!(asks(&[("value", "50%"), ("until", "8d")]));
+        assert!(!asks(&[("value", "50%"), ("until", "6d")]));
+        let far = parse_until("for 400d", NOW, None).unwrap();
+        let date = chrono::DateTime::from_timestamp(far as i64, 0).unwrap().with_timezone(&chrono::Local).format("%Y-%m-%d").to_string();
+        assert!(clock_at(far, NOW).contains(&date), "a far end shows its date: {}", clock_at(far, NOW));
+        assert!(!clock_at(NOW + 5.0 * 86_400.0, NOW).contains('-'), "a near end keeps the weekday only");
     }
 
     #[test]

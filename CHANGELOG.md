@@ -18,6 +18,8 @@ GitHub release. Keep each bullet to one short line.
 - The `watch tell` limits count every caller, not only a known session
 - Host git commands run no git-lfs filter, so a worker's `.lfsconfig` can't make the host fetch
 - A temporary setting can end `until 6pm`, `until tomorrow` or `until Friday`, in plain English and in `/setting`
+- Making a looser temporary setting permanent or longer, or a temporary change of more than 7 days, asks for Touch ID
+- An end time more than 6 days away shows its date
 - The Settings view has rows for the 5-hour and 7-day caps and the token caps in the Build area. They show the plan default, take a value or `off`, and ask for Touch ID for a higher cap
 - The chat is now told the details that each action needs, so a question such as "is the queue in the right order?" gives a priority change that a yes can run
 - Each session that does not work shows why it stopped: the reason, 5 lines of where the work stands, what waits for you and how to go on
