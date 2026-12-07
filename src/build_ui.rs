@@ -430,9 +430,9 @@ fn draw_details_with(f: &mut Frame, area: Rect, t: &TaskRow, v: &BuildView, more
             lines.extend(t.brief.lines().map(|l| Line::from(dim(l.to_string()))));
         }
         lines.push(Line::default());
-        lines.push(Line::from(dim("i or → hides the full text")));
+        lines.push(Line::from(dim("→ hides the full text")));
     } else if hidden {
-        lines.push(Line::from(dim("i or → shows the full log, summary and brief")));
+        lines.push(Line::from(dim("→ shows the full log, summary and brief")));
     }
     let text = Paragraph::new(lines).wrap(Wrap { trim: false });
     // Scrolling stops when the last row reaches the bottom of the box.
@@ -605,7 +605,7 @@ mod tests {
                 "1. Allow `dl.k6.io` (recommended)",
                 "2. Try again",
                 "Keys: 1-2 pick an option · a types your own answer · /cancel 119 closes the task",
-                "i or → shows the full log, summary and brief",
+                "→ shows the full log, summary and brief",
             ] {
                 assert!(screen.contains(needle), "{w}x{h}: {needle}\n{screen}");
             }
@@ -618,7 +618,7 @@ mod tests {
         let t = failing_task(3);
         let screen = render_details(&t, true, 110, 80);
         assert!(screen.contains("duration_ms") && screen.contains("The original spec") && screen.contains("The worker changed team/EGRESS."), "{screen}");
-        assert!(screen.contains("i or → hides the full text") && !screen.contains("shows the full"), "{screen}");
+        assert!(screen.contains("→ hides the full text") && !screen.contains("shows the full"), "{screen}");
     }
 
     #[test]
