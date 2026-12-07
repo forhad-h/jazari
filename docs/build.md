@@ -1,6 +1,7 @@
 # jazari build: building products
 
-How the AI team builds a product, and the Build view.
+How the AI team builds a product, and the Build view. To ask jazari why something happened, see
+[The chat](control.md).
 
 ## Building products
 
@@ -299,7 +300,7 @@ They also include a wrong command in docs and an unproven security finding. `--s
 with the role's prompt version. If a changed role passes clearly less often than its earlier versions, jazari
 tells you.
 
-`jazari build evals --chat` checks the chat instead of the team. It asks 4 questions in fake worlds:
+`jazari build evals --chat` checks the chat (see [The chat](control.md)) instead of the team. It asks 4 questions in fake worlds:
 - a task is blocked because its branch is behind main.
 - the supervisor made a decision that is out of date after a cap change.
 - two queued tasks repeat finished work.
@@ -926,6 +927,9 @@ These requests can:
 - free disk space.
 
 Through a pipe, a request only reads: for a change, the reply names the command line instead.
+
+A question, such as "why is #119 blocked?", goes to jazari's chat. It reads the state of the work and
+answers with numbered questions. See [The chat](control.md).
 
 **Disk space.** "free some disk space" runs `/clean`. It says how full the disk is. It also says
 how much space can go without losing anything. That space is the caches that rebuild themselves
