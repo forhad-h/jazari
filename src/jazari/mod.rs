@@ -15,6 +15,7 @@ mod classify;
 pub mod commands;
 pub mod connections;
 pub mod dashboard;
+pub(crate) mod desk;
 pub(crate) mod discuss;
 mod egress;
 mod evals;
@@ -212,6 +213,25 @@ pub enum JazariCmd {
         /// table, or json for tools.
         #[arg(long, value_enum, default_value = "table")]
         format: crate::act::Format,
+    },
+    /// Desk hours: while you work at the desk, jazari starts no new work on your own Claude account,
+    /// and at night it works up to 95% of each window. Without options, shows the setting.
+    Desk {
+        /// on or off.
+        state: Option<String>,
+        /// The desk hours in your local time, such as 09:00-18:00.
+        #[arg(long, value_name = "HH:MM-HH:MM")]
+        hours: Option<String>,
+        /// Your local time's offset from UTC, such as +6 or +5:30.
+        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        utc: Option<String>,
+        /// The office days, such as sun-thu or mon,wed,fri.
+        #[arg(long, value_name = "DAYS")]
+        days: Option<String>,
+        /// Let jazari work in desk hours: today (until today's desk hours end), on, off, or until a
+        /// time such as 15:00.
+        #[arg(long = "override", value_name = "today|on|off|HH:MM")]
+        override_: Option<String>,
     },
     /// Print a task's report: what jazari did and why, for a person (default) or an AI session (--ai).
     Report {
@@ -741,6 +761,10 @@ pub fn run(cmd: Option<JazariCmd>) -> anyhow::Result<()> {
             set_cap(&mut caps.max_tokens_7d, max_tokens_7d, limits::parse_tokens)?;
             limits::set_caps(&caps)?;
             println!("Caps: {}.", caps.describe());
+            Ok(())
+        }
+        JazariCmd::Desk { state, hours, utc, days, override_ } => {
+            println!("{}", desk::command(&open()?, desk::Args { state, hours, utc, days, override_ }, crate::now())?);
             Ok(())
         }
         JazariCmd::Supervisor { once, skip_evals } => run_supervisor(once, skip_evals),
@@ -1639,21 +1663,28 @@ fn limits_report(store: &store::Store, tokens: &schedule::Tokens, now: f64) -> a
         let (profile, caps) = (&t.profile, &t.caps);
         let l = limits::reading_on(store, &t.id);
         let spent = limits::spent_on(store, &l, &t.id, now)?;
+        // Desk hours replace the plan's reserve on the founder's own account.
+        let desk = schedule::desk_now(store, t, now);
         let rows = [
-            ("5-hour", l.five_hour, caps.max_5h_pct, profile.reserve_5h, spent.tokens_5h, caps.max_tokens_5h),
-            ("7-day ", l.seven_day, caps.max_7d_pct, profile.reserve_7d, spent.tokens_7d, caps.max_tokens_7d),
+            ("5-hour", l.five_hour, caps.max_5h_pct, profile.reserve_5h, spent.tokens_5h, caps.max_tokens_5h, desk.as_ref().map(|d| d.stop_5h)),
+            ("7-day ", l.seven_day, caps.max_7d_pct, profile.reserve_7d, spent.tokens_7d, caps.max_tokens_7d, desk.as_ref().map(|d| d.stop_7d)),
         ];
-        for (name, w, cap, reserve, used, max) in rows {
+        for (name, w, cap, reserve, used, max, desk_stop) in rows {
             let usage = match w {
                 Some(w) if w.resets_at <= now => "reset since the last reading".into(),
                 Some(w) => format!("{:.0}% used{}", w.used_pct, if w.allowed { "" } else { " (refused)" }),
                 None => "no reading yet".into(),
             };
-            let limit = cap.map_or(100.0 - reserve, f64::from);
-            let mut stop = cap.map_or(format!("stops at {limit:.0}% ({kept})"), |c| format!("stops at {c}% (your cap)"));
+            let cap = cap.filter(|c| desk_stop.is_none_or(|s| f64::from(*c) <= s));
+            let (limit, mut stop) = match (cap, desk_stop) {
+                (Some(c), _) => (f64::from(c), format!("stops at {c}% (your cap)")),
+                (None, Some(s)) => (s, format!("stops at {s:.0}% (desk hours)")),
+                (None, None) => (100.0 - reserve, format!("stops at {:.0}% ({kept})", 100.0 - reserve)),
+            };
             // The weekly pace slows work earlier in the week, when the work can't move to another
-            // token. With switching on, a token keeps the work until a hard limit.
-            if let Some(pace) = limits::pace(&l, profile, caps, now).filter(|pace| tokens.pace() && name.starts_with("7-day") && *pace < limit) {
+            // token. With switching on, a token keeps the work until a hard limit. With desk hours
+            // the share kept for the office days left takes its place.
+            if let Some(pace) = limits::pace(&l, profile, caps, now).filter(|pace| tokens.pace() && desk.is_none() && name.starts_with("7-day") && *pace < limit) {
                 stop.push_str(&format!(", {pace:.0}% for now (weekly pace)"));
             }
             let own = max.map_or(format!("jazari {} tokens, no cap", crate::model::fmt_count(used)), |m| {

@@ -107,7 +107,7 @@ Commands by group:
   Queue:        cancel, retry, top
   Follow:       status, tasks, limits, report, reports, messages, ask
   Preferences:  feedback, prefer, prefs, forget
-  Settings:     mode, auto-answer, ci, plan, pause, resume
+  Settings:     mode, auto-answer, ci, plan, desk, pause, resume
   Team:         personas, quality, retro, evals, audit
   Setup:        connections, claude, telegram, bridge, service, notify, supervisor
   Your own Claude Code sessions: handoff, rules, prompt, skill, project, coordination
