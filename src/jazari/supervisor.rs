@@ -1168,6 +1168,76 @@ fn watch_main(d: &Deps, now: f64) {
     }
 }
 
+/// The key that keeps the last state of a blocked or failed task that jazari handled on its own.
+fn handled_key(task: i64) -> String {
+    format!("proactive:{task}")
+}
+
+/// A task's state as the proactive work sees it: a new status or a new question is a new state.
+fn stuck_state(t: &Task) -> String {
+    format!("{}:{:.3}", t.status, t.updated)
+}
+
+/// The auto list's steps through the supervisor's own dependencies. `on`: the setting
+/// `chat_auto`.
+struct Hands<'a, 'b> {
+    d: &'a Deps<'b>,
+    on: bool,
+}
+
+impl crate::control::auto::Hands for Hands<'_, '_> {
+    fn store(&self) -> &Store {
+        self.d.store
+    }
+    fn now(&self) -> f64 {
+        (self.d.now)()
+    }
+    fn on(&self) -> bool {
+        self.on
+    }
+    fn update(&self, ticket: &crate::request::gate::Ticket, task: i64, expected: &str) -> anyhow::Result<super::branch::Update> {
+        crate::control::auto::ticket_for(ticket, "branch.update")?;
+        super::branch::update(self.d, task, expected)
+    }
+    fn check(&self, ticket: &crate::request::gate::Ticket, task: i64, merged: bool) -> anyhow::Result<super::branch::Checked> {
+        crate::control::auto::ticket_for(ticket, "checks")?;
+        super::branch::check_branch(self.d, task, merged)
+    }
+}
+
+/// Gives each task that became blocked or failed jazari's own fix, one time per state: when its
+/// branch is behind main, the auto list updates it and queues the task again
+/// (`control::auto::on_event`). `on`: the setting `chat_auto`. With it off, nothing runs.
+fn fix_stuck(d: &Deps, on: bool) {
+    if !on {
+        return;
+    }
+    let Ok(tasks) = d.store.tasks(None, 10_000) else { return };
+    for t in tasks.iter().filter(|t| matches!(t.status.as_str(), "blocked" | "failed")) {
+        let (key, state) = (handled_key(t.id), stuck_state(t));
+        if d.store.get(&key).ok().flatten().as_deref() == Some(state.as_str()) {
+            continue;
+        }
+        let hands = Hands { d, on };
+        let outcome = match crate::control::auto::on_event(&hands, t) {
+            Ok(crate::control::auto::FromEvent::Later) => continue,
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("jazari: can't check the branch of #{}: {e:#}", t.id);
+                crate::control::auto::FromEvent::Skip
+            }
+        };
+        if let crate::control::auto::FromEvent::Ran(r) = &outcome {
+            for line in &r.notes {
+                eprintln!("jazari: #{}: {line}", t.id);
+            }
+        }
+        if let Err(e) = d.store.put(&key, &state) {
+            eprintln!("jazari: can't keep the state of #{}: {e:#}", t.id);
+        }
+    }
+}
+
 /// Writes the note that main moved and the branch of a task now conflicts with it. One main
 /// commit gives one note for a task. `files`: the conflicting files, when they are known.
 fn note_main_moved(d: &Deps, task: &Task, base_head: &str, files: &[String], now: f64) {
@@ -1214,6 +1284,7 @@ fn decide_tick(d: &Deps) -> anyhow::Result<Tick> {
     poll_ci(d)?;
     let now = (d.now)();
     watch_main(d, now);
+    fix_stuck(d, crate::control::chat_settings().auto);
     // Each saved token's own stop (Claude's usage windows, a refusal, a full token cap) and
     // budget. A stopped token starts only work that needs no tokens.
     let tokens = (d.tokens)();
@@ -4145,5 +4216,74 @@ mod tests {
         card();
         w.with_deps(&w.runner, flush_outbox).unwrap();
         assert_eq!(w.sent.borrow().len(), 1);
+    }
+
+    /// The question of a task that keeps failing its checks: it offers to try again.
+    const TRY_AGAIN: &str = "Task #1 keeps failing its checks (3 tries). How should the team go on?\n1. Try again: The team runs the task again as it is.\n2. Smaller steps: The team splits the task.";
+
+    /// Task #1 blocked with the question above, with a commit on its branch. `behind`: main
+    /// moved on too.
+    fn stuck_task(name: &str, behind: bool) -> crate::jazari::branch::tests::World {
+        let b = crate::jazari::branch::tests::World::new(&format!("proactive-{name}"));
+        b.store.wait_for_founder(1, Some(TRY_AGAIN), None, 1.0).unwrap();
+        b.on_branch("task.txt", "task\n");
+        if behind {
+            crate::jazari::git::tests::commit(&b.repo, "main.txt", "main\n");
+        }
+        b
+    }
+
+    fn auto_actions(store: &Store) -> Vec<String> {
+        let mut st = store.conn().prepare("SELECT data FROM build_events WHERE kind = 'control.auto' ORDER BY id").unwrap();
+        let rows = st.query_map([], |r| r.get::<_, String>(0)).unwrap();
+        rows.map(|d| serde_json::from_str::<serde_json::Value>(&d.unwrap()).unwrap()["action"].as_str().unwrap_or_default().to_string()).collect()
+    }
+
+    #[test]
+    fn a_blocked_task_behind_main_is_fixed_and_queued_again_from_the_event() {
+        let b = stuck_task("fix", true);
+        let old = b.head("jazari/task-1");
+        b.with(|d| fix_stuck(d, true));
+        assert_eq!(b.store.task(1).unwrap().unwrap().status, "queued");
+        assert_ne!(b.head("jazari/task-1"), old, "main is merged into the branch");
+        assert_eq!(b.runner.runs.borrow().len(), 1, "main's checks ran on the merge");
+        assert_eq!(auto_actions(&b.store), ["branch.update", "retry"]);
+        let events: Vec<String> = b.store.conn().prepare("SELECT data FROM build_events WHERE kind = 'control.auto'").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert!(events.iter().all(|e| e.contains("\"by\":\"event\"")), "{events:?}");
+    }
+
+    #[test]
+    fn a_task_is_fixed_from_the_event_one_time_per_state() {
+        let b = stuck_task("once", true);
+        // A task of the product runs: the fix waits for a later tick.
+        b.store.set_status(1, "failed", None, None, 1.5).unwrap();
+        let other = b.store.add_task(&NewTask { product: "shop", role: "backend-engineer", title: "Other", ..Default::default() }, 1.5).unwrap();
+        b.store.set_status(other, "running", None, None, 1.5).unwrap();
+        b.with(|d| fix_stuck(d, true));
+        assert!(auto_actions(&b.store).is_empty());
+        b.store.set_status(other, "done", None, None, 1.6).unwrap();
+        b.with(|d| fix_stuck(d, true));
+        assert_eq!(auto_actions(&b.store), ["branch.update", "retry"]);
+        // The same state again gives no second fix.
+        b.store.set_status(1, "failed", None, None, 1.5).unwrap();
+        b.with(|d| fix_stuck(d, true));
+        assert_eq!(auto_actions(&b.store).len(), 2);
+    }
+
+    #[test]
+    fn with_chat_auto_off_or_a_branch_that_is_not_behind_no_fix_runs() {
+        let b = stuck_task("off", true);
+        let old = b.head("jazari/task-1");
+        b.with(|d| fix_stuck(d, false));
+        assert_eq!(b.store.task(1).unwrap().unwrap().status, "blocked");
+        assert_eq!(b.head("jazari/task-1"), old);
+        assert!(auto_actions(&b.store).is_empty());
+        assert!(b.runner.runs.borrow().is_empty());
+
+        let b = stuck_task("current", false);
+        b.with(|d| fix_stuck(d, true));
+        assert_eq!(b.store.task(1).unwrap().unwrap().status, "blocked");
+        assert!(auto_actions(&b.store).is_empty());
+        assert!(b.runner.runs.borrow().is_empty());
     }
 }

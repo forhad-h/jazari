@@ -56,7 +56,6 @@ pub enum Trigger {
     /// The chat proposed it, in answer to a question from this path.
     Chat(From),
     /// An event that jazari saw at the computer, such as a task that became blocked.
-    #[allow(dead_code)] // No event starts an auto fix yet; the proactive diagnosis will.
     Event,
 }
 
@@ -106,7 +105,8 @@ impl Live {
     }
 }
 
-fn ticket_for(ticket: &gate::Ticket, action: &str) -> anyhow::Result<()> {
+/// Checks that the gate's ticket is for this action.
+pub fn ticket_for(ticket: &gate::Ticket, action: &str) -> anyhow::Result<()> {
     anyhow::ensure!(ticket.action() == action, "that ticket is for {}, not {action}", ticket.action());
     Ok(())
 }
@@ -377,6 +377,40 @@ pub fn fix(h: &dyn Hands, trigger: &Trigger, task: i64, question: &str) -> Repor
         Ok(r) => r,
         Err(e) => Report::note(format!("jazari couldn't check the branch of #{task}: {e:#}")),
     }
+}
+
+/// What came of a task that became blocked or failed.
+#[derive(Debug, PartialEq)]
+pub enum FromEvent {
+    /// No fix applies: the auto list is off, the task is not stuck, or its branch is not behind
+    /// main.
+    Skip,
+    /// A task of the product runs now. Try again on a later tick.
+    Later,
+    /// [`fix`] ran on the task.
+    Ran(Report),
+}
+
+/// Runs [`fix`] on a task that became blocked with a "Try again" question, or failed, when its
+/// branch is behind main. All the limits of [`fix`] apply.
+pub fn on_event(h: &dyn Hands, t: &Task) -> anyhow::Result<FromEvent> {
+    if !h.on() || !stuck(t) {
+        return Ok(FromEvent::Skip);
+    }
+    let p = place(h.store(), t)?;
+    let Some(head) = p.head else {
+        return Ok(FromEvent::Skip);
+    };
+    let Some(base_head) = git::head(&p.repo, &format!("refs/heads/{}", p.base)) else {
+        return Ok(FromEvent::Skip);
+    };
+    if git::is_ancestor(&p.repo, &base_head, &head) {
+        return Ok(FromEvent::Skip);
+    }
+    if running(h.store(), t)?.is_some() {
+        return Ok(FromEvent::Later);
+    }
+    Ok(FromEvent::Ran(fix(h, &Trigger::Event, t.id, &format!("task.{}", t.status))))
 }
 
 fn try_fix(h: &dyn Hands, trigger: &Trigger, task: i64, question: &str) -> anyhow::Result<Report> {
