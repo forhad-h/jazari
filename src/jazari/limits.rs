@@ -481,8 +481,8 @@ fn decide_capped(l: &Limits, p: &Profile, caps: &Caps, spent: &Spent, now: f64) 
 /// lower than desk hours' stop.
 fn decide_hard(l: &Limits, p: &Profile, caps: &Caps, spent: &Spent, desk: Option<&Ceiling>, now: f64) -> Decision {
     let windows = [
-        ("5-hour", l.five_hour, FIVE_HOURS, p.reserve_5h, caps.max_5h_pct, caps.max_tokens_5h, spent.tokens_5h, desk.map(|d| (d.stop_5h, d.kept_5h.as_str(), None))),
-        ("7-day", l.seven_day, SEVEN_DAYS, p.reserve_7d, caps.max_7d_pct, caps.max_tokens_7d, spent.tokens_7d, desk.map(|d| (d.stop_7d, d.kept_7d.as_str(), Some(d.recheck)))),
+        ("5-hour", l.five_hour, FIVE_HOURS, p.reserve_5h, caps.max_5h_pct, caps.max_tokens_5h, spent.tokens_5h, desk.map(|d| (d.stop_5h, d.why_5h.as_str(), Some(d.recheck)))),
+        ("7-day", l.seven_day, SEVEN_DAYS, p.reserve_7d, caps.max_7d_pct, caps.max_tokens_7d, spent.tokens_7d, desk.map(|d| (d.stop_7d, d.why_7d.as_str(), Some(d.recheck)))),
     ];
     // A window whose reset time has passed starts again from zero.
     for (name, w, _, reserve, cap, _, _, desk) in windows {
@@ -495,11 +495,11 @@ fn decide_hard(l: &Limits, p: &Profile, caps: &Caps, spent: &Spent, desk: Option
         // A cap stop has its own key, so a cap set after the reserve's notice is announced too.
         let (reason, key, until) = match (cap, desk) {
             (Some(cap), _) if w.used_pct >= cap as f64 => (format!("{name} usage is {:.0}%, and your {name} cap is {cap}%", w.used_pct), format!("cap-{key}"), after(w.resets_at)),
-            // The share that is kept for the office days left gets smaller after each one, so the
-            // stop is decided again then.
-            (None, Some((stop, kept, recheck))) if w.used_pct >= stop => {
+            // Desk hours' stops change when desk hours start or end, and the 7-day share gets
+            // smaller after each office day. So the stop is decided again then.
+            (None, Some((stop, why, recheck))) if w.used_pct >= stop => {
                 let until = recheck.map_or(after(w.resets_at), |r| r.min(after(w.resets_at)));
-                (format!("{name} usage is {:.0}%, and {kept}", w.used_pct), format!("desk-{key}:{stop:.0}"), until)
+                (format!("{name} usage is {:.0}%{why}", w.used_pct), format!("desk-{key}:{stop:.0}"), until)
             }
             (None, None) if w.used_pct >= 100.0 - reserve => (format!("{name} usage is {:.0}%, and {reserve:.0}% is kept for you", w.used_pct), key, after(w.resets_at)),
             _ => continue,

@@ -1086,6 +1086,14 @@ mod tests {
         // An urgent fix starts in desk hours.
         let fix = s.add_task(&NewTask { product: "shop", role: "engineer", title: "Fix: Build it", kind: "work", round: 1, ..Default::default() }, 0.0).unwrap();
         assert!(matches!(outlook(&s, &mine, MONDAY_10).unwrap().chosen.plan.choice, Choice::Run { id, .. } if id == fix));
+        // In desk hours, urgent work stops at 30% of the 5-hour window, and it goes on after 18:00.
+        let morning = limits::Limits { five_hour: Some(limits::Window { used_pct: 31.0, resets_at: MONDAY_10 + 10.0 * 3600.0, allowed: true }), seven_day: None };
+        limits::save_reading(&s, DEFAULT_TOKEN, &morning).unwrap();
+        let Decision::Sleep { until, reason, .. } = would(&s, &mine, MONDAY_10).unwrap() else { panic!() };
+        assert_eq!(reason, "5-hour usage is 31%; in desk hours urgent work stops at 30%");
+        assert_eq!(until, MONDAY_10 + 8.0 * 3600.0, "decided again when desk hours end at 18:00");
+        assert!(matches!(outlook(&s, &mine, MONDAY_10 + 8.0 * 3600.0).unwrap().chosen.plan.choice, Choice::Run { .. }));
+        limits::save_reading(&s, DEFAULT_TOKEN, &limits::Limits::default()).unwrap();
         s.set_status(fix, "done", None, None, 0.0).unwrap();
         // With automatic switching on, the work moves to an account that only jazari uses.
         let both = Tokens { list: vec![mine.list[0].clone(), token("b", Caps::default())], auto_switch: true };

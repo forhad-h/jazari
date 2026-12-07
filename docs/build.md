@@ -533,9 +533,11 @@ them in desk hours.
 
 - In desk hours on an office day, jazari starts no new task on your account. A running task is never
   stopped. Urgent work can still start. Urgent work is a fix that a branch needs before jazari can merge
-  it, and a task that you answered. Urgent work stays inside the plan's reserve. So it stops at 70% of
-  the 5-hour window and at 75% of the 7-day window. A task that waits shows the reason, for example
-  `#12 desk hours 09:00–18:00 (UTC+6): new work starts after 18:00`.
+  it, and a task that you answered. In desk hours, urgent work stops when the 5-hour window reaches
+  30%, so most of that window stays yours. In the 7-day window it stops at the plan's reserve (75%), or
+  earlier to keep the share for the office days left. A task that waits shows the reason, for example
+  `#12 desk hours 09:00–18:00 (UTC+6): new work starts after 18:00` or
+  `5-hour usage is 31%; in desk hours urgent work stops at 30%`.
 - Outside desk hours, and all day on days off, jazari works up to 95% of each window. The plan's reserve
   does not count then. The last 5% stays for help chat, Telegram replies and jazari's own model calls.
   Your caps from `jazari build limits` still count when they are lower.

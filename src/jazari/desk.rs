@@ -1,7 +1,7 @@
 //! Desk hours: the hours when the founder works at the desk, on office days.
 //!
 //! On the founder's own Claude account ("mine"), jazari starts no new work in desk hours. Only
-//! urgent work can start then, and only inside the plan's reserve. Outside desk hours, jazari
+//! urgent work can start then, and only up to [`URGENT_5H_PCT`] of the 5-hour window. Outside desk hours, jazari
 //! works up to [`NIGHT_PCT`] of each usage window. The rest stays for help chat, Telegram replies
 //! and jazari's own model calls. jazari also times its night work so that the 5-hour window
 //! resets at about desk start, and it keeps enough of the 7-day window for the office days that
@@ -20,6 +20,9 @@ use serde_json::{Value, json};
 
 /// The percent of each window at which jazari's work stops outside desk hours.
 pub const NIGHT_PCT: f64 = 95.0;
+/// The percent of the 5-hour window at which urgent work stops in desk hours. The rest of the
+/// window is the founder's.
+pub const URGENT_5H_PCT: f64 = 30.0;
 const DAY: f64 = 86_400.0;
 const FIVE_HOURS: f64 = 5.0 * 3600.0;
 const SEVEN_DAYS: f64 = 7.0 * DAY;
@@ -330,9 +333,10 @@ pub struct Ceiling {
     /// The percent of each window at which work stops.
     pub stop_5h: f64,
     pub stop_7d: f64,
-    /// What the rest of each window is kept for, for the reason of a stop: `5% is kept for ...`.
-    pub kept_5h: String,
-    pub kept_7d: String,
+    /// The end of a stop's reason, after `5-hour usage is 96%`: for example `, and 5% is kept for
+    /// chat and replies`.
+    pub why_5h: String,
+    pub why_7d: String,
     /// When the 7-day stop can move: the end of the current or next desk hours, or the end of
     /// the override.
     pub recheck: f64,
@@ -347,7 +351,8 @@ pub struct Ceiling {
 /// and 7-day windows. None when desk hours are off: then nothing changes.
 ///
 /// - With the override active: up to [`NIGHT_PCT`] of each window, at any hour.
-/// - In desk hours on an office day: only urgent work starts, and only inside the plan's reserve.
+/// - In desk hours on an office day: only urgent work starts. It stops at [`URGENT_5H_PCT`] of the
+///   5-hour window, and at the plan's reserve or the 7-day share of the 7-day window.
 /// - Outside desk hours: up to [`NIGHT_PCT`] of the 5-hour window. Of the 7-day window, up to
 ///   [`NIGHT_PCT`] or less, so that the office days before its reset keep their share.
 /// - A 5-hour window that would still be open at desk start + [`LINE_UP_SLACK`] gets no new
@@ -357,14 +362,14 @@ pub fn ceiling(desk: &Desk, now: f64, l: &Limits, per_day: f64, reserve: (f64, f
     if !desk.on {
         return None;
     }
-    let top = format!("{:.0}% is kept for chat and replies", 100.0 - NIGHT_PCT);
+    let top = format!(", and {:.0}% is kept for chat and replies", 100.0 - NIGHT_PCT);
     if let Some(until) = desk.overridden(now) {
         let when = until.map_or(String::new(), |t| format!(" until {}", desk.at(t, now)));
         return Some(Ceiling {
             stop_5h: NIGHT_PCT,
             stop_7d: NIGHT_PCT,
-            kept_5h: top.clone(),
-            kept_7d: top,
+            why_5h: top.clone(),
+            why_7d: top,
             recheck: until.unwrap_or(now + DAY),
             hold: None,
             line: format!("Desk hours {} are overridden{when}: jazari works in desk hours too, up to {NIGHT_PCT:.0}% of each window.", desk.describe()),
@@ -374,25 +379,25 @@ pub fn ceiling(desk: &Desk, now: f64, l: &Limits, per_day: f64, reserve: (f64, f
     let days = desk.office_days(now, reset_7d.unwrap_or(now + SEVEN_DAYS));
     let kept = (per_day * days).min(100.0);
     let n = days.ceil() as usize;
-    let kept_days = format!("{kept:.0}% is kept for your {n} office day{} before the 7-day window resets", if n == 1 { "" } else { "s" });
+    let kept_days = format!(", and {kept:.0}% is kept for your {n} office day{} before the 7-day window resets", if n == 1 { "" } else { "s" });
     let recheck = desk.today_end(now);
     Some(match desk.current(now) {
         Some((_, end)) => {
             let plan_7d = 100.0 - reserve.1;
-            let (stop_7d, kept_7d) = if 100.0 - kept < plan_7d { (100.0 - kept, kept_days) } else { (plan_7d, format!("{:.0}% is kept for you in desk hours", reserve.1)) };
+            let (stop_7d, why_7d) = if 100.0 - kept < plan_7d { (100.0 - kept, kept_days) } else { (plan_7d, format!(", and {:.0}% is kept for you in desk hours", reserve.1)) };
             let after = desk.at(end, now);
             Ceiling {
-                stop_5h: 100.0 - reserve.0,
+                stop_5h: URGENT_5H_PCT,
                 stop_7d,
-                kept_5h: format!("{:.0}% is kept for you in desk hours", reserve.0),
-                kept_7d,
+                why_5h: format!("; in desk hours urgent work stops at {URGENT_5H_PCT:.0}%"),
+                why_7d,
                 recheck,
                 hold: Some((end, format!("desk hours {}: new work starts after {after}", desk.hours()))),
                 line: format!("Desk hours {}: now only urgent work starts on your own account, until {after}.", desk.describe()),
             }
         }
         None => {
-            let (stop_7d, kept_7d) = if 100.0 - kept < NIGHT_PCT { (100.0 - kept, kept_days) } else { (NIGHT_PCT, top.clone()) };
+            let (stop_7d, why_7d) = if 100.0 - kept < NIGHT_PCT { (100.0 - kept, kept_days) } else { (NIGHT_PCT, top.clone()) };
             let hold = line_up(desk, now, l);
             let mut line = format!(
                 "Desk hours {}: outside them, jazari works up to {NIGHT_PCT:.0}% of the 5-hour window and {stop_7d:.0}% of the 7-day window.",
@@ -404,7 +409,7 @@ pub fn ceiling(desk: &Desk, now: f64, l: &Limits, per_day: f64, reserve: (f64, f
             if let Some((_, why)) = &hold {
                 line.push_str(&format!(" Now {why}."));
             }
-            Ceiling { stop_5h: NIGHT_PCT, stop_7d, kept_5h: top, kept_7d, recheck, hold, line }
+            Ceiling { stop_5h: NIGHT_PCT, stop_7d, why_5h: top, why_7d, recheck, hold, line }
         }
     })
 }
@@ -822,7 +827,8 @@ mod tests {
     fn work_waits_in_desk_hours_with_the_reason() {
         let c = ceiling(&on(), t(7, 10, 0), &week(10.0, t(8, 12, 0)), 15.0, PLAN).unwrap();
         assert_eq!(c.hold, Some((t(7, 18, 0), "desk hours 09:00–18:00 (UTC+6): new work starts after 18:00".to_string())));
-        assert_eq!((c.stop_5h, c.stop_7d), (70.0, 75.0), "urgent work stays in the plan's reserve");
+        assert_eq!((c.stop_5h, c.stop_7d), (30.0, 75.0), "urgent work keeps most of the 5-hour window free");
+        assert_eq!(c.why_5h, "; in desk hours urgent work stops at 30%");
         // Friday is a day off: no hold, and the night stop all day.
         let c = ceiling(&on(), t(11, 10, 0), &Limits::default(), 15.0, PLAN).unwrap();
         assert_eq!((c.hold, c.stop_5h), (None, 95.0));
@@ -858,7 +864,7 @@ mod tests {
         // Tuesday night, reset on Friday: Wednesday and Thursday are left.
         let c = stop(t(8, 20, 0), t(11, 12, 0), 15.0);
         assert_eq!(c.stop_7d, 70.0);
-        assert_eq!(c.kept_7d, "30% is kept for your 2 office days before the 7-day window resets");
+        assert_eq!(c.why_7d, ", and 30% is kept for your 2 office days before the 7-day window resets");
         assert!(c.line.contains("70% of the 7-day window. It keeps 7-day room for 2 office days."), "{}", c.line);
         assert_eq!(c.recheck, t(9, 18, 0), "the share shrinks after Wednesday's desk hours");
         // Reset on Sunday at 12:00: a third of Sunday's desk hours counts too.
@@ -867,7 +873,7 @@ mod tests {
         assert!((stop(t(8, 20, 0), t(10, 13, 30), 15.0).stop_7d - 77.5).abs() < 1e-6);
         // Thursday night, reset on Saturday: no office day is left, so the night stop.
         let c = stop(t(10, 20, 0), t(12, 12, 0), 15.0);
-        assert_eq!((c.stop_7d, c.kept_7d.as_str()), (95.0, "5% is kept for chat and replies"));
+        assert_eq!((c.stop_7d, c.why_7d.as_str()), (95.0, ", and 5% is kept for chat and replies"));
         // In desk hours, the rest of today counts, and the lower stop wins.
         let c = stop(t(9, 12, 0), t(11, 12, 0), 20.0);
         assert!((c.stop_7d - (100.0 - 20.0 * (6.0 / 9.0 + 1.0))).abs() < 1e-6, "{}", c.stop_7d);
