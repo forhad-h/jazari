@@ -25,6 +25,7 @@
 
 pub mod auto;
 pub mod brain;
+pub mod diagnose;
 pub mod eval;
 pub mod memory;
 pub mod notes;

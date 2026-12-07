@@ -391,6 +391,13 @@ pub enum FromEvent {
     Ran(Report),
 }
 
+impl FromEvent {
+    /// The fix queued the task again, so a diagnosis has nothing to explain yet.
+    pub fn helped(&self) -> bool {
+        matches!(self, FromEvent::Ran(r) if r.done.iter().any(|d| d.action == "retry"))
+    }
+}
+
 /// Runs [`fix`] on a task that became blocked with a "Try again" question, or failed, when its
 /// branch is behind main. All the limits of [`fix`] apply.
 pub fn on_event(h: &dyn Hands, t: &Task) -> anyhow::Result<FromEvent> {

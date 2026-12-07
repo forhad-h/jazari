@@ -34,6 +34,8 @@ pub const USAGE_RISING: &str = "usage.rising";
 pub const AUTO_STOPPED: &str = "auto.stopped";
 /// The chat opened a numbered ask on its own. `data.telegram` is true when Telegram can answer it.
 pub const ASK: &str = "control.ask";
+/// The chat explained on its own why a task is blocked or failed, and what would fix it.
+pub const DIAGNOSIS: &str = "control.diagnosis";
 /// An instruction from a session waits in the gate for the founder. `data.session` is its id.
 pub const SESSION_REQUEST: &str = "session.request";
 
@@ -63,6 +65,8 @@ pub enum Kind {
     Ask { telegram: bool },
     /// The auto fixes failed twice on one task, and the chat stopped trying.
     AutoStopped,
+    /// The chat's own diagnosis of a blocked or failed task. Its asks are notes of their own.
+    Diagnosis,
     /// The supervisor waits. `cap_only`: only a change of a cap ends the pause.
     Paused { cap_only: bool },
     Stale,
@@ -88,6 +92,7 @@ impl Kind {
             Kind::Blocked | Kind::Failed | Kind::Waits => "task",
             Kind::Ask { .. } => "ask",
             Kind::AutoStopped => "auto",
+            Kind::Diagnosis => "diagnosis",
             Kind::Paused { .. } => "paused",
             Kind::Stale => "stale",
             Kind::Duplicate => "duplicate",
@@ -203,6 +208,7 @@ pub fn pushes(note: &Note) -> bool {
         Kind::Confirm => true,
         Kind::Blocked
         | Kind::Failed
+        | Kind::Diagnosis
         | Kind::Stale
         | Kind::Duplicate
         | Kind::Order
@@ -232,6 +238,7 @@ pub fn from_event(e: &Event, waits: bool) -> Option<Note> {
         ORDER => (Kind::Order, own_line(), state()),
         MAIN_MOVED => (Kind::MainMoved, own_line(), state()),
         AUTO_STOPPED => (Kind::AutoStopped, own_line(), state()),
+        DIAGNOSIS => (Kind::Diagnosis, own_line(), state()),
         ASK => (Kind::Ask { telegram: e.data["telegram"].as_bool().unwrap_or(false) }, own_line(), state()),
         SESSION_REQUEST => (Kind::SessionRequest, own_line(), state()),
         _ => return None,
@@ -576,6 +583,7 @@ mod tests {
             Kind::Paused { cap_only: false },
             Kind::Blocked,
             Kind::Failed,
+            Kind::Diagnosis,
             Kind::Stale,
             Kind::Duplicate,
             Kind::Order,

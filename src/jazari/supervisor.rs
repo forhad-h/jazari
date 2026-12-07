@@ -1205,37 +1205,51 @@ impl crate::control::auto::Hands for Hands<'_, '_> {
     }
 }
 
-/// Gives each task that became blocked or failed jazari's own fix, one time per state: when its
-/// branch is behind main, the auto list updates it and queues the task again
-/// (`control::auto::on_event`). `on`: the setting `chat_auto`. With it off, nothing runs.
-fn fix_stuck(d: &Deps, on: bool) {
-    if !on {
+/// Gives each task that became blocked or failed jazari's own help, one time per state, while
+/// the setting `chat_auto` is on:
+/// 1. When its branch is behind main, the auto list updates the branch and queues the task again
+///    (`control::auto::on_event`).
+/// 2. When that fix does not apply or did not help, the chat diagnoses the task on a thread
+///    (`control::diagnose`), within the chat's budget.
+fn help_stuck(d: &Deps, settings: &crate::control::ChatSettings) {
+    use crate::control::{auto, diagnose};
+    if !settings.auto {
         return;
     }
     let Ok(tasks) = d.store.tasks(None, 10_000) else { return };
+    let now = (d.now)();
+    let mut diagnose_now = Vec::new();
     for t in tasks.iter().filter(|t| matches!(t.status.as_str(), "blocked" | "failed")) {
         let (key, state) = (handled_key(t.id), stuck_state(t));
-        if d.store.get(&key).ok().flatten().as_deref() == Some(state.as_str()) {
-            continue;
-        }
-        let hands = Hands { d, on };
-        let outcome = match crate::control::auto::on_event(&hands, t) {
-            Ok(crate::control::auto::FromEvent::Later) => continue,
-            Ok(o) => o,
-            Err(e) => {
-                eprintln!("jazari: can't check the branch of #{}: {e:#}", t.id);
-                crate::control::auto::FromEvent::Skip
+        if d.store.get(&key).ok().flatten().as_deref() != Some(state.as_str()) {
+            let hands = Hands { d, on: settings.auto };
+            let outcome = match auto::on_event(&hands, t) {
+                Ok(auto::FromEvent::Later) => continue,
+                Ok(o) => o,
+                Err(e) => {
+                    eprintln!("jazari: can't check the branch of #{}: {e:#}", t.id);
+                    auto::FromEvent::Skip
+                }
+            };
+            if let auto::FromEvent::Ran(r) = &outcome {
+                for line in &r.notes {
+                    eprintln!("jazari: #{}: {line}", t.id);
+                }
             }
-        };
-        if let crate::control::auto::FromEvent::Ran(r) = &outcome {
-            for line in &r.notes {
-                eprintln!("jazari: #{}: {line}", t.id);
+            if let Err(e) = d.store.put(&key, &state) {
+                eprintln!("jazari: can't keep the state of #{}: {e:#}", t.id);
+            }
+            if outcome.helped() {
+                continue;
             }
         }
-        if let Err(e) = d.store.put(&key, &state) {
-            eprintln!("jazari: can't keep the state of #{}: {e:#}", t.id);
+        match diagnose::due(d.store, settings, t.id, &state, now) {
+            Ok(true) => diagnose_now.push((t.clone(), state)),
+            Ok(false) => {}
+            Err(e) => eprintln!("jazari: can't check the diagnosis of #{}: {e:#}", t.id),
         }
     }
+    diagnose::start(d.store, diagnose_now);
 }
 
 /// Writes the note that main moved and the branch of a task now conflicts with it. One main
@@ -1284,7 +1298,7 @@ fn decide_tick(d: &Deps) -> anyhow::Result<Tick> {
     poll_ci(d)?;
     let now = (d.now)();
     watch_main(d, now);
-    fix_stuck(d, crate::control::chat_settings().auto);
+    help_stuck(d, &crate::control::chat_settings());
     // Each saved token's own stop (Claude's usage windows, a refusal, a full token cap) and
     // budget. A stopped token starts only work that needs no tokens.
     let tokens = (d.tokens)();
@@ -4233,6 +4247,18 @@ mod tests {
         b
     }
 
+    fn on() -> crate::control::ChatSettings {
+        crate::control::ChatSettings::default()
+    }
+
+    fn off() -> crate::control::ChatSettings {
+        crate::control::ChatSettings { auto: false, ..Default::default() }
+    }
+
+    fn diagnosed() -> Vec<i64> {
+        crate::control::diagnose::STARTED.with(|s| s.borrow().clone())
+    }
+
     fn auto_actions(store: &Store) -> Vec<String> {
         let mut st = store.conn().prepare("SELECT data FROM build_events WHERE kind = 'control.auto' ORDER BY id").unwrap();
         let rows = st.query_map([], |r| r.get::<_, String>(0)).unwrap();
@@ -4243,13 +4269,38 @@ mod tests {
     fn a_blocked_task_behind_main_is_fixed_and_queued_again_from_the_event() {
         let b = stuck_task("fix", true);
         let old = b.head("jazari/task-1");
-        b.with(|d| fix_stuck(d, true));
+        b.with(|d| help_stuck(d, &on()));
         assert_eq!(b.store.task(1).unwrap().unwrap().status, "queued");
         assert_ne!(b.head("jazari/task-1"), old, "main is merged into the branch");
         assert_eq!(b.runner.runs.borrow().len(), 1, "main's checks ran on the merge");
         assert_eq!(auto_actions(&b.store), ["branch.update", "retry"]);
         let events: Vec<String> = b.store.conn().prepare("SELECT data FROM build_events WHERE kind = 'control.auto'").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
         assert!(events.iter().all(|e| e.contains("\"by\":\"event\"")), "{events:?}");
+        assert!(diagnosed().is_empty(), "the fix helped, so no diagnosis runs");
+    }
+
+    #[test]
+    fn a_blocked_task_that_is_not_behind_main_gets_one_diagnosis_not_two() {
+        let b = stuck_task("diagnosis", false);
+        b.with(|d| help_stuck(d, &on()));
+        b.with(|d| help_stuck(d, &on()));
+        assert_eq!(diagnosed(), [1]);
+        assert!(auto_actions(&b.store).is_empty());
+        // A new state of the task gets a new diagnosis.
+        b.store.set_status(1, "failed", None, None, 5.0).unwrap();
+        b.with(|d| help_stuck(d, &on()));
+        assert_eq!(diagnosed(), [1, 1]);
+    }
+
+    #[test]
+    fn the_chat_budget_holds_the_diagnosis_until_it_has_room() {
+        let b = stuck_task("budget", false);
+        let tight = crate::control::ChatSettings { budget_5h: Some(10), ..on() };
+        b.store.add_host_call(&super::super::store::HostCall { at: 1.0, kind: super::super::llm::CONTROL.into(), token: None, input: 10, output: 0 }).unwrap();
+        b.with(|d| help_stuck(d, &tight));
+        assert!(diagnosed().is_empty());
+        b.with(|d| help_stuck(d, &on()));
+        assert_eq!(diagnosed(), [1], "the same state is diagnosed when the budget has room");
     }
 
     #[test]
@@ -4259,29 +4310,30 @@ mod tests {
         b.store.set_status(1, "failed", None, None, 1.5).unwrap();
         let other = b.store.add_task(&NewTask { product: "shop", role: "backend-engineer", title: "Other", ..Default::default() }, 1.5).unwrap();
         b.store.set_status(other, "running", None, None, 1.5).unwrap();
-        b.with(|d| fix_stuck(d, true));
+        b.with(|d| help_stuck(d, &on()));
         assert!(auto_actions(&b.store).is_empty());
         b.store.set_status(other, "done", None, None, 1.6).unwrap();
-        b.with(|d| fix_stuck(d, true));
+        b.with(|d| help_stuck(d, &on()));
         assert_eq!(auto_actions(&b.store), ["branch.update", "retry"]);
         // The same state again gives no second fix.
         b.store.set_status(1, "failed", None, None, 1.5).unwrap();
-        b.with(|d| fix_stuck(d, true));
+        b.with(|d| help_stuck(d, &on()));
         assert_eq!(auto_actions(&b.store).len(), 2);
     }
 
     #[test]
-    fn with_chat_auto_off_or_a_branch_that_is_not_behind_no_fix_runs() {
+    fn with_chat_auto_off_nothing_runs_and_a_branch_that_is_not_behind_gets_no_fix() {
         let b = stuck_task("off", true);
         let old = b.head("jazari/task-1");
-        b.with(|d| fix_stuck(d, false));
+        b.with(|d| help_stuck(d, &off()));
         assert_eq!(b.store.task(1).unwrap().unwrap().status, "blocked");
         assert_eq!(b.head("jazari/task-1"), old);
         assert!(auto_actions(&b.store).is_empty());
         assert!(b.runner.runs.borrow().is_empty());
+        assert!(diagnosed().is_empty(), "with chat_auto off, no diagnosis runs either");
 
         let b = stuck_task("current", false);
-        b.with(|d| fix_stuck(d, true));
+        b.with(|d| help_stuck(d, &on()));
         assert_eq!(b.store.task(1).unwrap().unwrap().status, "blocked");
         assert!(auto_actions(&b.store).is_empty());
         assert!(b.runner.runs.borrow().is_empty());
