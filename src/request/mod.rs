@@ -17,6 +17,7 @@
 pub mod draft;
 pub mod gate;
 pub mod matcher;
+pub mod model;
 pub mod registry;
 
 use crate::jazari::commands::{self, Command, Ctx, Ops, Reply, Surface};
@@ -202,6 +203,11 @@ pub trait Env {
             None => Err::<String, String>("The build commands are not available here.".into()).into(),
         }
     }
+    /// One model call for the model step (`model.rs`). Without one, the step finds nothing.
+    fn model(&self, system: &str, prompt: &str, schema: &str) -> anyhow::Result<serde_json::Value> {
+        let _ = (system, prompt, schema);
+        anyhow::bail!("no model here")
+    }
     /// Clears the alias memory.
     fn forget_aliases(&self, _ticket: &gate::Ticket) -> Result<String, String> {
         Err("There is no phrase memory here.".into())
@@ -217,14 +223,44 @@ pub fn handle(req: &Request, env: &dyn Env) -> Turn {
     }
 }
 
-/// The model step, for a text that steps 1 to 4 did not match.
+/// The model step, for a text that steps 1 to 4 did not match: one call that names an action,
+/// help, chat or unclear. A question that the model can't place goes to help.
 pub fn slow(req: &Request, env: &dyn Env) -> Turn {
-    let _ = env;
-    if matcher::is_question(&req.text) {
-        return Turn::answer(env.help(&req.text));
+    let text = req.text.trim();
+    let ctx = env.ctx();
+    let sessions = env.sessions();
+    let actions: Vec<&'static ActionSpec> = registry::ACTIONS
+        .iter()
+        .filter(|a| gate::allowed(a, &req.from).is_ok() || unattended_read_only(a, &req.from))
+        .filter(|a| a.run != Run::Help)
+        .collect();
+    let llm = |system: &str, prompt: &str, schema: &str| env.model(system, prompt, schema);
+    match model::sort(text, &actions, &ctx.products, &sessions, &req.place, &llm) {
+        model::Sorted::Action { name, args } => {
+            let Some(spec) = registry::find(&name) else { return Turn::answer(NOT_PLACED) };
+            let is_dir = |p: &std::path::Path| env.is_dir(p);
+            let denv = draft::Env { ctx: &ctx, sessions: &sessions, place: &req.place, is_dir: &is_dir };
+            let mut found = args;
+            // "this" in the request is the selection.
+            if spec.takes(registry::Slot::Session)
+                && !found.contains_key("session")
+                && let Some(s) = &req.place.session
+            {
+                found.insert("session".into(), s.clone());
+            }
+            let (d, step) = draft::start(spec, &found, &denv, env.now());
+            let alias = Some(matcher::key(text, &ctx.products, &sessions));
+            after_draft(d, step, false, alias, req, env)
+        }
+        model::Sorted::Chat(reply) => Turn::answer(reply),
+        model::Sorted::Help => Turn::answer(env.help(text)),
+        model::Sorted::Unclear if matcher::is_question(text) => Turn::answer(env.help(text)),
+        model::Sorted::Unclear => Turn::answer(NOT_PLACED),
     }
-    Turn::answer("I don't know how to do that. Type help to see what I can do.")
 }
+
+/// The reply when no step could place a request.
+pub const NOT_PLACED: &str = "I'm not sure what you mean. Say it in other words, or type help to see what I can do.";
 
 /// Steps 1 to 4. `Turn::Model` when they found nothing.
 pub fn quick(req: &Request, env: &dyn Env) -> Turn {
@@ -547,6 +583,9 @@ pub(crate) mod tests {
         pub aliases: RefCell<Vec<(String, String)>>,
         pub helped: RefCell<Vec<String>>,
         pub no_presence: bool,
+        /// The model's answers, in order; each call takes the first one.
+        pub model: RefCell<Vec<serde_json::Value>>,
+        pub calls: std::cell::Cell<usize>,
     }
 
     impl Fake {
@@ -605,7 +644,14 @@ pub(crate) mod tests {
         fn asks_presence(&self) -> bool {
             !self.no_presence
         }
+        fn model(&self, _: &str, _: &str, _: &str) -> anyhow::Result<serde_json::Value> {
+            self.calls.set(self.calls.get() + 1);
+            let mut answers = self.model.borrow_mut();
+            anyhow::ensure!(!answers.is_empty(), "no answer");
+            Ok(answers.remove(0))
+        }
         fn help(&self, question: &str) -> String {
+            self.calls.set(self.calls.get() + 1);
             self.helped.borrow_mut().push(question.into());
             format!("help: {question}")
         }
@@ -736,5 +782,51 @@ pub(crate) mod tests {
         let f = Fake::new(&["shop"]);
         assert!(matches!(quick(&req("how do I add a repo?", From::Dashboard, View::List), &f), Turn::Model));
         assert!(matches!(handle(&req("how do I add a repo?", From::Dashboard, View::List), &f), Turn::Answer { ref text, .. } if text == "help: how do I add a repo?"));
+    }
+
+    #[test]
+    fn exact_and_fuzzy_requests_make_no_model_call() {
+        let f = Fake::new(&["shop"]);
+        for text in ["status", "pause 2h", "stop this", "setings", "/tasks", "approve #14", "tell it run the tests", "sort by tokens"] {
+            let _ = handle(&req(text, From::Dashboard, View::List), &f);
+        }
+        assert_eq!(f.calls.get(), 0);
+    }
+
+    #[test]
+    fn a_help_question_makes_at_most_two_calls() {
+        let f = Fake::new(&["shop"]);
+        f.model.borrow_mut().push(serde_json::json!({"kind": "help", "action": "", "args": {}, "reply": ""}));
+        let t = handle(&req("how do I add a repo?", From::Dashboard, View::List), &f);
+        assert!(matches!(t, Turn::Answer { ref text, .. } if text == "help: how do I add a repo?"));
+        assert_eq!(f.calls.get(), 2);
+        // An unclear sort of a question still goes to help.
+        let f = Fake::new(&["shop"]);
+        let _ = handle(&req("why is it slow?", From::Dashboard, View::List), &f);
+        assert_eq!((f.calls.get(), f.helped.borrow().len()), (2, 1));
+    }
+
+    #[test]
+    fn a_confirmed_model_result_is_matched_next_time_with_no_call() {
+        let f = Fake::new(&["shop"]);
+        f.model.borrow_mut().push(serde_json::json!({"kind": "action", "action": "pause", "args": {}, "reply": ""}));
+        let t = handle(&req("take a breather", From::Dashboard, View::Build), &f);
+        let Turn::Confirm { ask: gate::Ask::Button, .. } = t else { panic!("a model result always asks first: {t:?}") };
+        assert_eq!(f.calls.get(), 1);
+        assert!(f.aliases.borrow().is_empty(), "nothing is learned before the confirmation");
+        assert!(matches!(confirm(&key_of(&t), gate::Proof::Tapped, &f), Turn::Done { .. }));
+        assert_eq!(*f.aliases.borrow(), [("take breather".to_string(), "pause".to_string())]);
+        let t = handle(&req("take a breather", From::Dashboard, View::Build), &f);
+        assert!(matches!(t, Turn::Confirm { ask: gate::Ask::Button, .. }), "an alias never skips the confirmation: {t:?}");
+        assert_eq!(f.calls.get(), 1, "the alias needs no model call");
+    }
+
+    #[test]
+    fn a_model_chat_reply_and_an_unclear_text_run_nothing() {
+        let f = Fake::new(&["shop"]);
+        f.model.borrow_mut().push(serde_json::json!({"kind": "chat", "action": "", "args": {}, "reply": "You're welcome."}));
+        assert!(matches!(handle(&req("thanks a lot", From::Dashboard, View::List), &f), Turn::Answer { ref text, .. } if text == "You're welcome."));
+        assert!(matches!(handle(&req("bake me a cake", From::Dashboard, View::List), &f), Turn::Answer { ref text, .. } if text == NOT_PLACED));
+        assert!(f.ran().is_empty());
     }
 }

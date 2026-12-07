@@ -1,7 +1,7 @@
 //! Small one-shot Claude calls on the host for jazari's own bookkeeping: calibrating the judges,
 //! learning the founder's preferences, and drawing lessons from rework. Each call has no tools,
 //! saves no session, is hidden from the dashboard, returns structured output and is stopped after
-//! a timeout. It runs on jazari's Claude token in use (`accounts.rs`), when one is stored. Each
+//! a timeout. `--safe-mode` keeps CLAUDE.md files, hooks, plugins and MCP servers out of the call. It runs on jazari's Claude token in use (`accounts.rs`), when one is stored. Each
 //! call's input and output tokens are recorded with that token, so they count against jazari's
 //! token caps like its task runs.
 
@@ -31,7 +31,7 @@ pub const MID: &str = "sonnet";
 pub fn claude(a: &Ask) -> anyhow::Result<Value> {
     let program = std::env::var_os("JAZARI_CLAUDE").filter(|p| !p.is_empty()).unwrap_or_else(|| "claude".into());
     let args = [
-        "-p", "--no-session-persistence", "--tools", "", "--max-turns", "3", "--model", a.model, "--effort", a.effort, "--output-format", "json",
+        "-p", "--safe-mode", "--no-session-persistence", "--tools", "", "--max-turns", "3", "--model", a.model, "--effort", a.effort, "--output-format", "json",
         "--json-schema", a.schema, "--append-system-prompt", a.system,
     ];
     let mut cmd = std::process::Command::new(program);
