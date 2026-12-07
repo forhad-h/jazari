@@ -152,9 +152,33 @@ impl Card {
     }
 }
 
+/// The command on a confirm card's Confirm button, for the request `M<message>`.
+pub const CONFIRM_REQUEST: &str = "/confirm-request";
+/// The command on a confirm card's Refuse button.
+pub const REFUSE_REQUEST: &str = "/refuse-request";
+
+/// The card that asks the founder to confirm a tier 2 request from a session on the Mac. It names
+/// only the builder action, never the session, because Telegram may not control a session that
+/// the founder started by hand. `until` is the time the request expires, as the founder reads it.
+pub fn confirm_request(message: i64, what: &str, until: &str) -> Card {
+    Card::new("🔐", format!("Confirm M{message}"), format!("A session on your Mac asks to {what}."))
+        .reply(format!("tap Confirm, then type the current 6-digit code from your authenticator app. Nothing happens without the code. It expires at {until}."))
+        .actions(vec![("✅ Confirm".into(), format!("{CONFIRM_REQUEST} {message}")), ("❌ Refuse".into(), format!("{REFUSE_REQUEST} {message}"))])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_confirm_card_names_the_action_and_asks_for_the_code() {
+        let card = confirm_request(54, "approve #14: deploy: staging", "14:25");
+        assert_eq!(
+            card.text(),
+            "🔐 Confirm M54\nA session on your Mac asks to approve #14: deploy: staging.\n\nReply: tap Confirm, then type the current 6-digit code from your authenticator app. Nothing happens without the code. It expires at 14:25."
+        );
+        assert_eq!(card.buttons(), vec![("✅ Confirm".to_string(), "/confirm-request 54".to_string()), ("❌ Refuse".to_string(), "/refuse-request 54".to_string())]);
+    }
 
     #[test]
     fn a_question_reads_top_down_and_each_option_is_a_button() {

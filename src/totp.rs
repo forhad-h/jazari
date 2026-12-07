@@ -15,6 +15,10 @@
 //! its own a code proves only that someone has the authenticator app or the secret. Telegram and
 //! jazari's own prompt add that a person acted.
 
+// `jazari build` calls the gate (`check`, `confirm_with_code`) and the setup; until that CLI
+// exists, only the bridge and the tests use parts of this module.
+#![allow(dead_code)]
+
 use hmac::{Hmac, KeyInit, Mac};
 
 /// The length of one step, in seconds.

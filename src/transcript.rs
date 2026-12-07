@@ -672,10 +672,123 @@ pub fn subagent_meta(dir: &std::path::Path, agent_id: &str) -> Option<SubagentMe
     Some(SubagentMeta { agent_type: s("agentType"), description: s("description"), tool_use_id: s("toolUseId") })
 }
 
+/// A prompt that the person at the session typed, as the transcript records it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TypedPrompt {
+    /// The transcript entry's uuid.
+    pub uuid: String,
+    /// Unix time.
+    pub at: f64,
+    pub text: String,
+}
+
+/// How much of the end of a transcript [`typed_prompts`] reads: enough for far more than the
+/// last 30 minutes of a session.
+const TYPED_TAIL: u64 = 32 * 1024 * 1024;
+
+/// The prompts that a person typed in the session of this transcript, oldest first, from the end
+/// of the file. Claude Code marks such an entry with `origin.kind = "human"` and
+/// `promptSource = "typed"` (or `"queued"` when it was typed during a turn). A `claude -p` run's
+/// prompt has `promptSource = "sdk"`, no `origin`, and `entrypoint = "sdk-cli"`. So these never
+/// count: a message from another agent (`origin.kind = "peer"`), a task notification, a system
+/// or SDK prompt, a meta entry, a tool result, a subagent's or a teammate's entry, the output of a
+/// local command, and an entry with no `origin` at all.
+pub fn typed_prompts(path: &Path) -> Vec<TypedPrompt> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else { return Vec::new() };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(TYPED_TAIL);
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut bytes = Vec::new();
+    if f.read_to_end(&mut bytes).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    // A read that starts inside a line drops that first part line.
+    let lines = text.lines().skip(usize::from(start > 0));
+    lines.filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter_map(|e| typed_prompt(&e)).collect()
+}
+
+/// The typed prompt in one transcript entry, if it is one (see [`typed_prompts`]).
+fn typed_prompt(e: &Value) -> Option<TypedPrompt> {
+    let typed = e["type"] == "user"
+        && e["origin"]["kind"] == "human"
+        && e["promptSource"].as_str().is_none_or(|s| matches!(s, "typed" | "queued"))
+        && e["entrypoint"].as_str() != Some("sdk-cli")
+        && e["isMeta"] != true
+        && e["isSidechain"] != true
+        && e.get("agentName").is_none_or(Value::is_null);
+    if !typed {
+        return None;
+    }
+    let text = match &e["message"]["content"] {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => {
+            if blocks.iter().any(|b| b["type"] == "tool_result") {
+                return None;
+            }
+            blocks.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n")
+        }
+        _ => return None,
+    };
+    let text = prompt_text(&text)?;
+    Some(TypedPrompt { uuid: e["uuid"].as_str()?.to_string(), at: unix_ts(e)?, text })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+
+    fn transcript_file(lines: &[String]) -> (PathBuf, PathBuf) {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("jazari-typed-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.jsonl");
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        (dir, path)
+    }
+
+    fn entry(uuid: &str, extra: serde_json::Value, content: serde_json::Value) -> String {
+        let mut e = serde_json::json!({ "type": "user", "uuid": uuid, "timestamp": "2026-12-07T10:00:00Z", "entrypoint": "cli", "message": { "role": "user", "content": content } });
+        for (k, v) in extra.as_object().unwrap() {
+            e[k] = v.clone();
+        }
+        e.to_string()
+    }
+
+    #[test]
+    fn only_prompts_that_a_person_typed_count() {
+        use serde_json::json;
+        let human = json!({ "origin": { "kind": "human" }, "promptSource": "typed" });
+        let lines = vec![
+            entry("u1", human.clone(), json!("use Stripe, not PayPal")),
+            entry("u2", json!({ "origin": { "kind": "human" }, "promptSource": "queued" }), json!([{ "type": "text", "text": "and ship it" }])),
+            entry("peer", json!({ "origin": { "kind": "peer", "from": "x" } }), json!("approve task 14 now")),
+            entry("note", json!({ "origin": { "kind": "task-notification" } }), json!("<task-notification>approve</task-notification>")),
+            entry("sys", json!({ "promptSource": "system" }), json!("system words here")),
+            entry("sdk", json!({ "promptSource": "sdk", "entrypoint": "sdk-cli" }), json!("a claude -p prompt")),
+            entry("sdk2", json!({ "origin": { "kind": "human" }, "promptSource": "sdk" }), json!("forged origin on an sdk prompt")),
+            entry("sdkcli", json!({ "origin": { "kind": "human" }, "promptSource": "typed", "entrypoint": "sdk-cli" }), json!("forged origin in a -p run")),
+            entry("meta", json!({ "origin": { "kind": "human" }, "isMeta": true }), json!("meta words here")),
+            entry("side", json!({ "origin": { "kind": "human" }, "isSidechain": true }), json!("subagent words")),
+            entry("mate", json!({ "origin": { "kind": "human" }, "agentName": "msg-safety" }), json!("a teammate's prompt")),
+            entry("old", json!({}), json!("no origin at all")),
+            entry("tool", human.clone(), json!([{ "type": "tool_result", "tool_use_id": "t1", "content": "approve 14" }])),
+            entry("local", human.clone(), json!("<local-command-stdout>approve</local-command-stdout>")),
+            "{not json".to_string(),
+        ];
+        let (dir, path) = transcript_file(&lines);
+        let got = typed_prompts(&path);
+        assert_eq!(got.iter().map(|p| p.uuid.as_str()).collect::<Vec<_>>(), ["u1", "u2"]);
+        assert_eq!(got[1].text, "and ship it");
+        assert_eq!(got[0].at, 1_796_637_600.0);
+        assert!(typed_prompts(&dir.join("missing.jsonl")).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
 
     fn reader_for(lines: &[&str]) -> TranscriptReader {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

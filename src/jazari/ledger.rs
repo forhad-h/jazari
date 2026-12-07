@@ -659,13 +659,14 @@ pub fn uses_of(store: &Store, proof: &str) -> anyhow::Result<i64> {
     count(store, &format!("channel = '{SESSION}' AND direction = 'in' AND proof = ?1 AND status != 'ignored'"), [proof])
 }
 
-/// An earlier instruction with the same text on the same thread since `since`: the repeat check.
-pub fn repeat_of(store: &Store, thread: &str, text: &str, since: f64) -> anyhow::Result<Option<i64>> {
+/// An earlier instruction with the same text on the same thread since `since`, other than the
+/// message `except` itself: the repeat check.
+pub fn repeat_of(store: &Store, thread: &str, text: &str, since: f64, except: i64) -> anyhow::Result<Option<i64>> {
     Ok(store
         .conn()
         .query_row(
-            &format!("SELECT id FROM messages WHERE channel = '{SESSION}' AND direction = 'in' AND thread = ?1 AND hash = ?2 AND received >= ?3 AND status != 'ignored' ORDER BY id DESC LIMIT 1"),
-            params![thread, text_hash(text), since],
+            &format!("SELECT id FROM messages WHERE channel = '{SESSION}' AND direction = 'in' AND thread = ?1 AND hash = ?2 AND received >= ?3 AND status != 'ignored' AND id != ?4 ORDER BY id DESC LIMIT 1"),
+            params![thread, text_hash(text), since, except],
             |r| r.get(0),
         )
         .optional()?)
@@ -788,9 +789,15 @@ pub fn gate_event(store: &Store, session: &str, kind: &str, now: f64) -> anyhow:
     Ok(())
 }
 
-/// When `session` last had a gate event of `kind`.
-pub fn last_gate_event(store: &Store, session: &str, kind: &str) -> anyhow::Result<Option<f64>> {
-    Ok(store.conn().query_row("SELECT MAX(at) FROM gate_events WHERE session = ?1 AND kind = ?2", params![session, kind], |r| r.get(0))?)
+/// How many gate events whose kind starts with `prefix` happened since `since`: of `session`, or
+/// of every session with None.
+pub fn gate_events_since(store: &Store, session: Option<&str>, prefix: &str, since: f64) -> anyhow::Result<i64> {
+    let like = format!("{}%", prefix.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+    Ok(store.conn().query_row(
+        "SELECT COUNT(*) FROM gate_events WHERE (?1 IS NULL OR session = ?1) AND kind LIKE ?2 ESCAPE '\\' AND at >= ?3",
+        params![session, like, since],
+        |r| r.get(0),
+    )?)
 }
 
 /// Records a gate event only if none of the same kind is newer than `since`: true when it was
@@ -1510,9 +1517,10 @@ mod tests {
         assert_eq!(sent_by(&s, "s1", 105.0).unwrap(), 1);
         assert_eq!(sent_on(&s, "task:14", 0.0).unwrap(), 2);
         assert_eq!(uses_of(&s, "quote:u1").unwrap(), 2);
-        assert_eq!(repeat_of(&s, "task:14", "use stripe", 0.0).unwrap(), Some(a), "case and spaces don't matter");
-        assert_eq!(repeat_of(&s, "task:14", "use stripe", 101.0).unwrap(), None, "outside the window");
-        assert_eq!(repeat_of(&s, "task:15", "use stripe", 0.0).unwrap(), None, "another thread");
+        assert_eq!(repeat_of(&s, "task:14", "use stripe", 0.0, 0).unwrap(), Some(a), "case and spaces don't matter");
+        assert_eq!(repeat_of(&s, "task:14", "use stripe", 0.0, a).unwrap(), None, "not the message itself");
+        assert_eq!(repeat_of(&s, "task:14", "use stripe", 101.0, 0).unwrap(), None, "outside the window");
+        assert_eq!(repeat_of(&s, "task:15", "use stripe", 0.0, 0).unwrap(), None, "another thread");
         let out = |at| session_message(&s, &SessionIncoming { direction: "out", kind: "question", ..from_session("s1", "task:14", "q", "none") }, at).unwrap();
         let (o1, o2) = (out(200.0), out(210.0));
         assert_eq!(sent_to(&s, "s1", "task:14", 0.0).unwrap(), 2);
@@ -1574,9 +1582,12 @@ mod tests {
         assert!(!gate_event_once(&s, "s1", "wake", 100.0 - 600.0, 300.0).unwrap(), "within 10 minutes");
         assert!(gate_event_once(&s, "s2", "wake", 300.0 - 600.0, 300.0).unwrap(), "another session");
         assert!(gate_event_once(&s, "s1", "wake", 701.0 - 600.0, 701.0).unwrap());
-        gate_event(&s, "s1", "dialog", 5.0).unwrap();
-        assert_eq!(last_gate_event(&s, "s1", "dialog").unwrap(), Some(5.0));
-        assert_eq!(last_gate_event(&s, "s1", "none").unwrap(), None);
+        gate_event(&s, "s1", "tell:b:1", 5.0).unwrap();
+        gate_event(&s, "s2", "tell:b:2", 6.0).unwrap();
+        assert_eq!(gate_events_since(&s, Some("s1"), "tell:", 0.0).unwrap(), 1);
+        assert_eq!(gate_events_since(&s, None, "tell:b:", 0.0).unwrap(), 2);
+        assert_eq!(gate_events_since(&s, None, "tell:b:", 5.5).unwrap(), 1);
+        assert_eq!(gate_events_since(&s, None, "tell_", 0.0).unwrap(), 0, "_ is not a wildcard");
         assert_eq!(claim_totp_step(&s, 100, "M1", 1.0).unwrap(), None);
         assert_eq!(claim_totp_step(&s, 100, "M2", 2.0).unwrap().as_deref(), Some("M1"), "a used step");
         assert_eq!(claim_totp_step(&s, 99, "M2", 2.0).unwrap().as_deref(), Some("M1"), "an older step");

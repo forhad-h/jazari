@@ -1130,6 +1130,13 @@ pub fn telegram_menu() -> Vec<(&'static str, &'static str)> {
     SPECS.iter().filter(|s| s.scope == Scope::Both).map(|s| (s.name, s.summary)).collect()
 }
 
+/// The text and buttons of the Telegram card that asks the founder to confirm the tier 2 request
+/// `M<message>` from a session (see `card::confirm_request`).
+pub fn confirm_card(message: i64, what: &str, until: &str) -> (String, Vec<(String, String)>) {
+    let card = super::card::confirm_request(message, what, until);
+    (card.text(), card.buttons())
+}
+
 // ---------- the real machine ----------
 
 /// The current product: the one chosen with `/use` or the newest product made, or the only

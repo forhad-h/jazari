@@ -27,6 +27,10 @@ pub trait Ops: commands::Ops {
     fn save_focus(&self, r: &Request);
     /// Acts on a tap on the request's card; true when the request changed.
     fn focus_tap(&self, r: &mut Request, code: &str, tap: Tap) -> bool;
+    /// The authenticator secret, for a code that confirms a request from a session.
+    fn totp_secret(&self) -> Option<Vec<u8>>;
+    /// Whether the process `pid` still runs and started at `started`.
+    fn alive(&self, pid: u32, started: u64) -> bool;
 }
 
 impl Ops for Machine {
@@ -42,6 +46,14 @@ impl Ops for Machine {
 
     fn focus_tap(&self, r: &mut Request, code: &str, tap: Tap) -> bool {
         r.tap(code, tap, &mut crate::focus::Machine)
+    }
+
+    fn totp_secret(&self) -> Option<Vec<u8>> {
+        crate::totp::load()
+    }
+
+    fn alive(&self, pid: u32, started: u64) -> bool {
+        crate::instruct::alive(pid, started)
     }
 }
 
@@ -215,6 +227,8 @@ pub fn serve_once<T: Transport>(bot: &Bot<T>, chat: i64, offset: Option<i64>, op
         }
         let now = crate::now();
         let tapped = u.form == Form::Tap;
+        // A code for a request from a session: the ledger keeps a note, never the code.
+        let code = (u.form == Form::Typed && looks_like_totp(&u.text) && code_wait(store, now).is_some()).then(|| u.text.clone());
         // A message that is never acted on is stored as ignored, in the same step as it is
         // stored, so a restart can't run it as a command.
         let (form, refusal) = match u.form {
@@ -231,7 +245,7 @@ pub fn serve_once<T: Transport>(bot: &Bot<T>, chat: i64, offset: Option<i64>, op
             chat_message_id: if tapped { None } else { u.message_id },
             form,
             reply_to: u.reply_to,
-            text: &u.raw,
+            text: if code.is_some() { "(an authenticator code)" } else { &u.raw },
             tapped,
             card: None,
             refusal: refusal.as_ref().map(|(kind, why)| (*kind, why.as_str())),
@@ -245,6 +259,10 @@ pub fn serve_once<T: Transport>(bot: &Bot<T>, chat: i64, offset: Option<i64>, op
         seen(u.id + 1);
         if refusal.is_some() {
             acknowledge(bot, chat, store, id, u.message_id, "", &[], None)?;
+            continue;
+        }
+        if let Some(code) = &code {
+            request_code(bot, chat, store, ops, id, code, u.message_id, now)?;
             continue;
         }
         if let Some(cb) = &u.callback {
@@ -304,6 +322,7 @@ fn act_on<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, ops: &dyn Ops, i
     let mut card_tap = None;
     if tapped && let Some(tap) = ledger::tap(store, &text) {
         match tap {
+            Ok(tap) if request_of(&tap.command).is_some() => return request_tap(bot, chat, store, id, &tap, target, now),
             Ok(tap) => {
                 text = tap.command.clone();
                 card_tap = Some(tap);
@@ -434,6 +453,176 @@ fn act_on<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, ops: &dyn Ops, i
         }
     }
     Ok(())
+}
+
+// ---------- confirming a request from a session ----------
+
+/// The store key of the request that the next typed code confirms: after a tap on Confirm on a
+/// request's card.
+const CODE_FOR: &str = "telegram:code-for";
+/// How long the chat waits for the code after the tap: 5 minutes, or less when the request
+/// expires sooner.
+const CODE_WAIT_SECS: f64 = 300.0;
+/// Wrong codes allowed after one tap.
+const CODE_TRIES: u64 = 3;
+
+/// The request that a typed code confirms now: (message, card, until, wrong codes so far).
+fn code_wait(store: &Store, now: f64) -> Option<(i64, i64, f64, u64)> {
+    let v: serde_json::Value = serde_json::from_str(&store.get(CODE_FOR).ok()??).ok()?;
+    let wait = (v["message"].as_i64()?, v["card"].as_i64()?, v["until"].as_f64()?, v["tries"].as_u64().unwrap_or(0));
+    (wait.2 > now).then_some(wait)
+}
+
+fn save_code_wait(store: &Store, message: i64, card: i64, until: f64, tries: u64) -> anyhow::Result<()> {
+    store.put(CODE_FOR, &serde_json::json!({ "message": message, "card": card, "until": until, "tries": tries }).to_string())
+}
+
+/// Whether a typed text has the shape of an authenticator code: 6 digits, spaces allowed.
+fn looks_like_totp(text: &str) -> bool {
+    let digits: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    digits.len() == crate::totp::DIGITS as usize && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The request that a confirm card's button names: (confirm, message).
+fn request_of(command: &str) -> Option<(bool, i64)> {
+    let (name, id) = command.split_once(' ')?;
+    let confirm = match name {
+        super::card::CONFIRM_REQUEST => true,
+        super::card::REFUSE_REQUEST => false,
+        _ => return None,
+    };
+    Some((confirm, id.trim().parse().ok()?))
+}
+
+/// Closes a confirm card with a note that says what came of it.
+fn close_confirm_card(store: &Store, card: i64, note: &str) -> anyhow::Result<()> {
+    store.conn().execute("UPDATE cards SET open = 0, note = ?2 WHERE id = ?1", rusqlite::params![card, note])?;
+    Ok(())
+}
+
+/// A tap on a confirm card: Confirm makes the chat wait for the code, which alone confirms the
+/// request; Refuse ends the request at once, because a refusal only stops something.
+fn request_tap<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, id: i64, tap: &ledger::Tap, target: Option<i64>, now: f64) -> anyhow::Result<()> {
+    let (confirm, request) = request_of(&tap.command).expect("a confirm card's button");
+    ledger::understood(store, id, "command", None, None, now)?;
+    let waiting = ledger::message(store, request)?.filter(|m| m.channel == ledger::SESSION && m.status == "awaiting_confirm" && m.expires.is_some_and(|e| e > now));
+    let Some(m) = waiting else {
+        ledger::expire(store, now)?;
+        let why = format!("M{request} doesn't wait for a confirmation any more, so this tap did nothing.");
+        close_confirm_card(store, tap.card, &why)?;
+        ledger::ignored(store, id, &why, now)?;
+        return acknowledge(bot, chat, store, id, target, "", &[], None);
+    };
+    if !confirm {
+        if let Err(why) = crate::instruct::refuse_request(store, request, now)? {
+            ledger::ignored(store, id, &why, now)?;
+            return acknowledge(bot, chat, store, id, target, "", &[], None);
+        }
+        if code_wait(store, now).is_some_and(|w| w.0 == request) {
+            store.delete(CODE_FOR)?;
+        }
+        close_confirm_card(store, tap.card, &format!("Refused (M{id}) at {}. Nothing changed.", clock(now)))?;
+        ledger::result(store, id, "changed", &format!("refused M{request}"), now)?;
+        return acknowledge(bot, chat, store, id, target, "", &[], None);
+    }
+    let until = m.expires.unwrap_or(now).min(now + CODE_WAIT_SECS);
+    save_code_wait(store, request, tap.card, until, 0)?;
+    ledger::result(store, id, "recorded", &format!("waits for your code for M{request}"), now)?;
+    let body = format!("Type the current 6-digit code from your authenticator app now. It confirms only M{request}, until {}.", clock(until));
+    acknowledge(bot, chat, store, id, target, &body, &[], None)
+}
+
+/// A typed code after a tap on Confirm. A right code confirms that one request, and the command
+/// that the request holds runs now, from Telegram. A wrong code can be typed again, up to
+/// [`CODE_TRIES`] times.
+#[allow(clippy::too_many_arguments)]
+fn request_code<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, ops: &dyn Ops, id: i64, code: &str, target: Option<i64>, now: f64) -> anyhow::Result<()> {
+    ledger::understood(store, id, "command", None, None, now)?;
+    let Some((request, card, until, tries)) = code_wait(store, now) else {
+        ledger::ignored(store, id, "no request waits for a code. Tap Confirm on its card first.", now)?;
+        return acknowledge(bot, chat, store, id, target, "", &[], None);
+    };
+    let secret = ops.totp_secret();
+    let checked = crate::instruct::confirm_with_code(store, request, code, &format!("telegram:C{card}"), secret.as_deref(), &|pid, started| ops.alive(pid, started), now)?;
+    let m = match checked {
+        Ok(m) => m,
+        Err(why) => {
+            let wrong = why.contains("wrong");
+            if wrong && tries + 1 < CODE_TRIES {
+                save_code_wait(store, request, card, until, tries + 1)?;
+            } else {
+                store.delete(CODE_FOR)?;
+                if wrong {
+                    // The card keeps its buttons, so a new tap starts a new wait.
+                    let note = format!("{CODE_TRIES} wrong codes, so M{request} was not confirmed. Tap Confirm to try again.");
+                    store.conn().execute("UPDATE cards SET note = ?2 WHERE id = ?1", rusqlite::params![card, note])?;
+                }
+            }
+            ledger::ignored(store, id, &why, now)?;
+            return acknowledge(bot, chat, store, id, target, "", &[], None);
+        }
+    };
+    store.delete(CODE_FOR)?;
+    close_confirm_card(store, card, &format!("Confirmed with your code (M{id}) at {}.", clock(now)))?;
+    let reply = commands::reply(commands::parse(&m.text, &ops.context()), Surface::Telegram, ops, true);
+    let first = crate::hook::truncate(reply.text.lines().next().unwrap_or_default(), 100);
+    if reply.failed {
+        ledger::failed(store, request, &first, now)?;
+    } else {
+        ledger::result(store, request, "changed", &first, now)?;
+    }
+    ledger::result(store, id, "changed", &format!("confirmed M{request}"), now)?;
+    acknowledge(bot, chat, store, id, target, &reply.text, &[], None)?;
+    if let Err(e) = ledger::sync(bot, chat, store, now) {
+        eprintln!("[jazari] couldn't update the chat: {e}");
+    }
+    Ok(())
+}
+
+/// Ends the requests from sessions that waited too long, and closes their cards.
+fn expire_requests(store: &Store, now: f64) -> anyhow::Result<()> {
+    for id in ledger::expire(store, now)? {
+        if let Some(card) = ledger::message(store, id)?.and_then(|m| m.card) {
+            close_confirm_card(store, card, &format!("Expired at {}, so nothing changed.", clock(now)))?;
+        }
+    }
+    Ok(())
+}
+
+/// Sends the cards in the outbox when the supervisor is not running, so a confirm card or a
+/// question still reaches the founder. The supervisor sends them itself while it runs. A card
+/// about a task that no longer waits for the founder is closed instead.
+fn send_outbox<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, now: f64) -> anyhow::Result<usize> {
+    ledger::close_answered(store)?;
+    let mut sent = 0;
+    for c in ledger::outbox(store, now)? {
+        if c.task.is_some() && !c.open {
+            ledger::card_dropped(store, c.id, now)?;
+            continue;
+        }
+        let parts = super::telegram::split(&c.text, super::telegram::MAX_MESSAGE_CHARS);
+        let last = parts.len() - 1;
+        let mut result = Ok(c.chat_message_id);
+        for (i, part) in parts.iter().enumerate().skip(ledger::parts_sent(store, c.id)?) {
+            let buttons = if i == last { ledger::button_data(&c) } else { Vec::new() };
+            result = bot.send_card(chat, part, &buttons); // push: a card from the outbox, which needs the founder's decision
+            match &result {
+                Ok(message) if i < last => ledger::card_part_sent(store, c.id, i, *message)?,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        match result {
+            Ok(message) => {
+                ledger::card_sent(store, c.id, message, now)?;
+                sent += 1;
+            }
+            Err(e) => {
+                ledger::card_failed(store, c.id, &e.to_string(), now)?;
+            }
+        }
+    }
+    Ok(sent)
 }
 
 /// The discussion that `/discuss` used, from what it named.
@@ -817,6 +1006,14 @@ pub fn run<T: Transport>(resolve: Resolve<T>, active: &dyn Fn() -> String, dir: 
         if let Err(e) = focus_round(&bot, chat, &Machine::default(), crate::now()) {
             eprintln!("[jazari] {e}");
         }
+        if let Err(e) = expire_requests(&store, crate::now()) {
+            eprintln!("[jazari] couldn't end the expired requests from sessions: {e}");
+        }
+        if !super::supervisor_running(&store, crate::now())
+            && let Err(e) = send_outbox(&bot, chat, &store, crate::now())
+        {
+            eprintln!("[jazari] couldn't send the cards in the outbox: {e}");
+        }
         // Edits that show what came of each message and each card, also when a card's task was
         // answered in another place.
         if let Err(e) = answered_elsewhere(&store) {
@@ -923,6 +1120,144 @@ mod tests {
         fn focus_tap(&self, r: &mut Request, code: &str, tap: Tap) -> bool {
             r.tap(code, tap, self.machine.borrow_mut().as_mut().expect("a fake machine"))
         }
+        fn totp_secret(&self) -> Option<Vec<u8>> {
+            Some(TEST_SECRET.to_vec())
+        }
+        fn alive(&self, _: u32, _: u64) -> bool {
+            true
+        }
+    }
+
+    /// The RFC 6238 test secret, as the fake machine's authenticator secret.
+    const TEST_SECRET: &[u8] = b"12345678901234567890";
+
+    /// A request from a linked session that waits for the founder's code, with its confirm card.
+    /// Returns (request, card).
+    fn waiting_request(store: &Store, command: &str, expires: f64) -> (i64, i64) {
+        let now = crate::now();
+        let incoming = ledger::SessionIncoming { direction: "in", peer: "sess-1", thread: "task:16", tier: 2, proof: "none", kind: "approval", product: None, task: Some(16), text: command, expires: None, reply_to: None };
+        let request = ledger::session_message(store, &incoming, now).unwrap();
+        ledger::awaiting_confirm(store, request, "waits for your code", expires, now).unwrap();
+        let (text, buttons) = commands::confirm_card(request, "approve #16", "14:25");
+        let card = ledger::store_card(store, Some(&format!("confirm:{request}")), None, None, &text, &buttons, now).unwrap().unwrap();
+        store.conn().execute("UPDATE messages SET card = ?2 WHERE id = ?1", rusqlite::params![request, card]).unwrap();
+        (request, card)
+    }
+
+    /// Runs one round of the bridge on these updates and returns the texts that it sent.
+    fn round(store: &Store, ops: &FakeOps, updates: Vec<serde_json::Value>) -> Vec<String> {
+        let bot = Bot::new(Fake::default());
+        bot.transport.replies.borrow_mut().push(json!(updates));
+        serve_once(&bot, 42, None, ops, store, &mut |_| {}).unwrap();
+        let calls = bot.transport.calls.borrow();
+        calls.iter().filter(|c| c.0 == "sendMessage").filter_map(|c| c.1.iter().find(|(k, _)| k == "text").map(|(_, v)| v.clone())).collect()
+    }
+
+    fn code_now() -> String {
+        crate::totp::code_at(TEST_SECRET, crate::now())
+    }
+
+    /// What the fake machine approved, denied or resumed.
+    fn decided(ops: &FakeOps) -> Vec<String> {
+        ops.log.borrow().iter().filter(|l| l.starts_with("decide") || l.starts_with("resume")).cloned().collect()
+    }
+
+    #[test]
+    fn a_tap_and_the_code_confirm_a_request_once() {
+        let store = Store::memory();
+        let ops = FakeOps::default();
+        let (request, card) = waiting_request(&store, "/approve 16", crate::now() + 900.0);
+        let sent = round(&store, &ops, vec![tap(1, 42, &format!("c:{card}:0"))]);
+        assert!(sent[0].contains(&format!("It confirms only M{request}")), "{sent:?}");
+        assert!(decided(&ops).is_empty(), "a tap alone changes nothing");
+        let code = code_now();
+        let spaced = format!("{} {}", &code[..3], &code[3..]);
+        round(&store, &ops, vec![msg(2, 42, "private", &spaced)]);
+        assert_eq!(decided(&ops), ["decide 16 true"], "the request's command ran from Telegram");
+        let m = ledger::message(&store, request).unwrap().unwrap();
+        assert_eq!((m.status.as_str(), m.proof.as_deref()), ("result", Some(format!("telegram:C{card}").as_str())));
+        let stored = ledger::list(&store, None, None).unwrap();
+        assert!(stored.iter().all(|m| !m.text.contains(&code)), "the ledger never keeps the code");
+        // A second tap and the same code again do nothing.
+        round(&store, &ops, vec![tap(3, 42, &format!("c:{card}:0")), msg(4, 42, "private", &code)]);
+        assert_eq!(decided(&ops).len(), 1, "it runs once");
+        assert!(!ledger::card(&store, card).unwrap().unwrap().open);
+    }
+
+    #[test]
+    fn a_wrong_code_does_nothing_and_the_right_one_still_works() {
+        let store = Store::memory();
+        let ops = FakeOps::default();
+        let (request, card) = waiting_request(&store, "/approve 16", crate::now() + 900.0);
+        round(&store, &ops, vec![tap(1, 42, &format!("c:{card}:0"))]);
+        let right = code_now();
+        let wrong = format!("{:06}", (right.parse::<u32>().unwrap() + 500_000) % 1_000_000);
+        let sent = round(&store, &ops, vec![msg(2, 42, "private", &wrong)]);
+        assert!(sent[0].contains("wrong"), "{sent:?}");
+        assert!(decided(&ops).is_empty());
+        round(&store, &ops, vec![msg(3, 42, "private", &right)]);
+        assert_eq!(decided(&ops), ["decide 16 true"]);
+        assert_eq!(ledger::message(&store, request).unwrap().unwrap().status, "result");
+    }
+
+    #[test]
+    fn an_expired_or_closed_card_refuses() {
+        let store = Store::memory();
+        let ops = FakeOps::default();
+        let (request, card) = waiting_request(&store, "/approve 16", crate::now() - 1.0);
+        let sent = round(&store, &ops, vec![tap(1, 42, &format!("c:{card}:0"))]);
+        assert!(sent[0].contains("doesn't wait for a confirmation"), "{sent:?}");
+        assert_eq!(ledger::message(&store, request).unwrap().unwrap().status, "ignored", "the request expired");
+        assert!(!ledger::card(&store, card).unwrap().unwrap().open, "its card closed");
+        round(&store, &ops, vec![tap(2, 42, &format!("c:{card}:0")), msg(3, 42, "private", &code_now())]);
+        assert!(decided(&ops).is_empty(), "a closed card's tap and a code do nothing");
+        // A request whose time ends while the chat waits for the code.
+        let (late, card) = waiting_request(&store, "/approve 17", crate::now() + 900.0);
+        round(&store, &ops, vec![tap(4, 42, &format!("c:{card}:0"))]);
+        store.conn().execute("UPDATE messages SET expires = ?2 WHERE id = ?1", rusqlite::params![late, crate::now() - 1.0]).unwrap();
+        round(&store, &ops, vec![msg(5, 42, "private", &code_now())]);
+        assert!(decided(&ops).is_empty());
+        assert_eq!(ledger::message(&store, late).unwrap().unwrap().status, "ignored");
+    }
+
+    #[test]
+    fn a_refuse_tap_ends_the_request_without_a_code() {
+        let store = Store::memory();
+        let ops = FakeOps::default();
+        let (request, card) = waiting_request(&store, "/resume", crate::now() + 900.0);
+        round(&store, &ops, vec![tap(1, 42, &format!("c:{card}:1"))]);
+        assert_eq!(ledger::message(&store, request).unwrap().unwrap().detail, "refused by the founder");
+        round(&store, &ops, vec![msg(2, 42, "private", &code_now())]);
+        assert!(decided(&ops).is_empty());
+    }
+
+    #[test]
+    fn a_code_from_another_chat_is_ignored() {
+        let store = Store::memory();
+        let ops = FakeOps::default();
+        let (request, card) = waiting_request(&store, "/approve 16", crate::now() + 900.0);
+        round(&store, &ops, vec![tap(1, 999, &format!("c:{card}:0")), msg(2, 999, "private", &code_now())]);
+        assert!(decided(&ops).is_empty());
+        assert_eq!(ledger::message(&store, request).unwrap().unwrap().status, "awaiting_confirm");
+        round(&store, &ops, vec![tap(3, 42, &format!("c:{card}:0"))]);
+        round(&store, &ops, vec![msg(4, 999, "private", &code_now())]);
+        assert!(decided(&ops).is_empty(), "only the paired chat's code counts");
+    }
+
+    #[test]
+    fn the_bridge_sends_the_outbox_itself() {
+        let store = Store::memory();
+        let (_, card) = waiting_request(&store, "/approve 16", crate::now() + 900.0);
+        let bot = Bot::new(Fake::default());
+        bot.transport.replies.borrow_mut().push(json!({"message_id": 70}));
+        assert_eq!(send_outbox(&bot, 42, &store, crate::now()).unwrap(), 1);
+        let c = ledger::card(&store, card).unwrap().unwrap();
+        assert_eq!((c.sent.is_some(), c.chat_message_id), (true, Some(70)));
+        let calls = bot.transport.calls.borrow().clone();
+        let (text, data) = card_of(&calls[0]);
+        assert!(text.contains("A session on your Mac asks to approve #16"), "{text}");
+        assert_eq!(data, [format!("c:{card}:0"), format!("c:{card}:1")]);
+        assert_eq!(send_outbox(&bot, 42, &store, crate::now()).unwrap(), 0, "sent once");
     }
 
     fn tap(id: i64, chat: i64, data: &str) -> serde_json::Value {

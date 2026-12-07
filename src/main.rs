@@ -32,6 +32,7 @@ mod help_ui;
 mod help_view;
 mod hook;
 mod install;
+mod instruct;
 mod jazari;
 mod jsonl;
 mod keys;

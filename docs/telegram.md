@@ -25,7 +25,9 @@ until you set it up, and nothing is sent anywhere before that.
    supervisor is stopped, the bot does not answer. If no bot is paired when the supervisor starts,
    it tries again every minute, so you can pair later with no restart.
    `jazari build bridge` still runs the Telegram part alone, for example in tmux. While it runs, the
-   supervisor leaves Telegram to it.
+   supervisor leaves Telegram to it. While the supervisor is not running, the bridge also sends the
+   cards that wait in the outbox, so a question or a card that asks for your confirmation still
+   reaches you.
 
 To check Telegram, press `L` in the Build view or run `jazari build connections`. They show the
 saved bots, the bot in use and whether each bot is paired. They also show whether the supervisor
