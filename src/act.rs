@@ -638,7 +638,8 @@ fn command_check(cmd: &str, data: &[PathBuf], cwd: Option<&Path>) -> Option<Find
         let Some(mut at) = at else { continue };
         // `jazari watch <cmd>` and `jazari build <cmd>`: the command is after the group.
         let build = words.get(at + 1) == Some(&"build");
-        if matches!(words.get(at + 1), Some(&"watch") | Some(&"build")) {
+        let top_level = !matches!(words.get(at + 1), Some(&"watch") | Some(&"build"));
+        if !top_level {
             at += 1;
         }
         // `jazari build` with no command opens the build shell, which reads commands from its
@@ -648,6 +649,11 @@ fn command_check(cmd: &str, data: &[PathBuf], cwd: Option<&Path>) -> Option<Find
             return Some(Finding { reason, builder: true });
         }
         let Some(sub) = words.get(at + 1) else { continue };
+        // Top-level `jazari resume` starts a handoff; only `jazari build resume` and `jazari watch resume`
+        // turn jazari's own actions back on.
+        if top_level && *sub == "resume" {
+            continue;
+        }
         if build && (SELF_CHECKED.contains(sub) || (*sub == "lock" && words[at + 2..].contains(&"--rotate"))) {
             continue;
         }
@@ -1310,6 +1316,18 @@ jazari watch system --wait >/dev/null 2>&1; cargo test --locked probe_tmp -- --n
         ] {
             assert!(asks(cmd), "{cmd}");
         }
+    }
+
+    #[test]
+    fn resuming_a_handoff_runs_without_asking_but_resuming_jazari_still_asks() {
+        for cmd in ["jazari resume", "jazari resume 20261205-101010-abcd1234", "jazari resume --list --all", "/opt/jazari resume 1 --no-pick", "jazari handoff <<'EOF'\nGoal: x\nEOF"] {
+            assert!(!asks(cmd), "{cmd}");
+        }
+        for cmd in ["jazari watch resume", "/opt/jazari watch resume", "jazari watch pause --for 1d", "jazari handoff --open --close < note.md"] {
+            assert!(asks(cmd), "{cmd}");
+        }
+        // `jazari build resume` checks its caller itself (SELF_CHECKED), as before.
+        assert!(!asks("jazari build resume"));
     }
 
     #[test]

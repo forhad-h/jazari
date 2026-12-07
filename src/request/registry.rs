@@ -299,6 +299,8 @@ const OWN: &[ActionSpec] = &[
     // The chat's names for waking the supervisor and restarting the services on this version.
     w("supervisor.wake", "make the running supervisor decide again at once, after a limit or a plan changed", &["wake the supervisor", "wake supervisor", "supervisor wake"], &[View::Build], &[], &[], Act, Reach::Computer),
     w("service.restart", "restart jazari's background services on this version of the binary", &["restart the services", "restart services", "restart the supervisor"], &[View::Build], &[], &[], Act, Reach::Computer),
+    // Opens a new terminal that starts the newest saved handoff, as `jazari resume` does in one.
+    w("handoff.resume", "start the newest saved handoff in a new terminal", &["resume my last handoff", "resume last handoff", "resume the last handoff", "continue my last handoff", "start my last handoff"], &[], &[], &[], Act, Reach::Computer),
     w("notes.list", "list the notes of this dashboard: blocked tasks, waits and sessions that wait for you", &["what happened", "show notes", "notes", "what did i miss"], &[], &[], &[], Read, Reach::Window),
     w("rules.list", "list the chat's standing rules", &["standing rules", "show standing rules", "list rules", "chat rules"], &[], &[], &[], Read, Reach::Window),
     w("rules.remove", "remove one of the chat's standing rules", &["remove rule", "remove standing rule", "delete rule", "drop rule"], &[], &[Id], &[], Change, Reach::Window),
@@ -481,6 +483,28 @@ mod tests {
             assert_eq!((row.risk, row.reach), (Risk::Act, Reach::Computer), "{name}");
             assert!(row.slots.is_empty(), "{name} takes no argument");
         }
+    }
+
+    #[test]
+    fn resume_my_last_handoff_runs_only_at_the_computer() {
+        let row = find("handoff.resume").expect("a row for the handoff");
+        assert_eq!((row.risk, row.reach, row.run), (Risk::Act, Reach::Computer, Run::Window));
+        assert!(row.slots.is_empty() && row.extra.is_empty(), "it takes no detail");
+        let place = super::super::Place { view: Some(View::List), ..Default::default() };
+        let found = |text: &str, telegram: bool| {
+            let allowed = |a: &ActionSpec| !telegram || a.reach == Reach::All;
+            let ctx = super::super::matcher::Ctx { products: &[], sessions: &[], place: &place, allowed: &allowed, aliases: &[] };
+            super::super::matcher::find(text, &ctx)
+        };
+        for text in ["resume my last handoff", "Resume the last handoff", "continue my last handoff"] {
+            match found(text, false) {
+                super::super::matcher::Match::One(s) => assert_eq!(s.action.name, "handoff.resume", "{text}"),
+                other => panic!("{text:?}: {other:?}"),
+            }
+        }
+        assert!(matches!(found("resume my last handoff", true), super::super::matcher::Match::Unreachable(_)), "Telegram can't start a session on the computer");
+        // The words that already meant "start the build work again" still do.
+        assert!(matches!(found("resume work", false), super::super::matcher::Match::One(s) if s.action.name == "resume"));
     }
 
     #[test]

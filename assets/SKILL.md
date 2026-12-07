@@ -29,8 +29,8 @@ Live data is not in the usage database; use `jazari watch status` for it.
 
 ## Talking to jazari and to other sessions
 
-jazari has two parts: `jazari watch …` (these commands) and `jazari build …` (products, tasks, handoff, prompts,
-skills). Use the lines below as written. Most `jazari build` commands and some `jazari watch` commands are hidden from
+jazari has two parts: `jazari watch …` (these commands) and `jazari build …` (products, tasks, prompts,
+skills). `jazari handoff` and `jazari resume` save and start a handoff. Use the lines below as written. Most `jazari build` commands and some `jazari watch` commands are hidden from
 `--help` now, but they still work as written here.
 
 ```sh
@@ -178,10 +178,10 @@ Run inside Claude Code, `jazari watch context` finds its own session. jazari als
 context passes `warn_pct` (default 80) of the auto-compact point. When you see that note, finish or
 pause the current step and hand off: write a prompt a fresh session can start from with no other
 context (the goal, what is done, what is left with the next step first, decisions and why, files
-changed, dead ends, how to check the work) and pass it to `jazari build handoff`:
+changed, dead ends, how to check the work) and pass it to `jazari handoff --open`:
 
 ```sh
-"{{JAZARI_EXE}}" build handoff <<'EOF'
+"{{JAZARI_EXE}}" handoff --open <<'EOF'
 Goal: ...
 EOF
 ```
@@ -190,8 +190,10 @@ It saves the prompt and opens a new terminal (this terminal, else the system def
 detached tmux session) running `claude` with it in the session's folder. Then tell the user where the
 new session is and stop working in this one. By default jazari ends this session 5 s later
 (`--keep` keeps it), so stop as soon as the command succeeds. If no terminal opens, it prints the
-`jazari build handoff resume <id>` command for the user to run. `jazari build handoff list` shows saved
-handoffs. `resume <id> --account <token>` starts a handoff on a saved Claude account. `jazari watch context --warn <pct|off>` changes the threshold. Don't hand off on your own when
+`jazari resume <id>` command for the user to run. `jazari resume --list` shows the saved handoffs of
+the folder, and `--all` shows every folder. Without `--open`, `jazari handoff` only saves the
+handoff. `jazari resume <id> --account <token>` starts a handoff on a saved Claude account. In a
+builder task, `--task <id>` (or the `JAZARI_TASK` variable) records the task that the handoff comes from. `jazari watch context --warn <pct|off>` changes the threshold. Don't hand off on your own when
 the user asked you to keep going in this session.
 
 At 90% (`--block <pct|off>`), jazari refuses every tool call except reading, searching, `git
@@ -214,16 +216,16 @@ working on your task. Do not stop and do not write a handoff because of the limi
 stops the session, jazari wakes it after the reset, and it continues in the same session.
 
 The note asks for a handoff only when your context has `handoff_left_tokens` (default 200,000) or
-fewer tokens left. Then write a handoff only if heavy work is left, with `--no-launch`, so that no
+fewer tokens left. Then write a handoff only if heavy work is left, without `--open`, so that no
 new session starts and uses more of the limit:
 
 ```sh
-"{{JAZARI_EXE}}" build handoff --no-launch <<'EOF'
+"{{JAZARI_EXE}}" handoff <<'EOF'
 Goal: ...
 EOF
 ```
 
-It prints the `jazari build handoff resume <id>` command that continues the work later. Say in your
+It prints the `jazari resume <id>` command that continues the work later. Say in your
 last message that the work waits for the usage reset. At `block_pct` (default 98), jazari refuses
 heavy work: builds, test runs, installs, containers, new subagents, web research and background
 jobs. Small steps go on. If the rest of the work needs a refused call, stop and say that the work

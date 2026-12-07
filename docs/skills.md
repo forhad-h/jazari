@@ -109,7 +109,7 @@ For an agent team, `jazari claude --team` starts the lead. The teammates read th
 for one start. Without a saved teammates' set, the teammates get the lead's set without
 coordination, as with `c`.
 
-A handoff (`jazari build handoff`) starts the new session with the old session's set plus the
+A handoff (`jazari resume`) starts the new session with the old session's set plus the
 project's set.
 
 `c` still copies a launch command, or only the path of the prompts' file. You paste that path into

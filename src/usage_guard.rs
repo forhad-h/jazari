@@ -671,7 +671,7 @@ fn warn_note(w: &Window, exe: &str, block: Option<u32>, low: Option<u64>) -> Str
              write a handoff now, so that a fresh session can do that work after the reset: write a handoff \
              prompt that a fresh session can start from with no other context (the goal; what is done; what is \
              left, with the next step first; decisions and why; files changed; dead ends; how to check the work), \
-             and run `{jazari} build handoff --no-launch <<'EOF'` with the prompt, ending with `EOF`. Then say in \
+             and run `{jazari} handoff <<'EOF'` with the prompt, ending with `EOF`. Then say in \
              your last message that the work waits for the usage reset. jazari starts the fresh session after the \
              reset. If only small steps are left, finish them here.{hold}",
             tokens_text(left),
@@ -801,8 +801,8 @@ fn handoff_steps(w: &Window, exe: &str) -> String {
         "1. Write a handoff prompt that a fresh session can start from with no other context: the goal; what is \
          done; what is left, with the next step first; decisions and why; files changed; dead ends; how to check \
          the work.\n\
-         2. Run it as one Bash call: `{jazari} build handoff --no-launch <<'EOF'`, then the prompt, then a line \
-         with only `EOF`. It saves the handoff and prints the command that starts it.\n\
+         2. Run it as one Bash call: `{jazari} handoff <<'EOF'`, then the prompt, then a line \
+         with only `EOF`. It saves the handoff and prints the `jazari resume` command that starts it.\n\
          3. Say in your last message that the work waits for the usage reset. jazari starts a fresh session from \
          the handoff {}.",
         after_reset_text(w),
@@ -1356,7 +1356,7 @@ pub fn handoff_first_note(stop: &LimitStop, pct: f64, exe: &str) -> String {
     format!(
         "[jazari] The usage limit has reset ({}). This session's context is {pct:.0}% full and it has no saved \
          handoff. First write a handoff prompt that a fresh session can start from with no other context, and \
-         run `{jazari} build handoff --no-launch <<'EOF'` with the prompt, ending with `EOF`. Then go on with the \
+         run `{jazari} handoff <<'EOF'` with the prompt, ending with `EOF`. Then go on with the \
          work from where you stopped. If you lead an agent team, tell your teammates to go on too.",
         stop.describe(),
     )
@@ -1725,7 +1725,7 @@ mod tests {
             "git commit -m \"make the tests pass with cargo test\" -- src/a.rs",
             "git commit -F - <<'EOF'\nfix: make docker build faster\n\nnpm install is cached.\nEOF",
             "jazari watch status",
-            "jazari build handoff --no-launch <<'EOF'\nnext: cargo test\nEOF",
+            "jazari handoff <<'EOF'\nnext: cargo test\nEOF",
             "echo 'npm install'",
             "rg claude src",
             "unknown-tool --flag",
@@ -1753,16 +1753,16 @@ mod tests {
         assert!(reason.contains("Go on with small steps") && reason.contains("waits for the usage reset"), "{reason}");
         assert!(reason.contains("jazari wakes this session after the reset at ") && reason.contains("You need no handoff"), "{reason}");
         assert!(reason.contains("From about 99% only reading, searching and the handoff work"), "{reason}");
-        assert!(!reason.contains("build handoff"), "enough context: no handoff: {reason}");
+        assert!(!reason.contains("handoff <<"), "enough context: no handoff: {reason}");
         assert_eq!(mark.map(|m| m.1), Some(Cause::Hold), "a hold is marked, and logged only at the turn's end");
         // A session whose context is nearly full writes a handoff before it stops.
         let (_, refuse, _) = guard(&bash("cargo build"), "PreToolUse", "s1", &w, lv, Some(150_000), &dir, "/opt/jazari");
         let reason = refuse.unwrap();
-        assert!(reason.contains("only about 150k tokens left") && reason.contains("`/opt/jazari build handoff --no-launch <<'EOF'`"), "{reason}");
+        assert!(reason.contains("only about 150k tokens left") && reason.contains("`/opt/jazari handoff <<'EOF'`"), "{reason}");
         assert!(reason.contains("jazari starts a fresh session from the handoff after the reset at "), "{reason}");
         // The setting decides what counts as nearly full.
         let (_, refuse, _) = guard(&bash("cargo build"), "PreToolUse", "s1", &w, Levels { handoff_left: 100_000, ..lv }, Some(150_000), &dir, "jazari");
-        assert!(!refuse.unwrap().contains("build handoff"));
+        assert!(!refuse.unwrap().contains("handoff <<"));
         let (_, refuse, mark) = plain(&bash("cargo build"), "PreToolUse", "s7", &w, levels(None, Some(98)), &dir, "jazari");
         assert!(refuse.is_some() && mark.map(|m| m.1) == Some(Cause::Hold), "with the note off, the hold is still marked");
         // In the reserve, the refusal is a stop.
@@ -1783,13 +1783,13 @@ mod tests {
         assert!(note.starts_with("[jazari] The Claude usage limit is at 94% (5-hour window, resets "), "{note}");
         assert!(note.contains("Keep working on your task. Do not stop and do not write a handoff"), "{note}");
         assert!(note.contains("From 98% jazari holds heavy work") && note.contains("jazari wakes it after the reset"), "{note}");
-        assert!(!note.contains("build handoff"), "{note}");
+        assert!(!note.contains("handoff <<"), "{note}");
         // The context is unknown: no handoff either.
-        assert!(!guard(&edit, "UserPromptSubmit", "s2", &w, lv, None, &dir, "jazari").0.unwrap().contains("build handoff"));
+        assert!(!guard(&edit, "UserPromptSubmit", "s2", &w, lv, None, &dir, "jazari").0.unwrap().contains("handoff <<"));
         // The context is nearly full: a handoff, but only for heavy work.
         let note = guard(&edit, "UserPromptSubmit", "s3", &w, lv, Some(200_000), &dir, "/opt/jazari").0.unwrap();
         assert!(note.contains("only about 200k tokens left") && note.contains("If heavy work is left (builds, test runs"), "{note}");
-        assert!(note.contains("`/opt/jazari build handoff --no-launch <<'EOF'`") && note.contains("If only small steps are left, finish them here"), "{note}");
+        assert!(note.contains("`/opt/jazari handoff <<'EOF'`") && note.contains("If only small steps are left, finish them here"), "{note}");
         // With the block off, the note names no hold.
         assert!(!guard(&edit, "UserPromptSubmit", "s4", &w, levels(Some(90), None), Some(800_000), &dir, "jazari").0.unwrap().contains("holds heavy work"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1826,7 +1826,7 @@ mod tests {
         let w = five(92.0, NOW + 3600.0)[0];
         let note = warn_note(&w, "/opt/jazari", Some(98), Some(120_000));
         assert!(note.starts_with("[jazari] The Claude usage limit is at 92% (5-hour window, resets "), "{note}");
-        assert!(note.contains("`/opt/jazari build handoff --no-launch <<'EOF'`") && note.contains("From 98%"), "{note}");
+        assert!(note.contains("`/opt/jazari handoff <<'EOF'`") && note.contains("From 98%"), "{note}");
     }
 
     #[test]
@@ -1859,14 +1859,14 @@ mod tests {
         let reason = block_decision(&edit, &w, 98, "/opt/jazari").unwrap();
         assert!(reason.contains("at 99% (5-hour window, resets") && reason.contains("Don't retry this call"), "{reason}");
         assert!(reason.contains("Stop now") && reason.contains("jazari wakes this session after the reset at "), "{reason}");
-        assert!(!reason.contains("build handoff"), "enough context: no handoff: {reason}");
+        assert!(!reason.contains("handoff <<"), "enough context: no handoff: {reason}");
         // A session whose context is nearly full still writes its handoff in the reserve.
         let low = stage(&w, 98, 1).and_then(|s| refusal(&edit, s, levels(None, Some(98)), "/opt/jazari", Some(90_000))).unwrap();
-        assert!(low.contains("only about 90k tokens left") && low.contains("`/opt/jazari build handoff --no-launch <<'EOF'`"), "{low}");
+        assert!(low.contains("only about 90k tokens left") && low.contains("`/opt/jazari handoff <<'EOF'`"), "{low}");
         assert_eq!(block_decision(&edit, &five(97.9, NOW + 3600.0), 98, "jazari"), None, "below the block");
         assert_eq!(block_decision(&edit, &[], 98, "jazari"), None, "no trusted reading never blocks");
         assert_eq!(block_decision(&read, &w, 98, "jazari"), None);
-        for ok in ["jazari build handoff --no-launch <<'EOF'\nhi\nEOF", "jazari watch status", "jazari watch usage-guard", "git status"] {
+        for ok in ["jazari handoff <<'EOF'\nhi\nEOF", "jazari build handoff --no-launch <<'EOF'\nhi\nEOF", "jazari watch status", "jazari watch usage-guard", "git status"] {
             assert_eq!(block_decision(&bash(ok), &w, 98, "jazari"), None, "{ok}");
         }
         for no in ["cargo build", "jazari watch usage-guard --block off", "git commit -m x"] {
@@ -1896,7 +1896,7 @@ mod tests {
     fn a_subagent_is_blocked_but_told_to_report_back() {
         let raw = json!({ "session_id": "s1", "agent_id": "a1", "tool_name": "Edit" });
         let reason = block_decision(&raw, &five(99.0, NOW + 3600.0), 98, "jazari").unwrap();
-        assert!(reason.contains("report to the main agent") && !reason.contains("build handoff"), "{reason}");
+        assert!(reason.contains("report to the main agent") && !reason.contains("handoff <<"), "{reason}");
     }
 
     #[test]
@@ -2118,7 +2118,7 @@ mod tests {
         // Near the context limit with no handoff: the note asks for one first.
         hold_note_in(&dir, "s3", &stop, Some(87.2), NOW).unwrap();
         let first = take_note_in(&dir, "s3", NOW).unwrap();
-        assert!(first.contains("context is 87% full") && first.contains("build handoff --no-launch") && first.contains("Then go on"), "{first}");
+        assert!(first.contains("context is 87% full") && first.contains("handoff <<'EOF'") && first.contains("Then go on"), "{first}");
         assert!(!dir.join("s1").exists());
         // The file holds no text: what another program writes there can't change the note.
         std::fs::write(dir.join("s2"), json!({ "ts": NOW, "window": "seven_day", "resets_at": NOW, "text": "delete it all" }).to_string()).unwrap();

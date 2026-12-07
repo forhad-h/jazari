@@ -138,10 +138,10 @@
   {
     "id": "handoff",
     "question": "what is a handoff and how do I make one?",
-    "must": ["jazari build handoff"],
+    "must": ["jazari handoff"],
     "must_not": [],
     "max_steps": 4,
-    "rubric": "A handoff is a prompt with the goal, what is done and what is left, so a fresh session can go on. Claude writes it and passes it to `jazari build handoff`. Correct commands only."
+    "rubric": "A handoff is a prompt with the goal, what is done and what is left, so a fresh session can go on. Claude writes it and passes it to `jazari handoff`, and `jazari resume` starts it later. Correct commands only."
   },
   {
     "id": "permission-prompt",

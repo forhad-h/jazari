@@ -10,7 +10,7 @@
 //! The context is nearly full when it has [`crate::usage_guard::handoff_left`] tokens left or fewer
 //! (200,000 by default):
 //! - The context is nearly full and the session saved a handoff: jazari starts a new session from
-//!   that handoff, as `jazari build handoff resume <id>` does, and ends the old one when "Handoff
+//!   that handoff, as `jazari resume <id>` does, and ends the old one when "Handoff
 //!   ends old session" is on ([`How::Fresh`]).
 //! - The context is nearly full and no handoff is saved: the session goes on, and its note asks it
 //!   to write a handoff first ([`How::HandoffFirst`]).
@@ -114,7 +114,7 @@ pub fn choose(f: &Facts) -> How {
 /// A saved Claude account that a fresh session can start on before the reset.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Account {
-    /// The token's id, which `jazari build handoff resume --account` takes. Not a secret.
+    /// The token's id, which `jazari resume --account` takes. Not a secret.
     pub id: String,
     pub name: String,
 }
@@ -253,7 +253,7 @@ impl Done {
     }
 }
 
-/// A handoff id as `jazari build handoff` makes it: digits, letters and `-` only.
+/// A handoff id as `jazari handoff` makes it: digits, letters and `-` only.
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
@@ -315,9 +315,23 @@ pub fn usable_account() -> Option<Account> {
     crate::jazari::usable_other_account()
 }
 
+/// The command that starts the handoff `id` in the new terminal.
+fn resume_argv(exe: &str, id: &str, account: Option<&str>) -> Vec<String> {
+    let mut argv = vec![exe.to_string(), "resume".into(), id.to_string()];
+    if let Some(a) = account.filter(|a| valid_id(a)) {
+        argv.extend(["--account".into(), a.to_string()]);
+    }
+    argv
+}
+
+/// The arguments of the command that ends the old session once the new one is open.
+fn close_args(session: &str) -> [&str; 4] {
+    ["handoff", "close", "--session", session]
+}
+
 /// Starts a new session from the handoff in a new terminal, then ends the old session when
 /// "Handoff ends old session" is on. With `account`, the new session runs on that saved Claude
-/// account: its id goes on the command line, and `jazari build handoff resume` reads the token
+/// account: its id goes on the command line, and `jazari resume` reads the token
 /// itself. False when no terminal could be opened.
 pub fn start_fresh(session: &str, handoff: &str, account: Option<&str>) -> bool {
     let Some(h) = handoff_by_id(&crate::handoff::dir(), session, handoff) else { return false };
@@ -334,12 +348,8 @@ pub fn start_fresh(session: &str, handoff: &str, account: Option<&str>) -> bool 
     }
     let Ok(exe) = std::env::current_exe() else { return false };
     let exe = exe.to_string_lossy().into_owned();
-    let mut argv = vec![exe.clone(), "build".into(), "handoff".into(), "resume".into(), h.id.clone()];
-    if let Some(id) = account.filter(|id| valid_id(id)) {
-        argv.extend(["--account".into(), id.to_string()]);
-    }
     let job = crate::terminal::Job {
-        argv,
+        argv: resume_argv(&exe, &h.id, account),
         cwd: h.cwd.clone(),
         title: format!("jazari-{}", h.id),
     };
@@ -355,10 +365,10 @@ pub fn start_fresh(session: &str, handoff: &str, account: Option<&str>) -> bool 
     };
     crate::act::record(&a, "done", "");
     // A new session in a detached tmux session is not on screen yet, so the old one stays, as
-    // after `jazari build handoff`.
+    // after `jazari handoff --open`.
     if crate::handoff::auto_close() && matches!(opened, crate::terminal::Opened::In(_)) {
         let mut cmd = std::process::Command::new(&exe);
-        cmd.args(["build", "handoff", "close", "--session", session]);
+        cmd.args(close_args(session));
         let _ = crate::hook::detached(&mut cmd).spawn();
     }
     true
@@ -439,6 +449,14 @@ mod tests {
     }
 
     #[test]
+    fn the_fresh_session_starts_with_resume_and_the_old_one_ends_with_handoff_close() {
+        assert_eq!(resume_argv("/opt/jazari", "20261205-101010-abcd1234", None), ["/opt/jazari", "resume", "20261205-101010-abcd1234"]);
+        assert_eq!(resume_argv("/opt/jazari", "h1", Some("work")), ["/opt/jazari", "resume", "h1", "--account", "work"]);
+        assert_eq!(resume_argv("/opt/jazari", "h1", Some("../x")), ["/opt/jazari", "resume", "h1"], "an account id that is not plain is dropped");
+        assert_eq!(close_args("s1"), ["handoff", "close", "--session", "s1"]);
+    }
+
+    #[test]
     fn another_account_counts_only_with_switching_on_and_never_the_users_own() {
         let t = |id: &str, mine, usable| (id.to_string(), format!("{id} name"), mine, usable);
         let tokens = [t("default", true, true), t("spent", false, false), t("work", false, true), t("later", false, true)];
@@ -479,6 +497,10 @@ mod tests {
         assert_eq!(handoff_by_id(&dir, session, "20261205-090000-abcd1234").map(|h| h.id), Some("20261205-090000-abcd1234".to_string()));
         assert_eq!(handoff_by_id(&dir, "ffff0000-x", "20261205-090000-abcd1234"), None, "another session's handoff");
         assert_eq!(handoff_by_id(&dir, session, "../20261205-090000-abcd1234"), None);
+        // A handoff saved with no session, or in another session's name, never starts a fresh session.
+        std::fs::write(dir.join("20261205-130000.json"), json!({"id": "20261205-130000", "created": 6_000.0, "cwd": "/w", "from_session": null, "prompt": "x"}).to_string()).unwrap();
+        assert_eq!(handoff_by_id(&dir, session, "20261205-130000"), None, "no recorded session");
+        assert_eq!(handoff_by_id(&dir, session, "20261205-110000-abcd1234"), None, "recorded for another session with the same start");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
