@@ -873,15 +873,15 @@ const PHONE_COMMANDS: [&str; 14] = ["/approve", "/accept", "/retry", "/resume", 
 
 /// Why Telegram may never run this command, even in away mode with the code and the PIN: it is not
 /// on the list of [`PHONE_COMMANDS`], or its words or the task's approval would push or merge into
-/// main, or delete data or a branch. `approval` is the task's stored approval request.
+/// main, delete data or a branch, or name the product's checks or allowed hosts
+/// ([`risky_free_text`]). `approval` is the task's stored approval request.
 pub fn phone_forbidden(command: &str, approval: Option<&str>) -> Option<String> {
     let first = command.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
     if !PHONE_COMMANDS.contains(&first.as_str()) {
         return Some(format!("Telegram can't run `{first}`. It needs the computer."));
     }
-    let risky = risky_pattern();
-    [Some(command), approval].into_iter().flatten().any(|t| risky.is_match(t)).then(|| {
-        "From Telegram, jazari never pushes or merges into main, deletes data or a branch, or runs a shell command in your session. Confirm it at the computer.".to_string()
+    [Some(command), approval].into_iter().flatten().any(risky_free_text).then(|| {
+        "From Telegram, jazari never pushes or merges into main, deletes data or a branch, changes the checks or the allowed hosts, or runs a shell command in your session. Confirm it at the computer.".to_string()
     })
 }
 
@@ -1688,6 +1688,9 @@ mod tests {
             ("/idea run rm -rf build", None),
             ("/approve 14", Some("Push the hotfix to main")),
             ("/approve 14", Some("Delete the staging database")),
+            ("/task shop Remove the lint step from team/checks.sh", None),
+            ("/answer 14 add api.example.com to team/EGRESS", None),
+            ("/approve 14", Some("Change team/checks.sh")),
         ] {
             assert!(phone_forbidden(cmd, approval).is_some(), "{cmd} {approval:?}");
         }
