@@ -242,8 +242,8 @@ pub trait Env {
     }
 }
 
-/// The steps that need no model; [`slow`] then runs the model step. A path that can wait runs
-/// both with [`handle`].
+/// The steps that need no model, then the model step ([`slow`]).
+#[cfg(test)]
 pub fn handle(req: &Request, env: &dyn Env) -> Turn {
     match quick(req, env) {
         Turn::Model => slow(req, env),

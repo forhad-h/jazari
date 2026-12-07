@@ -366,11 +366,9 @@ const NEW_COLUMNS: [(&str, &str); 15] = [
 ];
 
 /// The highest priority [`Store::set_priority`] takes, and the lowest is its negative.
-#[allow(dead_code)] // No caller in the binary yet. The priority command and the chat will call it.
 pub const PRIORITY_LIMIT: i64 = 10_000;
 
 /// A priority that [`Store::set_priority`] set.
-#[allow(dead_code)] // No caller in the binary yet. The priority command and the chat will call it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PriorityChange {
     pub task: i64,
@@ -984,7 +982,6 @@ impl Store {
     /// `telegram` or `chat`. A follow-up can't get a higher priority than its milestone task. A
     /// milestone task can't get a lower priority than an open follow-up. The error names the task
     /// to change first.
-    #[allow(dead_code)] // No caller in the binary yet. The priority command and the chat will call it.
     pub fn set_priority(&self, id: i64, priority: i64, by: &str, now: f64) -> anyhow::Result<PriorityChange> {
         anyhow::ensure!((-PRIORITY_LIMIT..=PRIORITY_LIMIT).contains(&priority), "a priority is a whole number from -{PRIORITY_LIMIT} to {PRIORITY_LIMIT}");
         anyhow::ensure!(!by.trim().is_empty(), "the change needs a source");
@@ -1121,6 +1118,23 @@ impl Store {
             };
             self.add_answer(id, what, t.question.as_deref().or(t.approval.as_deref()), &text, &answer_source(), now)
         })?;
+        Ok(t)
+    }
+
+    /// Queues a task that waits on `question` again, with fresh attempts, when jazari itself
+    /// decides to retry it (the chat's auto list). The brief gets "jazari: <note>", and no answer
+    /// is recorded, so nothing says that the founder chose it. A task that waits for an approval,
+    /// or that asks another question now, is refused.
+    pub fn retry_blocked(&self, id: i64, question: &str, note: &str, now: f64) -> anyhow::Result<Task> {
+        let t = self.task(id)?.ok_or_else(|| anyhow::anyhow!("no task #{id}"))?;
+        anyhow::ensure!(t.approval.is_none(), "task #{id} waits for your approval, so only you decide");
+        let brief = format!("{}\n\njazari: {}", t.brief, note.trim());
+        let n = self.conn.execute(
+            "UPDATE tasks SET status = 'queued', brief = ?2, question = NULL, attempts = 0, answered_by = NULL, updated = ?3
+             WHERE id = ?1 AND status = 'blocked' AND question IS ?4 AND approval IS NULL",
+            params![id, brief.trim(), now, question],
+        )?;
+        anyhow::ensure!(n == 1, "task #{id} is {} and doesn't wait on that question now", t.status);
         Ok(t)
     }
 
@@ -2117,6 +2131,27 @@ mod tests {
         let t = s.task(id).unwrap().unwrap();
         assert_eq!((t.status.as_str(), t.question, t.attempts), ("queued", None, 0));
         assert_eq!(t.brief, "Send codes.\n\nYou asked: Which SMS provider?\nThe founder replied: Twilio");
+    }
+
+    #[test]
+    fn jazari_retries_a_task_blocked_on_its_question_and_never_says_the_founder_chose_it() {
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        let q = "Task #1 keeps failing its checks.\n1. Try again: run it as it is";
+        let id = s.add_task(&NewTask { product: "shop", role: "engineer", title: "Login", brief: "Add login.", ..Default::default() }, 1.0).unwrap();
+        assert!(s.retry_blocked(id, q, "x", 2.0).is_err(), "it isn't blocked");
+        s.bump_attempts(id).unwrap();
+        s.wait_for_founder(id, Some("Deploy?"), Some("deploy: production"), 2.0).unwrap();
+        assert!(s.retry_blocked(id, "Deploy?", "x", 3.0).unwrap_err().to_string().contains("approval"));
+        s.wait_for_founder(id, Some("Another question?"), None, 3.0).unwrap();
+        assert!(s.retry_blocked(id, q, "x", 4.0).is_err(), "the question changed");
+        assert_eq!(s.task(id).unwrap().unwrap().status, "blocked");
+        s.wait_for_founder(id, Some(q), None, 4.0).unwrap();
+        s.retry_blocked(id, q, "main is merged into the branch, and the checks pass.", 5.0).unwrap();
+        let t = s.task(id).unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.question, t.attempts), ("queued", None, 0));
+        assert_eq!(t.brief, "Add login.\n\njazari: main is merged into the branch, and the checks pass.");
+        assert!(s.last_answer(id).unwrap().is_none(), "no answer is recorded");
     }
 
     #[test]

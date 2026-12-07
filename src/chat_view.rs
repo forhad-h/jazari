@@ -75,9 +75,7 @@ impl Talk for Live {
         let store = discuss::live_store().map_err(text)?;
         let step = std::sync::Mutex::new(Some(step));
         let engine = |question: &str, place: &crate::request::Place, memory: String| {
-            let window = crate::model::auto_compact_window();
-            let rows = crate::live::load_sessions(false).values().map(|s| crate::control::sessions::Row::of(s, window)).collect();
-            match crate::control::Live::open(rows) {
+            match crate::control::Live::open_here() {
                 Ok(live) => {
                     let live = live.with_memory(memory);
                     let live = match step.lock().ok().and_then(|mut s| s.take()) {
@@ -86,7 +84,7 @@ impl Talk for Live {
                     };
                     crate::control::read(question, &crate::request::From::Dashboard, place, &live)
                 }
-                Err(e) => crate::control::Read { answer: crate::control::Answer::code(&format!("Couldn't open jazari's data: {e:#}")), sources: Vec::new() },
+                Err(e) => crate::control::Read::code(&format!("Couldn't open jazari's data: {e:#}")),
             }
         };
         discuss::say_engine(&store, id, line, crate::now(), &engine, &discuss::Git).map_err(text)

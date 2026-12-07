@@ -296,6 +296,7 @@ const OWN: &[ActionSpec] = &[
     // the dashboard, because the checks take minutes.
     w("checks.run", "run main's checks on a task's branch in its container; it changes nothing", &["run the checks on", "check the branch of", "run checks for"], &[View::Build], &[Task], &[], Act, Reach::Computer),
     w("branch.update", "merge main into a task's branch when nothing conflicts and the checks pass, then move the branch", &["update the branch", "update branch", "merge main into"], &[View::Build], &[Task], &[], Act, Reach::Computer),
+    w("notes.list", "list the notes of this dashboard: blocked tasks, waits and sessions that wait for you", &["what happened", "show notes", "notes", "what did i miss"], &[], &[], &[], Read, Reach::Window),
     w("rules.list", "list the chat's standing rules", &["standing rules", "show standing rules", "list rules", "chat rules"], &[], &[], &[], Read, Reach::Window),
     w("rules.remove", "remove one of the chat's standing rules", &["remove rule", "remove standing rule", "delete rule", "drop rule"], &[], &[Id], &[], Change, Reach::Window),
     w("aliases.forget", "forget the phrases jazari learned", &["forget my phrases", "forget phrases", "clear phrases"], &[], &[], &[], Change, Reach::Computer),

@@ -531,7 +531,8 @@ pub fn draw_field(f: &mut Frame, area: Rect, bar: &InputBar, label: &str) {
 /// Until the reply comes, `step` says what the chat engine does now.
 pub fn strip_lines(question: &str, answer: Option<&str>, step: Option<&str>, choices: &[(String, String)]) -> Vec<Line<'static>> {
     let who = |w: &str| Span::styled(format!("{w:<7}"), Style::new().fg(MUTED));
-    let mut lines = vec![Line::from(vec![who("you"), Span::raw(question.to_string())])];
+    // A note that jazari shows on its own has no request.
+    let mut lines = if question.is_empty() { Vec::new() } else { vec![Line::from(vec![who("you"), Span::raw(question.to_string())])] };
     match answer {
         Some(a) => {
             for (i, l) in a.lines().enumerate() {
@@ -578,6 +579,7 @@ mod tests {
         assert_eq!(text(strip_lines("why?", None, Some("reading the queue…"), &[]))[1], "jazari reading the queue…");
         assert_eq!(text(strip_lines("why?", None, None, &[]))[1], "jazari reading your request…");
         assert_eq!(text(strip_lines("why?", Some("It waits."), Some("reading the queue…"), &[]))[1], "jazari It waits.");
+        assert_eq!(text(strip_lines("", Some("14:02 #104 may repeat #97"), None, &[])), ["jazari 14:02 #104 may repeat #97"], "a note has no request line");
         let mut bar = InputBar { step: Some("reading the queue…".into()), ..Default::default() };
         bar.replied(Vec::new());
         assert_eq!(bar.step, None);

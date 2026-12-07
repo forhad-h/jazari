@@ -750,6 +750,7 @@ impl App {
                 self.set_sort(self.sort, !self.sort_reversed);
                 Some("The sort is reversed.".into())
             }
+            ("notes.list", _) => Some(self.notes_text()),
             ("rules.list", _) => Some(self.standing_rules(None)),
             ("rules.remove", Some(_)) => {
                 let n = args.get("id").and_then(|n| n.trim().trim_start_matches('#').parse::<usize>().ok());
@@ -835,6 +836,56 @@ impl App {
         }
     }
 
+    /// Every note of this dashboard, oldest first, for "what happened?".
+    fn notes_text(&self) -> String {
+        let Some(watch) = &self.notes else { return "This dashboard reads no build events.".into() };
+        let all = watch.strip.all();
+        if all.is_empty() {
+            return "Nothing happened since the dashboard started.".into();
+        }
+        all.iter().map(|n| format!("- {}", n.text().replace('\n', "\n  "))).collect::<Vec<_>>().join("\n")
+    }
+
+    /// A new note goes to the strip over the input field. A duplicate task or a follow-up that
+    /// starts before its milestone task also gets a numbered ask. While a request or a
+    /// confirmation waits, the note shows in the footer instead, so it doesn't hide them.
+    pub(super) fn show_note(&mut self, note: &control::notes::Note) {
+        let text = note.text();
+        if self.bar.thinking.is_some() || self.bar.waiting.is_some() || !self.bar_shown() {
+            if self.info.is_none() && self.error.is_none() {
+                self.info = Some(format!("{} ", text.replace('\n', " · ")));
+            }
+            return;
+        }
+        let (asked, choices) = self.note_ask(note).unwrap_or_default();
+        self.help.replied(&if asked.is_empty() { text } else { format!("{text}\n{asked}") });
+        self.bar.replied(choices);
+    }
+
+    /// The numbered ask of a note about a duplicate task or the queue order, added after the asks
+    /// that are open. Gives every open ask, numbered again, and yes and no as choices when the new
+    /// ask is the only one.
+    fn note_ask(&self, note: &control::notes::Note) -> Option<(String, Vec<(String, String)>)> {
+        use control::notes::Kind;
+        let task = note.task?;
+        let (question, action) = match note.kind {
+            Kind::Duplicate => (format!("Cancel #{task}? It may repeat an open task."), "cancel"),
+            Kind::Order => (format!("Move #{task} to the top of its queue?"), "top"),
+            _ => return None,
+        };
+        if !self.requests_online {
+            return None;
+        }
+        let store = crate::jazari::open().ok()?;
+        let now = crate::now();
+        let args = Args::from([("task".to_string(), task.to_string())]);
+        let (key, args) = request::hold_model(action, &args, &From::Dashboard, false, &self.request_env()).ok()?;
+        let asks = add_ask(&store, memory::NewAsk { question, action: action.into(), args, held: Some(key) }, now).ok()?;
+        let choices = if asks.len() == 1 { vec![("yes".to_string(), "yes".to_string()), ("no".to_string(), "no".to_string())] } else { Vec::new() };
+        let lines: Vec<String> = asks.iter().map(|a| format!("{}. {} (yes/no)", a.number, a.question.lines().next().unwrap_or_default())).collect();
+        Some((format!("Waiting for your answer:\n{}", lines.join("\n")), choices))
+    }
+
     /// The chat's standing rules, numbered, after removing the rule `remove` when it is given.
     fn standing_rules(&self, remove: Option<usize>) -> String {
         if !self.requests_online {
@@ -882,6 +933,14 @@ impl App {
     }
 }
 
+/// Adds one ask after the asks that are open, and numbers them all again from 1. Gives the open
+/// asks.
+fn add_ask(store: &crate::jazari::store::Store, ask: memory::NewAsk, now: f64) -> anyhow::Result<Vec<memory::Ask>> {
+    let mut all: Vec<memory::NewAsk> = memory::open_asks(store, now)?.into_iter().map(|a| memory::NewAsk { question: a.question, action: a.action, args: a.args, held: a.held }).collect();
+    all.push(ask);
+    memory::open(store, &all, now)
+}
+
 /// The window action of a session card's action, as `run_window` names it.
 fn window_action(action: &str) -> &'static str {
     request::registry::find(action).map_or("session.message", |a| a.name)
@@ -901,8 +960,9 @@ fn engine_turn(req: &Request, env: &request::cli::Local, rows: Vec<sessions::Row
         })),
         Err(e) => return Turn::Refused { why: format!("Couldn't open jazari's data: {e:#}") },
     };
-    let settings = live.settings();
-    control::turn(req, env, &live, &settings, live.store(), &rows)
+    let hands = control::auto::Live::open().ok();
+    let keep = control::Keep { store: live.store(), rows: &rows, settings: live.settings(), hands: hands.as_ref().map(|h| h as &dyn control::auto::Hands) };
+    control::turn(req, env, &live, &keep)
 }
 
 #[cfg(test)]
@@ -942,6 +1002,43 @@ mod tests {
         app.help.asked("standing rules");
         app.run_window("rules.list", &Args::new(), None);
         assert!(app.help.last().and_then(|t| t.answer.clone()).unwrap().contains("doesn't read"));
+    }
+
+    #[test]
+    fn a_note_shows_in_the_strip_unless_a_request_waits() {
+        use crate::control::notes::{Kind, Note};
+        let mut app = App::new();
+        let note = Note { task: Some(104), ..Note::new(Kind::Duplicate, "14:02 #104 may repeat #97: Add the cart", 1.0) };
+        app.show_note(&note);
+        assert_eq!(app.help.last().map(|t| (t.question.as_str(), t.answer.as_deref())), Some(("", Some("14:02 #104 may repeat #97: Add the cart"))));
+        assert!(app.bar.strip && app.info.is_none(), "offline, the note has no ask");
+        for (w, h) in [(182, 37), (110, 33)] {
+            let s = screen(&app, w, h);
+            assert!(s.contains("│jazari 14:02 #104 may repeat #97: Add the cart"), "{w}x{h}:\n{s}");
+        }
+        // While a request waits for its reply, the note goes to the footer.
+        app.help.asked("why is #119 blocked?");
+        app.bar.thinking = Some(std::time::Instant::now());
+        app.show_note(&Note::new(Kind::Blocked, "14:05 #119 blocked: Add OAuth login", 2.0));
+        assert_eq!(app.info.as_deref(), Some("14:05 #119 blocked: Add OAuth login "));
+        assert_eq!(app.help.last().map(|t| t.answer.clone()), Some(None), "the request keeps its place in the strip");
+    }
+
+    #[test]
+    fn what_happened_lists_the_notes_with_no_model_call() {
+        let mut app = App::new();
+        app.send_request("what happened?");
+        assert_eq!(app.help.last().and_then(|t| t.answer.clone()).as_deref(), Some("This dashboard reads no build events."));
+        assert!(app.bar.thinking.is_none(), "no model step started");
+    }
+
+    #[test]
+    fn a_note_s_ask_comes_after_the_open_asks() {
+        let store = crate::jazari::store::Store::memory();
+        let ask = |q: &str, key: &str| memory::NewAsk { question: q.into(), action: "pause".into(), args: Args::new(), held: Some(key.into()) };
+        memory::open(&store, &[ask("Pause?", "k1"), ask("Pause again?", "k2")], 1.0).unwrap();
+        let all = add_ask(&store, memory::NewAsk { question: "Cancel #104?".into(), action: "cancel".into(), args: Args::new(), held: Some("k3".into()) }, 2.0).unwrap();
+        assert_eq!(all.iter().map(|a| (a.number, a.held.as_deref().unwrap())).collect::<Vec<_>>(), [(1, "k1"), (2, "k2"), (3, "k3")]);
     }
 
     #[test]

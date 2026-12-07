@@ -229,7 +229,7 @@ pub fn update(d: &Deps, task: i64, expected: &str) -> anyhow::Result<Update> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use super::super::git::tests::{commit, repo};
     use super::super::limits::{Caps, Plan};
@@ -243,9 +243,9 @@ mod tests {
     /// Answers each checks run with the next exit code (0 when none is left), and keeps the
     /// folder and command of each run.
     #[derive(Default)]
-    struct Fake {
-        codes: RefCell<Vec<i32>>,
-        runs: RefCell<Vec<(String, Vec<String>)>>,
+    pub(crate) struct Fake {
+        pub(crate) codes: RefCell<Vec<i32>>,
+        pub(crate) runs: RefCell<Vec<(String, Vec<String>)>>,
     }
 
     impl Runner for Fake {
@@ -263,16 +263,16 @@ mod tests {
     }
 
     /// A product repo with a checks script on main, and task #1 with its branch made from main.
-    struct World {
-        repo: PathBuf,
+    pub(crate) struct World {
+        pub(crate) repo: PathBuf,
         work: PathBuf,
-        store: Store,
-        runner: Fake,
+        pub(crate) store: Store,
+        pub(crate) runner: Fake,
         audit: RefCell<Vec<(String, serde_json::Value)>>,
     }
 
     impl World {
-        fn new(name: &str) -> Self {
+        pub(crate) fn new(name: &str) -> Self {
             let repo = repo(&format!("branch-{name}"));
             commit(&repo, "team/checks.sh", "#!/bin/sh\nmake test\n");
             git(&repo, &["branch", "jazari/task-1"]);
@@ -285,17 +285,17 @@ mod tests {
         }
 
         /// A commit on the task branch, with main checked out again afterwards.
-        fn on_branch(&self, file: &str, text: &str) {
+        pub(crate) fn on_branch(&self, file: &str, text: &str) {
             git(&self.repo, &["switch", "-q", "jazari/task-1"]);
             commit(&self.repo, file, text);
             git(&self.repo, &["switch", "-q", "main"]);
         }
 
-        fn head(&self, rev: &str) -> String {
+        pub(crate) fn head(&self, rev: &str) -> String {
             git::head(&self.repo, rev).unwrap()
         }
 
-        fn with<R>(&self, f: impl FnOnce(&Deps) -> R) -> R {
+        pub(crate) fn with<R>(&self, f: impl FnOnce(&Deps) -> R) -> R {
             self.with_runner(&self.runner, f)
         }
 

@@ -283,8 +283,9 @@ fn engine_turn(req: &Request, env: &Local, live: &HashMap<String, crate::model::
         Ok(l) => l.reporting(Box::new(|line: &str| eprintln!("{line}"))),
         Err(e) => return Turn::Refused { why: format!("Couldn't open jazari's data: {e:#}") },
     };
-    let settings = engine.settings();
-    crate::control::turn(req, env, &engine, &settings, engine.store(), &rows)
+    let hands = crate::control::auto::Live::open().ok();
+    let keep = crate::control::Keep { store: engine.store(), rows: &rows, settings: engine.settings(), hands: hands.as_ref().map(|h| h as &dyn crate::control::auto::Hands) };
+    crate::control::turn(req, env, &engine, &keep)
 }
 
 /// Whether the chat waits for an answer to its numbered asks.

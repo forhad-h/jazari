@@ -13,9 +13,15 @@ GitHub release. Keep each bullet to one short line.
 - "standing rules" lists the chat's rules, and "remove rule 2" removes one
 - The Build chat reads jazari's state in the same way. Its proposals are buttons that you pick with alt+1-3
 
+- `jazari build evals --chat` runs 4 scenarios of the chat on Sonnet and Opus and prints a score for each
+- A plain message in Telegram goes to jazari's chat, which reads jazari's state and answers; reply "1 yes" or "1 no" to its numbered questions
+- The strip over the input field shows a short note when something needs you: a blocked or failed task, a wait of the supervisor, or a session that waits 2 minutes. "what happened?" lists all notes
+- A note about a duplicate task asks "Cancel #104?". A note about the queue order asks to move the task to the top
+- Telegram gets a message only when you must decide: a question, a task that waits for you, a fix that failed twice, or a wait that only a higher cap ends
 - `/setting chat_budget_5h` and `chat_budget_7d` cap the chat's own tokens (400k per 5 hours, 1.5M per 7 days); `chat_auto` turns its own fixes on or off
 - `jazari build limits` shows the share of the 5-hour window of each model (Haiku, Sonnet, Opus, Fable): what one run takes, whether it fits, and when the window resets; the JSON has a `models` list
 - A follow-up task that a worker queues never gets a higher priority than its milestone task
+- When a blocked task's branch is behind main, the chat merges main into it, runs the checks and queues the task again with no tap; the setting `chat_auto` turns this off
 - Every box that scrolls shows a scrollbar on its right edge when its content doesn't fit
 - Every dashboard window has an input field at the bottom: type what you want in your own words, such as "stop this" or "usage"
 - jazari matches most requests with no model call, asks for each missing detail, and asks before it changes anything

@@ -472,6 +472,10 @@ pub enum JazariCmd {
         /// Print the result as JSON.
         #[arg(long)]
         json: bool,
+        /// Check the chat instead of the team: run its 4 scenarios on Sonnet and Opus with the
+        /// real model, and print a score for each. It spends Claude usage and needs JAZARI_HOME.
+        #[arg(long, conflicts_with_all = ["all", "dry_run"])]
+        chat: bool,
     },
     /// Check that the audit record is whole.
     #[command(hide = true)]
@@ -897,7 +901,8 @@ fn run_cmd(cmd: JazariCmd) -> anyhow::Result<()> {
             Ok(())
         }
         JazariCmd::Supervisor { once, skip_evals } => run_supervisor(once, skip_evals),
-        JazariCmd::Evals { all, dry_run, json } => {
+        JazariCmd::Evals { chat: true, json, .. } => crate::control::eval::run_cli(json),
+        JazariCmd::Evals { all, dry_run, json, .. } => {
             let store = open()?;
             let roster = personas::all();
             if dry_run {

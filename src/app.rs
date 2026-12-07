@@ -258,6 +258,9 @@ pub struct App {
     /// The count of build questions for the List view. Started in `run()` only, so tests never
     /// read jazari's store.
     pub build_watch: Option<crate::build_view::Watch>,
+    /// Notes about build events and sessions that wait for the founder. Started in `run()` only,
+    /// so tests never read jazari's store.
+    pub notes: Option<crate::control::notes::Watch>,
     /// Reads the runs of jazari's workers for the session list. Started in `run()` only, so tests
     /// never read jazari's data.
     pub workers: Option<workers::Watch>,
@@ -837,6 +840,7 @@ impl App {
             build: None,
             settings: None,
             build_watch: None,
+            notes: None,
             workers: None,
             workers_found: None,
             teams: Vec::new(),
@@ -1537,6 +1541,10 @@ impl App {
         }
         if let Some(watch) = self.build_watch.as_mut() {
             watch.poll();
+        }
+        let waiting = crate::control::notes::waiting(self.sessions.values());
+        if let Some(note) = self.notes.as_mut().and_then(|w| w.poll(&waiting, crate::now())) {
+            self.show_note(&note);
         }
         if let Some(Ok(bytes)) = self.clean_hint_rx.as_ref().map(|rx| rx.try_recv()) {
             self.clean_hint_rx = None;
@@ -2243,6 +2251,7 @@ pub fn run() -> anyhow::Result<()> {
     app.requests_online = true;
     app.answers = crate::answer::server::start();
     app.build_watch = Some(crate::build_view::Watch::start());
+    app.notes = Some(crate::control::notes::Watch::start());
     app.workers = Some(workers::Watch::start());
     app.refresh();
     on_signal::install();

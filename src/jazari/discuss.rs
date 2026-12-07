@@ -201,11 +201,6 @@ pub fn live_store() -> anyhow::Result<Store> {
     super::open()
 }
 
-/// The model call that a founder turn makes: no tools, JSON only, at most [`TIMEOUT_SECS`].
-pub fn live_model(system: &str, prompt: &str, schema: &str) -> anyhow::Result<Value> {
-    super::llm::claude(&super::llm::Ask { kind: "discuss", system, prompt, schema, model: super::llm::MID, effort: "low", timeout: std::time::Duration::from_secs(TIMEOUT_SECS) })
-}
-
 /// Records the founder's turn, asks the model, and records and returns jazari's reply.
 pub fn say(store: &Store, id: i64, text: &str, now: f64, llm: Llm) -> anyhow::Result<Turn> {
     say_with(store, id, text, now, llm, &Git)
@@ -720,7 +715,7 @@ mod tests {
         let actions = crate::control::proposable(&crate::request::From::Dashboard);
         let engine = |q: &str, place: &crate::request::Place, memory: String| {
             *seen.borrow_mut() = Some((q.to_string(), place.clone(), memory));
-            crate::control::Read { answer: Answer::from_model(&reply, &actions), sources: Vec::new() }
+            crate::control::Read { answer: Answer::from_model(&reply, &actions), sources: Vec::new(), question: "q1".into() }
         };
         let turn = say_engine(&s, id, "and now?", 3.0, &engine, &FakeRepo).unwrap();
         assert_eq!(turn.settle, [Settle { label: "Answer with Stripe?".into(), command: format!("/answer {t} Stripe") }, Settle { label: "Cancel #99?".into(), command: "/cancel 99".into() }]);

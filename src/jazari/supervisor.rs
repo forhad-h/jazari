@@ -2024,6 +2024,7 @@ mod tests {
             "mod.rs: the supervisor keeps failing, and the founder must act",
             "bridge.rs: a reply to the founder's own message",
             "bridge.rs: a reply: the pairing the founder started is done",
+            "bridge.rs: a note that the founder must decide on (notes::pushes)",
             "bridge.rs: a card from the outbox, which needs the founder's decision",
             "bridge.rs: a reply to the founder's own message",
             "bridge.rs: a reply to the founder's command",
