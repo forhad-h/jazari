@@ -366,11 +366,9 @@ const NEW_COLUMNS: [(&str, &str); 15] = [
 ];
 
 /// The highest priority [`Store::set_priority`] takes, and the lowest is its negative.
-#[allow(dead_code)] // No caller in the binary yet. The priority command and the chat will call it.
 pub const PRIORITY_LIMIT: i64 = 10_000;
 
 /// A priority that [`Store::set_priority`] set.
-#[allow(dead_code)] // No caller in the binary yet. The priority command and the chat will call it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PriorityChange {
     pub task: i64,
@@ -984,7 +982,6 @@ impl Store {
     /// `telegram` or `chat`. A follow-up can't get a higher priority than its milestone task. A
     /// milestone task can't get a lower priority than an open follow-up. The error names the task
     /// to change first.
-    #[allow(dead_code)] // No caller in the binary yet. The priority command and the chat will call it.
     pub fn set_priority(&self, id: i64, priority: i64, by: &str, now: f64) -> anyhow::Result<PriorityChange> {
         anyhow::ensure!((-PRIORITY_LIMIT..=PRIORITY_LIMIT).contains(&priority), "a priority is a whole number from -{PRIORITY_LIMIT} to {PRIORITY_LIMIT}");
         anyhow::ensure!(!by.trim().is_empty(), "the change needs a source");
