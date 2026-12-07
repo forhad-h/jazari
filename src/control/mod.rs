@@ -21,6 +21,7 @@
 #![allow(dead_code)]
 
 pub mod brain;
+pub mod memory;
 pub mod shape;
 pub mod snapshot;
 pub mod tools;
@@ -76,6 +77,70 @@ impl Default for Budget {
     }
 }
 
+impl Budget {
+    /// The caps of the settings (a cap that is off has no limit), with what the chat spent.
+    pub fn with(settings: &ChatSettings, spent_5h: i64, spent_7d: i64) -> Budget {
+        let cap = |n: Option<u64>| n.map_or(i64::MAX, |n| n.min(i64::MAX as u64) as i64);
+        Budget { spent_5h, cap_5h: cap(settings.budget_5h), spent_7d, cap_7d: cap(settings.budget_7d) }
+    }
+
+    /// The budget now: the tokens of the recorded `control` calls in the last 5 hours and the
+    /// last 7 days.
+    pub fn of(store: &crate::jazari::store::Store, settings: &ChatSettings, now: f64) -> anyhow::Result<Budget> {
+        let spent = |secs: f64| store.host_tokens_since(llm::CONTROL, now - secs);
+        Ok(Budget::with(settings, spent(5.0 * 3600.0)?, spent(7.0 * 86_400.0)?))
+    }
+
+    /// Whether both caps are set.
+    fn capped(&self) -> bool {
+        self.cap_5h < i64::MAX && self.cap_7d < i64::MAX
+    }
+}
+
+/// The chat's settings: its token budget per window (None: off) and whether it runs the fixes of
+/// the auto list on its own. They live in `settings.json` under `chat`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChatSettings {
+    pub budget_5h: Option<u64>,
+    pub budget_7d: Option<u64>,
+    pub auto: bool,
+}
+
+impl Default for ChatSettings {
+    fn default() -> Self {
+        ChatSettings { budget_5h: Some(Budget::CAP_5H as u64), budget_7d: Some(Budget::CAP_7D as u64), auto: true }
+    }
+}
+
+impl ChatSettings {
+    /// Reads the `chat` object. A missing key keeps its default; 0 is off.
+    pub fn from_json(j: &Value) -> ChatSettings {
+        let d = ChatSettings::default();
+        let budget = |k: &str, default: Option<u64>| j[k].as_u64().map_or(default, |n| (n > 0).then_some(n));
+        ChatSettings { budget_5h: budget("budget_5h", d.budget_5h), budget_7d: budget("budget_7d", d.budget_7d), auto: j["auto"].as_bool().unwrap_or(d.auto) }
+    }
+
+    pub fn to_json(self) -> Value {
+        json!({"budget_5h": self.budget_5h.unwrap_or(0), "budget_7d": self.budget_7d.unwrap_or(0), "auto": self.auto})
+    }
+}
+
+/// The chat's settings from `settings.json`.
+#[cfg(not(test))]
+pub fn chat_settings() -> ChatSettings {
+    ChatSettings::from_json(&crate::settings::get("chat").unwrap_or_default())
+}
+
+/// The defaults in tests, so that a test never reads the real settings file.
+#[cfg(test)]
+pub fn chat_settings() -> ChatSettings {
+    ChatSettings::default()
+}
+
+pub fn set_chat_settings(c: &ChatSettings) -> anyhow::Result<()> {
+    crate::settings::set("chat", c.to_json())
+}
+
 /// The limits of one question.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -129,9 +194,14 @@ pub trait Env {
     fn refused(&self) -> Option<String> {
         None
     }
-    /// The earlier turns of the chat and the context of the window, as the model reads them.
+    /// The earlier turns of the chat, the open asks and the context of the window, as the model
+    /// reads them (`memory::context`).
     fn memory(&self) -> String {
         String::new()
+    }
+    /// The founder's standing rules (`memory::rules`).
+    fn rules(&self) -> Vec<String> {
+        Vec::new()
     }
     /// Shows a step while the engine works, such as "reading the report of #119…".
     fn progress(&self, line: &str) {
@@ -208,6 +278,9 @@ impl<E: Env> Env for Reporting<E> {
     fn memory(&self) -> String {
         self.inner.memory()
     }
+    fn rules(&self) -> Vec<String> {
+        self.inner.rules()
+    }
     fn progress(&self, line: &str) {
         self.inner.progress(line);
         let _ = self.tx.send(Event::Step(line.to_string()));
@@ -217,17 +290,25 @@ impl<E: Env> Env for Reporting<E> {
     }
 }
 
-/// The real engine: the model through `claude -p`, the facts of jazari's store.
+/// The real engine: the model through `claude -p`, the facts of jazari's store, and the chat's
+/// memory and budget.
 pub struct Live {
     brain: brain::Claude,
     facts: tools::StoreFacts,
-    budget: Budget,
+    /// The store of the memory and the budget: a second connection, because the facts keep
+    /// their own.
+    store: crate::jazari::store::Store,
+    settings: ChatSettings,
 }
 
 impl Live {
-    /// `budget`: the chat's caps and what it spent, from the recorded `control` calls.
-    pub fn new(store: crate::jazari::store::Store, budget: Budget) -> Live {
-        Live { brain: brain::Claude, facts: tools::StoreFacts::new(store, crate::now()), budget }
+    pub fn new(facts: crate::jazari::store::Store, store: crate::jazari::store::Store, settings: ChatSettings) -> Live {
+        Live { brain: brain::Claude, facts: tools::StoreFacts::new(facts, crate::now()), store, settings }
+    }
+
+    /// The engine on jazari's own store and settings.
+    pub fn open() -> anyhow::Result<Live> {
+        Ok(Live::new(crate::jazari::open()?, crate::jazari::open()?, chat_settings()))
     }
 }
 
@@ -239,10 +320,20 @@ impl Env for Live {
         &self.facts
     }
     fn budget(&self) -> Budget {
-        self.budget
+        // A budget that can't be read counts as spent, so the chat makes no model call.
+        Budget::of(&self.store, &self.settings, self.now()).unwrap_or_else(|e| {
+            eprintln!("jazari: can't read the chat's budget: {e:#}");
+            Budget::spent(Budget::CAP_5H, Budget::CAP_7D)
+        })
     }
     fn refused(&self) -> Option<String> {
         crate::usage_guard::run_refused()
+    }
+    fn memory(&self) -> String {
+        memory::context(&self.store, self.now()).unwrap_or_default()
+    }
+    fn rules(&self) -> Vec<String> {
+        memory::rules(&self.store).unwrap_or_default()
     }
 }
 
@@ -305,13 +396,18 @@ pub fn proposable(from: &From) -> Vec<&'static str> {
         return Vec::new();
     }
     let telegram = *from == From::Telegram;
-    registry::ACTIONS
+    let mut list: Vec<&'static str> = registry::ACTIONS
         .iter()
         .filter(|a| PROPOSABLE.contains(&a.name) || a.name.starts_with("setting."))
         .filter(|a| a.run != registry::Run::Help && request::gate::allowed(a, from).is_ok())
         .filter(|a| !(telegram && (NOT_FROM_TELEGRAM.contains(&a.name) || a.name.starts_with("setting.") || a.name.starts_with("session."))))
         .map(|a| a.name)
-        .collect()
+        .collect();
+    // A standing rule is the chat's own: memory adds it after the founder's yes at the computer.
+    if !telegram {
+        list.push(memory::RULE_ADD);
+    }
+    list
 }
 
 /// The task numbers that a text names: `#119` or `task 119`.
@@ -418,7 +514,10 @@ pub fn answer(question: &str, from: &From, place: &Place, env: &dyn Env) -> Answ
     let id = format!("q{}", (now * 1000.0) as i64);
     let mut world = env.facts().world(telegram);
     let budget = env.budget();
-    world.chat = Some(budget);
+    world.chat = budget.capped().then_some(budget);
+    if world.rules.is_empty() {
+        world.rules = env.rules();
+    }
     if let Some(why) = env.refused() {
         return code_only(&world, &format!("The usage limit blocks model calls now: {why}"), "The chat runs again when the usage window resets.");
     }
@@ -575,6 +674,8 @@ mod tests {
         facts: FakeFacts,
         budget: Budget,
         refused: Option<String>,
+        memory: String,
+        rules: Vec<String>,
         steps: Mutex<Vec<String>>,
         audit: Mutex<Vec<(String, Value)>>,
     }
@@ -588,6 +689,8 @@ mod tests {
                 facts: FakeFacts { world: World { now: 1_000.0, tasks: vec![blocked, snapshot_task(5, "queued")], ..Default::default() } },
                 budget: Budget::default(),
                 refused: None,
+                memory: String::new(),
+                rules: Vec::new(),
                 steps: Mutex::default(),
                 audit: Mutex::default(),
             }
@@ -613,6 +716,12 @@ mod tests {
         }
         fn refused(&self) -> Option<String> {
             self.refused.clone()
+        }
+        fn memory(&self) -> String {
+            self.memory.clone()
+        }
+        fn rules(&self) -> Vec<String> {
+            self.rules.clone()
         }
         fn progress(&self, line: &str) {
             self.steps.lock().unwrap().push(line.into());
@@ -821,5 +930,57 @@ mod tests {
         let events: Vec<Event> = rx.iter().collect();
         assert!(matches!(&events[0], Event::Step(s) if s == "reading the report of #119…"));
         assert!(matches!(&events[1], Event::Done(a) if a.state == "Read it."));
+    }
+
+    #[test]
+    fn the_budget_counts_the_chat_s_own_calls_in_each_window() {
+        use crate::jazari::store::{HostCall, Store};
+        let s = Store::memory();
+        let now = 1_000_000.0;
+        let call = |at: f64, kind: &str, input: i64| s.add_host_call(&HostCall { at, kind: kind.into(), token: None, input, output: 100 }).unwrap();
+        call(now - 60.0, llm::CONTROL, 9_900);
+        call(now - 6.0 * 3600.0, llm::CONTROL, 19_900);
+        call(now - 8.0 * 86_400.0, llm::CONTROL, 99_900);
+        call(now - 60.0, "classify", 50_000);
+        let b = Budget::of(&s, &ChatSettings::default(), now).unwrap();
+        assert_eq!((b.spent_5h, b.spent_7d), (10_000, 30_000), "only control calls, each in its window");
+        assert_eq!((b.cap_5h, b.cap_7d), (400_000, 1_500_000));
+        let off = ChatSettings { budget_5h: None, ..ChatSettings::default() };
+        let b = Budget::of(&s, &off, now).unwrap();
+        assert_eq!(b.cap_5h, i64::MAX);
+        assert_eq!(b.room(), 1_500_000 - 30_000, "the 7-day cap still holds");
+        assert_eq!(b.over(), None);
+    }
+
+    #[test]
+    fn the_chat_settings_read_their_defaults_and_off() {
+        assert_eq!(ChatSettings::from_json(&Value::Null), ChatSettings::default());
+        assert_eq!(ChatSettings::default(), ChatSettings { budget_5h: Some(400_000), budget_7d: Some(1_500_000), auto: true });
+        let c = ChatSettings { budget_5h: None, budget_7d: Some(2_000_000), auto: false };
+        assert_eq!(ChatSettings::from_json(&c.to_json()), c, "0 is off");
+        assert_eq!(ChatSettings::from_json(&json!({"budget_7d": 900_000})).budget_5h, Some(400_000), "a missing key keeps its default");
+    }
+
+    #[test]
+    fn the_model_reads_the_thread_the_open_asks_and_the_rules() {
+        let mut env = Fake::new(vec![final_answer("ok")], 1_000);
+        env.memory = "The chat so far:\nFounder: is #5 next?".into();
+        env.rules = vec!["When a task is blocked, fix it so the work continues.".into()];
+        dashboard("and after that?", &env);
+        let input = &env.brain.seen()[0].input;
+        assert!(input.contains("Founder: is #5 next?"));
+        assert!(input.contains("The founder's standing rules:\n1. When a task is blocked, fix it so the work continues."));
+        assert!(input.find("Founder: is #5 next?").unwrap() < input.find("The founder's question:").unwrap());
+        assert!(proposable(&From::Dashboard).contains(&memory::RULE_ADD) && !proposable(&From::Telegram).contains(&memory::RULE_ADD));
+    }
+
+    #[test]
+    fn the_live_memory_and_rules_come_from_the_store() {
+        use crate::jazari::store::Store;
+        let live = Live::new(Store::memory(), Store::memory(), ChatSettings::default());
+        memory::add_turn(&live.store, memory::Who::Founder, "why is #119 blocked?", 1.0).unwrap();
+        assert!(live.memory().contains("Founder: why is #119 blocked?"));
+        assert!(live.rules().is_empty());
+        assert_eq!(live.budget().spent_5h, 0);
     }
 }
