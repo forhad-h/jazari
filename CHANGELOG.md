@@ -65,6 +65,7 @@ GitHub release. Keep each bullet to one short line.
 - `jazari watch carry <session>` copies a session without its thinking and resumes it, after a switch to another Claude account; such a session gets a note with the command
 - `jazari watch status --format json` has a `note` field for each session
 - A task report says when the task's branch is behind the base branch by N commits, and which files conflict with it
+- At the computer, jazari's chat can message, wake and stop your sessions: one `y` on a card acts on each session that the card lists, and the card shows the full text and marks text that came from a log or a report
 
 ## 1.1.21 - 2026-12-06
 

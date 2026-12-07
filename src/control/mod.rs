@@ -22,6 +22,7 @@
 
 pub mod brain;
 pub mod memory;
+pub mod sessions;
 pub mod shape;
 pub mod snapshot;
 pub mod tools;
