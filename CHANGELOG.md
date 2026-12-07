@@ -67,6 +67,8 @@ GitHub release. Keep each bullet to one short line.
 - A task report says when the task's branch is behind the base branch by N commits, and which files conflict with it
 - At the computer, jazari's chat can message, wake and stop your sessions: one `y` on a card acts on each session that the card lists, and the card shows the full text and marks text that came from a log or a report
 - The limits text in the Build view wraps to the box width, so the reason jazari would wait is no longer cut off
+- A waiting supervisor decides again within 5 seconds when you change a cap, the plan, a saved token or a product's mode, instead of sleeping until its old wake time
+- `jazari build service install supervisor` on a loaded service waits until the old one has exited, then loads the new one, instead of failing with "Bootstrap failed: 5"; a failed load leaves no service file behind; the restart after `jazari update` uses the same steps
 
 ## 1.1.22 - 2026-12-07
 
