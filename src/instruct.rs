@@ -33,7 +33,6 @@ pub const PER_SESSION: i64 = 30;
 /// Instructions on one thread per hour.
 pub const PER_THREAD: i64 = 10;
 /// Builder messages to one session on one thread per hour.
-#[allow(dead_code)] // for the supervisor's messages to sessions
 pub const OUT_PER_THREAD: i64 = 6;
 /// How long the same text to the same thread is refused: 60 minutes.
 pub const REPEAT_SECS: f64 = 3600.0;
@@ -455,7 +454,6 @@ fn mark_linked(session: &str) {
 /// its next tool call, and the watcher wakes an idle session for a question or an approval. At
 /// most [`OUT_PER_THREAD`] messages go to one session on one thread per hour; past that the thread
 /// halts, with one note. Returns the ids of the queued messages.
-#[allow(dead_code)] // for the supervisor's messages to sessions
 pub fn to_sessions(store: &Store, thread: &str, kind: &str, task: Option<i64>, text: &str, now: f64) -> anyhow::Result<Vec<i64>> {
     let mut ids = Vec::new();
     if ledger::halted(store, thread, now)?.is_some() {

@@ -869,9 +869,15 @@ text to the same task works once an hour, and at most 3 requests from one sessio
 at once. When a limit is reached, jazari halts that thread for an hour and tells the session once.
 `jazari build thread <thread> --open` opens it again sooner.
 
-**Messages from the builder.** jazari can hand the builder's messages to a linked session, such as
-a worker's question. The session gets them at its next tool call, marked as not from you. jazari
-wakes an idle session for a question or an approval, at most once every 10 minutes.
+**Messages from the builder.** When a task stops for your answer or your approval, jazari also
+hands the short question to each linked session, for example `#14 asks: Which provider? 1. Stripe
+2. PayPal (recommended: Stripe)`. The session gets it at its next tool call, marked as not from
+you, and asks you. jazari wakes an idle session for a question or an approval, at most once every
+10 minutes. A session gets at most 6 such messages about one task in an hour.
+
+**Notes in the run.** The next run of a task reads its notes in a section of its prompt. The
+section names your words as yours. A session's own words follow under a label that says that they
+are not yours.
 
 ### The authenticator app, the PIN and Telegram control
 

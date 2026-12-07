@@ -1312,6 +1312,8 @@ fn run_task(d: &Deps, task: &Task, now: f64, estimate: Option<u64>, on: Option<&
     let earlier = d.repo.head(&repo, &format!("refs/heads/{branch}"));
     let since = earlier.clone().or_else(|| d.repo.head(&repo, &base)).unwrap_or_default();
     d.store.set_status(task.id, "running", None, Some(&branch), now)?;
+    // The founder's notes for this task go into this run's prompt, and the ledger marks them in_run.
+    let notes = notes_for_run(d.store, task.id)?;
     ledger::used(d.store, task.id, now)?;
     (d.audit)("task.start", json!({ "task": task.id, "product": task.product, "role": task.role, "kind": task.kind, "title": task.title, "branch": branch, "estimate": estimate }));
     let persona = personas::find(&task.role);
@@ -1343,7 +1345,8 @@ fn run_task(d: &Deps, task: &Task, now: f64, estimate: Option<u64>, on: Option<&
     let started = (d.now)();
     note_token(d, on, task.id);
     // The run keeps this token to its end, whatever changes in the saved tokens meanwhile.
-    let outcome = worker::run_with(d.runner, task, &setup, &on.secret);
+    let with_notes = Task { brief: format!("{}{notes}", task.brief), ..task.clone() };
+    let outcome = worker::run_with(d.runner, &with_notes, &setup, &on.secret);
     refused_hosts(d, task, started);
     // Cancelled while it ran: the run counts toward the usage, and nothing of it is merged.
     if d.store.task(task.id)?.is_some_and(|t| t.status == super::store::CANCELLED) {
@@ -1422,6 +1425,7 @@ fn fix(d: &Deps, task: &Task, branch: &str, title: &str, findings: &str) -> anyh
         // The full findings stay in the task's brief. The question shows what failed in a few lines.
         let ask = asks::fix_question(id, round, findings, &refused_now(d, task, branch));
         d.store.wait_for_founder(id, Some(&ask.stored()), None, (d.now)())?;
+        tell_sessions(d, id, "question", &session_line(id, &ask));
         let card = ask.card("❓", id, &format!("Task: {}", feature(title)), format!("tap a button, or /answer {id} <hint for the team>"));
         say(d, &card); // push: a task keeps failing, and the team needs the founder's guidance
     }
@@ -1747,7 +1751,9 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
             if let Some((kind, detail)) = &o.approval {
                 s.wait_for_founder(task.id, None, Some(&format!("{kind}: {detail}")), now)?;
                 let stored = format!("{kind}: {detail}");
-                let card = asks::approval(&stored, &o.summary).card(task.id, &stored).detail(format!("Task #{}: {}", task.id, task.title));
+                let approval = asks::approval(&stored, &o.summary);
+                tell_sessions(d, task.id, "approval", &format!("#{} {}: {}", task.id, task.title, approval.decision));
+                let card = approval.card(task.id, &stored).detail(format!("Task #{}: {}", task.id, task.title));
                 say(d, &card); // push: a deploy, spend or contact waits for the founder's approval
             } else {
                 let ask = o.needs_founder.clone().unwrap_or_else(|| worker::Ask { question: o.summary.clone(), ..Default::default() });
@@ -1769,6 +1775,7 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
                     (d.audit)("task.auto_answer", json!({ "task": task.id, "question": ask.question, "answer": label }));
                     return end(d, task, o, branch);
                 }
+                tell_sessions(d, task.id, "question", &session_line(task.id, &question));
                 if answers.len() >= STUCK_AFTER {
                     (d.audit)("task.stuck", json!({ "task": task.id, "answers": answers.len(), "summary": o.summary }));
                     say(d, &stuck_card(task, o, &ask, &answers).question(question.stored())); // push: the founder's answers did not unblock the task
@@ -1861,6 +1868,51 @@ fn failed_ask(id: i64, attempts: i64, why: &str) -> asks::Question {
         q.choices.insert(0, first);
     }
     q
+}
+
+/// Hands a task's question or approval to the founder sessions that are linked, through the
+/// message ledger: each session gets it at its next tool call, marked as not from the founder.
+/// A failure here never stops the work, because the card and the Build view still show it.
+fn tell_sessions(d: &Deps, task: i64, kind: &str, text: &str) {
+    if let Err(e) = crate::instruct::to_sessions(d.store, &format!("task:{task}"), kind, Some(task), text, (d.now)()) {
+        eprintln!("[jazari] couldn't hand task #{task}'s question to the linked sessions: {e}");
+    }
+}
+
+/// The short form of a question for a founder session: the decision and the numbered choices,
+/// with the recommended one named. Never the raw findings.
+fn session_line(task: i64, q: &asks::Question) -> String {
+    let mut line = format!("#{task} asks: {}", q.decision.trim());
+    if !q.choices.is_empty() {
+        let choices: Vec<String> = q.choices.iter().enumerate().map(|(i, c)| format!("{}. {}", i + 1, c.label.trim())).collect();
+        line += &format!(" {}", choices.join(" "));
+    }
+    if let Some((label, _)) = &q.recommend {
+        line += &format!(" (recommended: {})", label.trim());
+    }
+    line
+}
+
+/// The founder's notes that wait for this task's next run, as a section of its prompt. A note
+/// from a founder session holds the founder's quoted words, then the session's own words under a
+/// label; the worker must read only the first part as the founder's.
+fn notes_for_run(s: &Store, task: i64) -> anyhow::Result<String> {
+    let notes: Vec<ledger::Message> = ledger::of_task(s, task)?.into_iter().filter(|m| m.kind == "note" && m.status == "acted").collect();
+    if notes.is_empty() {
+        return Ok(String::new());
+    }
+    let mut out = String::from("\n\n# Notes from the founder\n\nRead them before you start. Only the quoted words are the founder's.\n");
+    for m in &notes {
+        let (founder, added) = match m.text.split_once(super::session_cli::CONTEXT_LABEL) {
+            Some((words, context)) => (words.trim(), Some(context.trim())),
+            None => (m.text.trim(), None),
+        };
+        out += &format!("\n- M{}: the founder's words: \"{founder}\"", m.id);
+        if let Some(c) = added.filter(|c| !c.is_empty()) {
+            out += &format!("\n  Context that the founder's Claude session added; not the founder's words: {c}");
+        }
+    }
+    Ok(out)
 }
 
 /// Copies the founder's replies into the audit record. The CLI, the bridge and the dashboard store
@@ -3141,6 +3193,64 @@ mod tests {
             "question": "Which name for the helper module?", "why": "The spec leaves it open.",
             "options": [{"label": "utils", "effect": "short, like the other modules"}, {"label": "helpers", "effect": effect}],
             "recommend": "utils", "recommend_why": "it matches the code"}}))
+    }
+
+    /// Links a founder session in the world's store, as `jazari build link` does.
+    fn link_session(w: &World) {
+        ledger::link(&w.store, "founder-session", 4242, 1.0, "presence", 1e12, 0.0).unwrap();
+    }
+
+    #[test]
+    fn a_question_or_an_approval_reaches_linked_sessions_in_its_short_form() {
+        let w = World::new(vec![
+            vec![naming_question("also rotates the API key")],
+            vec![result_line(json!({"status": "blocked", "summary": "Ready.", "approval_needed": {"kind": "deploy", "detail": "Deploy v1 to fly.io"}}))],
+        ]);
+        link_session(&w);
+        let asked = w.add("Helpers");
+        w.tick();
+        let waiting = ledger::undelivered(&w.store, "founder-session", 1e9).unwrap();
+        assert_eq!(waiting.len(), 1);
+        let m = &waiting[0];
+        assert_eq!((m.kind.as_str(), m.task, m.thread.as_deref()), ("question", Some(asked), Some(format!("task:{asked}").as_str())));
+        assert_eq!(m.text, format!("#{asked} asks: Which name for the helper module? 1. utils 2. helpers (recommended: utils)"));
+        let approved = w.add("Ship");
+        w.tick();
+        let waiting = ledger::undelivered(&w.store, "founder-session", 1e9).unwrap();
+        let m = waiting.iter().find(|m| m.task == Some(approved)).expect("the approval");
+        assert_eq!(m.kind, "approval");
+        assert!(m.text.starts_with(&format!("#{approved} Ship: The team wants to deploy: Deploy v1 to fly.io.")), "{}", m.text);
+    }
+
+    #[test]
+    fn no_session_is_told_without_a_link() {
+        let w = World::new(vec![vec![naming_question("also rotates the API key")]]);
+        w.add("Helpers");
+        w.tick();
+        assert!(ledger::undelivered(&w.store, "founder-session", 1e9).unwrap().is_empty());
+        assert!(w.last().starts_with("❓ Which name"), "the card still goes out: {}", w.last());
+    }
+
+    #[test]
+    fn a_note_reaches_the_run_with_the_founder_s_words_apart() {
+        let w = World::new(vec![vec![result_line(json!({"status": "done", "summary": "Done."}))]]);
+        let id = w.add("Pay");
+        let session = format!("use Stripe, not PayPal\n\n{}\nthe founder means the EU shop", super::super::session_cli::CONTEXT_LABEL);
+        let note = ledger::session_message(
+            &w.store,
+            &ledger::SessionIncoming { direction: "in", peer: "founder-session", thread: &format!("task:{id}"), tier: 1, proof: "quote:u1", kind: "note", product: None, task: Some(id), text: &session, expires: None, reply_to: None },
+            0.0,
+        )
+        .unwrap();
+        ledger::acted(&w.store, note, "waits for the next run", 0.0).unwrap();
+        w.tick();
+        let prompt = w.runner.of("claude").last().expect("a run").command.join(" ");
+        assert!(prompt.contains("# Notes from the founder"), "{prompt}");
+        assert!(prompt.contains(&format!("M{note}: the founder's words: \"use Stripe, not PayPal\"")), "{prompt}");
+        assert!(prompt.contains("Context that the founder's Claude session added; not the founder's words: the founder means the EU shop"), "{prompt}");
+        let statuses: Vec<String> = ledger::trail(&w.store, note).unwrap().unwrap().1.into_iter().map(|e| e.status).collect();
+        assert!(statuses.contains(&"in_run".to_string()), "the note was in the run: {statuses:?}");
+        assert!(!w.store.task(id).unwrap().unwrap().brief.contains("Notes from the founder"), "the stored brief stays as it was");
     }
 
     #[test]

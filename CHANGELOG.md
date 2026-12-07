@@ -18,6 +18,7 @@ GitHub release. Keep each bullet to one short line.
 - Your Claude Code sessions can send the builder instructions: `jazari build link`, then `note`, `answer`, `stop` and more with `--quote` and your own words
 - A high-risk build command from a session (approve, retry, new work, settings) needs your Touch ID, or your authenticator code at the computer
 - `jazari build confirm|refuse <id>` and `jazari build inbox` handle the requests from sessions that wait for you
+- A linked session gets a blocked task's short question or approval; a task's next run reads its notes, with your words kept apart from the session's
 - `jazari build totp setup` shows an authenticator key as a QR code; `jazari build pin` sets the PIN for Telegram confirmations
 - `jazari build away [12h]`, `lock`, `unlock` and `lock --rotate` control what Telegram may confirm
 - In the `bypassPermissions` and `dontAsk` modes, jazari refuses the build shell from a session

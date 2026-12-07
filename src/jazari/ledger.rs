@@ -285,8 +285,8 @@ pub fn answered(store: &Store, id: i64, task: i64, now: f64) -> anyhow::Result<(
     Ok(())
 }
 
-/// The kinds of message a run uses: the founder's answers and decisions.
-const USED_KINDS: &str = "kind IN ('answer', 'approval')";
+/// The kinds of message a run uses: the founder's answers, decisions and notes.
+const USED_KINDS: &str = "kind IN ('answer', 'approval', 'note')";
 
 /// A run of `task` starts: the answers and decisions that waited for it are now in that run.
 pub fn used(store: &Store, task: i64, now: f64) -> anyhow::Result<Vec<i64>> {
@@ -655,7 +655,6 @@ pub fn sent_on(store: &Store, thread: &str, since: f64) -> anyhow::Result<i64> {
 }
 
 /// How many builder messages went to `peer` on `thread` since `since`.
-#[allow(dead_code)] // for the supervisor's messages to sessions
 pub fn sent_to(store: &Store, peer: &str, thread: &str, since: f64) -> anyhow::Result<i64> {
     count(store, &format!("channel = '{SESSION}' AND direction = 'out' AND peer = ?1 AND thread = ?2 AND received >= ?3"), params![peer, thread, since])
 }
