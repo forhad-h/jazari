@@ -19,6 +19,7 @@
 //! report or a log. A session has the founder's full rights on this computer, so the card names
 //! each such source ([`marks`]).
 
+use super::memory;
 use super::shape::Ask;
 use super::tools::{self, Output, Tool};
 use crate::instruct::{self, Factor, Proof, Ticket};
@@ -548,6 +549,74 @@ pub fn confirm(card: &Card, from: &From, factor: Factor, proof: Proof, send: &mu
         .collect())
 }
 
+// ---------- the numbered asks of the chat's memory ----------
+//
+// Cards and session requests become numbered asks in `memory::open`, in the same call as the
+// other asks of an answer. `memory::decide` reads the founder's answer, and it refuses each
+// `session.*` ask from Telegram. Then [`answer_card`] or [`answer_request`] runs the decision.
+
+/// The action of an ask about a request from a session. Its `request` is the ledger id.
+pub const REQUEST: &str = "session.request";
+
+impl Card {
+    /// The card as a numbered ask. The question is the whole card, so the founder reads each
+    /// session and the full text before the yes.
+    pub fn to_ask(&self) -> memory::NewAsk {
+        let ids: Vec<&str> = self.targets.iter().map(|t| t.id.as_str()).collect();
+        let mut args = self.args(&ids.join(","));
+        args.insert("why".into(), self.why.clone());
+        memory::NewAsk { question: self.render().replacen(" (y/n)", "", 1), action: self.action.clone(), args, held: None }
+    }
+
+    /// The card of an answered ask, made again from the sessions that are open now. A session that
+    /// ended since the ask makes no card, so nothing goes to it.
+    pub fn from_ask(ask: &memory::Ask, rows: &[Row]) -> Result<Card, String> {
+        if !ask.action.starts_with("session.") || ask.action == REQUEST {
+            return Err(format!("'{}' is not a session card.", one_line(&ask.action, 40)));
+        }
+        let mut targets = Vec::new();
+        for id in ask.args.get("session").map(String::as_str).unwrap_or_default().split(',').filter(|i| !i.is_empty()) {
+            let r = rows.iter().find(|r| r.id == id && r.open() && r.mine).ok_or_else(|| format!("Session {} is no longer open, so nothing was sent.", ledger::short(id)))?;
+            targets.push(Target { id: r.id.clone(), name: r.name.clone(), project: r.project.clone() });
+        }
+        if targets.is_empty() {
+            return Err("The ask names no session.".into());
+        }
+        let text = match ask.action.as_str() {
+            "session.wake" => Some(registry::WAKE_TEXT.to_string()),
+            a => text_key(a).and_then(|k| ask.args.get(k).cloned()),
+        };
+        Ok(Card { action: ask.action.clone(), targets, text, marks: Vec::new(), why: ask.args.get("why").cloned().unwrap_or_default() })
+    }
+}
+
+impl RequestAsk {
+    pub fn to_ask(&self) -> memory::NewAsk {
+        memory::NewAsk { question: self.question.clone(), action: REQUEST.into(), args: Args::from([("request".to_string(), self.id.to_string())]), held: None }
+    }
+}
+
+/// Runs the founder's decision on a card. A yes sends with `proof`: `Proof::Tapped` when
+/// [`Card::rule`] asks for a key, else the result of the Touch ID check.
+pub fn answer_card(d: &memory::Decision, rows: &[Row], from: &From, factor: Factor, proof: Proof, send: &mut dyn FnMut(&str, &Args, Ticket) -> String) -> Result<Vec<String>, String> {
+    if *from == From::Telegram {
+        return Err(AT_THE_COMPUTER.into());
+    }
+    let card = Card::from_ask(&d.ask, rows)?;
+    if !d.yes {
+        return Ok(vec!["Not sent.".into()]);
+    }
+    confirm(&card, from, factor, proof, send)
+}
+
+/// Runs the founder's decision on a request from a session, with [`settle`].
+pub fn answer_request(store: &Store, env: &instruct::Env, d: &memory::Decision, from: &From, now: f64, run: &mut dyn FnMut(&Message) -> Result<String, String>) -> anyhow::Result<Result<String, String>> {
+    let Some(id) = (d.ask.action == REQUEST).then(|| d.ask.args.get("request").and_then(|i| i.parse::<i64>().ok())).flatten() else {
+        return Ok(Err("That ask is not about a request from a session.".into()));
+    };
+    settle(store, env, id, d.yes, from, now, run)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::shape::Proposal;
@@ -794,6 +863,40 @@ mod tests {
         assert_eq!(ran.borrow().len(), 1);
         assert_eq!(ledger::message(&store, c).unwrap().unwrap().status, "awaiting_confirm");
         assert!(settle(&store, &env, c, true, &From::Cli { tty: false }, 1_000.0, &mut run).unwrap().is_err(), "a session's own `jazari ask` can't confirm");
+    }
+
+    #[test]
+    fn cards_and_session_requests_are_numbered_asks_of_the_chat_memory() {
+        let store = Store::memory();
+        let mut rows = rows();
+        let c = card(&ask("session.message", &[("session", "1fe6aa00,2b7c0000"), ("text", "Write a handoff.")]), &rows, &[], &From::Dashboard).unwrap();
+        let m = request(&store, "/approve 3");
+        let r = request_asks(&waiting(&store, 1_000.0).unwrap(), &rows).remove(0);
+        let open = memory::open(&store, &[c.to_ask(), r.to_ask()], 1_000.0).unwrap();
+        assert_eq!(open[0].question, "Send these 2 sessions this message?\n   - login fix · jazari · 1fe6aa00\n   - api tests · jazari · 2b7c0000\n   The text: \"Write a handoff.\"");
+        assert!(open.iter().all(|a| a.computer_only));
+        // From Telegram, memory refuses the answer and both asks stay open.
+        assert_eq!(memory::decide(&store, "yes to both", &From::Telegram, 1_001.0).unwrap(), memory::Answered::Say(AT_THE_COMPUTER.into()));
+        assert_eq!(memory::open_asks(&store, 1_001.0).unwrap().len(), 2);
+        let memory::Answered::Decided(ds) = memory::decide(&store, "1 yes 2 yes", &From::Dashboard, 1_001.0).unwrap() else { panic!("not decided") };
+        let mut sent = Vec::new();
+        let said = answer_card(&ds[0], &rows, &From::Dashboard, Factor::Presence, Proof::Tapped, &mut |_, args, t| {
+            sent.push((args["session"].clone(), args["text"].clone(), t.target().map(str::to_string)));
+            "ok".into()
+        });
+        assert_eq!(said, Ok(vec!["ok".to_string(), "ok".to_string()]));
+        assert_eq!(sent[1], ("2b7c0000-2222".to_string(), "Write a handoff.".to_string(), Some("2b7c0000-2222".to_string())));
+        let dialogs = Rc::new(RefCell::new(Vec::new()));
+        let env = fake_env(true, dialogs.clone());
+        let got = answer_request(&store, &env, &ds[1], &From::Dashboard, 1_001.0, &mut |_| Ok("Approved #3.".into())).unwrap();
+        assert_eq!(got, Ok(format!("Confirmed M{m}. Approved #3.")));
+        assert_eq!(dialogs.borrow().len(), 1, "the yes went through confirm_with_presence");
+        assert!(answer_request(&store, &env, &ds[0], &From::Dashboard, 1_001.0, &mut |_| Ok(String::new())).unwrap().is_err(), "a card is not a request");
+        // A session that ended after the ask gets nothing.
+        rows[1].status = "ended".into();
+        let mut none = 0;
+        assert!(answer_card(&ds[0], &rows, &From::Dashboard, Factor::Presence, Proof::Tapped, &mut |_, _, _| { none += 1; String::new() }).unwrap_err().contains("2b7c0000 is no longer open"));
+        assert_eq!(none, 0);
     }
 
     #[test]
