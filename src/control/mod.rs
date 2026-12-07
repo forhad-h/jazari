@@ -21,6 +21,7 @@
 #![allow(dead_code)]
 
 pub mod brain;
+pub mod sessions;
 pub mod shape;
 pub mod snapshot;
 pub mod tools;
