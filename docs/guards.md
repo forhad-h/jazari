@@ -326,6 +326,11 @@ jazari finds the session of a handoff from the process tree, not from `CLAUDE_CO
 variable names another session, `jazari handoff` saves nothing and says so. After a usage reset, jazari
 starts a fresh session only from a handoff that the stopped session itself saved.
 
+`jazari resume <id> --account <token>` from a session asks you first. From anything other than your own terminal,
+it starts only on the account that jazari would pick itself before a reset. That account needs
+"Auto-switch tokens" on, and its own usage window and caps must allow work. At your own terminal,
+any saved account with "use" on works.
+
 In the dashboard or in `jazari ask`, "resume my last handoff" opens a new terminal that starts the
 newest handoff of any folder. It works only at the computer.
 

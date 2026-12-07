@@ -192,7 +192,8 @@ new session is and stop working in this one. By default jazari ends this session
 (`--keep` keeps it), so stop as soon as the command succeeds. If no terminal opens, it prints the
 `jazari resume <id>` command for the user to run. `jazari resume --list` shows the saved handoffs of
 the folder, and `--all` shows every folder. Without `--open`, `jazari handoff` only saves the
-handoff. `jazari resume <id> --account <token>` starts a handoff on a saved Claude account. In a
+handoff. `jazari resume <id> --account <token>` starts a handoff on a saved Claude account. From a session it asks
+the user, and it works only for the account that jazari picks itself before a reset. In a
 builder task, `--task <id>` (or the `JAZARI_TASK` variable) records the task that the handoff comes from. `jazari watch context --warn <pct|off>` changes the threshold. Don't hand off on your own when
 the user asked you to keep going in this session.
 

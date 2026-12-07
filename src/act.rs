@@ -650,8 +650,13 @@ fn command_check(cmd: &str, data: &[PathBuf], cwd: Option<&Path>) -> Option<Find
         }
         let Some(sub) = words.get(at + 1) else { continue };
         // Top-level `jazari resume` starts a handoff; only `jazari build resume` and `jazari watch resume`
-        // turn jazari's own actions back on.
+        // turn jazari's own actions back on. With `--account`, the new session spends another
+        // saved account's usage, so jazari asks first.
         if top_level && *sub == "resume" {
+            if names_account(&words[at + 2..]) {
+                let reason = "[jazari] `jazari resume --account` here starts a session on another saved Claude account. jazari asks you before a session does that.".into();
+                return Some(Finding { reason, builder: false });
+            }
             continue;
         }
         if build && (SELF_CHECKED.contains(sub) || (*sub == "lock" && words[at + 2..].contains(&"--rotate"))) {
@@ -1006,6 +1011,11 @@ pub(crate) fn simple_commands(cmd: &str, depth: usize) -> Option<Vec<Vec<String>
 }
 
 /// What a jazari subcommand with these arguments does that needs the user's yes.
+/// Whether a `resume` command names a saved Claude account with `--account`.
+fn names_account(args: &[&str]) -> bool {
+    args.iter().take_while(|a| **a != "--").any(|a| *a == "--account" || a.starts_with("--account="))
+}
+
 fn acting(sub: &str, args: &[&str]) -> Option<&'static str> {
     // Help only prints text, so it never asks. After `--`, `--help` is a plain value.
     if args.iter().take_while(|a| **a != "--").any(|a| matches!(*a, "--help" | "-h")) {
@@ -1027,6 +1037,7 @@ fn acting(sub: &str, args: &[&str]) -> Option<&'static str> {
         "handoff" if has("--close") || has("--auto-close") => Some("ends a session after the handoff"),
         "handoff" if has("--session") => Some("hands off a session other than this one"),
         "handoff" if args.first() == Some(&"close") => Some("ends a session"),
+        "handoff" if args.first() == Some(&"resume") && names_account(args) => Some("starts a session on another saved Claude account"),
         "update" if !has("--check") => Some("installs or changes jazari updates"),
         "prompt" if matches!(args.first(), Some(&("rm" | "restore"))) => Some("deletes or restores a saved prompt"),
         "pause" | "resume" => Some("pauses or resumes what jazari does on its own"),
@@ -1328,6 +1339,14 @@ jazari watch system --wait >/dev/null 2>&1; cargo test --locked probe_tmp -- --n
         }
         // `jazari build resume` checks its caller itself (SELF_CHECKED), as before.
         assert!(!asks("jazari build resume"));
+    }
+
+    #[test]
+    fn resuming_a_handoff_on_another_account_asks() {
+        for cmd in ["jazari resume 1 --account work", "jazari resume --account=work", "/opt/jazari resume 1 --no-pick --account work", "jazari build handoff resume 1 --account work", "jazari handoff resume 1 --account=work"] {
+            assert!(asks(cmd), "{cmd}");
+        }
+        assert!(!asks("jazari build handoff resume 1"));
     }
 
     #[test]

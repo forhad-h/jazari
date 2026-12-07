@@ -580,6 +580,18 @@ fn account_token(id: &str, tokens: &[crate::jazari::accounts::ClaudeToken], get:
     Ok((t.name.clone(), token))
 }
 
+/// Whether this caller can start a session on the saved account `id`. The founder's terminal can
+/// use any saved account with "use" on. Any other caller, such as a session or a script that a
+/// session runs, can use only the account that jazari picks itself before a reset (`usable`, from
+/// [`crate::jazari::usable_other_account`]). That account needs automatic switching on, and its own
+/// usage window and caps must not stop work.
+fn may_use_account(founder: bool, id: &str, usable: &dyn Fn() -> Option<String>) -> anyhow::Result<()> {
+    if founder || usable().as_deref() == Some(id) {
+        return Ok(());
+    }
+    bail!("only your own terminal can start a session on the Claude account {id:?} now. From a session, jazari uses another account only when automatic switching is on and that account's own usage allows work")
+}
+
 fn resume(id: &str, no_pick: bool, account: Option<&str>) -> anyhow::Result<()> {
     use crate::handoff_pick::Pick;
     let r = load(&dir(), id)?;
@@ -592,6 +604,8 @@ fn resume(id: &str, no_pick: bool, account: Option<&str>) -> anyhow::Result<()> 
     }
     let token = match account {
         Some(a) => {
+            let founder = caller().is_none();
+            may_use_account(founder, a, &|| crate::jazari::usable_other_account().map(|u| u.id))?;
             let accounts = crate::jazari::accounts::claude_tokens(&crate::jazari::accounts::settings());
             let (name, token) = account_token(a, &accounts, &crate::jazari::secrets::get)?;
             println!("This session runs on the Claude account {name}.");
@@ -747,6 +761,16 @@ pub fn context_note(pct: f64, exe: &str, close: bool, block: Option<u32>) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_founder_names_any_account_and_a_session_only_the_one_jazari_picks() {
+        let picks = |id: Option<&'static str>| move || id.map(String::from);
+        assert!(may_use_account(true, "work", &picks(None)).is_ok(), "the founder's terminal");
+        assert!(may_use_account(false, "work", &picks(Some("work"))).is_ok(), "auto-switch on and the account's usage allows work");
+        let e = may_use_account(false, "work", &picks(None)).unwrap_err().to_string();
+        assert!(e.contains("only your own terminal"), "auto-switch off, or the account's usage stops work: {e}");
+        assert!(may_use_account(false, "work", &picks(Some("home"))).is_err(), "jazari would pick another account");
+    }
 
     #[test]
     fn a_session_starts_only_on_a_saved_account_with_use_on_and_a_stored_token() {
