@@ -240,9 +240,19 @@ fn session_pct(raw: &Value, id: &str) -> Option<f64> {
 /// How full the context of session `id` is, in percent of the auto-compact point, from its status
 /// line report or its transcript, whichever is newer.
 pub fn pct_of(id: &str, transcript: Option<&Path>) -> Option<f64> {
+    Some(context_of(id, transcript)?.used_ratio() * 100.0)
+}
+
+/// How many tokens the context of session `id` has left before the auto-compact point, from the
+/// same sources as [`pct_of`].
+pub fn left_of(id: &str, transcript: Option<&Path>) -> Option<u64> {
+    Some(context_of(id, transcript)?.left())
+}
+
+fn context_of(id: &str, transcript: Option<&Path>) -> Option<ContextInfo> {
     let snapshot = crate::statusline::load(&crate::statusline::status_dir().join(format!("{id}.json")));
     let tail = transcript.and_then(last_context);
-    Some(fresher_context(snapshot.as_ref(), tail.as_ref())?.used_ratio() * 100.0)
+    fresher_context(snapshot.as_ref(), tail.as_ref())
 }
 
 // ---------- the block before auto-compact ----------

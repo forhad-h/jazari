@@ -1,15 +1,20 @@
 //! The usage limit guard, and `jazari watch usage-guard`. Claude's 5-hour and 7-day usage limits
 //! belong to the account, not to one session, so the guard hook reads the newest limits that any
-//! session's status line reported. Near the limit it tells each session once to write a handoff.
-//! At the block level it refuses heavy work (builds, test runs, installs, containers, new subagents,
-//! web research, background jobs) and lets small steps go on. When only the handoff reserve is left,
-//! it refuses every tool call except reading, searching and the handoff, as the context block does.
+//! session's status line reported.
 //!
-//! A session that the warning or the final refusal stopped is logged as stopped at the limit
-//! ([`STOP_EVENT`]). Once that window has reset and the usage is low again, the background watcher
-//! wakes the session if it still waits at its prompt, and the guard hook hands it a note to go on
-//! (see [`resume_note`]). A reset that the user starts on claude.ai counts as soon as a newer
-//! reading shows the drop.
+//! Near the limit, the guard tells each session once that it can keep working. Only a session
+//! whose own context is nearly full ([`handoff_left`] tokens left or less) is asked to write a
+//! handoff, and only when heavy work is left. At the block level the guard refuses heavy work
+//! (builds, test runs, installs, containers, new subagents, web research, background jobs), and
+//! small steps go on. When only the handoff reserve is left, it refuses every tool call except
+//! reading, searching and the handoff, so that a session that needs a handoff can still write it.
+//!
+//! A session that stops because of the limit is logged as stopped ([`STOP_EVENT`], with its
+//! [`Cause`]). After that window has reset and the usage is low again, the background watcher wakes
+//! the session if it still waits at its prompt, and the session goes on in place (see
+//! [`resume_note`]). A session that only got the note and then finished its work is not logged, so
+//! it is not woken. A reset that the user starts on claude.ai counts as soon as a newer reading
+//! shows the drop.
 
 use crate::model::{RateWindow, StatusSnapshot};
 use crate::report::Format;
@@ -19,8 +24,8 @@ use std::path::{Path, PathBuf};
 
 #[derive(Args)]
 pub struct UsageGuardArgs {
-    /// Tell each session once to write a handoff when a usage window reaches this percent. A
-    /// percent, or `off`.
+    /// Tell each session once that the usage limit is near when a usage window reaches this
+    /// percent. A percent, or `off`.
     #[arg(long)]
     warn: Option<String>,
     /// Refuse heavy work (builds, test runs, installs, containers, new subagents, web research)
@@ -32,6 +37,10 @@ pub struct UsageGuardArgs {
     /// tool call except reading, searching and the handoff is refused.
     #[arg(long, value_name = "POINTS")]
     reserve: Option<u32>,
+    /// Near the usage limit, ask a session for a handoff only when its context has this many
+    /// tokens left or fewer, and heavy work is left.
+    #[arg(long, value_name = "TOKENS")]
+    handoff_left: Option<u64>,
     /// Wake a session that stopped at the usage limit once the window has reset and the usage is
     /// low again: `on` or `off`.
     #[arg(long, value_parser = ["on", "off"])]
@@ -49,7 +58,7 @@ pub fn run(a: UsageGuardArgs) -> anyhow::Result<()> {
         println!("{}", crate::after_reset::cancel(&session)?);
         return Ok(());
     }
-    if a.warn.is_some() || a.block.is_some() || a.reserve.is_some() || a.resume.is_some() {
+    if a.warn.is_some() || a.block.is_some() || a.reserve.is_some() || a.handoff_left.is_some() || a.resume.is_some() {
         if let Some(warn) = a.warn {
             let pct = parse_pct(&warn)?;
             crate::settings::set_usage_warning(pct)?;
@@ -64,6 +73,11 @@ pub fn run(a: UsageGuardArgs) -> anyhow::Result<()> {
             anyhow::ensure!(points <= 50, "expected a reserve from 0 to 50 points, got {points}");
             crate::settings::set_usage_reserve(points)?;
             println!("{}", reserve_label(points));
+        }
+        if let Some(tokens) = a.handoff_left {
+            anyhow::ensure!(tokens <= 2_000_000, "expected at most 2000000 tokens, got {tokens}");
+            crate::settings::set(HANDOFF_LEFT_KEY, json!(tokens))?;
+            println!("{}", handoff_left_label(tokens));
         }
         if let Some(resume) = a.resume {
             let on = resume == "on";
@@ -91,7 +105,7 @@ pub fn run(a: UsageGuardArgs) -> anyhow::Result<()> {
                 Some(Stage::Hold(_)) => "no_heavy_work",
                 None => "open",
             };
-            let out = json!({ "windows": list, "warn_pct": warn, "block_pct": block, "reserve_points": reserve, "stage": stage, "resume": resume });
+            let out = json!({ "windows": list, "warn_pct": warn, "block_pct": block, "reserve_points": reserve, "handoff_left_tokens": handoff_left(), "stage": stage, "resume": resume });
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
         _ => {
@@ -111,6 +125,7 @@ pub fn run(a: UsageGuardArgs) -> anyhow::Result<()> {
             println!("{}", warning_label(warn));
             println!("{}", block_label(block));
             println!("{}", reserve_label(reserve));
+            println!("{}", handoff_left_label(handoff_left()));
             println!("{}", resume_label(resume));
         }
     }
@@ -128,8 +143,8 @@ fn parse_pct(text: &str) -> anyhow::Result<Option<u32>> {
 
 fn warning_label(pct: Option<u32>) -> String {
     match pct {
-        Some(p) => format!("Usage limit warning at {p}% of the 5-hour or 7-day window (`jazari watch usage-guard --warn <pct|off>`)."),
-        None => "Usage limit warning is off (`jazari watch usage-guard --warn 90` turns it on).".into(),
+        Some(p) => format!("Usage limit note at {p}% of the 5-hour or 7-day window: sessions keep working (`jazari watch usage-guard --warn <pct|off>`)."),
+        None => "Usage limit note is off (`jazari watch usage-guard --warn 90` turns it on).".into(),
     }
 }
 
@@ -148,12 +163,44 @@ fn reserve_label(points: u32) -> String {
     )
 }
 
+fn handoff_left_label(tokens: u64) -> String {
+    format!(
+        "Handoff near the limit: only for a session with {} tokens of context left or fewer, and only when heavy work is left (`jazari watch usage-guard --handoff-left <tokens>`).",
+        thousands(tokens)
+    )
+}
+
 fn resume_label(on: bool) -> String {
     if on {
-        "Resume after the reset is on: once the window has reset and the usage is low again, a session that stopped at the limit goes on, or a fresh session starts from its handoff when its context is at the handoff warning (`jazari watch usage-guard --resume off`; `--cancel <session>` for one session).".into()
+        "Resume after the reset is on: after the window has reset and the usage is low again, a session that stopped at the limit goes on in place, or a fresh session starts from its handoff when its context was nearly full (`jazari watch usage-guard --resume off`; `--cancel <session>` for one session).".into()
     } else {
         "Resume after the reset is off (`jazari watch usage-guard --resume on` turns it on).".into()
     }
+}
+
+/// The settings key of [`handoff_left`].
+const HANDOFF_LEFT_KEY: &str = "usage_handoff_left";
+/// The default of [`handoff_left`]: a session with this much context left can still do a lot of
+/// work after the reset in place.
+pub const DEFAULT_HANDOFF_LEFT: u64 = 200_000;
+
+/// Near the usage limit, a session is asked for a handoff only when its context has this many
+/// tokens left or fewer. A session with more context left goes on in place after the reset.
+pub fn handoff_left() -> u64 {
+    crate::settings::get(HANDOFF_LEFT_KEY).and_then(|v| v.as_u64()).unwrap_or(DEFAULT_HANDOFF_LEFT)
+}
+
+/// 200000 as "200,000".
+fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// One of the two usage windows.
@@ -587,26 +634,38 @@ fn decide_warn(windows: &[Window], level: u32, marker: &str) -> (Option<Window>,
     (fresh.then(|| over(windows, level)).flatten(), keep)
 }
 
-fn warn_note(w: &Window, exe: &str, block: Option<u32>) -> String {
+/// "about 150k tokens".
+fn tokens_text(left: u64) -> String {
+    format!("about {}k tokens", left / 1000)
+}
+
+/// The note near the limit. `low` is the context left of a session whose context is nearly full.
+fn warn_note(w: &Window, exe: &str, block: Option<u32>, low: Option<u64>) -> String {
     let jazari = crate::terminal::sh_quote(exe);
-    let blocks = match block {
+    let hold = match block {
         Some(b) => format!(
-            " At {b}% jazari refuses heavy work ({HEAVY_WORK}), and close to 100% every tool call except reading, \
-             searching and the handoff."
+            " From {b}% jazari holds heavy work ({HEAVY_WORK}) until the reset. Small steps still work then: \
+             reading, searching, editing files, git and short shell commands."
         ),
         None => String::new(),
     };
-    format!(
-        "[jazari] The Claude usage limit is at {:.0}% ({}{}). Finish the current step and write a handoff now, \
-         so the work can continue after the reset or on another account. Write a handoff prompt that a fresh \
-         session can start from with no other context (the goal; what is done; what is left, with the next step \
-         first; decisions and why; files changed; dead ends; how to check the work), and run \
-         `{jazari} build handoff --no-launch <<'EOF'` with the prompt, ending with `EOF`. It saves the handoff \
-         and prints the command that starts it later. Then tell the user where the work stands.{blocks}",
-        w.used_pct,
-        w.kind.label(),
-        resets(w),
-    )
+    let head = format!("[jazari] The Claude usage limit is at {:.0}% ({}{}).", w.used_pct, w.kind.label(), resets(w));
+    match low {
+        None => format!(
+            "{head} Keep working on your task. Do not stop and do not write a handoff because of the limit.{hold} \
+             If the limit stops this session, jazari wakes it after the reset, and it goes on here."
+        ),
+        Some(left) => format!(
+            "{head} This session's context also has only {} left. If heavy work is left ({HEAVY_WORK}), \
+             write a handoff now, so that a fresh session can do that work after the reset: write a handoff \
+             prompt that a fresh session can start from with no other context (the goal; what is done; what is \
+             left, with the next step first; decisions and why; files changed; dead ends; how to check the work), \
+             and run `{jazari} build handoff --no-launch <<'EOF'` with the prompt, ending with `EOF`. Then say in \
+             your last message that the work waits for the usage reset. jazari starts the fresh session after the \
+             reset. If only small steps are left, finish them here.{hold}",
+            tokens_text(left),
+        ),
+    }
 }
 
 // ---------- the block ----------
@@ -724,31 +783,51 @@ fn unquoted(cmd: &str) -> String {
     out
 }
 
-/// The handoff steps that the refusals give to the main agent.
+/// The handoff steps that the refusals give to a main agent whose context is nearly full.
 fn handoff_steps(w: &Window, exe: &str) -> String {
     let jazari = crate::terminal::sh_quote(exe);
-    let when = match w.resets_at {
-        Some(r) => format!("wait for the reset at {}", crate::model::fmt_reset(r)),
-        None => "wait for the reset".into(),
-    };
     format!(
         "1. Write a handoff prompt that a fresh session can start from with no other context: the goal; what is \
          done; what is left, with the next step first; decisions and why; files changed; dead ends; how to check \
          the work.\n\
          2. Run it as one Bash call: `{jazari} build handoff --no-launch <<'EOF'`, then the prompt, then a line \
          with only `EOF`. It saves the handoff and prints the command that starts it.\n\
-         3. Tell the user the work is saved. To go on, {when}, or switch to another Claude account (`/login`). \
-         The block ends by itself when a new reading shows the usage below the limit, also after a reset on \
-         claude.ai."
+         3. Say in your last message that the work waits for the usage reset. jazari starts a fresh session from \
+         the handoff {}.",
+        after_reset_text(w),
     )
 }
 
-/// The refusal of a heavy call past the block level, while small steps may go on.
-fn hold_reason(w: &Window, reserve: u32, block: u32, exe: &str, subagent: bool) -> String {
+/// "after the reset at 1:00pm".
+fn after_reset_text(w: &Window) -> String {
+    match w.resets_at {
+        Some(r) => format!("after the reset at {}", crate::model::fmt_reset(r)),
+        None => "after the reset".into(),
+    }
+}
+
+/// What a main agent that must stop does: with enough context it only says so, and jazari wakes it
+/// after the reset. With a nearly full context (`low`) it writes a handoff first.
+fn when_stopped(w: &Window, exe: &str, low: Option<u64>) -> String {
+    match low {
+        None => format!(
+            "jazari wakes this session {}, and it goes on here. You need no handoff for this.",
+            after_reset_text(w)
+        ),
+        Some(left) => format!(
+            "This session's context has only {} left, so write a handoff before you stop:\n{}",
+            tokens_text(left),
+            handoff_steps(w, exe)
+        ),
+    }
+}
+
+/// The refusal of a heavy call past the block level, while small steps go on.
+fn hold_reason(w: &Window, reserve: u32, block: u32, exe: &str, subagent: bool, low: Option<u64>) -> String {
     let head = format!(
-        "[jazari] Refused: the Claude usage limit is at {:.0}% ({}{}). From {block}% jazari refuses heavy work: \
-         {HEAVY_WORK}. Don't retry this call. Small steps still work: reading, searching, editing files, git and \
-         short shell commands.",
+        "[jazari] Refused: the Claude usage limit is at {:.0}% ({}{}). From {block}% jazari holds heavy work until \
+         the reset: {HEAVY_WORK}. Don't retry this call. Small steps still work: reading, searching, editing files, \
+         git and short shell commands.",
         w.used_pct,
         w.kind.label(),
         resets(w),
@@ -758,17 +837,19 @@ fn hold_reason(w: &Window, reserve: u32, block: u32, exe: &str, subagent: bool) 
     }
     let last = (block as f64).max(final_level(w, reserve));
     format!(
-        "{head} Finish the step you are on with small steps, then write the handoff. From about {last:.0}% only \
-         reading, searching and the handoff work.\n{}",
-        handoff_steps(w, exe),
+        "{head} Go on with small steps. If the rest of the work needs this call, stop and say in your last message \
+         that the work waits for the usage reset. {} From about {last:.0}% only reading, searching and the handoff \
+         work.",
+        when_stopped(w, exe, low),
     )
 }
 
 /// The refusal in the handoff reserve: only reading, searching and the handoff run.
-fn final_reason(w: &Window, exe: &str, subagent: bool) -> String {
+fn final_reason(w: &Window, exe: &str, subagent: bool, low: Option<u64>) -> String {
     let head = format!(
-        "[jazari] Refused: the Claude usage limit is at {:.0}% ({}{}), and jazari keeps the rest for writing a \
-         handoff. Only reading, searching and the handoff still work. Don't retry this call.",
+        "[jazari] Refused: the Claude usage limit is at {:.0}% ({}{}). jazari keeps the rest of the window, so \
+         that a session that must write a handoff can still do it. Only reading, searching and the handoff still \
+         work. Don't retry this call.",
         w.used_pct,
         w.kind.label(),
         resets(w),
@@ -777,9 +858,10 @@ fn final_reason(w: &Window, exe: &str, subagent: bool) -> String {
         return format!("{head} Stop now and report to the main agent what is done and what is left.");
     }
     format!(
-        "{head} Do this next:\n{}\n\
+        "{head} Stop now, and say in your last message where the work stands and that it waits for the usage \
+         reset. {}\n\
          Reading and searching files, `git status`, `git diff`, `git log` and `jazari watch status` still work.",
-        handoff_steps(w, exe),
+        when_stopped(w, exe, low),
     )
 }
 
@@ -789,59 +871,88 @@ struct Levels {
     warn: Option<u32>,
     block: Option<u32>,
     reserve: u32,
+    /// A session with this many tokens of context left or fewer is asked for a handoff.
+    handoff_left: u64,
 }
 
 /// The refusal for one tool call at this stage of the block, if any.
-fn refusal(raw: &Value, stage: Stage, levels: Levels, exe: &str) -> Option<String> {
+fn refusal(raw: &Value, stage: Stage, levels: Levels, exe: &str, low: Option<u64>) -> Option<String> {
     let subagent = crate::context::from_subagent(raw);
     match stage {
-        Stage::Final(w) => (!crate::context::allowed_while_blocked(raw, exe)).then(|| final_reason(&w, exe, subagent)),
-        Stage::Hold(w) => heavy_call(raw).then(|| hold_reason(&w, levels.reserve, levels.block.unwrap_or(0), exe, subagent)),
+        Stage::Final(w) => (!crate::context::allowed_while_blocked(raw, exe)).then(|| final_reason(&w, exe, subagent, low)),
+        Stage::Hold(w) => heavy_call(raw).then(|| hold_reason(&w, levels.reserve, levels.block.unwrap_or(0), exe, subagent, low)),
     }
 }
 
-/// The usage part of the guard hook: (note, refusal). A subagent never takes the warning, which is
+/// The usage part of the guard hook: (note, refusal). A subagent never takes the note, which is
 /// for the main agent, but its tool calls are refused past the block too, because the usage limit
 /// is the whole account's. Every failure means neither.
 pub fn hook(raw: &Value, event: &str, session: &str) -> (Option<String>, Option<String>) {
-    let levels = Levels { warn: crate::settings::usage_warning(), block: crate::settings::usage_block(), reserve: crate::settings::usage_reserve() };
-    if levels.warn.is_none() && levels.block.is_none() {
-        return (None, None);
-    }
+    let levels = Levels {
+        warn: crate::settings::usage_warning(),
+        block: crate::settings::usage_block(),
+        reserve: crate::settings::usage_reserve(),
+        handoff_left: handoff_left(),
+    };
+    let Some(lowest) = [levels.warn, levels.block].into_iter().flatten().min() else { return (None, None) };
     let now = crate::now();
     let windows = trusted(&readings(&crate::statusline::status_dir(), now, &crate::account::Filter::now()), now);
+    // The context is read only near the limit, and only for the main agent.
+    let near = windows.iter().any(|w| w.used_pct >= lowest as f64);
+    let context_left = if near && !crate::context::from_subagent(raw) {
+        crate::context::left_of(session, raw["transcript_path"].as_str().map(Path::new))
+    } else {
+        None
+    };
     let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "jazari".into());
-    let (note, refuse, stop) = guard(raw, event, session, &windows, levels, &warned_dir(), &exe);
-    if let Some(ev) = stop.and_then(|w| stop_once(&stopped_dir(), session, &w, now)) {
+    let (note, refuse, mark) = guard(raw, event, session, &windows, levels, context_left, &warned_dir(), &exe);
+    if let Some(ev) = mark.and_then(|(w, cause)| mark_stop(&stopped_dir(), session, &w, cause, now)) {
         log_event(ev);
     }
     (note, refuse)
 }
 
-/// [`hook`] with the trusted windows, the levels, the marker folder and the jazari binary given:
-/// (note, refusal, the window that stopped the main agent).
+/// [`hook`] with the trusted windows, the levels, the session's context left, the marker folder
+/// and the jazari binary given: (note, refusal, the window and the cause to mark for the main agent).
 ///
-/// The warning stops the main agent: it is told to write a handoff. So does a refusal in the
-/// handoff reserve, where nothing but the handoff can run. A heavy call refused past the block
-/// level stops nothing: small steps go on, and the session may finish its work before the reset.
-/// It would be wrong to wake it after the reset as if it waited for it. A subagent's refusal stops
-/// no session either: the main agent goes on and is warned or refused itself.
-fn guard(raw: &Value, event: &str, session: &str, windows: &[Window], levels: Levels, dir: &Path, exe: &str) -> (Option<String>, Option<String>, Option<Window>) {
+/// What is marked ([`mark_stop`]):
+/// - The note marks [`Cause::Note`]. The session goes on, so this logs no stop yet. It counts as a
+///   stop only when the session ends its turn waiting for the reset ([`turn_end_stop`]).
+/// - A heavy call refused past the block marks [`Cause::Hold`]. Small steps go on, so this logs no
+///   stop either. A turn that ends after it counts as a stop, because the work needed the call.
+/// - A refusal in the handoff reserve marks [`Cause::Reserve`] and logs the stop at once, because
+///   nothing but the handoff can run.
+///
+/// A subagent's refusal marks nothing: the main agent goes on and gets its own note or refusal.
+#[allow(clippy::too_many_arguments)]
+fn guard(
+    raw: &Value,
+    event: &str,
+    session: &str,
+    windows: &[Window],
+    levels: Levels,
+    context_left: Option<u64>,
+    dir: &Path,
+    exe: &str,
+) -> (Option<String>, Option<String>, Option<(Window, Cause)>) {
     let subagent = crate::context::from_subagent(raw);
+    let low = context_left.filter(|left| *left <= levels.handoff_left);
     let stage = levels.block.and_then(|b| stage(windows, b, levels.reserve));
     let refuse = match stage {
-        Some(s) if event == "PreToolUse" => refusal(raw, s, levels, exe),
+        Some(s) if event == "PreToolUse" => refusal(raw, s, levels, exe, low),
         _ => None,
     };
     let warned = match levels.warn {
         Some(level) if !subagent => warn_once(dir, session, windows, level),
         _ => None,
     };
-    let stop = match stage {
-        Some(Stage::Final(w)) if refuse.is_some() && !subagent => Some(w),
-        _ => warned,
+    let mark = match stage {
+        _ if subagent => None,
+        Some(Stage::Final(w)) if refuse.is_some() => Some((w, Cause::Reserve)),
+        Some(Stage::Hold(w)) if refuse.is_some() => Some((w, Cause::Hold)),
+        _ => warned.map(|w| (w, Cause::Note)),
     };
-    (warned.map(|w| warn_note(&w, exe, levels.block)), refuse, stop)
+    (warned.map(|w| warn_note(&w, exe, levels.block, low)), refuse, mark)
 }
 
 /// [`decide_warn`] with the session's marker file in `dir`.
@@ -861,8 +972,8 @@ fn warn_once(dir: &Path, session: &str, windows: &[Window], level: u32) -> Optio
 
 // ---------- the resume after the reset ----------
 
-/// Logged when the usage warning or the block stops a session's main agent, with the window
-/// that stopped it.
+/// Logged when the usage limit stops a session's main agent, with the window that stopped it and
+/// the [`Cause`].
 pub const STOP_EVENT: &str = "JazariUsageStop";
 /// Logged when jazari woke a session after the reset (`outcome` `sent`), or gave up on it:
 /// `teammate` (its lead goes on and tells it), `unreachable` (no way to wake it).
@@ -907,25 +1018,179 @@ fn log_event(ev: Value) {
     }
 }
 
-/// The stop to log, once per session and window: the refusals of one stop repeat for each tool
-/// call. A window with no reset time is not logged, as nothing could say when to go on.
-fn stop_once(dir: &Path, session: &str, w: &Window, now: f64) -> Option<Value> {
+/// Why the usage limit stopped a session, from the weakest to the strongest reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Cause {
+    /// The session got the note near the limit, then ended its turn to wait for the reset or after
+    /// it wrote a handoff.
+    Note,
+    /// A heavy call was refused past the block, then the session ended its turn.
+    Hold,
+    /// A tool call was refused in the handoff reserve.
+    Reserve,
+    /// The real usage limit ended the turn (Claude Code's `StopFailure` with `rate_limit`).
+    Limit,
+}
+
+impl Cause {
+    pub fn key(self) -> &'static str {
+        match self {
+            Cause::Note => "note",
+            Cause::Hold => "hold",
+            Cause::Reserve => "reserve",
+            Cause::Limit => "limit",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Cause> {
+        [Cause::Note, Cause::Hold, Cause::Reserve, Cause::Limit].into_iter().find(|c| c.key() == key)
+    }
+
+    /// Whether the stop is logged as soon as it is marked. A note or a hold is logged only when the
+    /// session ends its turn, because the session may go on and finish its work.
+    fn logs_at_once(self) -> bool {
+        self >= Cause::Reserve
+    }
+}
+
+/// What the session's marker in `usage-stopped/` keeps about the current window: one line
+/// `<window> <reset time> <cause> <marked at> <logged 0|1>`. A marker from before jazari kept the
+/// cause has only the first two fields: its stop was logged already.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Mark {
+    kind: Kind,
+    resets_at: f64,
+    cause: Cause,
+    at: f64,
+    logged: bool,
+}
+
+impl Mark {
+    fn parse(text: &str) -> Option<Mark> {
+        let mut parts = text.split_whitespace();
+        let kind = Kind::from_key(parts.next()?)?;
+        let resets_at = parts.next()?.parse::<f64>().ok()?;
+        let cause = parts.next().and_then(Cause::from_key);
+        let at = parts.next().and_then(|a| a.parse::<f64>().ok()).unwrap_or(0.0);
+        let logged = cause.is_none() || parts.next() == Some("1");
+        Some(Mark { kind, resets_at, cause: cause.unwrap_or(Cause::Note), at, logged })
+    }
+
+    fn line(&self) -> String {
+        format!("{} {} {} {} {}", self.kind.key(), self.resets_at.round(), self.cause.key(), self.at, u8::from(self.logged))
+    }
+
+    fn same_window(&self, w: &Window) -> bool {
+        self.kind == w.kind && (self.resets_at - w.resets_at.unwrap_or(0.0)).abs() < SAME_WINDOW_SECS
+    }
+
+    /// The [`STOP_EVENT`] for this mark, at `ts`.
+    fn event(&self, session: &str, ts: f64, used_pct: Option<f64>) -> Value {
+        json!({
+            "ts": ts,
+            "session_id": session,
+            "hook_event_name": STOP_EVENT,
+            "window": self.kind.key(),
+            "resets_at": self.resets_at,
+            "used_pct": used_pct,
+            "cause": self.cause.key(),
+        })
+    }
+}
+
+fn read_mark(dir: &Path, session: &str) -> Option<Mark> {
+    Mark::parse(&std::fs::read_to_string(dir.join(session)).ok()?)
+}
+
+fn write_mark(dir: &Path, session: &str, mark: &Mark) {
+    if std::fs::create_dir_all(dir).is_ok() {
+        let _ = std::fs::write(dir.join(session), mark.line());
+    }
+}
+
+/// Marks that `cause` touched the session in window `w`, and returns the stop to log now, if any.
+/// The refusals of one stop repeat for each tool call, so a window is logged once per session. A
+/// stronger cause replaces a weaker one. A window with no reset time is not marked, because nothing
+/// could say when to go on.
+fn mark_stop(dir: &Path, session: &str, w: &Window, cause: Cause, now: f64) -> Option<Value> {
     let resets_at = w.resets_at?;
-    let marker = dir.join(session);
-    if std::fs::read_to_string(&marker).is_ok_and(|m| is_warned(w, &m)) {
+    let old = read_mark(dir, session).filter(|m| m.same_window(w));
+    if old.is_some_and(|m| m.cause >= cause) {
         return None;
     }
-    if std::fs::create_dir_all(dir).is_ok() {
-        let _ = std::fs::write(&marker, marker_line(w));
+    let was_logged = old.is_some_and(|m| m.logged);
+    let mark = Mark { kind: w.kind, resets_at, cause, at: now, logged: was_logged || cause.logs_at_once() };
+    write_mark(dir, session, &mark);
+    (cause.logs_at_once() && !was_logged).then(|| mark.event(session, now, Some(w.used_pct)))
+}
+
+/// Words that show that a reply ends the turn to wait for the usage reset.
+const WAITS_WORDS: &[&str] = &["usage limit", "usage reset", "the reset", "limit reset", "handoff", "hand off", "handed off"];
+
+/// Whether the last reply of a turn says that the work waits for the usage reset.
+pub fn says_waits(reply: &str) -> bool {
+    let reply = reply.to_lowercase();
+    WAITS_WORDS.iter().any(|w| reply.contains(w))
+}
+
+/// How much earlier than the turn's end the stop is logged, so that the stop comes before the
+/// `Stop` line in the log: the session then waits on the stop.
+const BEFORE_TURN_END_SECS: f64 = 0.001;
+
+/// The stop to log when the main agent's turn ends at `ts`, if the note or a hold marked this
+/// window and the session waits for the reset now. It waits after a hold, because the work needed
+/// the refused call. After the note, it waits only when its last reply says so or it saved a
+/// handoff since the note. Otherwise it finished its work, and jazari leaves it alone.
+fn turn_end_stop_in(dir: &Path, handoffs: &Path, session: &str, reply: &str, ts: f64) -> Option<Value> {
+    let mut mark = read_mark(dir, session).filter(|m| !m.logged && m.resets_at > ts)?;
+    let waits = match mark.cause {
+        Cause::Note => says_waits(reply) || crate::after_reset::latest_handoff(handoffs, session, mark.at).is_some(),
+        _ => true,
+    };
+    if !waits {
+        return None;
     }
-    Some(json!({
-        "ts": now,
-        "session_id": session,
-        "hook_event_name": STOP_EVENT,
-        "window": w.kind.key(),
-        "resets_at": resets_at,
-        "used_pct": w.used_pct,
-    }))
+    mark.logged = true;
+    write_mark(dir, session, &mark);
+    Some(mark.event(session, ts - BEFORE_TURN_END_SECS, None))
+}
+
+/// For `jazari hook` at the main agent's `Stop` at `ts`: the stop to log before the `Stop` line.
+pub fn turn_end_stop(raw: &Value, ts: f64) -> Option<Value> {
+    if crate::context::from_subagent(raw) {
+        return None;
+    }
+    let session = raw["session_id"].as_str().filter(|id| !id.is_empty() && !id.contains(['/', '\\', '.']))?;
+    let reply = raw["last_assistant_message"].as_str().unwrap_or("");
+    turn_end_stop_in(&stopped_dir(), &crate::handoff::dir(), session, reply, ts)
+}
+
+/// The window that the real usage limit stopped: the fullest window at `level` or above, and of two
+/// equal ones the one that ends last. None below the level: then the error was not the usage limit.
+fn limit_window(windows: &[Window], level: u32) -> Option<Window> {
+    windows
+        .iter()
+        .filter(|w| w.used_pct >= level as f64)
+        .copied()
+        .max_by(|a, b| a.used_pct.total_cmp(&b.used_pct).then(a.resets_at.unwrap_or(0.0).total_cmp(&b.resets_at.unwrap_or(0.0))))
+}
+
+fn limit_stop_in(dir: &Path, session: &str, windows: &[Window], level: u32, ts: f64) -> Option<Value> {
+    let w = limit_window(windows, level)?;
+    mark_stop(dir, session, &w, Cause::Limit, ts - BEFORE_TURN_END_SECS)
+}
+
+/// For `jazari hook` at the main agent's `StopFailure` with `rate_limit` at `ts`: the stop to log
+/// before the `StopFailure` line, so that jazari wakes the session after the reset. None while the
+/// resume is off, or when no window is near the limit.
+pub fn limit_stop(raw: &Value, ts: f64) -> Option<Value> {
+    if crate::context::from_subagent(raw) || raw["error"].as_str() != Some("rate_limit") {
+        return None;
+    }
+    let session = raw["session_id"].as_str().filter(|id| !id.is_empty() && !id.contains(['/', '\\', '.']))?;
+    let level = resume_level()?;
+    let windows = windows_now();
+    limit_stop_in(&stopped_dir(), session, &windows, level, ts)
 }
 
 /// Logs what became of a stop after its reset, with the handoff that a fresh session started from.
@@ -1009,16 +1274,16 @@ fn newest_reading_for(dir: &Path, filter: &crate::account::Filter) -> Option<Sta
         .map(|(_, s)| s)
 }
 
-/// What the woken session reads. It only asks for a tool call: the note itself comes from the guard
-/// hook, as jazari's own context, like the warning.
-pub const WAKE_TEXT: &str =
-    "jazari: the Claude usage limit has reset. Run any tool call (for example `jazari watch status`) to get jazari's note on how to go on.";
+/// The prompt that wakes the session. The guard hook adds jazari's note to this prompt, as
+/// jazari's own context: [`resume_note`], or [`handoff_first_note`].
+pub const WAKE_TEXT: &str = "jazari: the Claude usage limit has reset. Go on with your work from where you stopped.";
 
-/// The note that tells a session to go on after the reset.
+/// The note that tells a session to go on in place after the reset.
 pub fn resume_note(stop: &LimitStop) -> String {
     format!(
-        "[jazari] The usage limit has reset ({}). Go on with the work from where you stopped; your handoff note \
-         has the next step. If you lead an agent team, tell your teammates to go on too.",
+        "[jazari] The usage limit has reset ({}). Go on with the work in this session, from where you stopped. \
+         You need no handoff for this. If the work is already done, say so in one line and stop. If you lead an \
+         agent team, tell your teammates to go on too.",
         stop.describe(),
     )
 }
@@ -1117,7 +1382,12 @@ mod tests {
     }
 
     fn levels(warn: Option<u32>, block: Option<u32>) -> Levels {
-        Levels { warn, block, reserve: 1 }
+        Levels { warn, block, reserve: 1, handoff_left: 200_000 }
+    }
+
+    /// [`guard`] for a session with plenty of context left.
+    fn plain(raw: &Value, event: &str, session: &str, windows: &[Window], levels: Levels, dir: &Path, exe: &str) -> (Option<String>, Option<String>, Option<(Window, Cause)>) {
+        guard(raw, event, session, windows, levels, Some(600_000), dir, exe)
     }
 
     fn pcts(windows: &[Window]) -> Vec<(Kind, f64)> {
@@ -1364,16 +1634,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let edit = json!({ "session_id": "s1", "tool_name": "Edit" });
         // The warning comes at a tool call too, not only at a prompt.
-        let (note, refuse, _) = guard(&edit, "PreToolUse", "s1", &five(92.0, NOW + 3600.0), levels(Some(90), Some(98)), &dir, "jazari");
+        let (note, refuse, _) = plain(&edit, "PreToolUse", "s1", &five(92.0, NOW + 3600.0), levels(Some(90), Some(98)), &dir, "jazari");
         assert!(note.is_some() && refuse.is_none());
         // A subagent's heavy call is refused past the block, and in the reserve every call but
         // reading. The warning stays for the main agent.
         let sub = |cmd: &str| json!({ "session_id": "s2", "agent_id": "a1", "tool_name": "Bash", "tool_input": { "command": cmd } });
-        let (note, refuse, stop) = guard(&sub("cargo test"), "PreToolUse", "s2", &five(98.0, NOW + 3600.0), levels(Some(90), Some(98)), &dir, "jazari");
+        let (note, refuse, stop) = plain(&sub("cargo test"), "PreToolUse", "s2", &five(98.0, NOW + 3600.0), levels(Some(90), Some(98)), &dir, "jazari");
         assert!(note.is_none() && stop.is_none() && refuse.is_some_and(|r| r.contains("report to the main agent") && r.contains("Small steps still work")));
-        let (_, refuse, _) = guard(&sub("jazari help --eval"), "PreToolUse", "s2", &five(98.0, NOW + 3600.0), levels(Some(90), Some(98)), &dir, "jazari");
+        let (_, refuse, _) = plain(&sub("jazari help --eval"), "PreToolUse", "s2", &five(98.0, NOW + 3600.0), levels(Some(90), Some(98)), &dir, "jazari");
         assert_eq!(refuse, None, "a small step of a subagent goes on past the block");
-        let (_, refuse, _) = guard(&sub("jazari help --eval"), "PreToolUse", "s2", &five(99.0, NOW + 3600.0), levels(Some(90), Some(98)), &dir, "jazari");
+        let (_, refuse, _) = plain(&sub("jazari help --eval"), "PreToolUse", "s2", &five(99.0, NOW + 3600.0), levels(Some(90), Some(98)), &dir, "jazari");
         assert!(refuse.is_some_and(|r| r.contains("Stop now and report to the main agent")));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1461,23 +1731,56 @@ mod tests {
         let w = five(98.0, NOW + 3600.0);
         let lv = levels(Some(90), Some(98));
         let edit = json!({ "session_id": "s1", "tool_name": "Edit", "tool_input": { "file_path": "/w/a.rs" } });
-        let (note, refuse, stop) = guard(&edit, "PreToolUse", "s1", &w, lv, &dir, "/opt/jazari");
+        let (note, refuse, mark) = plain(&edit, "PreToolUse", "s1", &w, lv, &dir, "/opt/jazari");
         assert_eq!(refuse, None, "an edit is a small step");
-        assert!(note.is_some() && stop.is_some(), "the warning comes once and logs the stop, as before");
-        assert_eq!(guard(&bash("git commit -m x"), "PreToolUse", "s1", &w, lv, &dir, "jazari").1, None);
-        let (_, refuse, stop) = guard(&bash("cargo build"), "PreToolUse", "s1", &w, lv, &dir, "/opt/jazari");
+        assert!(note.is_some() && mark.map(|m| m.1) == Some(Cause::Note), "the note comes once");
+        assert_eq!(plain(&bash("git commit -m x"), "PreToolUse", "s1", &w, lv, &dir, "jazari").1, None);
+        let (_, refuse, mark) = plain(&bash("cargo build"), "PreToolUse", "s1", &w, lv, &dir, "/opt/jazari");
         let reason = refuse.unwrap();
         assert!(reason.starts_with("[jazari] Refused: the Claude usage limit is at 98% (5-hour window, resets "), "{reason}");
-        assert!(reason.contains("From 98% jazari refuses heavy work: builds, test runs") && reason.contains("Don't retry this call"), "{reason}");
-        assert!(reason.contains("Small steps still work") && reason.contains("then write the handoff"), "{reason}");
+        assert!(reason.contains("From 98% jazari holds heavy work until the reset: builds, test runs") && reason.contains("Don't retry this call"), "{reason}");
+        assert!(reason.contains("Go on with small steps") && reason.contains("waits for the usage reset"), "{reason}");
+        assert!(reason.contains("jazari wakes this session after the reset at ") && reason.contains("You need no handoff"), "{reason}");
         assert!(reason.contains("From about 99% only reading, searching and the handoff work"), "{reason}");
-        assert!(reason.contains("`/opt/jazari build handoff --no-launch <<'EOF'`"), "{reason}");
-        assert_eq!(stop, None, "a refused heavy call is no stop");
-        let (_, refuse, stop) = guard(&bash("cargo build"), "PreToolUse", "s7", &w, levels(None, Some(98)), &dir, "jazari");
-        assert!(refuse.is_some() && stop.is_none(), "with the warning off, the hold stops nothing");
+        assert!(!reason.contains("build handoff"), "enough context: no handoff: {reason}");
+        assert_eq!(mark.map(|m| m.1), Some(Cause::Hold), "a hold is marked, and logged only at the turn's end");
+        // A session whose context is nearly full writes a handoff before it stops.
+        let (_, refuse, _) = guard(&bash("cargo build"), "PreToolUse", "s1", &w, lv, Some(150_000), &dir, "/opt/jazari");
+        let reason = refuse.unwrap();
+        assert!(reason.contains("only about 150k tokens left") && reason.contains("`/opt/jazari build handoff --no-launch <<'EOF'`"), "{reason}");
+        assert!(reason.contains("jazari starts a fresh session from the handoff after the reset at "), "{reason}");
+        // The setting decides what counts as nearly full.
+        let (_, refuse, _) = guard(&bash("cargo build"), "PreToolUse", "s1", &w, Levels { handoff_left: 100_000, ..lv }, Some(150_000), &dir, "jazari");
+        assert!(!refuse.unwrap().contains("build handoff"));
+        let (_, refuse, mark) = plain(&bash("cargo build"), "PreToolUse", "s7", &w, levels(None, Some(98)), &dir, "jazari");
+        assert!(refuse.is_some() && mark.map(|m| m.1) == Some(Cause::Hold), "with the note off, the hold is still marked");
         // In the reserve, the refusal is a stop.
-        let (_, refuse, stop) = guard(&edit, "PreToolUse", "s7", &five(99.0, NOW + 3600.0), levels(None, Some(98)), &dir, "jazari");
-        assert!(refuse.is_some_and(|r| r.contains("Only reading, searching and the handoff still work")) && stop.is_some());
+        let (_, refuse, mark) = plain(&edit, "PreToolUse", "s7", &five(99.0, NOW + 3600.0), levels(None, Some(98)), &dir, "jazari");
+        assert!(refuse.is_some_and(|r| r.contains("Only reading, searching and the handoff still work")) && mark.map(|m| m.1) == Some(Cause::Reserve));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_note_says_keep_working_and_asks_for_a_handoff_only_when_the_context_is_nearly_full() {
+        let dir = std::env::temp_dir().join(format!("jazari-usage-note-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let w = five(94.0, NOW + 3600.0);
+        let lv = levels(Some(90), Some(98));
+        let edit = json!({ "session_id": "s1", "tool_name": "Write" });
+        // A small task in a session with plenty of context: keep working.
+        let note = guard(&edit, "UserPromptSubmit", "s1", &w, lv, Some(800_000), &dir, "/opt/jazari").0.unwrap();
+        assert!(note.starts_with("[jazari] The Claude usage limit is at 94% (5-hour window, resets "), "{note}");
+        assert!(note.contains("Keep working on your task. Do not stop and do not write a handoff"), "{note}");
+        assert!(note.contains("From 98% jazari holds heavy work") && note.contains("jazari wakes it after the reset"), "{note}");
+        assert!(!note.contains("build handoff"), "{note}");
+        // The context is unknown: no handoff either.
+        assert!(!guard(&edit, "UserPromptSubmit", "s2", &w, lv, None, &dir, "jazari").0.unwrap().contains("build handoff"));
+        // The context is nearly full: a handoff, but only for heavy work.
+        let note = guard(&edit, "UserPromptSubmit", "s3", &w, lv, Some(200_000), &dir, "/opt/jazari").0.unwrap();
+        assert!(note.contains("only about 200k tokens left") && note.contains("If heavy work is left (builds, test runs"), "{note}");
+        assert!(note.contains("`/opt/jazari build handoff --no-launch <<'EOF'`") && note.contains("If only small steps are left, finish them here"), "{note}");
+        // With the block off, the note names no hold.
+        assert!(!guard(&edit, "UserPromptSubmit", "s4", &w, levels(Some(90), None), Some(800_000), &dir, "jazari").0.unwrap().contains("holds heavy work"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1510,9 +1813,9 @@ mod tests {
     #[test]
     fn the_warning_names_the_level_the_window_and_the_handoff() {
         let w = five(92.0, NOW + 3600.0)[0];
-        let note = warn_note(&w, "/opt/jazari", Some(98));
+        let note = warn_note(&w, "/opt/jazari", Some(98), Some(120_000));
         assert!(note.starts_with("[jazari] The Claude usage limit is at 92% (5-hour window, resets "), "{note}");
-        assert!(note.contains("`/opt/jazari build handoff --no-launch <<'EOF'`") && note.contains("At 98%"), "{note}");
+        assert!(note.contains("`/opt/jazari build handoff --no-launch <<'EOF'`") && note.contains("From 98%"), "{note}");
     }
 
     #[test]
@@ -1534,7 +1837,7 @@ mod tests {
 
     /// The refusal for one call at block level `block`, with the default reserve.
     fn block_decision(raw: &Value, windows: &[Window], block: u32, exe: &str) -> Option<String> {
-        stage(windows, block, 1).and_then(|s| refusal(raw, s, levels(None, Some(block)), exe))
+        stage(windows, block, 1).and_then(|s| refusal(raw, s, levels(None, Some(block)), exe, None))
     }
 
     #[test]
@@ -1544,8 +1847,11 @@ mod tests {
         let w = five(99.4, NOW + 3600.0);
         let reason = block_decision(&edit, &w, 98, "/opt/jazari").unwrap();
         assert!(reason.contains("at 99% (5-hour window, resets") && reason.contains("Don't retry this call"), "{reason}");
-        assert!(reason.contains("`/opt/jazari build handoff --no-launch <<'EOF'`") && reason.contains("wait for the reset at"), "{reason}");
-        assert!(reason.contains("another Claude account"), "{reason}");
+        assert!(reason.contains("Stop now") && reason.contains("jazari wakes this session after the reset at "), "{reason}");
+        assert!(!reason.contains("build handoff"), "enough context: no handoff: {reason}");
+        // A session whose context is nearly full still writes its handoff in the reserve.
+        let low = stage(&w, 98, 1).and_then(|s| refusal(&edit, s, levels(None, Some(98)), "/opt/jazari", Some(90_000))).unwrap();
+        assert!(low.contains("only about 90k tokens left") && low.contains("`/opt/jazari build handoff --no-launch <<'EOF'`"), "{low}");
         assert_eq!(block_decision(&edit, &five(97.9, NOW + 3600.0), 98, "jazari"), None, "below the block");
         assert_eq!(block_decision(&edit, &[], 98, "jazari"), None, "no trusted reading never blocks");
         assert_eq!(block_decision(&read, &w, 98, "jazari"), None);
@@ -1581,12 +1887,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let edit = json!({ "session_id": "s1", "tool_name": "Edit" });
         let w = five(99.5, NOW + 3600.0);
-        assert_eq!(guard(&edit, "PreToolUse", "s1", &w, levels(None, None), &dir, "jazari"), (None, None, None));
-        let (note, refuse, stop) = guard(&edit, "PreToolUse", "s1", &w, levels(Some(90), None), &dir, "jazari");
+        assert_eq!(plain(&edit, "PreToolUse", "s1", &w, levels(None, None), &dir, "jazari"), (None, None, None));
+        let (note, refuse, stop) = plain(&edit, "PreToolUse", "s1", &w, levels(Some(90), None), &dir, "jazari");
         assert!(note.is_some() && refuse.is_none() && stop.is_some(), "only the warning");
-        let (note, refuse, stop) = guard(&edit, "PreToolUse", "s2", &w, levels(None, Some(98)), &dir, "jazari");
+        let (note, refuse, stop) = plain(&edit, "PreToolUse", "s2", &w, levels(None, Some(98)), &dir, "jazari");
         assert!(note.is_none() && refuse.is_some() && stop.is_some(), "only the block");
-        let (note, refuse, _) = guard(&edit, "UserPromptSubmit", "s3", &w, levels(Some(90), Some(98)), &dir, "jazari");
+        let (note, refuse, _) = plain(&edit, "UserPromptSubmit", "s3", &w, levels(Some(90), Some(98)), &dir, "jazari");
         assert!(note.is_some() && refuse.is_none(), "a prompt is never refused");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1605,16 +1911,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let edit = json!({ "session_id": "s1", "tool_name": "Edit" });
         let w = five(99.0, NOW + 3600.0);
-        let (_, _, stop) = guard(&edit, "PreToolUse", "s1", &w, levels(Some(90), Some(98)), &dir, "jazari");
-        assert_eq!(stop.map(|s| s.kind), Some(Kind::FiveHour));
+        let (_, _, stop) = plain(&edit, "PreToolUse", "s1", &w, levels(Some(90), Some(98)), &dir, "jazari");
+        assert_eq!(stop.map(|(w, cause)| (w.kind, cause)), Some((Kind::FiveHour, Cause::Reserve)));
         // Warned already: the refusal still names the stop.
-        let (note, refuse, stop) = guard(&edit, "PreToolUse", "s1", &w, levels(Some(90), Some(98)), &dir, "jazari");
+        let (note, refuse, stop) = plain(&edit, "PreToolUse", "s1", &w, levels(Some(90), Some(98)), &dir, "jazari");
         assert!(note.is_none() && refuse.is_some() && stop.is_some());
         let sub = json!({ "session_id": "s1", "agent_id": "a1", "tool_name": "Edit" });
-        let (_, refuse, stop) = guard(&sub, "PreToolUse", "s9", &w, levels(Some(90), Some(98)), &dir, "jazari");
+        let (_, refuse, stop) = plain(&sub, "PreToolUse", "s9", &w, levels(Some(90), Some(98)), &dir, "jazari");
         assert!(refuse.is_some() && stop.is_none(), "a subagent is refused but its session is not stopped");
         // Below the levels nothing stops.
-        assert_eq!(guard(&edit, "PreToolUse", "s2", &five(50.0, NOW + 3600.0), levels(Some(90), Some(98)), &dir, "jazari").2, None);
+        assert_eq!(plain(&edit, "PreToolUse", "s2", &five(50.0, NOW + 3600.0), levels(Some(90), Some(98)), &dir, "jazari").2, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1623,15 +1929,85 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("jazari-usage-stopped-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let w = five(98.5, NOW + 3600.0)[0];
-        let ev = stop_once(&dir, "s1", &w, NOW).unwrap();
+        let ev = mark_stop(&dir, "s1", &w, Cause::Reserve, NOW).unwrap();
         assert_eq!((ev["hook_event_name"].as_str(), ev["window"].as_str(), ev["resets_at"].as_f64()), (Some(STOP_EVENT), Some("five_hour"), Some(NOW + 3600.0)));
-        assert_eq!(stop_once(&dir, "s1", &w, NOW + 5.0), None, "the next refusal of the same stop");
-        assert!(stop_once(&dir, "s2", &w, NOW).is_some(), "each session");
+        assert_eq!(ev["cause"], "reserve");
+        assert_eq!(mark_stop(&dir, "s1", &w, Cause::Reserve, NOW + 5.0), None, "the next refusal of the same stop");
+        assert_eq!(mark_stop(&dir, "s1", &w, Cause::Note, NOW + 5.0), None, "a weaker cause changes nothing");
+        assert!(mark_stop(&dir, "s2", &w, Cause::Reserve, NOW).is_some(), "each session");
         let next = five(97.0, NOW + 3600.0 + 18_000.0)[0];
-        assert!(stop_once(&dir, "s1", &next, NOW + 18_000.0).is_some(), "the next window is a new stop");
+        assert!(mark_stop(&dir, "s1", &next, Cause::Reserve, NOW + 18_000.0).is_some(), "the next window is a new stop");
         let no_reset = Window { resets_at: None, ..w };
-        assert_eq!(stop_once(&dir, "s3", &no_reset, NOW), None);
+        assert_eq!(mark_stop(&dir, "s3", &no_reset, Cause::Reserve, NOW), None);
+        // The note and a hold are only marked: the session goes on.
+        assert_eq!(mark_stop(&dir, "s4", &w, Cause::Note, NOW), None);
+        assert_eq!(mark_stop(&dir, "s4", &w, Cause::Hold, NOW + 1.0), None);
+        assert_eq!(read_mark(&dir, "s4").map(|m| (m.cause, m.logged)), Some((Cause::Hold, false)));
+        // The reserve after a hold logs the stop.
+        assert!(mark_stop(&dir, "s4", &w, Cause::Reserve, NOW + 2.0).is_some());
+        // A marker from before jazari kept the cause was logged already.
+        std::fs::write(dir.join("s5"), format!("five_hour {}", NOW + 3600.0)).unwrap();
+        assert_eq!(read_mark(&dir, "s5").map(|m| (m.cause, m.logged)), Some((Cause::Note, true)));
+        assert_eq!(mark_stop(&dir, "s5", &w, Cause::Reserve, NOW), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_turn_end_after_the_note_or_a_hold_is_a_stop_only_when_the_session_waits() {
+        let base = std::env::temp_dir().join(format!("jazari-usage-turn-end-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (dir, handoffs) = (base.join("stopped"), base.join("handoffs"));
+        std::fs::create_dir_all(&handoffs).unwrap();
+        let w = five(94.0, NOW + 3600.0)[0];
+        let end = NOW + 300.0;
+        // The note, then a reply that finished the task: no stop, so no wake after the reset.
+        mark_stop(&dir, "s1", &w, Cause::Note, NOW);
+        assert_eq!(turn_end_stop_in(&dir, &handoffs, "s1", "Created the 20 files.", end), None);
+        // The note, then a reply that waits for the reset: a stop, logged before the turn's end.
+        let ev = turn_end_stop_in(&dir, &handoffs, "s1", "The rest waits for the usage reset at 1:00pm.", end).unwrap();
+        assert_eq!((ev["cause"].as_str(), ev["hook_event_name"].as_str()), (Some("note"), Some(STOP_EVENT)));
+        assert!(ev["ts"].as_f64().unwrap() < end);
+        assert_eq!(turn_end_stop_in(&dir, &handoffs, "s1", "The usage limit is near.", end + 60.0), None, "once");
+        // The note, then a saved handoff with no word about the reset: a stop.
+        mark_stop(&dir, "s2", &w, Cause::Note, NOW);
+        let h = json!({ "id": "20261207-120000-s2", "created": NOW + 100.0, "cwd": "/w", "from_session": "s2" });
+        std::fs::write(handoffs.join("20261207-120000-s2.json"), h.to_string()).unwrap();
+        assert!(turn_end_stop_in(&dir, &handoffs, "s2", "Saved.", end).is_some());
+        // A hold: the work needed the refused call, so the turn's end is a stop.
+        mark_stop(&dir, "s3", &w, Cause::Hold, NOW);
+        assert_eq!(turn_end_stop_in(&dir, &handoffs, "s3", "Done with the edits.", end).map(|e| e["cause"].clone()), Some(json!("hold")));
+        // Nothing marked, or the window has reset since: no stop.
+        assert_eq!(turn_end_stop_in(&dir, &handoffs, "s9", "Waits for the usage reset.", end), None);
+        mark_stop(&dir, "s4", &w, Cause::Hold, NOW);
+        assert_eq!(turn_end_stop_in(&dir, &handoffs, "s4", "x", NOW + 3601.0), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_real_limit_is_a_stop_on_the_fullest_window() {
+        let dir = std::env::temp_dir().join(format!("jazari-usage-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let windows = vec![
+            Window { kind: Kind::FiveHour, used_pct: 100.0, resets_at: Some(NOW + 3600.0), at: NOW, rate: None },
+            Window { kind: Kind::SevenDay, used_pct: 93.0, resets_at: Some(NOW + 86_400.0), at: NOW, rate: None },
+        ];
+        let ev = limit_stop_in(&dir, "s1", &windows, 90, NOW).unwrap();
+        assert_eq!((ev["window"].as_str(), ev["cause"].as_str()), (Some("five_hour"), Some("limit")));
+        assert!(ev["ts"].as_f64().unwrap() < NOW, "before the StopFailure line");
+        assert_eq!(limit_stop_in(&dir, "s1", &windows, 90, NOW + 5.0), None, "the same stop again");
+        // A rate limit error with low usage is not the usage limit.
+        assert_eq!(limit_stop_in(&dir, "s2", &five(40.0, NOW + 3600.0), 90, NOW), None);
+        // After the reserve logged the stop, the real limit logs nothing new.
+        mark_stop(&dir, "s3", &windows[0], Cause::Reserve, NOW - 60.0);
+        assert_eq!(limit_stop_in(&dir, "s3", &windows, 90, NOW), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn says_waits_reads_the_last_reply() {
+        assert!(says_waits("Stopped here. The rest waits for the Usage Reset."));
+        assert!(says_waits("I wrote a handoff."));
+        assert!(!says_waits("All 20 files are created."));
     }
 
     fn stop5(resets_at: f64) -> LimitStop {
@@ -1703,7 +2079,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let stop = stop5(NOW + 3600.0);
         let note = resume_note(&stop);
-        assert!(note.starts_with("[jazari] The usage limit has reset (5-hour window, ") && note.contains("handoff note has the next step"), "{note}");
+        assert!(note.starts_with("[jazari] The usage limit has reset (5-hour window, ") && note.contains("in this session, from where you stopped"), "{note}");
+        assert!(note.contains("You need no handoff") && note.contains("already done, say so in one line"), "{note}");
         hold_note_in(&dir, "s1", &stop, None, NOW).unwrap();
         assert_eq!(take_note_in(&dir, "s1", NOW + 10.0), Some(note));
         assert_eq!(take_note_in(&dir, "s1", NOW + 20.0), None, "once");

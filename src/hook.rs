@@ -35,9 +35,19 @@ pub fn run() -> anyhow::Result<()> {
     let raw: Value = serde_json::from_str(&input)?;
     let event = trim(&raw);
 
-    let mut line = serde_json::to_vec(&event)?;
-    line.push(b'\n');
-    append(&crate::claude_data_dir(), &line)?;
+    // A turn that ends because of the usage limit: the stop goes first, so that the session waits
+    // on it after the turn's own line, and the watcher wakes it after the reset.
+    let ts = event["ts"].as_f64().unwrap_or_else(crate::now);
+    let stop = match raw.get("hook_event_name").and_then(Value::as_str) {
+        Some("Stop") => crate::usage_guard::turn_end_stop(&raw, ts),
+        Some("StopFailure") => crate::usage_guard::limit_stop(&raw, ts),
+        _ => None,
+    };
+    for ev in stop.iter().chain([&event]) {
+        let mut line = serde_json::to_vec(ev)?;
+        line.push(b'\n');
+        append(&crate::claude_data_dir(), &line)?;
+    }
 
     // Record a finished session in the usage history right away, so it is kept even if
     // the dashboard isn't opened before Claude Code deletes the transcript. Detached, so
@@ -47,7 +57,7 @@ pub fn run() -> anyhow::Result<()> {
             let _ = detached(std::process::Command::new(std::env::current_exe()?).args(["watch", "sync"])).spawn();
             after_task(&raw);
         }
-        Some("Stop") => {
+        Some("Stop") | Some("StopFailure") => {
             after_task(&raw);
             // A session that stops at the usage limit waits for the watcher to wake it after the
             // reset, so the watcher must run even if it exited or crashed since the session started.
