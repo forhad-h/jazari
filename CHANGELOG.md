@@ -69,6 +69,12 @@ GitHub release. Keep each bullet to one short line.
 - The limits text in the Build view wraps to the box width, so the reason jazari would wait is no longer cut off
 - A waiting supervisor decides again within 5 seconds when you change a cap, the plan, a saved token or a product's mode, instead of sleeping until its old wake time
 - `jazari build service install supervisor` on a loaded service waits until the old one has exited, then loads the new one, instead of failing with "Bootstrap failed: 5"; a failed load leaves no service file behind; the restart after `jazari update` uses the same steps
+- Near the usage limit, sessions keep working; the note no longer makes every session stop and write a handoff
+- jazari asks for a handoff only when a session's context has 200,000 tokens left or fewer and heavy work is left
+- `jazari watch usage-guard --handoff-left <tokens>` sets that level
+- A session that the usage limit stopped is woken after the reset and goes on in the same session, also after the real limit
+- A session that got the usage note and then finished its work is not woken after the reset
+- A background watcher from an older jazari now restarts by itself after an update, so the wake after the reset works
 
 ## 1.1.22 - 2026-12-07
 
