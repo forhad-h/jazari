@@ -832,7 +832,8 @@ Three requests ask for the strongest confirmation:
 
 At your computer, they ask for Touch ID or the password. On a computer that can't ask for Touch
 ID, they ask for the current code from your authenticator app (`jazari build totp setup` sets it
-up). Each code works once, for that one request. Without Touch ID and without the app, jazari
+up). In the build shell and in the Build view's command line, you type the code as the next line.
+Each code works once, for that one request. Without Touch ID and without the app, jazari
 refuses these three requests. In Telegram, they ask for a tap on "Run it". Stopping a session or
 pausing jazari never asks for the code.
 

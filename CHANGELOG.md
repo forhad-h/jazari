@@ -36,7 +36,7 @@ GitHub release. Keep each bullet to one short line.
 - While the supervisor is stopped, the Telegram bridge sends the waiting cards itself
 - `/lock` in Telegram (now in its "/" menu) locks Telegram control at once; only the computer can unlock it
 - A request from a session can be confirmed in Telegram only in away mode, with the authenticator code and your PIN in one message
-- Without Touch ID, stopping the supervisor while tasks wait, closing a product and an autonomous run ask for your authenticator code
+- Without Touch ID, stopping the supervisor while tasks wait, closing a product and an autonomous run ask for your authenticator code, in the dashboard and in the build shell
 - `pause-task`, `resume-task` and `close` from a session go through the same checks as the other build commands
 - The Build view lists the requests from sessions that wait for you: `y` confirms one, `n` refuses it; halted threads and Telegram confirmations show there too
 - The header says when away mode is on or Telegram control is locked, and how many session requests wait

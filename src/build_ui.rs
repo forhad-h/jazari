@@ -539,7 +539,7 @@ fn draw_reply(f: &mut Frame, area: Rect, r: &crate::build_view::ReplyBox, keys: 
     let inner = b.inner(area);
     f.render_widget(b, area);
     let style = if r.failed { Style::new().fg(Color::Red) } else { Style::new() };
-    let choices: Vec<Line> = r.buttons.iter().enumerate().map(|(i, (label, _))| Line::from(vec![Span::styled(format!("{} ", i + 1), Style::new().fg(ACCENT).bold()), Span::raw(label.clone())])).collect();
+    let choices: Vec<Line> = crate::jazari::shell::choices(&r.buttons).into_iter().enumerate().map(|(i, (label, _))| Line::from(vec![Span::styled(format!("{} ", i + 1), Style::new().fg(ACCENT).bold()), Span::raw(label.clone())])).collect();
     let [text_area, choice_area] = Layout::vertical([Constraint::Min(1), Constraint::Length(choices.len() as u16)]).areas(inner);
     r.width.set(text_area.width);
     let top = r.scroll.min(r.last_row());

@@ -13,6 +13,9 @@ use crate::jazari::intent;
 
 /// The button choice of an action that the request layer holds.
 pub const CHOICE: &str = "request";
+/// The slot in the command of a held action that waits for the authenticator code. A typed
+/// 6-digit line fills it (`shell::pick`), and no list of choices shows it.
+pub const CODE_SLOT: &str = "{code}";
 
 /// The place for one message from Telegram or the build shell.
 pub struct Remote<'a> {
@@ -70,6 +73,15 @@ impl Env for Remote<'_> {
     fn asks_presence(&self) -> bool {
         self.from != From::Telegram
     }
+    fn factor(&self) -> gate::Factor {
+        if self.from == From::Telegram { gate::Factor::Presence } else { self.ops.second_factor() }
+    }
+    fn check_code(&self, request: &str, until: f64, code: &str) -> Result<(), String> {
+        self.ops.check_code(request, until, code)
+    }
+    fn tasks_waiting(&self) -> bool {
+        self.ops.tasks_waiting()
+    }
     /// "help" alone is the list of commands. A question about the work is answered from what
     /// `/status` and `/tasks` show.
     fn help(&self, question: &str) -> String {
@@ -94,6 +106,12 @@ pub fn reply_of(turn: Turn) -> Option<Reply> {
     Some(match turn {
         Turn::Answer { text, choices } | Turn::Done { text, choices } => Reply { text, buttons: choices, failed: false },
         Turn::Ask { question, choices } => Reply { text: question, buttons: choices, failed: false },
+        // The code is typed as the next line; the hidden button holds the command it fills.
+        Turn::Confirm { what, same_as, key, ask: gate::Ask::Code, .. } => Reply {
+            text: format!("{what}? (same as {same_as})\nType the 6-digit code from your authenticator app to run it."),
+            buttons: vec![("No".into(), format!("/confirm {key} no")), ("code".into(), format!("/confirm {key} code {CODE_SLOT}"))],
+            failed: false,
+        },
         Turn::Confirm { what, same_as, key, .. } => Reply {
             text: format!("{what}? (same as {same_as})"),
             buttons: vec![("Run it".into(), format!("/confirm {key} {CHOICE}")), ("No".into(), format!("/confirm {key} no"))],
@@ -116,6 +134,18 @@ pub fn quick(text: &str, from: From, ops: &dyn Ops) -> Option<Reply> {
 /// The hook of `commands::plain`: Telegram, or the build shell from the keyboard.
 pub fn plain(text: &str, surface: Surface, ops: &dyn Ops) -> Option<Reply> {
     quick(text, if surface == Surface::Telegram { From::Telegram } else { From::Shell { tty: true } }, ops)
+}
+
+/// The authenticator code for a held action, typed in the build shell or the Build view.
+pub fn confirmed_code(held: &str, surface: Surface, ops: &dyn Ops, code: &str) -> Reply {
+    let Ok(p) = serde_json::from_str::<Pending>(held) else {
+        return Reply { text: "That choice is broken. Ask again.".into(), buttons: Vec::new(), failed: true };
+    };
+    if p.from.surface() != surface || p.from == From::Telegram {
+        return Reply { text: "That choice belongs to another chat. Ask again here.".into(), buttons: Vec::new(), failed: true };
+    }
+    let env = Remote::new(ops, p.from.clone());
+    reply_of(super::confirm_pending(p, gate::Proof::Code(code.trim().to_string()), &env)).unwrap_or_default()
 }
 
 /// A tap on "Run it" for a held action. `proof` gives the Touch ID check where the path has one;

@@ -655,6 +655,19 @@ pub trait Ops {
     fn hold(&self, held: &Held) -> anyhow::Result<String>;
     /// Takes a held message, once, while it is fresh.
     fn take(&self, key: &str) -> anyhow::Result<Option<Held>>;
+    /// What this computer can ask for at tier 2: Touch ID, else the authenticator code.
+    fn second_factor(&self) -> crate::instruct::Factor {
+        crate::instruct::Factor::Presence
+    }
+    /// Checks an authenticator code for the held request `request`, which waits until `until`.
+    fn check_code(&self, request: &str, until: f64, code: &str) -> Result<(), String> {
+        let _ = (request, until);
+        crate::request::gate::no_code(code)
+    }
+    /// Whether tasks wait in the queue, so that stopping the supervisor needs tier 2.
+    fn tasks_waiting(&self) -> bool {
+        true
+    }
     /// Starts or goes on with a discussion. With `text`, one model call answers it. Returns the
     /// reply and the ways to settle as buttons (label, command).
     fn discuss(&self, about: &About, text: Option<&str>) -> anyhow::Result<(String, Vec<(String, String)>)>;
@@ -1489,6 +1502,21 @@ impl Ops for Machine {
         classify::take(&super::open()?, key, crate::now())
     }
 
+    fn second_factor(&self) -> crate::instruct::Factor {
+        crate::instruct::factor(&crate::instruct::Env::real())
+    }
+
+    fn check_code(&self, request: &str, until: f64, code: &str) -> Result<(), String> {
+        let store = super::open().map_err(|e| format!("Couldn't open jazari's data: {e:#}"))?;
+        let secret = crate::totp::load();
+        crate::instruct::check_code(&store, secret.as_deref(), request, until, code, crate::now()).map_err(|e| format!("Couldn't check the code: {e:#}"))?
+    }
+
+    fn tasks_waiting(&self) -> bool {
+        // Without the store, assume that tasks wait: the stricter rule.
+        !matches!(super::open().and_then(|s| s.queued_all()), Ok(0))
+    }
+
     fn discuss(&self, about: &About, text: Option<&str>) -> anyhow::Result<(String, Vec<(String, String)>)> {
         let store = super::open()?;
         let llm = |system: &str, prompt: &str, schema: &str| {
@@ -1661,6 +1689,10 @@ pub(crate) mod tests {
         pub stopped: std::cell::Cell<bool>,
         /// The request in plain English that waits for a detail.
         pub draft: RefCell<Option<Draft>>,
+        /// What the place asks for at tier 2; None is Touch ID.
+        pub factor: Option<crate::instruct::Factor>,
+        /// The requests that the right code ("123456") confirmed already.
+        pub codes: RefCell<Vec<String>>,
     }
 
     impl FakeOps {
@@ -1789,6 +1821,19 @@ pub(crate) mod tests {
         }
         fn take(&self, key: &str) -> anyhow::Result<Option<Held>> {
             Ok(self.held.borrow_mut().remove(key))
+        }
+        fn second_factor(&self) -> crate::instruct::Factor {
+            self.factor.unwrap_or(crate::instruct::Factor::Presence)
+        }
+        fn check_code(&self, request: &str, _until: f64, code: &str) -> Result<(), String> {
+            if code != "123456" {
+                return Err("That code is wrong.".into());
+            }
+            if self.codes.borrow().iter().any(|r| r == request) {
+                return Err("That code was used already.".into());
+            }
+            self.codes.borrow_mut().push(request.into());
+            Ok(())
         }
         fn discuss(&self, about: &About, text: Option<&str>) -> anyhow::Result<(String, Vec<(String, String)>)> {
             self.log.borrow_mut().push(format!("discuss {about:?} {text:?}"));

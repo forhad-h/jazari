@@ -815,6 +815,10 @@ impl BuildView {
                 self.note = Some(Err("Type the number of your choice.".into()));
                 self.line.reset("");
             }
+            Pick::AskCode => {
+                self.note = Some(Err(shell::CODE_PROMPT.into()));
+                self.line.reset("");
+            }
             Pick::Button(cmd) => self.run_line(cmd, Sent { typed, buttons }),
             Pick::Other => self.run_line(typed.clone(), Sent { typed, buttons: Vec::new() }),
         }
@@ -875,8 +879,10 @@ impl BuildView {
                 r.buttons = buttons;
             }
         }
+        // A request that waits for the authenticator code: the line opens, empty, for the code.
+        let code = r.buttons.iter().any(|(_, cmd)| cmd.contains(crate::request::paths::CODE_SLOT));
         // A request in plain English that asks for a detail: the line opens again, empty, for it.
-        if self.line_plain && !r.failed && r.text.trim_end().ends_with('?') {
+        if code || (self.line_plain && !r.failed && r.text.trim_end().ends_with('?')) {
             self.line.reset("");
             self.line_open = true;
         }
@@ -903,9 +909,9 @@ impl BuildView {
             KeyCode::PageUp => r.scroll_by(-i32::from(PAGE)),
             KeyCode::Char('g') => r.scroll = 0,
             KeyCode::Char('G') => r.scroll = r.last_row(),
-            KeyCode::Char(c @ '1'..='9') if !r.buttons.is_empty() => {
+            KeyCode::Char(c @ '1'..='9') if !shell::choices(&r.buttons).is_empty() => {
                 let n = c as usize - '1' as usize;
-                if let Some((_, cmd)) = r.buttons.get(n) {
+                if let Some((_, cmd)) = shell::choices(&r.buttons).get(n) {
                     let (cmd, buttons) = (cmd.clone(), r.buttons.clone());
                     self.run_line(cmd, Sent { typed: c.to_string(), buttons });
                 }
@@ -1129,7 +1135,7 @@ impl BuildView {
         }
         if let Some(r) = &self.reply {
             let mut keys = vec![("↑↓ J/K", "scroll")];
-            if !r.buttons.is_empty() {
+            if !shell::choices(&r.buttons).is_empty() {
                 keys.push(("1-9", "choose"));
             }
             keys.extend([(":", "ask"), ("/", "command"), ("q/esc", "close")]);

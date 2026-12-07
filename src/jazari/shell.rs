@@ -185,6 +185,14 @@ pub fn run_line(line: &str, ops: &dyn Ops, presence: &dyn Fn(&str) -> Presence) 
 /// [`run_line`] for a typed line, with the reply for a computer that can't ask for Touch ID or
 /// the Mac password. The dashboard's Build view runs its command line through it.
 pub fn run_typed(line: &str, ops: &dyn Ops, presence: &dyn Fn(&str) -> Presence, no_check: &str) -> Outcome {
+    // The authenticator code for an action that the request layer held.
+    if let Some((key, code)) = code_tap(line) {
+        return Outcome::Reply(match ops.take(key) {
+            Ok(Some(h)) => paths::confirmed_code(&h.text, Surface::Terminal, ops, code),
+            Ok(None) => "That choice is too old or was already used. Ask again.".to_string().into(),
+            Err(e) => Err::<String, String>(format!("Couldn't: {e}")).into(),
+        });
+    }
     // "Run it" for an action that the request layer held: the gate asks for Touch ID here.
     if let Some(key) = request_tap(line) {
         let held = match ops.take(key) {
@@ -208,6 +216,13 @@ pub fn run_typed(line: &str, ops: &dyn Ops, presence: &dyn Fn(&str) -> Presence,
         match presence(&cmd.reason()) {
             Presence::Confirmed => {}
             Presence::Failed => return refused(super::dashboard::NOT_CONFIRMED),
+            // A tier 2 command asks for the authenticator code there, through the request layer.
+            Presence::Unavailable if cmd.requires_presence() && asks_code(&cmd, line, ops) => {
+                if let Some(r) = paths::quick(line, crate::request::From::Shell { tty: true }, ops) {
+                    return Outcome::Reply(r);
+                }
+                return refused(no_check);
+            }
             Presence::Unavailable if cmd.requires_presence() => return refused(no_check),
             // An answer is sent without the check there, and the actions log records it.
             Presence::Unavailable => return Outcome::Reply(commands::reply_without_check(cmd, ops, no_check, &crate::act::check, &crate::act::record)),
@@ -216,11 +231,22 @@ pub fn run_typed(line: &str, ops: &dyn Ops, presence: &dyn Fn(&str) -> Presence,
     Outcome::Reply(commands::reply(cmd, Surface::Terminal, ops, false))
 }
 
+/// Whether a typed command is tier 2 and this computer has the authenticator code for it.
+fn asks_code(cmd: &Command, line: &str, ops: &dyn Ops) -> bool {
+    use crate::request::{Args, gate, registry};
+    if ops.second_factor() != gate::Factor::Code {
+        return false;
+    }
+    let Some(spec) = cmd.spec().and_then(|s| registry::find(s.name)) else { return false };
+    let args: Args = [("line".to_string(), line.to_string())].into_iter().collect();
+    gate::floor(spec, &args, ops.tasks_waiting()) == gate::Tier::Two
+}
+
 /// Runs one line that came through a pipe, not from the keyboard. A Claude Code session can
 /// send such a line. So a command that pauses or resumes jazari or sets the plan is refused here,
 /// and the reply names its command line, which the command check asks the founder about.
 pub fn run_piped_line(line: &str, ops: &dyn Ops, presence: &dyn Fn(&str) -> Presence) -> Outcome {
-    if request_tap(line).is_some() {
+    if request_tap(line).is_some() || code_tap(line).is_some() {
         return Outcome::Reply(Err::<String, String>("Not done: a held request runs only when you confirm it at the keyboard.".into()).into());
     }
     // Plain text through a pipe reads only: a change gets its command line instead.
@@ -235,6 +261,9 @@ pub fn run_piped_line(line: &str, ops: &dyn Ops, presence: &dyn Fn(&str) -> Pres
     run_line(line, ops, presence)
 }
 
+/// What the shell and the Build view say when a request waits for the authenticator code.
+pub const CODE_PROMPT: &str = "Type the 6-digit code from your authenticator app.";
+
 /// The key of a "Run it" tap on an action that the request layer held: `/confirm <key> request`.
 fn request_tap(line: &str) -> Option<&str> {
     match line.split_whitespace().collect::<Vec<_>>().as_slice() {
@@ -243,12 +272,26 @@ fn request_tap(line: &str) -> Option<&str> {
     }
 }
 
+/// The authenticator code for a held action: `/confirm <key> code <6 digits>`.
+fn code_tap(line: &str) -> Option<(&str, &str)> {
+    match line.split_whitespace().collect::<Vec<_>>().as_slice() {
+        ["/confirm", key, "code", code] => Some((key, code)),
+        _ => None,
+    }
+}
+
+/// The buttons that a list of choices shows: every one but the hidden slot for a code.
+pub fn choices(buttons: &[(String, String)]) -> Vec<&(String, String)> {
+    buttons.iter().filter(|(_, cmd)| !cmd.contains(paths::CODE_SLOT)).collect()
+}
+
 /// The reply as the shell prints it: the buttons become numbered choices.
 pub fn show(r: &commands::Reply) -> String {
-    if r.buttons.is_empty() {
+    let shown = choices(&r.buttons);
+    if shown.is_empty() {
         return r.text.clone();
     }
-    let choices: Vec<String> = r.buttons.iter().enumerate().map(|(i, (label, _))| format!("{}: {label}", i + 1)).collect();
+    let choices: Vec<String> = shown.iter().enumerate().map(|(i, (label, _))| format!("{}: {label}", i + 1)).collect();
     format!("{}\n{}. Type the number.", r.text, choices.join(" · "))
 }
 
@@ -259,18 +302,31 @@ pub enum Pick {
     Button(String),
     /// A yes or a no, but the buttons have no clear No: the founder types the number.
     AskNumber,
+    /// A yes to a request that waits for the authenticator code: the founder types the code.
+    AskCode,
     /// The line picks no button: it runs as a new line.
     Other,
 }
 
 /// The button for a typed choice: its number. When the reply has two buttons and one of them is
 /// No, n or no picks that button, and y or yes picks the other one.
+/// A request that waits for the authenticator code takes a typed 6-digit line as the code.
 pub fn pick(line: &str, buttons: &[(String, String)]) -> Pick {
     let typed = line.trim().to_ascii_lowercase();
+    let code = buttons.iter().find(|(_, cmd)| cmd.contains(paths::CODE_SLOT));
+    if let Some((_, cmd)) = code {
+        if typed.len() == 6 && typed.chars().all(|c| c.is_ascii_digit()) {
+            return Pick::Button(cmd.replace(paths::CODE_SLOT, &typed));
+        }
+        if matches!(typed.as_str(), "y" | "yes") {
+            return Pick::AskCode;
+        }
+    }
+    let buttons = choices(buttons);
     let yes_no = matches!(typed.as_str(), "y" | "yes" | "n" | "no");
     let no = buttons.iter().position(|(label, cmd)| label.eq_ignore_ascii_case("no") || cmd.ends_with(" no"));
     let n = match (typed.as_str(), no) {
-        ("n" | "no", Some(no)) if buttons.len() == 2 => Some(no),
+        ("n" | "no", Some(no)) if buttons.len() == 2 || code.is_some() => Some(no),
         ("y" | "yes", Some(no)) if buttons.len() == 2 => Some(1 - no),
         _ if yes_no => return if buttons.is_empty() { Pick::Other } else { Pick::AskNumber },
         (other, _) => other.parse::<usize>().ok().and_then(|n| n.checked_sub(1)),
@@ -611,13 +667,14 @@ fn shell_loop(tx: &Sender<Msg>, rx: &Receiver<Msg>, child: &mut Option<std::proc
                         term.print("Wait: the last command is still running.");
                         false
                     } else {
-                        let line = match pick(&line, &buttons) {
-                            Pick::AskNumber => String::new(),
-                            Pick::Button(cmd) => cmd,
-                            Pick::Other => line,
+                        let (line, ask) = match pick(&line, &buttons) {
+                            Pick::AskNumber => (String::new(), "Type the number of your choice."),
+                            Pick::AskCode => (String::new(), CODE_PROMPT),
+                            Pick::Button(cmd) => (cmd, ""),
+                            Pick::Other => (line, ""),
                         };
                         if line.is_empty() {
-                            term.print("Type the number of your choice.");
+                            term.print(ask);
                             false
                         } else if commands::parse(&line, &commands::Ctx::default()) == Command::Quit {
                             true
@@ -814,6 +871,31 @@ mod tests {
         // A tap works once.
         let Outcome::Reply(r) = run_typed(&tap, &ops, &|_| Presence::Confirmed, NO_CHECK) else { panic!() };
         assert!(r.text.contains("too old or was already used"));
+    }
+
+    #[test]
+    fn without_touch_id_a_tier_two_request_takes_the_authenticator_code_as_the_next_line() {
+        let ops = FakeOps { ctx: ctx(&["shop"], Some("shop")), factor: Some(crate::instruct::Factor::Code), ..Default::default() };
+        let none = |_: &str| Presence::Unavailable;
+        for line in ["close the product shop", "/close shop"] {
+            let Outcome::Reply(r) = run_typed(line, &ops, &none, NO_CHECK) else { panic!() };
+            assert!(r.text.contains("6-digit code"), "{line}: {r:?}");
+            assert!(show(&r).ends_with("1: No. Type the number."), "only No is a numbered choice: {}", show(&r));
+            assert_eq!(pick("y", &r.buttons), Pick::AskCode);
+            let Pick::Button(wrong) = pick("000000", &r.buttons) else { panic!() };
+            let Outcome::Reply(w) = run_typed(&wrong, &ops, &none, NO_CHECK) else { panic!() };
+            assert!(w.failed && ops.log.borrow().is_empty(), "{w:?}");
+            // The held request was used by the wrong code, so ask again.
+            let Outcome::Reply(r) = run_typed(line, &ops, &none, NO_CHECK) else { panic!() };
+            let Pick::Button(right) = pick("123456", &r.buttons) else { panic!() };
+            assert!(run_piped_line(&right, &ops, &none) != Outcome::Reply("ok".to_string().into()), "never through a pipe");
+            let Outcome::Reply(done) = run_typed(&right, &ops, &none, NO_CHECK) else { panic!() };
+            assert!(!done.failed, "{line}: {done:?}");
+            assert_eq!(ops.log.borrow_mut().drain(..).collect::<Vec<_>>(), ["close shop"]);
+        }
+        // An approval keeps today's rule: no Touch ID, no approval, and no code is asked.
+        let Outcome::Reply(r) = run_typed("/approve 3", &ops, &none, NO_CHECK) else { panic!() };
+        assert_eq!(r.text, NO_CHECK);
     }
 
     #[test]
