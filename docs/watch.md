@@ -82,7 +82,8 @@ Keys while you type (the default):
   to the session list.
 - `ctrl+o` reads the selected session's last reply on the whole screen.
 - `ctrl+y` copies the session name in quotes and its id, such as `"fix login" (1234…)`.
-- `ctrl+x` stops the selected session before its next tool call. It asks first, in the field.
+- `ctrl+x` stops the selected session before its next tool call. It asks first, in the field,
+  because one key is easy to press by mistake. The typed request `stop this` runs at once.
 - `ctrl+p` and `ctrl+n` bring back your earlier and later requests.
 - `ctrl+u` clears the field, and `ctrl+w` deletes the word before the cursor.
 - `esc` clears the text. With an empty field, it moves the focus to the window.

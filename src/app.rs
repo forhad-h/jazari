@@ -1918,7 +1918,12 @@ impl App {
             && self.build.as_ref().is_some_and(|b| !b.owns_keys())
         {
             let running = self.build.as_ref().is_some_and(|b| b.supervisor_running());
-            self.send_request(if running { "stop the supervisor" } else { "start the supervisor" });
+            // A stop from one key asks y/n first; a start asks for Touch ID anyway.
+            if running {
+                self.key_action("supervisor.stop", crate::request::Args::new(), "stop the supervisor");
+            } else {
+                self.send_request("start the supervisor");
+            }
             return Action::None;
         }
         // The Build view gets every key first, so its input box can take `q` and the other letters.

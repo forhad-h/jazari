@@ -632,6 +632,15 @@ pub fn direct(action: &str, args: Args, req: &Request, env: &dyn Env) -> Turn {
     propose(spec, args, risk, true, presence, None, req, env)
 }
 
+/// Proposes one action from a single key, such as ctrl+x for "stop this session". One key press
+/// is easy to make by mistake, so the action asks first, as a guess does.
+pub fn by_key(action: &str, args: Args, req: &Request, env: &dyn Env) -> Turn {
+    let Some(spec) = registry::find(action) else { return Turn::Refused { why: "That action is not known.".into() } };
+    let risk = risk_of(spec, &args, env);
+    let presence = presence_of(spec, &args, env);
+    propose(spec, args, risk, false, presence, None, req, env)
+}
+
 /// The founder said no to a held action.
 pub fn decline(key: &str, env: &dyn Env) -> Turn {
     let _ = env.take(key);
@@ -837,7 +846,7 @@ pub(crate) mod tests {
         assert!(matches!(t, Turn::Ask { ref question, .. } if question.starts_with("Which task should I cancel?")), "{t:?}");
         let t = handle(&req("#12", From::Dashboard, View::Build), &f);
         let Turn::Confirm { ref what, ask: gate::Ask::Button, .. } = t else { panic!("{t:?}") };
-        assert_eq!(what, "Cancel task #12", "cancelling asks y/n, as `x` does for a session");
+        assert_eq!(what, "Cancel task #12", "a request that needed a question is confirmed before it runs");
         let t = handle(&req("cancel", From::Dashboard, View::Build), &f);
         assert!(matches!(t, Turn::Ask { .. }));
         assert!(matches!(handle(&req("never mind", From::Dashboard, View::Build), &f), Turn::Answer { ref text, .. } if text == "OK, I dropped that."));
@@ -871,7 +880,7 @@ pub(crate) mod tests {
         assert_eq!(f.ran(), ["close shop"]);
         // Pausing and stopping a session never ask for the code.
         assert!(!matches!(handle(&req("/pause", From::Dashboard, View::Build), &f), Turn::Confirm { ask: gate::Ask::Code, .. }));
-        let t = handle(&req("stop session 1fe6", From::Dashboard, View::List), &f);
+        let t = by_key("session.stop", Args::from([("session".to_string(), "1fe6aa00-0000".to_string())]), &req("", From::Dashboard, View::List), &f);
         assert!(matches!(t, Turn::Confirm { ask: gate::Ask::Button, .. }), "{t:?}");
         // With no Touch ID and no code, a tier 2 request is refused before anything is held.
         f.factor = Some(gate::Factor::Neither);
@@ -923,8 +932,10 @@ pub(crate) mod tests {
         let t = handle(&req("stop the supervisor", From::Dashboard, View::Build), &f);
         assert!(matches!(t, Turn::Confirm { ask: gate::Ask::Code, .. }), "{t:?}");
         f.idle = true;
+        let t = by_key("supervisor.stop", Args::new(), &req("", From::Dashboard, View::Build), &f);
+        assert!(matches!(t, Turn::Confirm { ask: gate::Ask::Button, .. }), "the S key asks y/n: {t:?}");
         let t = handle(&req("stop the supervisor", From::Dashboard, View::Build), &f);
-        assert!(matches!(t, Turn::Confirm { ask: gate::Ask::Button, .. }), "{t:?}");
+        assert!(matches!(t, Turn::Window { action: "supervisor.stop", ticket: Some(_), .. }), "typed exactly, it runs: {t:?}");
     }
 
     #[test]
@@ -945,7 +956,10 @@ pub(crate) mod tests {
     #[test]
     fn a_session_action_names_its_session_and_the_window_runs_it() {
         let f = Fake::new(&[]);
-        let t = handle(&req("stop this", From::Dashboard, View::List), &f);
+        // Typed at the computer, the stop runs at once, with no second y/n.
+        assert!(matches!(handle(&req("stop this", From::Dashboard, View::List), &f), Turn::Window { action: "session.stop", ticket: Some(_), .. }));
+        // ctrl+x asks first: one key is easy to press by mistake.
+        let t = by_key("session.stop", Args::from([("session".to_string(), "1fe6aa00-0000".to_string())]), &req("stop this", From::Dashboard, View::List), &f);
         let Turn::Confirm { ref what, ref same_as, ask: gate::Ask::Button, .. } = t else { panic!("{t:?}") };
         assert_eq!(what, "Stop 'Fix the flaky login test' before its next tool call");
         assert_eq!(same_as, "jazari watch tell 1fe6aa00 --stop");

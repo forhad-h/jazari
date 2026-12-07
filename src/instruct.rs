@@ -425,25 +425,28 @@ fn human_step(store: &Store, env: &Env, message: i64, session: &str, who: &str, 
         let m = ledger::message(store, message)?.ok_or_else(|| anyhow::anyhow!("no message M{message}"))?;
         what = format!("{what}. It runs: {}", crate::hook::truncate(&m.text, 300));
     }
-    if (env.presence)() {
-        if !ledger::gate_event_once(store, session, "dialog", now - DIALOG_SECS, now)? {
-            return refuse("jazari asked you to confirm a request from this session less than 2 minutes ago. Try again later.");
+    let presence = (env.presence)();
+    if presence {
+        // A second dialog for the same session within 2 minutes could be one that the founder
+        // confirms out of habit. So that request waits in the Build view, where the founder
+        // confirms it with `y` and Touch ID, instead of being refused.
+        if ledger::gate_event_once(store, session, "dialog", now - DIALOG_SECS, now)? {
+            if !(env.confirm)(&format!("jazari: {who} asks to {what}")) {
+                return refuse("Not confirmed, so nothing changed.");
+            }
+            if let Action::Link = req.action {
+                link_now(store, &*env.alive, message, session, "presence", now)?;
+            }
+            return Ok(go(Some(message), "presence"));
         }
-        if !(env.confirm)(&format!("jazari: {who} asks to {what}")) {
-            return refuse("Not confirmed, so nothing changed.");
-        }
-        if let Action::Link = req.action {
-            link_now(store, &*env.alive, message, session, "presence", now)?;
-        }
-        return Ok(go(Some(message), "presence"));
-    }
-    if !(env.totp)() {
+    } else if !(env.totp)() {
         return refuse(NO_SECOND_FACTOR);
     }
     let until = now + CONFIRM_SECS;
-    // Telegram gets a card only in away mode, and never for a command past the hard limits.
+    // Telegram gets a card only in away mode, with a code set up, and never for a command past
+    // the hard limits.
     let command = ledger::message(store, message)?.map(|m| m.text).unwrap_or_default();
-    let telegram = (env.telegram)() && !matches!(req.action, Action::Link) && phone_refusal(store, now)?.is_none() && phone_forbidden(&command, None).is_none();
+    let telegram = (env.telegram)() && (env.totp)() && !matches!(req.action, Action::Link) && phone_refusal(store, now)?.is_none() && phone_forbidden(&command, None).is_none();
     let card = if telegram {
         // The card has no task, so it never closes the task's own question card.
         let (text, buttons) = crate::jazari::commands::confirm_card(message, &what, &clock(until));
@@ -451,9 +454,10 @@ fn human_step(store: &Store, env: &Env, message: i64, session: &str, who: &str, 
     } else {
         None
     };
-    let detail = match card {
-        Some(c) => format!("waits for your code in Telegram (C{c}) or in the build shell, until {}", clock(until)),
-        None => format!("waits for your code in the dashboard or the build shell, until {}", clock(until)),
+    let detail = match (card, presence) {
+        (Some(c), _) => format!("waits for your code in Telegram (C{c}) or in the build shell, until {}", clock(until)),
+        (None, true) => format!("waits for you in the Build view (y and Touch ID) or `jazari build confirm {message}`, until {}", clock(until)),
+        (None, false) => format!("waits for your code in the dashboard or the build shell, until {}", clock(until)),
     };
     ledger::awaiting_confirm(store, message, &detail, until, now)?;
     if let Some(c) = card {
@@ -912,7 +916,7 @@ pub struct Founder<'a> {
     /// The action's name, such as `close` or `session.stop`.
     pub action: &'a str,
     pub tier: Tier,
-    /// The action stops work or drops something, so it asks even for the exact words.
+    /// The action stops work or drops something. In Telegram it asks even for the exact words.
     pub stops: bool,
     /// The founder typed the action's exact words or its command: no fuzzy match or model guess.
     pub sure: bool,
@@ -984,9 +988,13 @@ pub fn rule(f: &Founder) -> Ruling {
             Factor::Neither => Ruling::Refuse(NO_FACTOR_HERE.into()),
         };
     }
+    // At the computer, a request that the founder typed exactly runs at once, a stop too: a
+    // second y/n adds no safety there, because a process that can type into the dashboard can
+    // also type the y. A guess of the matcher or the model, and a single key such as ctrl+x
+    // (`request::by_key`), still ask first.
     if f.presence {
         Ruling::Confirm { tier: f.tier, ask: Ask::Presence }
-    } else if f.stops || !f.sure {
+    } else if !f.sure {
         Ruling::Confirm { tier: f.tier, ask: Ask::Button }
     } else {
         Ruling::Go(ticket(f))
@@ -1328,7 +1336,7 @@ mod tests {
     }
 
     #[test]
-    fn tier_two_asks_in_this_process_once_per_two_minutes() {
+    fn tier_two_asks_in_this_process_once_per_two_minutes_and_then_waits_in_the_build_view() {
         let m = Machine::new();
         let s = linked(&m);
         let r = Request { detail: Some("deploy: staging"), ..req(Action::Approve { task: 14 }, "/approve 14", None) };
@@ -1336,10 +1344,14 @@ mod tests {
         assert!(matches!(o, Outcome::Go { proof: ref p, .. } if p == "presence"), "{o:?}");
         assert_eq!(m.dialogs.borrow().last().unwrap(), "jazari: session jazari (3f2a91c0) asks to approve #14: deploy: staging");
         let r2 = req(Action::Retry { task: 15 }, "/retry 15", None);
-        assert!(reason(&check(&s, &m.env(), &r2).unwrap()).contains("less than 2 minutes"));
+        let Outcome::Waiting { message, card: None, .. } = check(&s, &m.env(), &r2).unwrap() else { panic!("a second request so soon waits for the founder") };
+        assert_eq!(m.dialogs.borrow().len(), 1, "no second dialog");
+        assert!(ledger::message(&s, message).unwrap().unwrap().detail.contains("Build view"));
+        assert_eq!(confirm_with_presence(&s, &m.env(), message, NOW + 5.0).unwrap().unwrap().text, "/retry 15");
         m.later(DIALOG_SECS + 1.0);
         m.pass.set(false);
-        assert!(reason(&check(&s, &m.env(), &r2).unwrap()).contains("Not confirmed"));
+        let r3 = req(Action::Retry { task: 16 }, "/retry 16", None);
+        assert!(reason(&check(&s, &m.env(), &r3).unwrap()).contains("Not confirmed"));
     }
 
     #[test]
@@ -1792,7 +1804,9 @@ mod tests {
         // Below tier 2 the code is never asked, whatever this computer has.
         assert_eq!(ask(rule(&founder(Tier::One, Factor::Code))), Ask::Presence);
         let stop = Founder { action: "session.stop", presence: false, ..founder(Tier::One, Factor::Code) };
-        assert_eq!(ask(rule(&stop)), Ask::Button);
+        assert_eq!(ask(rule(&stop)), Ask::Nothing, "typed exactly at the computer, a stop runs at once");
+        assert_eq!(ask(rule(&Founder { sure: false, ..stop })), Ask::Button, "a guess or a key asks first");
+        assert_eq!(ask(rule(&Founder { telegram: true, ..stop })), Ask::Button, "Telegram asks before it stops anything");
         // Telegram can't ask for Touch ID: a tap there, as today.
         assert_eq!(ask(rule(&Founder { telegram: true, ..founder(Tier::Two, Factor::Code) })), Ask::Button);
         // A read needs nothing.

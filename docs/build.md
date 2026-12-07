@@ -829,8 +829,11 @@ jazari understands it like this:
    for example `Add the project in /home/me/code/shop as shop? (same as /add shop /home/me/code/shop)`.
    Nothing runs until you choose "Run it". That choice asks for Touch ID or the password, like
    the command itself. Requests that only read, such as `/status` and `/tasks`, run at once. A
-   command that you typed exactly, such as `/pause 2h`, runs at once too, unless the command asks
-   for Touch ID or stops something.
+   command that you typed exactly, such as `/pause 2h` or `cancel task 12`, runs at once too,
+   unless the command asks for Touch ID. At your computer, a second y/n would add no safety,
+   because a program that can type into the dashboard can also type the y. A single key, such as
+   `ctrl+x` or `S`, still asks y/n first, because one key is easy to press by mistake. In
+   Telegram, a stop or a cancel always asks first.
 
 Three requests ask for the strongest confirmation:
 
@@ -893,8 +896,9 @@ jazari build thread task:14 [--open]                 # whether a thread is halte
 ```
 
 **Your own step.** A high-risk instruction asks for Touch ID or the password at once, in the
-command's own process. jazari shows at most one such dialog per session every 2 minutes. On a
-computer without that dialog, the request waits for you for 15 minutes:
+command's own process. jazari shows at most one such dialog per session every 2 minutes. A second
+request from the same session in that time waits for you in the Build view, where `y` confirms it
+with Touch ID. On a computer without that dialog, the request waits for you for 15 minutes:
 
 - At the computer: `jazari build inbox` in your terminal lists the waiting requests.
   `jazari build confirm <id>` confirms one with the current code from your authenticator app.

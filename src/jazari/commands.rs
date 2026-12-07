@@ -1863,7 +1863,7 @@ pub(crate) mod tests {
             let reply = run(t, Surface::Telegram);
             assert!(reply.contains("at your computer") || reply.contains("build shell"), "{t}: {reply}");
         }
-        assert!(ops.log.borrow().is_empty(), "nothing ran: {:?}", ops.log.borrow());
+        assert!(ops.log.borrow().iter().all(|l| l.starts_with("sort ")), "only the sorting call ran: {:?}", ops.log.borrow());
         assert_eq!(run("/tell abcd use staging", Surface::Telegram), HOST_ONLY);
         assert!(run("/stop abcd", Surface::Terminal).contains("jazari watch tell"));
         run("/plan", Surface::Telegram);
@@ -2004,6 +2004,49 @@ pub(crate) mod tests {
     fn action(command: &str, args: &[(&str, &str)]) -> Option<Verdict> {
         let args = args.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         Some(Verdict { kind: Kind::Action, answer: String::new(), task: None, product: None, action: Some(classify::Action { command: command.into(), args }) })
+    }
+
+    /// An instruction from Telegram never reaches a session that the founder started by hand.
+    /// `Ops`, the only thing that a Telegram command can call, has no method that reaches a
+    /// session, so each path below must end in a refusal with nothing run.
+    #[test]
+    fn telegram_never_reaches_a_normal_session_on_any_path() {
+        let ops = FakeOps { ctx: ctx(&["shop"], Some("shop")), ..Default::default() };
+        let telegram = |t: &str| reply(parse(t, &ops.ctx), Surface::Telegram, &ops, false);
+        // 1. A typed command for a session: a message or a stop.
+        for line in ["/tell 1fe6aa00 run the tests", "/stop", "/stop 1fe6aa00"] {
+            let r = telegram(line);
+            assert!(r.failed && r.text == HOST_ONLY, "{line}: {r:?}");
+        }
+        // 2. A request in plain English: a message, a stop, an interrupt, a prompt answer.
+        for text in ["tell session 1fe6aa00 run the tests", "stop this session", "interrupt session 1fe6aa00", "answer the prompt of 1fe6aa00 yes", "stop session 1fe6aa00"] {
+            let r = telegram(text);
+            assert!(r.failed && r.text == HOST_ONLY, "{text}: {r:?}");
+        }
+        // 3. The sorting call names a session action, a resume plan or a setting that sessions
+        // feel: only build commands run from it.
+        for name in ["session.message", "session.stop", "session.interrupt", "session.answer", "resume.cancel", "setting.context_block", "setting.usage_block"] {
+            *ops.verdict.borrow_mut() = action(name, &[("session", "1fe6aa00"), ("text", "hi"), ("value", "off")]);
+            let r = telegram("please do the thing with my session");
+            assert!(r.buttons.is_empty() && !r.text.contains("Run it"), "{name}: {r:?}");
+        }
+        *ops.verdict.borrow_mut() = None;
+        // 4. A held "Run it" whose command is a session command runs nothing.
+        let key = ops.hold(&Held { text: "/tell 1fe6aa00 hi".into(), product: None, task: None, at: crate::now() }).unwrap();
+        let r = telegram(&format!("/confirm {key} run"));
+        assert!(r.failed && r.text == HOST_ONLY, "{r:?}");
+        // 5. A setting, which sessions feel (the guards, the blocks, the handoff), never changes
+        // from Telegram, also as the Build chat's Run it.
+        let r = telegram("/setting context_block off");
+        assert!(r.failed && r.text.contains("only at your computer"), "{r:?}");
+        let r = crate::request::paths::plain("set the context block to off", Surface::Telegram, &ops).unwrap();
+        assert!(r.failed, "{r:?}");
+        assert!(ops.log.borrow().iter().all(|l| l.starts_with("sort ")), "only the sorting call ran: {:?}", ops.log.borrow());
+        // 6. A confirmation in Telegram of a session's own request runs only builder commands:
+        // never a link, a note or a thread, and never a session command.
+        for line in ["/link 1 2", "/note 14 hi", "/thread task:14 --open", "/tell 1fe6aa00 hi", "/stop 1fe6aa00"] {
+            assert!(crate::instruct::phone_forbidden(line, None).is_some(), "{line}");
+        }
     }
 
     #[test]

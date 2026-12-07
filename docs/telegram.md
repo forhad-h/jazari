@@ -232,6 +232,11 @@ Before anything is sent, credentials are replaced with `[redacted]`:
 
 ### Requests from your sessions, and a lost phone
 
+Telegram never acts on a Claude Code session that you started yourself. It can't send such a
+session a message, stop or interrupt it, answer its prompt or approve its request for it. It
+also can't change a setting that such a session feels, such as a guard or a block. Each of these
+gets the reply that sessions are controlled only at your computer.
+
 A Claude Code session that you linked can ask for a high-risk step, such as an approval. On a
 computer with Touch ID or the password dialog, that dialog confirms it at once. Telegram can confirm
 such a request only when all of these are true:

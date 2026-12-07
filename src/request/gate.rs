@@ -187,16 +187,18 @@ mod tests {
         }
     }
 
-    /// Today's confirmations, as the keys and commands ask for them. No ruling is weaker.
+    /// The confirmations at the computer: a key or a guess asks y/n, a request typed exactly runs
+    /// at once, and Touch ID stays where a command asks for it.
     #[test]
-    fn no_confirmation_is_weaker_than_today() {
+    fn a_key_or_a_guess_asks_and_a_typed_request_runs_at_the_computer() {
         let here = [From::Dashboard, From::Shell { tty: true }, From::Cli { tty: true }];
         for from in &here {
             let session = matches!(from, From::Dashboard | From::Cli { .. });
             if session {
-                // `x` and `X` ask y/n, even for the exact words.
+                // `x`, `X` and ctrl+x ask y/n (`request::by_key`); the typed words run at once.
                 for name in ["session.stop", "session.interrupt"] {
-                    assert!(ask_of(&ruling(name, &args(&[("session", "s1")]), from, true, false)) >= Ask::Button, "{name} {from:?}");
+                    assert!(ask_of(&ruling(name, &args(&[("session", "s1")]), from, false, false)) >= Ask::Button, "{name} {from:?}");
+                    assert_eq!(ask_of(&ruling(name, &args(&[("session", "s1")]), from, true, false)), Ask::Nothing, "{name} {from:?}");
                 }
             }
             // A command that asks for Touch ID today still does, typed or not.
@@ -206,8 +208,8 @@ mod tests {
                 let name = cmd.spec().unwrap().name;
                 assert_eq!(ask_of(&ruling(name, &args(&[("line", line)]), from, true, true)), Ask::Presence, "{line} {from:?}");
             }
-            // Cancelling a task asks first, as stopping a session does.
-            assert!(ask_of(&ruling("cancel", &args(&[("task", "12")]), from, true, false)) >= Ask::Button);
+            // Cancelling a task that you typed exactly runs at once.
+            assert_eq!(ask_of(&ruling("cancel", &args(&[("task", "12")]), from, true, false)), Ask::Nothing);
             // A guess of the matcher or the model always asks.
             assert!(ask_of(&ruling("pause", &Args::new(), from, false, false)) >= Ask::Button);
         }
@@ -249,7 +251,7 @@ mod tests {
         // A y/n needs the tap.
         let spec = registry::find("session.stop").unwrap();
         let a = args(&[("session", "s1")]);
-        let p = Proposal { action: spec, args: &a, what: "w", same_as: "s", from: &From::Dashboard, floor: Tier::One, sure: true, presence: false, factor: Factor::Presence, code: &no_code };
+        let p = Proposal { action: spec, args: &a, what: "w", same_as: "s", from: &From::Dashboard, floor: Tier::One, sure: false, presence: false, factor: Factor::Presence, code: &no_code };
         assert!(redeem(&p, Proof::Presence(false)).is_err());
         assert!(redeem(&p, Proof::Tapped).is_ok());
     }

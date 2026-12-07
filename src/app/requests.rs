@@ -82,6 +82,23 @@ impl App {
         self.send_request_with(text, Vec::new());
     }
 
+    /// A session action from a single key, such as ctrl+x: it asks y/n first, because one key is
+    /// easy to press by mistake. Without a selected session, the request asks which one.
+    fn key_request(&mut self, action: &str, text: &str) {
+        let Some(id) = self.selected_session().map(|s| s.id.clone()) else { return self.send_request(text) };
+        self.key_action(action, Args::from([("session".to_string(), id)]), text);
+    }
+
+    /// An action from a single key: it asks y/n before it runs (`request::by_key`).
+    pub(crate) fn key_action(&mut self, action: &str, args: Args, text: &str) {
+        self.help.asked(text);
+        self.bar.strip = true;
+        let req = Request { text: text.to_string(), from: From::Dashboard, place: self.request_place(), images: Vec::new() };
+        let env = self.request_env();
+        let t = request::by_key(action, args, &req, &env);
+        self.take_turn(t);
+    }
+
     /// Text with pasted images. On a session's screen, it is a message to the session, unless it
     /// starts with `:`. Elsewhere, and after `:`, it goes to the model with its images, in the
     /// conversation with jazari.
@@ -269,11 +286,11 @@ impl App {
                 Action::None
             }
             Key::Stop => {
-                self.send_request("stop this");
+                self.key_request("session.stop", "stop this");
                 Action::None
             }
             Key::Interrupt => {
-                self.send_request("interrupt this");
+                self.key_request("session.interrupt", "interrupt this");
                 Action::None
             }
             Key::Answer => {

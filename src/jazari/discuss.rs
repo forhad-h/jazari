@@ -767,6 +767,8 @@ mod tests {
             json!({"action": "setting.usage_block", "args": {"value": "lots"}, "until": ""}),
             json!({"action": "setting.nothing", "args": {"value": "on"}, "until": ""}),
             json!({"action": "approve", "args": {"task": "9"}, "until": ""}),
+            json!({"action": "session.stop", "args": {"session": "1fe6aa00"}, "until": ""}),
+            json!({"action": "session.message", "args": {"session": "1fe6aa00", "text": "hi"}, "until": ""}),
             json!({"action": "mode", "args": {"product": "other", "mode": "normal"}, "until": ""}),
             json!({"action": "setting.max_5h", "args": {"value": "80"}, "until": "soon"}),
             json!(null),
