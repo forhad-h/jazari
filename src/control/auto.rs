@@ -307,6 +307,10 @@ fn stop_if_failed(h: &dyn Hands, trigger: &Trigger, question: &str, t: &Task, r:
     }
     let text = format!("The automatic fix of #{} failed {failed} times, so jazari stopped trying.", t.id);
     record(h, trigger, question, t, Entry { action: "stop", ran: false, failed: false, result: &text, extra: json!({"failures": failed}) }, r);
+    let state = format!("stopped after {failed} failed fixes at {now:.0}");
+    if let Err(e) = crate::jazari::ledger::note_event(h.store(), super::notes::AUTO_STOPPED, &t.id.to_string(), &state, Some(&t.product), Some(t.id), &text, json!({}), now) {
+        r.notes.push(format!("jazari couldn't write the note about the stop of #{}: {e:#}", t.id));
+    }
     r.ask(format!("{text} Talk it through?"), "discuss", task_args(t.id), "the automatic fixes did not hold");
     r.stopped = Some(t.id);
     Ok(true)
@@ -899,6 +903,11 @@ mod tests {
         assert_eq!(w.updates.get(), 2);
         assert!(stopped(&w.b.store, 1, w.now.get()).unwrap());
         assert_eq!(w.audited().iter().filter(|a| a["action"] == "stop").count(), 1);
+        // The stop gives one note, and only that one reaches Telegram.
+        let notes: Vec<_> = feed::recent(&w.b.store, 50).unwrap().into_iter().filter(|e| e.kind == super::super::notes::AUTO_STOPPED).filter_map(|e| super::super::notes::from_event(&e, false)).collect();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].kind == super::super::notes::Kind::AutoStopped && notes[0].task == Some(1) && super::super::notes::pushes(&notes[0]), "{:?}", notes[0]);
+        assert!(notes[0].lines[0].contains("failed 2 times"), "{:?}", notes[0].lines);
 
         // A fix that worked but did not hold counts too: the task is stuck again the next day.
         let w = World::new("did-not-hold");
