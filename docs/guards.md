@@ -681,6 +681,16 @@ It removes caches, changes settings and updates itself. Every one of those goes 
   a tmux pane only when the pane holds that session. A session can only end itself.
 - **Limits on messages.** jazari drops control characters. It cuts a message at 2,000 characters.
   No more than 20 messages wait for one session.
+- **No loops between sessions.** A session can send the same text to the same session only once
+  per hour. One session can send at most 30 messages an hour. One session can get at most 10
+  messages an hour from other sessions. When jazari reaches a limit, it stops messages to that
+  session for an hour, and the dashboard marks the sender once. jazari finds the sender from the process tree,
+  so a session can't pass as another one. Messages from you, in a terminal or the dashboard, have
+  no such limit.
+- **Transcripts are Claude Code's.** A session asks you before it writes Claude Code's transcripts
+  (`~/.claude/projects`) or session files (`~/.claude/sessions`). jazari reads these files to check
+  that you typed an instruction. A project's `memory` folder does not count, because sessions write
+  their notes there.
 - **One cleanup at a time.** Cleanups from the dashboard, the command line and the automatic one
   share a lock.
 - **`jazari watch pause`** (`--for 30m`, `2h`, `1d`) holds everything jazari does on its own.

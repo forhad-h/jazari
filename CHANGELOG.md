@@ -8,6 +8,9 @@ GitHub release. Keep each bullet to one short line.
 - A session now asks you before it runs `jazari build approve`, `answer`, `accept`, `retry`, `task`, `idea`, `new`, `job`, `mode` or `auto-answer`
 - In the `bypassPermissions` and `dontAsk` modes, where no question would show, jazari refuses those commands from a session
 - Messages (`jazari watch tell|say`, and `jazari build answer`, `approve`, `deny`, `cancel`, `pause`, `messages`) still run at the usage limit and past the context block
+- `jazari watch tell` between sessions: the same text once an hour, at most 30 messages an hour from a session and 10 to a session
+- A session asks you before it writes Claude Code's transcripts or session files
+- While the supervisor is stopped, the Telegram bridge sends the waiting cards itself
 
 ## Unreleased
 

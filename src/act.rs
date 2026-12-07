@@ -524,14 +524,55 @@ pub fn run_actions(a: ActionsArgs) -> anyhow::Result<()> {
 pub fn hook_check(raw: &Value) -> Option<String> {
     let input = &raw["tool_input"];
     let data = [crate::data_dir()];
+    let claude = crate::claude_dir();
+    let cwd = raw["cwd"].as_str().map(Path::new);
     match raw["tool_name"].as_str()? {
-        "Bash" => command_check(input["command"].as_str()?, &data, raw["cwd"].as_str().map(Path::new)).map(|f| f.reason),
+        "Bash" => {
+            let cmd = input["command"].as_str()?;
+            command_check(cmd, &data, cwd).map(|f| f.reason).or_else(|| transcript_write(cmd, &claude, cwd).then(|| TRANSCRIPT_REASON.to_string()))
+        }
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
             let path = input["file_path"].as_str().or(input["notebook_path"].as_str())?;
-            in_data(&resolved(Path::new(path), raw["cwd"].as_str().map(Path::new)), &data)
-                .then(|| format!("[jazari] This edits jazari's own data ({path}), which only jazari writes. jazari asks you first."))
+            let target = resolved(Path::new(path), cwd);
+            if in_data(&target, &data) {
+                return Some(format!("[jazari] This edits jazari's own data ({path}), which only jazari writes. jazari asks you first."));
+            }
+            in_transcripts(&target, &claude).then(|| TRANSCRIPT_REASON.to_string())
         }
         _ => None,
+    }
+}
+
+/// Why jazari asks before a session writes Claude Code's transcripts or session files.
+const TRANSCRIPT_REASON: &str = "[jazari] This writes Claude Code's transcripts or session files, which jazari reads to check that you typed an instruction. Only Claude Code writes them. jazari asks you first.";
+
+/// Whether a resolved path is a transcript or a session file of Claude Code: anything under
+/// `~/.claude/sessions`, and anything under `~/.claude/projects` except a project's `memory`
+/// folder, which sessions write as notes.
+fn in_transcripts(target: &Path, claude: &Path) -> bool {
+    let (projects, sessions) = (claude.join("projects"), claude.join("sessions"));
+    if in_data(target, std::slice::from_ref(&sessions)) {
+        return true;
+    }
+    let under = [&projects, &resolved(&projects, None)].into_iter().find_map(|p| target.strip_prefix(p).ok());
+    under.is_some_and(|rest| !rest.components().any(|c| c.as_os_str() == "memory"))
+}
+
+/// Whether a shell command writes Claude Code's transcripts or session files (see
+/// [`in_transcripts`]), by the same rules as a write to jazari's data folder.
+fn transcript_write(cmd: &str, claude: &Path, cwd: Option<&Path>) -> bool {
+    let named = |text: &str| {
+        let t = text.replace('\\', "/");
+        t.contains(".claude/sessions") || (t.contains(".claude/projects") && !t.contains("/memory"))
+    };
+    let home = dirs::home_dir();
+    let names = |text: &str| named(text) || reaches(text, cwd, home.as_deref(), &|p| in_transcripts(p, claude));
+    match simple_commands(cmd, 0) {
+        Some(commands) => data_write(&commands, &names),
+        None => {
+            let writes = [">", "rm ", "mv ", "cp ", "tee ", "sed -i", "truncate ", "ln ", "chmod ", "dd "];
+            cmd.split_whitespace().any(|w| names(w.trim_matches(['"', '\'']))) && writes.iter().any(|w| cmd.contains(w))
+        }
     }
 }
 
@@ -631,6 +672,12 @@ fn command_check(cmd: &str, data: &[PathBuf], cwd: Option<&Path>) -> Option<Find
 /// `--flag=path` counts, other flags do not. `~/` is the home folder, and a relative path counts
 /// from `cwd`, the folder the command runs in.
 fn leads_into(w: &str, data: &[PathBuf], cwd: Option<&Path>, home: Option<&Path>) -> bool {
+    reaches(w, cwd, home, &|p| in_data(p, data))
+}
+
+/// Whether the word `w` of a command is a path that `inside` accepts once it is resolved (see
+/// [`leads_into`]).
+fn reaches(w: &str, cwd: Option<&Path>, home: Option<&Path>, inside: &dyn Fn(&Path) -> bool) -> bool {
     let value = match w.split_once('=') {
         Some((_, v)) => v,
         None if w.starts_with('-') => return false,
@@ -648,7 +695,7 @@ fn leads_into(w: &str, data: &[PathBuf], cwd: Option<&Path>, home: Option<&Path>
     if !value.contains('/') && cwd.is_none_or(|c| std::fs::symlink_metadata(c.join(value)).is_err()) {
         return false;
     }
-    in_data(&resolved(&path, cwd), data)
+    inside(&resolved(&path, cwd))
 }
 
 /// Whether a resolved path is inside one of the `data` folders, under the folder's name as given
@@ -1285,6 +1332,38 @@ jazari watch system --wait >/dev/null 2>&1; cargo test --locked probe_tmp -- --n
             "ls ~/Projects/jazari/ > files.txt",
         ] {
             assert!(!asks(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn writes_to_transcripts_and_session_files_ask_but_memory_notes_do_not() {
+        let claude = PathBuf::from("/home/me/.claude");
+        let edit = |p: &str| in_transcripts(&resolved(Path::new(p), None), &claude);
+        assert!(edit("/home/me/.claude/projects/-w-shop/3f2a.jsonl"));
+        assert!(edit("/home/me/.claude/projects/-w-shop/3f2a/subagents/agent-1.jsonl"));
+        assert!(edit("/home/me/.claude/sessions/4242.json"));
+        assert!(edit("/home/me/.claude/projects/x/../-w-shop/3f2a.jsonl"), "through ..");
+        assert!(!edit("/home/me/.claude/projects/-w-shop/memory/notes.md"), "memory notes are the session's own");
+        assert!(!edit("/home/me/.claude/settings.json"));
+        assert!(!edit("/w/shop/projects/a.jsonl"));
+        let writes = |cmd: &str| transcript_write(cmd, &claude, None);
+        for cmd in [
+            "echo '{}' >> /home/me/.claude/projects/-w-shop/3f2a.jsonl",
+            "sed -i s/a/b/ ~/.claude/projects/-w-shop/3f2a.jsonl",
+            "rm ~/.claude/sessions/4242.json",
+            "cp fake.json /home/me/.claude/sessions/4242.json",
+            "cd ~/.claude/projects/-w-shop && echo x > 3f2a.jsonl",
+        ] {
+            assert!(writes(cmd), "{cmd}");
+        }
+        for cmd in [
+            "cat ~/.claude/projects/-w-shop/3f2a.jsonl",
+            "grep human ~/.claude/projects/-w-shop/*.jsonl > /tmp/out",
+            "echo note > ~/.claude/projects/-w-shop/memory/a.md",
+            "git commit -m 'read ~/.claude/sessions'",
+            "ls ~/.claude/sessions",
+        ] {
+            assert!(!writes(cmd), "{cmd}");
         }
     }
 
