@@ -726,6 +726,17 @@ impl App {
                 });
                 Some(if wake { "Waking the supervisor." } else { "Restarting the services. This takes a few seconds." }.into())
             }
+            ("handoff.resume", Some(_)) => {
+                let tx = self.turn_tx.clone();
+                // Opening a terminal can take a moment, so it runs on a thread.
+                std::thread::spawn(move || {
+                    let _ = tx.send(match crate::handoff::resume_newest_in_terminal() {
+                        Ok(text) => Turn::Done { text, choices: Vec::new() },
+                        Err(why) => Turn::Refused { why },
+                    });
+                });
+                Some("Starting the newest handoff in a new terminal.".into())
+            }
             ("supervisor.start" | "supervisor.stop", Some(_)) => {
                 if self.view != View::Build {
                     self.open_build();

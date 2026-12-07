@@ -179,6 +179,7 @@ fn run_window(action: &str, args: &super::Args, ticket: Option<gate::Ticket>, li
             Some(s) => crate::channel::interrupt(s).map(|()| format!("Interrupted {name}.")).map_err(|e| format!("Couldn't interrupt {name}: {e:#}")),
             None => Err(format!("{name} is no longer running.")),
         },
+        "handoff.resume" => crate::handoff::resume_newest_in_terminal(),
         _ => Err("That works only in the jazari dashboard.".into()),
     }
 }
