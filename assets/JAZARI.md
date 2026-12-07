@@ -34,7 +34,7 @@ Before a build, a test run, a package install, a Docker build or pull, or a long
 jazari watch system --format json    # ok, concerns, disk, memory, swap, CPU
 ```
 
-If `ok` is false, tell the user the `concerns` and prefer smaller steps. If memory or CPU is the problem, `jazari watch system --wait` returns once there is room (or after about two minutes; run it again if needed). If the disk is the problem, `jazari watch clean --plan --format json` lists what can be freed. Its `auto_clean` and `auto_clean_tier_b` fields say what jazari removes on its own at the warning level: tier A, then tier B while the disk is still too full. When both are true, don't ask the user about tier A or tier B items: jazari removes them. For any other item, tell the user what could be freed, and the user runs the cleanup. Never delete such data yourself with `rm` or `docker`.
+If `ok` is false, tell the user the `concerns` and prefer smaller steps. If memory or CPU is the problem, `jazari watch system --wait` returns once there is room (or after about two minutes; run it again if needed). If the disk is the problem, `jazari watch clean --plan --format json` lists what can be freed. Its `auto_clean` and `auto_clean_tier_b` fields say what jazari removes on its own at the warning level: tier A, then tier B while the disk is still too full. When both are true, don't ask the user about tier A or tier B items: jazari removes them. You can run `jazari watch clean --tier-a` at once for rebuildable caches. Run any other item only with the user's agreement. Never delete such data yourself with `rm` or `docker`.
 
 ## Other sessions
 

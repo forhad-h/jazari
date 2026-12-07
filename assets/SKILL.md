@@ -159,9 +159,9 @@ the user asked you to keep going in this session.
 
 At 90% (`--block <pct|off>`), jazari refuses every tool call except reading, searching, `git
 status|diff|log`, `jazari watch context|usage-guard|status|system|say` and the handoff. Write the handoff as one
-Bash call in the form shown in the previous code block, with the quoted `'EOF'`. If the user wants this session to keep
-going here, tell the user to run `jazari watch context --allow <session>` in a terminal. It lasts
-until the next compact.
+Bash call in the form shown in the previous code block, with the quoted `'EOF'`. Only if the user told you to keep going here, run
+`"{{JAZARI_EXE}}" watch context --allow <session>`. It asks the user first, and it lasts until the
+next compact.
 
 ## The usage limit guard
 
