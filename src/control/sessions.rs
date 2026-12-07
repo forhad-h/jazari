@@ -5,8 +5,7 @@
 //! - the session card: one ask that sends one action to one session or to several sessions.
 //!   The founder confirms it with one key (y), and the gate makes one ticket for each session;
 //! - the requests that sessions wait with in the gate, as numbered asks, where "1 yes" runs the
-//!   gate's own confirmation (`instruct::confirm_with_presence`);
-//! - the notes about a prompt that waits for 2 minutes or more.
+//!   gate's own confirmation (`instruct::confirm_with_presence`).
 //!
 //! An instruction from Telegram never affects a normal session. This module keeps that rule in
 //! 3 places, besides the gate and the propose schema of a Telegram turn:
@@ -31,8 +30,6 @@ use crate::request::{Args, From, gate, registry};
 pub const AT_THE_COMPUTER: &str = "Answer this at the computer.";
 /// The most sessions on one card.
 pub const MOST: usize = 12;
-/// A prompt or a question that waits this long becomes a note on the dashboard.
-pub const NOTE_AFTER_SECS: f64 = 120.0;
 /// A part of the model's text this long or longer that a tool output also has gets a mark.
 pub const MARK_CHARS: usize = 20;
 /// The longest text that a card sends.
@@ -305,15 +302,6 @@ pub fn settle(store: &Store, env: &instruct::Env, id: i64, yes: bool, from: &Fro
         Err(t) => ledger::failed(store, id, &crate::hook::truncate(&first(t, "failed"), 200), now)?,
     }
     Ok(result.map(|t| format!("Confirmed M{id}. {}", t.trim())))
-}
-
-/// The prompts and questions of the founder's sessions that waited [`NOTE_AFTER_SECS`] or more,
-/// as dashboard notes. A note about a normal session never goes to Telegram.
-pub fn prompt_notes(rows: &[Row], now: f64) -> Vec<String> {
-    rows.iter()
-        .filter(|r| r.mine && r.open() && now - r.since >= NOTE_AFTER_SECS)
-        .filter_map(|r| r.waits_for.as_ref().map(|w| format!("'{}' has waited {} for you: {}", one_line(&r.name, 50), ago(now, r.since), one_line(w, 120))))
-        .collect()
 }
 
 // ---------- where the text of a card comes from ----------
@@ -897,13 +885,6 @@ mod tests {
         let mut none = 0;
         assert!(answer_card(&ds[0], &rows, &From::Dashboard, Factor::Presence, Proof::Tapped, &mut |_, _, _| { none += 1; String::new() }).unwrap_err().contains("2b7c0000 is no longer open"));
         assert_eq!(none, 0);
-    }
-
-    #[test]
-    fn a_prompt_that_waits_two_minutes_becomes_a_note() {
-        let rows = rows();
-        assert!(prompt_notes(&rows, 1_119.0).is_empty());
-        assert_eq!(prompt_notes(&rows, 1_120.0), ["'login fix' has waited 2m for you: permission prompt: cargo publish"]);
     }
 
     #[test]

@@ -132,6 +132,7 @@ impl Answer {
         self.done.push(Done { action: action.into(), text: one_line(result, 300) });
     }
 
+    #[cfg(test)]
     pub fn done(&self) -> &[Done] {
         &self.done
     }
