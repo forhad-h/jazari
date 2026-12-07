@@ -672,9 +672,11 @@ chat's automatic fixes are on (`chat_auto`, on by default):
    - a stop after 2 failed fixes of a task.
 2. That fix might not apply, or it did not help. Then the chat asks itself on Opus why the task is
    blocked or failed, and what would fix it. Each task gets at most one such diagnosis in each
-   state, and only while the chat's token budget has room. A task that waits for an approval gets
-   none. The answer shows as a note in the dashboard and in the chat's thread. It does not go to
-   Telegram.
+   state. A diagnosis uses at most 120,000 tokens. It starts only when the chat's budget still
+   has 100,000 tokens for your own questions after it. A task that waits for your answer to an
+   ordinary question or an approval gets none. The answer shows as a note in the dashboard and
+   in the chat's thread. When no other questions of the chat are open, its proposals become
+   numbered questions, and your yes runs them with the usual checks.
 
 jazari does not send news. News is built, merged, sleeping until a limit resets, and preferences learned. Ask with `/status`,
 `/tasks` or `/prefs`, and the supervisor's output has all of it.
