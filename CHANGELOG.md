@@ -5,6 +5,8 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- A question or approval from the team now opens with the decision, one line of why, the 5 lines that failed and numbered choices; the log, summary and brief show only on request
+- A task that keeps failing offers to allow a host that the proxy refused, and its Telegram card has no raw log
 - `jazari ask "<request>"` does what you ask in plain English, such as `jazari ask "pause the build work for 2h"`; a change asks y/N first
 - Most `jazari build` commands and some `jazari watch` commands are hidden from `--help`; they still work for one release
 - Every key works on a laptop keyboard without PgUp, PgDn, Home, End, Delete or F keys: `J`/`K` scroll boxes, `g`/`G` jump to the top or the bottom, `shift+↑↓` scrolls while you type, and `ctrl+a`, `ctrl+e` and `ctrl+d` edit a text box

@@ -311,12 +311,21 @@ Telegram. In the shell and the Build view, it asks for Touch ID or the Mac passw
 command line, use `jazari build job <job> [product]`.
 
 **What needs you.** Every message jazari sends you is a short card in Easy English:
-1. an icon and a title.
-2. what happened or what is needed.
-3. why.
-4. the options, with what each one changes.
-5. the recommendation.
-6. how to reply.
+1. the decision, as the title. For example: "Task #119 keeps failing its checks (4 tries). How should the team go on?"
+2. why the team needs you, in one line.
+3. what failed, in at most 5 lines. jazari takes them from the log: the names of the failing tests or checks,
+   the error lines, and the failing command with its exit code. Passing tests, timings and YAML blocks are left
+   out, and a repeated line shows once. When no line looks like a failure, the last 3 lines show.
+4. the choices, numbered, with the recommended choice first and what each one does.
+5. how to reply.
+
+The Build view shows a question and an approval the same way, in the task's details. The full question, the
+worker's summary and the brief stay hidden until you press `i`. The full log is always in the task's brief.
+In the Build view, `1`–`4` pick a choice and `a` types your own answer. To close the task, type `/cancel <task>`.
+A task that waits for you stays paused until you answer.
+
+When a task keeps failing and the egress proxy refused a host that is not in `team/EGRESS` yet, the first
+choice is "Allow `<host>`". Add the host to `team/EGRESS` on the base branch, then pick it. Only you can add a host.
 
 Options come as buttons. A worker that needs a decision asks this way, and you tap a button or reply with
 `/answer`. To deploy, spend money or contact real users, a worker must ask for approval with ✅ Approve and ❌ Deny
