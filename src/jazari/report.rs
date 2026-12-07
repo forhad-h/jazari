@@ -281,9 +281,37 @@ fn meaning(e: &Entry) -> String {
             format!("kept {} commit(s) of a run that did not finish on {}, at {}{files}", short("commits"), short("branch"), short("new"))
         }
         "task.kept_refused" => format!("did not keep commits of a run that did not finish: {}", short("why")),
+        "task.branch_conflict" => format!("did not start a worker: {} conflicts with {} in {}", short("branch"), short("base"), files(&d["files"])),
+        "task.restarted" => format!("started again from {} on {}; the old branch {} stays at {}", short("base"), short("branch"), short("old_branch"), short("old_head")),
+        "task.restart_failed" => format!("couldn't start again from main: {}", short("why")),
+        "task.conflict_cancelled" => format!("cancelled by the founder, because {} conflicts with main", short("branch")),
+        "task.conflict_kept" => format!("the founder keeps {} and resolves the conflict", short("branch")),
+        "task.conflict_resolved" => format!("the conflict of {} is resolved, so the task runs again", short("branch")),
+        "task.blocker_found" => "the run that looked for the blocker reached its turn limit, and its last words went to the founder".into(),
         "task.more_turns" => format!("this run got {} turns instead of {}, once, because the run before it reached its turn limit", short("turns"), short("usual")),
         other => one_line(other, 40),
     }
+}
+
+/// A list of file names from an audit entry, cut to one short line.
+fn files(v: &Value) -> String {
+    let names: Vec<&str> = v.as_array().map(Vec::as_slice).unwrap_or_default().iter().filter_map(Value::as_str).collect();
+    one_line(&names.join(", "), 160)
+}
+
+/// The last thing jazari did about a branch that conflicts with the base branch, in one line.
+fn conflict_line(f: &Facts) -> Option<String> {
+    let kinds = ["task.branch_conflict", "task.restarted", "task.restart_failed", "task.conflict_cancelled", "task.conflict_kept", "task.conflict_resolved"];
+    let e = f.entries.iter().rev().find(|e| kinds.contains(&e.kind.as_str()))?;
+    Some(match e.kind.as_str() {
+        "task.branch_conflict" => format!("{}. jazari asked you how to go on", capital(&meaning(e))),
+        _ => capital(&meaning(e)),
+    })
+}
+
+fn capital(text: &str) -> String {
+    let mut c = text.chars();
+    c.next().map(|first| first.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }
 
 fn tokens(f: &Facts) -> (i64, i64, i64) {
@@ -598,6 +626,9 @@ pub fn human_version(f: &Facts) -> String {
             add(&format!("- Branch: {}.", one_line(&f, 200)));
         }
     }
+    if let Some(line) = conflict_line(f) {
+        add(&format!("- {line}."));
+    }
     if !f.judgments.is_empty() {
         let gates: Vec<String> = f.judgments.iter().map(|j| format!("{} {}", one_line(&j.stage, 20), if j.passed { "passed" } else { "failed" })).collect();
         add(&format!("- Gates: {}.", gates.join(", ")));
@@ -773,6 +804,23 @@ mod tests {
         log("task.auto_answer", json!({ "task": 1, "question": "Which store?", "answer": "Redis" }));
         log("task.end", json!({ "task": 1, "outcome": "done", "summary": summary }));
         s
+    }
+
+    #[test]
+    fn a_branch_conflict_and_what_the_founder_chose_show_in_plain_words() {
+        let e = |kind: &str, data: Value| Entry { n: 1, ts: 0.0, kind: kind.into(), data, hash: String::new() };
+        let stop = e("task.branch_conflict", json!({"task": 2, "branch": "jazari/task-1", "base": "main", "files": ["package.json", "tsconfig.json"]}));
+        assert_eq!(meaning(&stop), "did not start a worker: jazari/task-1 conflicts with main in package.json, tsconfig.json");
+        let again = e("task.restarted", json!({"task": 2, "branch": "jazari/task-2", "old_branch": "jazari/task-1", "old_head": "abc", "base": "main"}));
+        assert_eq!(meaning(&again), "started again from main on jazari/task-2; the old branch jazari/task-1 stays at abc");
+        let store = Store::memory();
+        store.add_product("shop", "/nowhere", 0.0).unwrap();
+        let id = store.add_task(&NewTask { product: "shop", role: "backend-engineer", title: "Fix: Rate-limit login", ..Default::default() }, 0.0).unwrap();
+        let mut f = gather(&store, &NoRepo, Path::new("/nowhere"), &store.task(id).unwrap().unwrap(), 0.0).unwrap();
+        f.entries = vec![stop.clone()];
+        assert!(human_version(&f).contains("- Did not start a worker: jazari/task-1 conflicts with main in package.json, tsconfig.json. jazari asked you how to go on."), "{}", human_version(&f));
+        f.entries = vec![stop, again];
+        assert!(human_version(&f).contains("- Started again from main on jazari/task-2"));
     }
 
     #[test]

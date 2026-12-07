@@ -58,6 +58,48 @@ pub fn standing(repo: &std::path::Path, base: &str, rev: &str) -> anyhow::Result
     Ok(Standing { base: base.into(), behind, ahead, conflicts })
 }
 
+/// The most newer commits of the base branch that [`conflict`] looks at.
+const LOOKED_AT: usize = 200;
+
+/// Why a branch can't take the base branch, with what the founder needs to choose how to go on.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Conflict {
+    /// The branch's commit and the base branch's commit that were compared.
+    pub head: String,
+    pub base_head: String,
+    /// The base branch's commits that the branch does not have.
+    pub behind: usize,
+    /// The files that conflict.
+    pub files: Vec<String>,
+    /// The newer commits of the base branch that change a conflicting file, `<sha> <subject>`,
+    /// newest first.
+    pub touching: Vec<String>,
+    /// The branch's own commits, `<sha> <subject>`, newest first.
+    pub tried: Vec<String>,
+    /// The files that the branch changes.
+    pub changed: Vec<String>,
+}
+
+/// The conflict between `rev` and the base branch `base`, or None when the base branch merges
+/// into `rev` cleanly. Reads git only.
+pub fn conflict(repo: &std::path::Path, base: &str, rev: &str) -> anyhow::Result<Option<Conflict>> {
+    let s = standing(repo, base, rev)?;
+    if s.conflicts.is_empty() {
+        return Ok(None);
+    }
+    let base_head = git::head(repo, base).ok_or_else(|| anyhow::anyhow!("{base} isn't a branch of {}", repo.display()))?;
+    let head = git::head(repo, rev).ok_or_else(|| anyhow::anyhow!("{rev} isn't in {}", repo.display()))?;
+    let touching = git::log(repo, &head, &base_head)
+        .into_iter()
+        .take(LOOKED_AT)
+        .filter(|line| {
+            let sha = line.split(' ').next().unwrap_or_default();
+            git::changed_files(repo, &format!("{sha}^"), sha).iter().any(|f| s.conflicts.contains(f))
+        })
+        .collect();
+    Ok(Some(Conflict { tried: git::log(repo, &base_head, &head), changed: git::changed_files(repo, &base_head, &head), head, base_head, behind: s.behind, files: s.conflicts, touching }))
+}
+
 /// The files whose change on a branch keeps jazari from updating or retrying it on its own.
 pub const PROTECTED: [&str; 2] = [CHECKS, super::egress::FILE];
 
@@ -371,6 +413,23 @@ pub(crate) mod tests {
         let s = standing(&w.repo, "main", "jazari/task-1").unwrap();
         assert_eq!(s.flags(), vec!["behind main by 3 commits", "conflicts with main: README.md"]);
         assert!(standing(&w.repo, "main", "jazari/task-9").is_err());
+    }
+
+    #[test]
+    fn a_conflict_names_its_files_the_main_commits_that_change_them_and_what_the_branch_tried() {
+        let w = World::new("conflict");
+        w.on_branch("package.json", "{\"name\": \"task\"}\n");
+        assert_eq!(conflict(&w.repo, "main", "jazari/task-1").unwrap(), None, "a branch that is only ahead has no conflict");
+        commit(&w.repo, "docs.md", "docs\n");
+        assert_eq!(conflict(&w.repo, "main", "jazari/task-1").unwrap(), None, "a branch that is only behind has no conflict");
+        commit(&w.repo, "package.json", "{\"name\": \"main\"}\n");
+        commit(&w.repo, "other.md", "other\n");
+        let c = conflict(&w.repo, "main", "jazari/task-1").unwrap().expect("a conflict");
+        assert_eq!((c.files.clone(), c.behind, c.changed.clone()), (vec!["package.json".to_string()], 3, vec!["package.json".to_string()]));
+        assert_eq!(c.touching.len(), 1, "only the main commit that changes the file: {:?}", c.touching);
+        assert!(c.touching[0].ends_with(" package.json"), "{:?}", c.touching);
+        assert_eq!(c.tried.len(), 1);
+        assert_eq!((c.head, c.base_head), (w.head("jazari/task-1"), w.head("main")));
     }
 
     #[test]

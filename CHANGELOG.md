@@ -9,6 +9,11 @@ GitHub release. Keep each bullet to one short line.
 - The next run's prompt lists those commits and what the earlier run had not done yet
 - After a run that reached its turn limit, the next run gets half as many turns again (at most 75), once
 - After you answer "Smaller steps", the next run does one small step, skips the docs and does not read the whole project again
+- jazari no longer starts a worker on a task branch that conflicts with main. It asks you: start again from main, cancel the task, or keep the branch
+- "Start again from main" makes a new branch from main. The next run's prompt lists what the old branch tried and the main commits that change the same files
+- A task that waits for this choice counts no failed attempt and does not move to a stronger model
+- After you answer "Explain the blocker", the next run reports the cause at once. It writes no notes or docs
+- If that run reaches its turn limit before its report, its last words go to you in the question
 - A temporary setting can end `until 6pm`, `until tomorrow` or `until Friday`, in plain English and in `/setting`
 - The chat is now told the details that each action needs, so a question such as "is the queue in the right order?" gives a priority change that a yes can run
 - Ask a question in any window, such as "why is #119 blocked?". The chat reads jazari's state and answers with the cause and numbered questions

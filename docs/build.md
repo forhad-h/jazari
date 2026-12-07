@@ -718,6 +718,41 @@ section named "Smaller steps" in its prompt. It tells the worker to:
 
 A later answer with another option ends this section.
 
+**Explain the blocker.** When you answer a blocked task with **Explain the blocker**, the next run gets a new
+section in its prompt. This section tells the worker to:
+- change no code, and find why the task keeps failing.
+- write the structured result as soon as it knows the cause. The result has the status `blocked`, the cause
+  in the summary, and one exact question for you with its options.
+- not write or polish notes, docs, LEARNINGS or ROADMAP files.
+
+Such a run can reach its turn limit before it writes its result. Then jazari does not count a failed attempt.
+It sends you a question with the run's last words, because the run has usually found the cause by then.
+
+**A branch that conflicts with main.** A worker can't merge, rebase or switch branches. So a run on a
+branch that conflicts with main can never pass the merge check. Before jazari starts or retries a builder
+task on an existing branch, it compares the branch with main:
+- The branch is only behind main and merges cleanly: the task runs. The automatic fix (see "What jazari
+  tries first") can update the branch.
+- The branch conflicts with main: jazari does not start a worker. The task waits, and you get a question
+  in Telegram and in the dashboard. The question lists the conflicting files and the newer main commits that
+  change them. jazari writes an audit entry (`task.branch_conflict`) and a "main moved" note.
+
+The question has three options:
+1. **Start again from main** (recommended). jazari points the branch `jazari/task-<id>` of the task at
+   main and queues the task on it. The old branch does not change. The audit entry `task.restarted` keeps
+   the commit where each branch pointed before. The next run's prompt has a section "Started again from main". It lists
+   what the old branch tried and the files that it changed. It also lists the main commits that change the
+   same files.
+   So the worker builds only what main does not have yet.
+2. **Cancel the task.** jazari cancels the task. The old branch stays as it is.
+3. **Keep the branch.** You merge main into the branch and resolve the conflicts. The task waits. When the
+   branch no longer conflicts with main, jazari queues the task again.
+
+If you answer with your own words instead, jazari queues the task. If its branch still conflicts, jazari asks
+again before the run. A task that waits for this choice never counts a failed attempt and never moves to
+a stronger model. The chat does not diagnose it, because the question already has the facts. The task
+report shows the conflict and your choice.
+
 **What jazari tries first.** When a task becomes blocked or fails, the supervisor first tries to
 help on its own. The supervisor does this when the dashboard is closed too. It runs only while the
 chat's automatic fixes are on (`chat_auto`, on by default):
