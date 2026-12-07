@@ -532,7 +532,9 @@ Text that you type there goes to that session:
   `deny`, or an option's number for a question. An allow still asks for Touch ID in the session's
   hook. A question with several parts, a multi-select or a plan opens the full answer view, as `r`
   does.
-- The whole name of a session action runs it: `stop`, `interrupt`, `details`, `last reply`, `copy`.
+- The whole name of a session action runs it: `stop`, `interrupt`, `wake`, `details`, `last reply`,
+  `copy`. `wake` sends the session the fixed text "Go on with your work." and wakes it when it is
+  idle.
 - Text that starts with `:` goes to jazari instead, and the label changes to "jazari ›".
 - Any other text is a message to the session, the same as `t`. An idle session gets the wake-up.
 - An image that you paste with `ctrl+v`, or a dragged image file, goes to the session with the

@@ -223,6 +223,10 @@ const BUILD: &[BuildRow] = &[
 ];
 
 const SESSION_VIEWS: &[View] = &[View::List, View::Session, View::Details];
+
+/// The fixed text of `session.wake`. A wake takes no free text, so no other words reach a session
+/// that way.
+pub const WAKE_TEXT: &str = "Go on with your work.";
 #[allow(clippy::too_many_arguments)]
 const fn w(
     name: &'static str,
@@ -256,6 +260,7 @@ const OWN: &[ActionSpec] = &[
     w("session.copy", "copy a session's name and id", &["copy", "copy id", "copy name", "copy session id"], SESSION_VIEWS, &[Session], &[], Read, Reach::Window),
     w("session.message", "send a session a message", &["tell", "message", "send", "send message", "say"], SESSION_VIEWS, &[Session, Text], &[], Act, Reach::Sessions),
     w("session.answer", "answer a session's waiting prompt or question", &["answer", "answer prompt", "reply"], SESSION_VIEWS, &[Session], &[Reply], Act, Reach::Sessions),
+    w("session.wake", "tell an idle session to go on with its work", &["wake", "wake session", "wake up", "nudge"], SESSION_VIEWS, &[Session], &[], Act, Reach::Sessions),
     w("session.stop", "stop a session before its next tool call", &["stop", "stop session", "end session", "stop this session"], SESSION_VIEWS, &[Session], &[], Destroy, Reach::Sessions),
     w("session.interrupt", "interrupt a session's turn now", &["interrupt", "interrupt session", "break in"], SESSION_VIEWS, &[Session], &[], Destroy, Reach::Sessions),
     w("resume.cancel", "cancel the resume after a limit reset", &["cancel resume", "cancel the resume", "do not resume"], &[View::List], &[Session], &[], Change, Reach::Window),
@@ -360,6 +365,7 @@ pub fn same_as(spec: &ActionSpec, args: &Args) -> String {
             if parts.is_empty() { "/discuss".into() } else { format!("/discuss {}", parts.join(" ")) }
         }
         "session.message" => format!("jazari watch tell {} \"{}\"", short(&a("session")), a("text")),
+        "session.wake" => format!("jazari watch tell {} \"{}\"", short(&a("session")), WAKE_TEXT),
         "session.stop" => format!("jazari watch tell {} --stop", short(&a("session"))),
         "session.interrupt" => format!("jazari watch tell {} --interrupt", short(&a("session"))),
         "session.answer" => format!("answer {}'s prompt: {}", short(&a("session")), a("reply")),
@@ -400,6 +406,7 @@ pub fn what(spec: &ActionSpec, args: &Args, session_name: &dyn Fn(&str) -> Strin
         "autoanswer" => format!("turn jazari's answers to routine questions {} for {}", a("switch"), a("product")),
         "ci" => format!("turn CI on GitHub {} for {}", a("switch"), a("product")),
         "session.message" => format!("send '{}' the message: {}", session(), a("text")),
+        "session.wake" => format!("tell '{}' to go on with its work", session()),
         "session.stop" => format!("stop '{}' before its next tool call", session()),
         "session.interrupt" => format!("interrupt '{}' now", session()),
         "session.answer" => format!("answer the prompt of '{}': {}", session(), a("reply")),

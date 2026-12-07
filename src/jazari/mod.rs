@@ -1661,6 +1661,19 @@ pub(crate) fn decide(store: &store::Store, task: i64, approve: bool) -> anyhow::
 }
 
 /// The tasks running, waiting for the founder, and queued next, for Telegram.
+/// Where a task's branch stands compared with the base branch, when it needs attention: "behind
+/// main by 2 commits; conflicts with main: src/a.rs". None for a task with no branch, or when git
+/// can't tell.
+fn branch_flags(store: &store::Store, t: &store::Task) -> Option<String> {
+    t.branch.as_ref()?;
+    let p = store.product(&t.product).ok()??;
+    let repo = std::path::Path::new(&p.repo);
+    let base = git::default_branch(repo).ok()?;
+    let s = branch::standing(repo, &base, &format!("refs/heads/{}", worker::branch(t))).ok()?;
+    let flags = s.flags();
+    (!flags.is_empty()).then(|| flags.join("; "))
+}
+
 pub(crate) fn task_summary(store: &store::Store, product: Option<&str>) -> anyhow::Result<String> {
     if let Some(p) = product {
         ensure_product(store, p)?;
@@ -1675,16 +1688,19 @@ pub(crate) fn task_summary(store: &store::Store, product: Option<&str>) -> anyho
         format!("#{} {} · {} · {}{model}", t.id, t.product, t.role, crate::hook::truncate(&t.title, 70))
     };
     let running: Vec<_> = tasks.iter().filter(|t| t.status == "running").map(line).collect();
+    // A waiting or queued task whose branch is behind the base branch, or conflicts with it, says
+    // so on its own line: "behind main by 2 commits".
+    let flags = |t: &store::Task| branch_flags(store, t).map(|f| format!("\n   ⚠ {f}")).unwrap_or_default();
     let waiting: Vec<_> = tasks
         .iter()
         .filter(|t| t.status == "blocked")
-        .map(|t| format!("{}\n   ↳ {}", line(t), crate::hook::truncate(t.question.as_deref().or(t.approval.as_deref()).unwrap_or(&t.summary), 120)))
+        .map(|t| format!("{}\n   ↳ {}{}", line(t), crate::hook::truncate(t.question.as_deref().or(t.approval.as_deref()).unwrap_or(&t.summary), 120), flags(t)))
         .collect();
     let queued: Vec<_> = tasks
         .iter()
         .filter(|t| t.status == "queued")
         .take(8)
-        .map(|t| format!("{}{}", line(t), t.after_task.map(|a| format!(" (after #{a})")).unwrap_or_default()))
+        .map(|t| format!("{}{}{}", line(t), t.after_task.map(|a| format!(" (after #{a})")).unwrap_or_default(), flags(t)))
         .collect();
     for (head, list) in [("Running", running), ("Waiting for you", waiting), ("Next up", queued)] {
         if !list.is_empty() {
@@ -2281,6 +2297,26 @@ fn supervise(deps: &supervisor::Deps, once: bool, replaced: &dyn Fn() -> bool) -
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tasks_flag_a_branch_that_is_behind_the_base_branch() {
+        use super::git::tests::{commit, repo};
+        let dir = repo("tasks-behind");
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success(), "{args:?}");
+        git(&["branch", "jazari/task-1"]);
+        commit(&dir, "src/a.rs", "one\n");
+        commit(&dir, "src/b.rs", "two\n");
+        let store = super::store::Store::memory();
+        store.add_product("shop", &dir.to_string_lossy(), 0.0).unwrap();
+        let id = store.add_task(&super::store::NewTask { product: "shop", role: "backend-engineer", title: "Rate-limit login", ..Default::default() }, 0.0).unwrap();
+        store.set_status(id, "blocked", Some("the checks failed"), Some("jazari/task-1"), 1.0).unwrap();
+        let text = super::task_summary(&store, None).unwrap();
+        assert!(text.contains("⚠ behind main by 2 commits"), "{text}");
+        let fresh = store.add_task(&super::store::NewTask { product: "shop", role: "backend-engineer", title: "No branch yet", ..Default::default() }, 0.0).unwrap();
+        let text = super::task_summary(&store, None).unwrap();
+        assert_eq!(text.matches("⚠").count(), 1, "#{fresh} has no branch: {text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_limits_report_shows_each_cap_and_jazaris_own_tokens() {
         use super::limits::{Caps, Limits, Plan, Window};

@@ -415,6 +415,15 @@ impl App {
                 self.answer_session(args.get("reply").map(String::as_str))
             }
             ("session.message", Some(t)) => Some(self.message_session(args, t)),
+            ("session.wake", Some(_)) => {
+                let id = args.get("session").cloned().unwrap_or_default();
+                let name = self.sessions.get(&id).map_or_else(|| id.chars().take(8).collect(), |s| s.name());
+                Some(match crate::channel::tell_and_wake_with(&id, crate::request::registry::WAKE_TEXT, &[]) {
+                    Ok(true) => format!("Woke {name}: it goes on with its work."),
+                    Ok(false) => format!("Told {name} to go on: it reads it at its next tool call."),
+                    Err(e) => format!("Couldn't wake {name}: {e:#}"),
+                })
+            }
             ("session.stop", Some(t)) => self.stop_session(args, false, t),
             ("session.interrupt", Some(t)) => self.stop_session(args, true, t),
             ("resume.cancel", Some(_)) => {
