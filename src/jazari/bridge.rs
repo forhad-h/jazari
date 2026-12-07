@@ -241,8 +241,11 @@ pub fn serve_once<T: Transport>(bot: &Bot<T>, chat: i64, offset: Option<i64>, op
         }
         let now = crate::now();
         let tapped = u.form == Form::Tap;
-        // A code and a PIN for a request from a session: the ledger keeps a note, never them.
-        let code = (u.form == Form::Typed && code_wait(store, now).is_some()).then(|| code_and_pin(&u.text)).flatten();
+        // A code and a PIN for a request from a session: the ledger keeps a note, never them. A
+        // text in the same shape outside the code window is not kept either, because it can hold
+        // the PIN, which the phone must never store.
+        let secret = (!tapped).then(|| code_and_pin(&u.text)).flatten();
+        let code = secret.clone().filter(|_| u.form == Form::Typed && code_wait(store, now).is_some());
         // A message that is never acted on is stored as ignored, in the same step as it is
         // stored, so a restart can't run it as a command.
         let (form, refusal) = match u.form {
@@ -259,7 +262,7 @@ pub fn serve_once<T: Transport>(bot: &Bot<T>, chat: i64, offset: Option<i64>, op
             chat_message_id: if tapped { None } else { u.message_id },
             form,
             reply_to: u.reply_to,
-            text: if code.is_some() { "(an authenticator code and a PIN)" } else { &u.raw },
+            text: if secret.is_some() { "(an authenticator code and a PIN)" } else { &u.raw },
             tapped,
             card: None,
             refusal: refusal.as_ref().map(|(kind, why)| (*kind, why.as_str())),
@@ -281,6 +284,15 @@ pub fn serve_once<T: Transport>(bot: &Bot<T>, chat: i64, offset: Option<i64>, op
                 let _ = bot.transport.call("deleteMessage", &[("chat_id", chat.to_string()), ("message_id", own.to_string())], 0);
             }
             request_code(bot, chat, store, ops, id, code, pin, now)?;
+            continue;
+        }
+        if secret.is_some() {
+            if let Some(own) = u.message_id {
+                let _ = bot.transport.call("deleteMessage", &[("chat_id", chat.to_string()), ("message_id", own.to_string())], 0);
+            }
+            ledger::understood(store, id, "other", None, None, now)?;
+            ledger::ignored(store, id, NO_CODE_WAIT, now)?;
+            acknowledge(bot, chat, store, id, None, NO_CODE_WAIT, &[], None)?;
             continue;
         }
         // The panic lock works always, and with no code: it only takes power away.
@@ -657,6 +669,9 @@ const CODE_FOR: &str = "telegram:code-for";
 /// expires sooner.
 const CODE_WAIT_SECS: f64 = 300.0;
 /// The request that a typed code confirms now: (message, card, until).
+/// The reply to a code and a PIN that no request waits for.
+const NO_CODE_WAIT: &str = "No request waits for a code now, so nothing ran. I deleted your message, because it can hold your PIN. Tap Confirm on the request's card first, then send the code and the PIN.";
+
 fn code_wait(store: &Store, now: f64) -> Option<(i64, i64, f64)> {
     let v: serde_json::Value = serde_json::from_str(&store.get(CODE_FOR).ok()??).ok()?;
     let wait = (v["message"].as_i64()?, v["card"].as_i64()?, v["until"].as_f64()?);
@@ -1458,6 +1473,21 @@ mod tests {
         round(&store, &ops, vec![tap(3, 42, &format!("c:{card}:0")), msg(4, 42, "private", &code)]);
         assert_eq!(decided(&ops).len(), 1, "it runs once");
         assert!(!ledger::card(&store, card).unwrap().unwrap().open);
+    }
+
+    #[test]
+    fn a_code_and_pin_outside_the_code_window_are_never_kept() {
+        let store = Store::memory();
+        let ops = FakeOps::default();
+        engine_answers(json!({"state": "Noted."}));
+        let code = code_now();
+        let calls = round_calls(&store, &ops, vec![typed(1, 42, &code)]);
+        assert!(calls.iter().any(|c| c.0 == "deleteMessage" && c.1.contains(&("message_id".into(), "901".into()))), "the message with the PIN is deleted: {calls:?}");
+        let stored = ledger::list(&store, None, None).unwrap();
+        assert!(stored.iter().all(|m| !m.text.contains(TEST_PIN)), "the ledger never keeps the PIN");
+        assert!(engine_asked().is_empty(), "the chat model never reads it");
+        assert!(!crate::control::memory::conversation(&store).unwrap().contains(TEST_PIN), "the chat memory never keeps it");
+        assert!(decided(&ops).is_empty());
     }
 
     #[test]
