@@ -320,7 +320,7 @@ command line, use `jazari build job <job> [product]`.
 5. how to reply.
 
 The Build view shows a question and an approval the same way, in the task's details. The full question, the
-worker's summary and the brief stay hidden until you press `i`. The full log is always in the task's brief.
+worker's summary and the brief stay hidden until you press `i` or `→`. The full log is always in the task's brief.
 In the Build view, `1`–`4` pick a choice and `a` types your own answer. To close the task, type `/cancel <task>`.
 A task that waits for you stays paused until you answer.
 

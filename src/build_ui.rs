@@ -331,7 +331,7 @@ fn draw_tasks(f: &mut Frame, area: Rect, v: &BuildView) {
 }
 
 fn draw_details(f: &mut Frame, area: Rect, t: &TaskRow, v: &BuildView) {
-    draw_details_with(f, area, t, v, false);
+    draw_details_with(f, area, t, v, v.more);
 }
 
 /// The task's details. With `more`, they also show the full question, the summary and the brief.
@@ -430,9 +430,9 @@ fn draw_details_with(f: &mut Frame, area: Rect, t: &TaskRow, v: &BuildView, more
             lines.extend(t.brief.lines().map(|l| Line::from(dim(l.to_string()))));
         }
         lines.push(Line::default());
-        lines.push(Line::from(dim("i hides the full text")));
+        lines.push(Line::from(dim("i or → hides the full text")));
     } else if hidden {
-        lines.push(Line::from(dim("i shows the full log, summary and brief")));
+        lines.push(Line::from(dim("i or → shows the full log, summary and brief")));
     }
     let text = Paragraph::new(lines).wrap(Wrap { trim: false });
     // Scrolling stops when the last row reaches the bottom of the box.
@@ -605,7 +605,7 @@ mod tests {
                 "1. Allow `dl.k6.io` (recommended)",
                 "2. Try again",
                 "Keys: 1-2 pick an option · a types your own answer · /cancel 119 closes the task",
-                "i shows the full log, summary and brief",
+                "i or → shows the full log, summary and brief",
             ] {
                 assert!(screen.contains(needle), "{w}x{h}: {needle}\n{screen}");
             }
@@ -618,7 +618,7 @@ mod tests {
         let t = failing_task(3);
         let screen = render_details(&t, true, 110, 80);
         assert!(screen.contains("duration_ms") && screen.contains("The original spec") && screen.contains("The worker changed team/EGRESS."), "{screen}");
-        assert!(screen.contains("i hides the full text") && !screen.contains("i shows the full"), "{screen}");
+        assert!(screen.contains("i or → hides the full text") && !screen.contains("shows the full"), "{screen}");
     }
 
     #[test]
@@ -637,7 +637,7 @@ mod tests {
         (t.question, t.summary, t.brief) = (Some("Which name?".into()), String::new(), String::new());
         let screen = render_details(&t, false, 110, 33);
         assert!(screen.contains("Which name?") && screen.contains("Keys: a types your own answer"), "{screen}");
-        assert!(!screen.contains("i shows"), "{screen}");
+        assert!(!screen.contains("shows the full"), "{screen}");
     }
 
     #[test]
