@@ -661,6 +661,21 @@ recommended. If the last run ended without a clear error, it recommends trying a
 recommends smaller steps. A worker's own background agents can wake it after its report. jazari then keeps
 that report, so the run does not count as failed.
 
+**What jazari tries first.** When a task becomes blocked or fails, the supervisor first tries to
+help on its own. The supervisor does this when the dashboard is closed too. It runs only while the
+chat's automatic fixes are on (`chat_auto`, on by default):
+1. The task asks "Try again", or it failed. If its branch is behind main, jazari merges main into
+   the branch. Then it runs main's checks on the result. If the checks pass, the branch moves and
+   the task runs again one time. The limits of the automatic fixes apply:
+   - at most 6 actions in an hour.
+   - 1 retry of a task in a day.
+   - a stop after 2 failed fixes of a task.
+2. That fix might not apply, or it did not help. Then the chat asks itself on Opus why the task is
+   blocked or failed, and what would fix it. Each task gets at most one such diagnosis in each
+   state, and only while the chat's token budget has room. A task that waits for an approval gets
+   none. The answer shows as a note in the dashboard and in the chat's thread. It does not go to
+   Telegram.
+
 jazari does not send news. News is built, merged, sleeping until a limit resets, and preferences learned. Ask with `/status`,
 `/tasks` or `/prefs`, and the supervisor's output has all of it.
 

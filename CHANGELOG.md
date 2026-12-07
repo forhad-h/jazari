@@ -5,6 +5,8 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- A blocked or failed task whose branch is behind main gets main merged in, checked and run again, with no tap and with the dashboard closed
+- When that fix does not apply, the chat finds out on its own why the task is stuck. Its answer shows as a note in the dashboard
 - The chat can wake the supervisor so that it decides again at once, and restart the background services on this version. The auto list runs both with no tap
 - Ask a question in any window, such as "why is #119 blocked?". The chat reads jazari's state and answers with the cause and numbered questions
 - While the chat reads, the strip over the input field shows each step, such as "reading the report of #119…"
