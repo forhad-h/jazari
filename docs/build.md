@@ -535,8 +535,12 @@ jazari build limits --clear                    # remove all caps
   change temporary, and the row then shows `95% until 13:00, then 80%`. A higher cap, or `off` on a token cap,
   asks for Touch ID or your password. The view has no way to remove all caps at once.
 - You can also change a cap with a plain-English request in the dashboard, for example `set the weekly cap to 90%
-  for 2h`, or with `/setting max_7d 90 until 13:00`. Both run the same code as the Settings row and ask for Touch ID
+  until Friday`, or with `/setting max_7d 90 until 13:00`. Both run the same code as the Settings row and ask for Touch ID
   in the same cases. `jazari build limits` stays the command line for the same change.
+- A temporary change ends at `for 2h`, `until 13:00`, `until 6pm`, `until tomorrow`, `until Friday` or
+  `until reset`. A clock time that has passed means the next day. A day, such as `tomorrow` or a weekday, means
+  the start of that day (00:00, local time), and a weekday is the next time it comes. A time that is not today
+  shows with its weekday, for example `90% until Fri 00:00, then 60%`.
 - `off` on a percent cap goes back to the plan's reserve, for example 70% for the 5-hour window. That is stricter
   when the cap was above the reserve, so it asks for Touch ID only when the cap was below it.
 - The window percentages count the whole account: your own sessions and jazari's runs together. So a percent cap

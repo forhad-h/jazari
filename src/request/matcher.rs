@@ -111,6 +111,26 @@ fn is_duration(w: &str) -> bool {
     matches!(unit, 'm' | 'h' | 'd') && w.len() > 1 && w[..w.len() - 1].chars().all(|c| c.is_ascii_digit())
 }
 
+/// Whether a word names an end time after "until": a clock time (`18:00`, `6pm`, `6:30pm`), a day
+/// (`friday`, `fri`, `tomorrow`) or the reset.
+fn is_end_time(w: &str) -> bool {
+    let clock = |s: &str| s.split_once(':').is_some_and(|(h, m)| !h.is_empty() && h.len() <= 2 && m.len() == 2 && h.chars().chain(m.chars()).all(|c| c.is_ascii_digit()));
+    let ampm = w.strip_suffix("am").or_else(|| w.strip_suffix("pm")).is_some_and(|d| !d.is_empty() && (d.chars().all(|c| c.is_ascii_digit()) || clock(d)));
+    clock(w) || ampm || w == "tomorrow" || w == "reset" || super::settings::WEEKDAYS.iter().any(|(full, short)| w == *full || w == *short)
+}
+
+/// The end time that "until" starts at token `i`, as text for `parse_until`, and how many tokens it
+/// takes: "until friday", "until 6pm", "until the reset".
+fn until_at(toks: &[Token], i: usize) -> Option<(String, usize)> {
+    if toks.get(i)?.norm != "until" {
+        return None;
+    }
+    let skip = usize::from(toks.get(i + 1).is_some_and(|t| t.norm == "the"));
+    let word = &toks.get(i + 1 + skip)?.norm;
+    let word = word.strip_suffix("s").filter(|w| *w == "reset").unwrap_or(word);
+    is_end_time(word).then(|| (format!("until {word}"), 2 + skip))
+}
+
 fn is_path(w: &str) -> bool {
     w == "~" || w.starts_with("~/") || w.starts_with("./") || (w.starts_with('/') && w[1..].contains('/'))
 }
@@ -147,7 +167,12 @@ pub fn details(toks: &[Token], products: &[String], sessions: &[Known]) -> Detai
         }
         let w = t.norm.as_str();
         let number = w.trim_start_matches('#');
-        if w.starts_with('#') && !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()) {
+        if d.duration.is_none()
+            && let Some((until, len)) = until_at(toks, i)
+        {
+            d.duration = Some(until);
+            (i..i + len).for_each(|j| used[j] = true);
+        } else if w.starts_with('#') && !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()) {
             d.task = Some(number.to_string());
             used[i] = true;
         } else if !w.trim_end_matches('%').is_empty() && w.trim_end_matches('%').chars().all(|c| c.is_ascii_digit()) {

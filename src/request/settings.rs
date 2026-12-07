@@ -303,8 +303,10 @@ pub trait Backend {
     }
 }
 
-/// When a temporary change ends, from the words after "until" or "for": a clock time (`13:00`),
-/// a time from now (`2h`, `30m`, `1d`), or the reset of the usage window (`reset`).
+/// When a temporary change ends, from the words after "until" or "for": a clock time (`13:00`,
+/// `6pm`), a day (`tomorrow`, or a weekday such as `friday`: the start of that day, 00:00 local
+/// time, the next time it comes), a time from now (`2h`, `30m`, `1d`), or the reset of the usage
+/// window (`reset`).
 pub fn parse_until(text: &str, now: f64, reset: Option<f64>) -> Result<f64, String> {
     let t = text.trim().to_ascii_lowercase();
     let t = t.trim_start_matches("until ").trim_start_matches("for ").trim();
@@ -323,27 +325,59 @@ pub fn parse_until(text: &str, now: f64, reset: Option<f64>) -> Result<f64, Stri
     {
         return Ok(now + n * per);
     }
+    use chrono::{Datelike, TimeZone};
+    let local = chrono::DateTime::from_timestamp(now as i64, 0).map(|d| d.with_timezone(&chrono::Local)).ok_or("the clock is wrong")?;
+    let on = |date: chrono::NaiveDate, h: u32, m: u32| date.and_hms_opt(h, m, 0).and_then(|d| chrono::Local.from_local_datetime(&d).earliest()).map(|d| d.timestamp() as f64);
+    // A clock time that has passed today means tomorrow.
+    let clock_at = |h: u32, m: u32| -> Result<f64, String> {
+        let ts = on(local.date_naive(), h, m).ok_or("that time doesn't exist today")?;
+        Ok(if ts <= now { ts + 86_400.0 } else { ts })
+    };
+    let spaced = t.replace(" am", "am").replace(" pm", "pm");
+    if let Some((digits, pm)) = spaced.strip_suffix("pm").map(|d| (d, true)).or_else(|| spaced.strip_suffix("am").map(|d| (d, false))) {
+        let (h, m) = digits.split_once(':').map_or((digits, "0"), |(h, m)| (h, m));
+        if let (Ok(h), Ok(m)) = (h.trim().parse::<u32>(), m.trim().parse::<u32>())
+            && (1..=12).contains(&h)
+            && m < 60
+        {
+            return clock_at(h % 12 + if pm { 12 } else { 0 }, m);
+        }
+    }
     if let Some((h, m)) = t.split_once(':')
         && let (Ok(h), Ok(m)) = (h.parse::<u32>(), m.parse::<u32>())
         && h < 24
         && m < 60
     {
-        use chrono::TimeZone;
-        let local = chrono::DateTime::from_timestamp(now as i64, 0).map(|d| d.with_timezone(&chrono::Local)).ok_or("the clock is wrong")?;
-        let at = local.date_naive().and_hms_opt(h, m, 0).and_then(|d| chrono::Local.from_local_datetime(&d).earliest()).ok_or("that time doesn't exist today")?;
-        let mut ts = at.timestamp() as f64;
-        // A time that has passed today means tomorrow.
-        if ts <= now {
-            ts += 86_400.0;
-        }
-        return Ok(ts);
+        return clock_at(h, m);
     }
-    Err(format!("'{text}' is not a time: say 13:00, 2h or the reset."))
+    // A day means its start, 00:00 local time: tomorrow, or the next time that weekday starts.
+    let today = local.date_naive();
+    let day = if t == "tomorrow" {
+        today.succ_opt()
+    } else {
+        WEEKDAYS.iter().position(|(full, short)| t == *full || t == *short).and_then(|i| {
+            let ahead = (i as i64 - i64::from(today.weekday().num_days_from_monday())).rem_euclid(7);
+            today.checked_add_days(chrono::Days::new(if ahead == 0 { 7 } else { ahead as u64 }))
+        })
+    };
+    if let Some(day) = day {
+        return on(day, 0, 0).ok_or_else(|| "that day doesn't start at 00:00 here".to_string());
+    }
+    Err(format!("'{text}' is not a time: say 13:00, 6pm, Friday, tomorrow, 2h or the reset."))
 }
 
-/// A time of day, such as 13:00.
+/// The weekdays, by their full and their short name, from Monday.
+pub const WEEKDAYS: [(&str, &str); 7] = [("monday", "mon"), ("tuesday", "tue"), ("wednesday", "wed"), ("thursday", "thu"), ("friday", "fri"), ("saturday", "sat"), ("sunday", "sun")];
+
+/// A time as 13:00, or with the weekday, such as Fri 00:00, when it is not today.
 pub fn clock(ts: f64) -> String {
-    chrono::DateTime::from_timestamp(ts as i64, 0).map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string()).unwrap_or_default()
+    clock_at(ts, crate::now())
+}
+
+fn clock_at(ts: f64, now: f64) -> String {
+    let local = |t: f64| chrono::DateTime::from_timestamp(t as i64, 0).map(|t| t.with_timezone(&chrono::Local));
+    let (Some(at), Some(today)) = (local(ts), local(now)) else { return String::new() };
+    at.format(if at.date_naive() == today.date_naive() { "%H:%M" } else { "%a %H:%M" }).to_string()
 }
 
 /// The value as the Settings view and `/limits` show it: "95% until 13:00, then 98%" while a
@@ -751,19 +785,59 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_time_on_another_day_names_the_weekday() {
+        let day = parse_until("until friday", NOW, None).unwrap();
+        assert!(clock_at(day, NOW).ends_with(" 00:00") && clock_at(day, NOW).len() == "Fri 00:00".len(), "{}", clock_at(day, NOW));
+        assert!(!clock_at(NOW, NOW).contains(' '), "a time today has no weekday");
+    }
+
+    #[test]
+    fn an_end_time_can_be_a_clock_time_a_day_or_the_reset() {
+        use chrono::{Datelike, TimeZone, Timelike};
+        let local = |ts: f64| chrono::DateTime::from_timestamp(ts as i64, 0).unwrap().with_timezone(&chrono::Local);
+        let now = local(NOW);
+        let at = |text: &str| local(parse_until(text, NOW, Some(NOW + 900.0)).unwrap());
+        // Clock times: later today, or tomorrow when it has passed.
+        let t = at("until 6pm");
+        assert_eq!((t.hour(), t.minute()), (18, 0));
+        assert!(t.timestamp() as f64 > NOW && t.timestamp() as f64 <= NOW + 86_400.0);
+        assert_eq!((at("until 6:30pm").hour(), at("until 6:30pm").minute()), (18, 30));
+        assert_eq!((at("until 12am").hour(), at("until 12pm").hour(), at("until 6 am").hour()), (0, 12, 6));
+        assert_eq!(at("until 13:00").hour(), 13);
+        assert_eq!(parse_until("until reset", NOW, Some(NOW + 900.0)), Ok(NOW + 900.0));
+        assert_eq!(parse_until("for 2h", NOW, None), Ok(NOW + 7200.0));
+        // Days start at 00:00 local time.
+        let tomorrow = at("until tomorrow");
+        assert_eq!((tomorrow.hour(), tomorrow.minute()), (0, 0));
+        assert_eq!(tomorrow.date_naive(), now.date_naive().succ_opt().unwrap());
+        for (name, short, i) in [("friday", "fri", 4u32), ("monday", "mon", 0), ("sunday", "sun", 6)] {
+            for word in [name, short] {
+                let d = at(&format!("until {word}"));
+                assert_eq!((d.weekday().num_days_from_monday(), d.hour(), d.minute()), (i, 0, 0), "{word}");
+                let days = (d.date_naive() - now.date_naive()).num_days();
+                assert!((1..=7).contains(&days), "the next one, even when today is that day: {word} {days}");
+            }
+        }
+        assert!(chrono::Local.from_local_datetime(&at("until friday").naive_local()).earliest().is_some());
+        assert!(parse_until("until someday", NOW, None).unwrap_err().contains("Friday"));
+        assert!(parse_until("until 25:00", NOW, None).is_err() && parse_until("until 13pm", NOW, None).is_err());
+    }
+
+    #[test]
     fn a_typed_request_changes_the_weekly_cap_and_the_settings_row_shows_it() {
         use crate::request::tests::{Fake as Machine, req};
         use crate::request::{From, View, confirm, gate, handle};
         let mut f = Machine::new(&["shop"]);
         f.settings = Fake::with(&[("setting.max_7d", Value::Pct(Some(60)))]);
         f.settings.plan_stop = Some(75);
-        let t = handle(&req("set the weekly cap to 90% for 2h", From::Dashboard, View::Settings), &f);
+        let t = handle(&req("set the weekly cap to 90% until Friday", From::Dashboard, View::Settings), &f);
         let crate::request::Turn::Confirm { key, .. } = t else { panic!("a higher cap asks first: {t:?}") };
         let done = confirm(&key, gate::Proof::Presence(true), &f);
         assert!(matches!(done, crate::request::Turn::Done { .. }), "{done:?}");
         assert_eq!(f.settings.values.borrow()["setting.max_7d"], Value::Pct(Some(90)));
         let temps = f.settings.temps.borrow().clone();
         assert_eq!((temps[0].action.as_str(), temps[0].restore.as_str()), ("setting.max_7d", "60%"));
+        assert_eq!(temps[0].until, parse_until("until friday", crate::request::Env::now(&f), None).unwrap(), "the day starts at 00:00 local time");
         let snap = crate::settings_view::Snapshot { caps: crate::jazari::limits::Caps { max_7d_pct: Some(90), ..Default::default() }, plan_stop_7d: 75, temporary: temps.clone(), ..Default::default() };
         assert_eq!(crate::settings_view::value(crate::settings_view::Id::Cap7d, &snap), format!("90% until {}, then 60%", clock(temps[0].until)));
     }
@@ -806,7 +880,7 @@ pub(crate) mod tests {
         assert_eq!(parse_until("2h", NOW, None).unwrap(), NOW + 7200.0);
         assert_eq!(parse_until("for 30m", NOW, None).unwrap(), NOW + 1800.0);
         let at = parse_until("13:00", NOW, None).unwrap();
-        assert!(at > NOW && at <= NOW + 86_400.0 && clock(at) == "13:00", "the next 13:00");
+        assert!(at > NOW && at <= NOW + 86_400.0 && { use chrono::Timelike; chrono::DateTime::from_timestamp(at as i64, 0).unwrap().with_timezone(&chrono::Local).hour() == 13 }, "the next 13:00");
         assert_eq!(parse_until("the window resets", NOW, Some(NOW + 600.0)).unwrap(), NOW + 600.0);
         assert!(parse_until("reset", NOW, None).unwrap_err().contains("doesn't know"));
         assert!(parse_until("soon", NOW, None).is_err());

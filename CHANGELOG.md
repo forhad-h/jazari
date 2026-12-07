@@ -5,6 +5,7 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- A temporary setting can end `until 6pm`, `until tomorrow` or `until Friday`, in plain English and in `/setting`
 - The Settings view has rows for the 5-hour and 7-day caps and the token caps in the Build area. They show the plan default, take a value or `off`, and ask for Touch ID for a higher cap
 - The chat is now told the details that each action needs, so a question such as "is the queue in the right order?" gives a priority change that a yes can run
 - `o` and `ctrl+o` show the last reply in the session box, grown upward, and no longer draw over the session list's header
