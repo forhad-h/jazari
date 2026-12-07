@@ -1072,6 +1072,7 @@ fn measure_desk_use(d: &Deps, tokens: &schedule::Tokens, now: f64) {
 
 pub fn tick(d: &Deps) -> anyhow::Result<Tick> {
     audit_replies(d)?;
+    audit_events(d)?;
     audit_messages(d)?;
     flush_outbox(d)?;
     // A temporary change of a setting ends on time, even while jazari is paused.
@@ -1928,6 +1929,16 @@ fn audit_replies(d: &Deps) -> anyhow::Result<()> {
         (d.audit)("task.reply", json!({ "task": r.task, "what": r.what, "text": r.text, "typed": r.typed, "at": r.at }));
     }
     d.store.replies_audited(&replies.iter().map(|r| r.id).collect::<Vec<_>>())
+}
+
+/// Copies the build events that need an audit entry, such as a priority change, into the audit
+/// record. The CLI and the chat store them, and only the supervisor writes the record.
+fn audit_events(d: &Deps) -> anyhow::Result<()> {
+    let events = super::feed::unaudited(d.store)?;
+    for e in &events {
+        (d.audit)(e.audit_kind(), e.audit_data());
+    }
+    super::feed::mark_audited(d.store, &events.iter().map(|e| e.id).collect::<Vec<_>>())
 }
 
 /// Copies each change in the message ledger into the audit record, with ids and status but not
@@ -3791,6 +3802,19 @@ mod tests {
         w.tick();
         assert!(w.sent.borrow().is_empty() && ledger::outbox(&w.store, f64::MAX).unwrap().is_empty());
         assert!(w.audit.borrow().iter().any(|k| k == "card.dropped"));
+    }
+
+    #[test]
+    fn a_priority_change_reaches_the_audit_record_once() {
+        let w = World::new(vec![]);
+        let id = w.add("Helpers");
+        w.store.set_priority(id, 5, "terminal", 10.0).unwrap();
+        // A paused task doesn't start, so the ticks only copy the record.
+        w.store.pause_task(id, 11.0).unwrap();
+        w.tick();
+        w.tick();
+        assert_eq!(w.audit.borrow().iter().filter(|k| *k == "priority").count(), 1, "{:?}", w.audit.borrow());
+        assert!(super::super::feed::unaudited(&w.store).unwrap().is_empty(), "the event is marked as audited");
     }
 
     #[test]
