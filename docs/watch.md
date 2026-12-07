@@ -360,7 +360,7 @@ four parts, always in this order:
 3. A numbered "Waiting for you" list. It has the permission prompt or the question that waits. It
    also has the questions that the last reply ends with.
 4. How to go on. After a usage stop, it shows the reset time and says that jazari wakes the session
-   by itself. For a handoff, it shows `jazari resume <id>`.
+   by itself. For a handoff, it shows the `resume` command of jazari with the id of the handoff.
 
 The summary shows in four places:
 
