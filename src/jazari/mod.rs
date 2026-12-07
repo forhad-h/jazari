@@ -20,7 +20,7 @@ pub(crate) mod discuss;
 mod egress;
 mod evals;
 mod git;
-mod intent;
+pub(crate) mod intent;
 mod ledger;
 mod limits;
 pub(crate) mod llm;

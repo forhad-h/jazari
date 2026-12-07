@@ -11,6 +11,8 @@
 use super::commands::{self, Command, Ops, Surface};
 use super::dashboard::Presence;
 use super::store;
+use crate::request::gate::Proof;
+use crate::request::paths;
 use ratatui::crossterm::{
     cursor,
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
@@ -183,6 +185,20 @@ pub fn run_line(line: &str, ops: &dyn Ops, presence: &dyn Fn(&str) -> Presence) 
 /// [`run_line`] for a typed line, with the reply for a computer that can't ask for Touch ID or
 /// the Mac password. The dashboard's Build view runs its command line through it.
 pub fn run_typed(line: &str, ops: &dyn Ops, presence: &dyn Fn(&str) -> Presence, no_check: &str) -> Outcome {
+    // "Run it" for an action that the request layer held: the gate asks for Touch ID here.
+    if let Some(key) = request_tap(line) {
+        let held = match ops.take(key) {
+            Ok(Some(h)) => h,
+            Ok(None) => return Outcome::Reply("That choice is too old or was already used. Ask again.".to_string().into()),
+            Err(e) => return Outcome::Reply(Err::<String, String>(format!("Couldn't: {e}")).into()),
+        };
+        let check = |reason: &str| match presence(reason) {
+            Presence::Confirmed => Proof::Presence(true),
+            Presence::Failed => Proof::Presence(false),
+            Presence::Unavailable => Proof::NoPresence,
+        };
+        return Outcome::Reply(paths::confirmed(&held.text, Surface::Terminal, ops, Some(&check)));
+    }
     let cmd = commands::parse(line, &ops.context());
     if cmd == Command::Quit {
         return Outcome::Quit;
@@ -204,10 +220,27 @@ pub fn run_typed(line: &str, ops: &dyn Ops, presence: &dyn Fn(&str) -> Presence,
 /// send such a line. So a command that pauses or resumes jazari or sets the plan is refused here,
 /// and the reply names its command line, which the command check asks the founder about.
 pub fn run_piped_line(line: &str, ops: &dyn Ops, presence: &dyn Fn(&str) -> Presence) -> Outcome {
+    if request_tap(line).is_some() {
+        return Outcome::Reply(Err::<String, String>("Not done: a held request runs only when you confirm it at the keyboard.".into()).into());
+    }
+    // Plain text through a pipe reads only: a change gets its command line instead.
+    if !line.trim_start().starts_with('/')
+        && let Some(r) = paths::quick(line, crate::request::From::Shell { tty: false }, ops)
+    {
+        return Outcome::Reply(r);
+    }
     if let Some(cli) = commands::parse(line, &ops.context()).acting_cli() {
         return Outcome::Reply(format!("Not done: the build shell runs this command only when you type it. Run `{cli}` instead.").into());
     }
     run_line(line, ops, presence)
+}
+
+/// The key of a "Run it" tap on an action that the request layer held: `/confirm <key> request`.
+fn request_tap(line: &str) -> Option<&str> {
+    match line.split_whitespace().collect::<Vec<_>>().as_slice() {
+        ["/confirm", key, choice] if *choice == paths::CHOICE => Some(key),
+        _ => None,
+    }
 }
 
 /// The reply as the shell prints it: the buttons become numbered choices.
@@ -763,5 +796,37 @@ mod tests {
         let c = t("Deploy");
         s.wait_for_founder(c, None, Some("deploy: v1 to fly.io"), 0.0).unwrap();
         assert_eq!(news(&mut seen, &s.tasks(None, 50).unwrap()), [format!("⏸ #{c} shop waits for you: deploy: v1 to fly.io (/approve {c} or /deny {c})")]);
+    }
+
+    #[test]
+    fn run_it_for_a_held_request_asks_for_touch_id_at_the_keyboard() {
+        let ops = FakeOps { ctx: ctx(&["shop"], Some("shop")), ..Default::default() };
+        let held = || paths::plain("approve task 14", Surface::Terminal, &ops).unwrap().buttons[0].1.clone();
+        let tap = held();
+        assert!(tap.ends_with(" request"), "{tap}");
+        let Outcome::Reply(r) = run_typed(&tap, &ops, &|_| Presence::Failed, NO_CHECK) else { panic!() };
+        assert!(r.failed && r.text == crate::request::gate::NOT_CONFIRMED, "{r:?}");
+        assert!(ops.log.borrow().is_empty());
+        let tap = held();
+        let Outcome::Reply(r) = run_typed(&tap, &ops, &|_| Presence::Confirmed, NO_CHECK) else { panic!() };
+        assert!(!r.failed, "{r:?}");
+        assert_eq!(*ops.log.borrow(), ["decide 14 true"]);
+        // A tap works once.
+        let Outcome::Reply(r) = run_typed(&tap, &ops, &|_| Presence::Confirmed, NO_CHECK) else { panic!() };
+        assert!(r.text.contains("too old or was already used"));
+    }
+
+    #[test]
+    fn a_pipe_runs_no_change_from_plain_text_and_confirms_nothing() {
+        let ops = FakeOps { ctx: ctx(&["shop"], Some("shop")), ..Default::default() };
+        let Outcome::Reply(r) = run_piped_line("pause 2h", &ops, &|_| Presence::Confirmed) else { panic!() };
+        assert!(r.failed && r.text.contains("`jazari build pause 2h`"), "{r:?}");
+        let tap = paths::plain("suspend the work", Surface::Terminal, &ops).unwrap().buttons[0].1.clone();
+        let Outcome::Reply(r) = run_piped_line(&tap, &ops, &|_| Presence::Confirmed) else { panic!() };
+        assert!(r.failed, "{r:?}");
+        assert!(ops.log.borrow().is_empty());
+        // A read through a pipe still runs.
+        let Outcome::Reply(r) = run_piped_line("status", &ops, &|_| Presence::Confirmed) else { panic!() };
+        assert_eq!(r.text, "status");
     }
 }

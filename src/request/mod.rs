@@ -19,6 +19,7 @@ pub mod draft;
 pub mod gate;
 pub mod matcher;
 pub mod model;
+pub mod paths;
 pub mod registry;
 
 use crate::jazari::commands::{self, Command, Ctx, Ops, Reply, Surface};
@@ -406,13 +407,7 @@ fn slash_command(text: &str, ctx: &Ctx, req: &Request, env: &dyn Env) -> Turn {
     }
     let mut args = Args::new();
     args.insert("line".into(), text.to_string());
-    // `/plan max20` and `/clean free` change something, while `/plan` and `/clean` only read.
-    let risk = match &cmd {
-        Command::Plan(Some(_)) | Command::Clean { free: true } => Risk::Change,
-        Command::Account(a) if !a.reads_only() => Risk::Act,
-        Command::Jobs => Risk::Read,
-        _ => spec.risk,
-    };
+    let risk = risk_of(spec, &args, env);
     propose(spec, args, risk, true, cmd.needs_presence(), None, req, env)
 }
 
@@ -428,7 +423,8 @@ fn after_draft(d: draft::Draft, step: draft::Step, sure: bool, alias: Option<Str
         draft::Step::Ready => {
             let Some(spec) = registry::find(&d.action) else { return Turn::Refused { why: "That request is no longer known.".into() } };
             let presence = presence_of(spec, &d.args, env);
-            propose(spec, d.args, spec.risk, sure, presence, alias, req, env)
+            let risk = risk_of(spec, &d.args, env);
+            propose(spec, d.args, risk, sure, presence, alias, req, env)
         }
     }
 }
@@ -497,21 +493,19 @@ fn capital(s: &str) -> String {
 
 /// The founder's confirmation of a held action: a tap, Touch ID, or a code.
 pub fn confirm(key: &str, proof: gate::Proof, env: &dyn Env) -> Turn {
-    let Some(p) = env.take(key) else {
-        return Turn::answer("That choice is too old or was already used. Ask again.");
-    };
-    if env.now() - p.at > PENDING_SECS {
-        return Turn::answer("That choice is too old. Ask again.");
+    match env.take(key) {
+        Some(p) => confirm_pending(p, proof, env),
+        None => Turn::answer("That choice is too old or was already used. Ask again."),
     }
-    let Some(spec) = registry::find(&p.action) else { return Turn::Refused { why: "That request is no longer known.".into() } };
+}
+
+/// The proposal for a held action, as the gate sees it now.
+fn with_proposal<T>(p: &Pending, env: &dyn Env, f: impl FnOnce(&'static ActionSpec, &gate::Proposal) -> T) -> Option<T> {
+    let spec = registry::find(&p.action)?;
     let same_as = registry::same_as(spec, &p.args);
     let what = registry::what(spec, &p.args, &session_namer(env));
     let presence = presence_of(spec, &p.args, env) && env.asks_presence();
-    let risk = match commands::parse(&same_as, &env.ctx()) {
-        Command::Plan(Some(_)) | Command::Clean { free: true } if spec.run == Run::Build => Risk::Change,
-        _ => spec.risk,
-    };
-    let spec_for_gate = ActionSpec { risk, ..*spec };
+    let spec_for_gate = ActionSpec { risk: risk_of(spec, &p.args, env), ..*spec };
     let proposal = gate::Proposal {
         action: &spec_for_gate,
         args: &p.args,
@@ -522,14 +516,52 @@ pub fn confirm(key: &str, proof: gate::Proof, env: &dyn Env) -> Turn {
         sure: p.sure,
         presence,
     };
-    match gate::redeem(&proposal, proof) {
-        Ok(ticket) => {
+    Some(f(spec, &proposal))
+}
+
+/// What the gate asks for a held action before it runs.
+pub fn asks(p: &Pending, env: &dyn Env) -> gate::Ask {
+    with_proposal(p, env, |_, proposal| match gate::rule(proposal) {
+        gate::Ruling::Confirm { ask, .. } => ask,
+        _ => gate::Ask::Nothing,
+    })
+    .unwrap_or(gate::Ask::Nothing)
+}
+
+/// The reason that the Touch ID dialog shows for a held action.
+pub fn reason(p: &Pending, env: &dyn Env) -> String {
+    registry::find(&p.action).map_or_else(String::new, |spec| registry::what(spec, &p.args, &session_namer(env)))
+}
+
+/// Confirms a held action that the caller already took from its store.
+pub fn confirm_pending(p: Pending, proof: gate::Proof, env: &dyn Env) -> Turn {
+    if env.now() - p.at > PENDING_SECS {
+        return Turn::answer("That choice is too old. Ask again.");
+    }
+    let redeemed = with_proposal(&p, env, |spec, proposal| (spec, gate::redeem(proposal, proof)));
+    match redeemed {
+        None => Turn::Refused { why: "That request is no longer known.".into() },
+        Some((spec, Ok(ticket))) => {
             if let Some(alias) = &p.alias {
                 env.remember(alias, spec.name);
             }
             execute(spec, &p.args, Some(ticket), "", &p.from, env)
         }
-        Err(why) => Turn::Refused { why },
+        Some((_, Err(why))) => Turn::Refused { why },
+    }
+}
+
+/// How much a build command line changes: `/plan max20` and `/clean free` change something,
+/// while `/plan` and `/clean` only read.
+fn risk_of(spec: &ActionSpec, args: &Args, env: &dyn Env) -> Risk {
+    if spec.run != Run::Build {
+        return spec.risk;
+    }
+    match commands::parse(&registry::same_as(spec, args), &env.ctx()) {
+        Command::Plan(Some(_)) | Command::Clean { free: true } => Risk::Change,
+        Command::Account(a) if !a.reads_only() => Risk::Act,
+        Command::Jobs => Risk::Read,
+        _ => spec.risk,
     }
 }
 

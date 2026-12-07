@@ -117,6 +117,11 @@ fn is_path(w: &str) -> bool {
     w == "~" || w.starts_with("~/") || w.starts_with("./") || (w.starts_with('/') && w[1..].contains('/'))
 }
 
+/// A session id or its first 8 characters: hex digits and dashes, with at least one digit.
+fn looks_like_id(w: &str) -> bool {
+    w.len() >= 8 && w.chars().all(|c| c.is_ascii_hexdigit() || c == '-') && w.chars().any(|c| c.is_ascii_digit())
+}
+
 /// Takes out the details: "#12" and "task 12" are a task, "2h" a time, a product's or a
 /// session's name names it, a folder is a path, and "this" points at the selection.
 pub fn details(toks: &[Token], products: &[String], sessions: &[Known]) -> Details {
@@ -175,6 +180,10 @@ pub fn details(toks: &[Token], products: &[String], sessions: &[Known]) -> Detai
             && let [one] = sessions.iter().filter(|s| s.id.starts_with(w)).collect::<Vec<_>>().as_slice()
         {
             d.session = Some(one.id.clone());
+            used[i] = true;
+        } else if d.session.is_none() && looks_like_id(w) {
+            // An id that names no session here still says that the request is about a session.
+            d.session = Some(w.to_string());
             used[i] = true;
         }
     }
@@ -403,8 +412,12 @@ pub fn find(text: &str, ctx: &Ctx) -> Match {
     }
     all.sort_by(|a, b| b.score.total_cmp(&a.score).then(b.exact.cmp(&a.exact)));
     let reachable: Vec<Scored> = all.iter().filter(|s| (ctx.allowed)(s.action)).cloned().collect();
+    // An action that this path can't run wins only to say why: a session from Telegram or the
+    // build shell, or an action at the computer from Telegram. A dashboard window from the build
+    // shell does not: the sorting call may still find what was meant.
     if let Some(top) = all.first()
         && !(ctx.allowed)(top.action)
+        && top.action.reach != super::registry::Reach::Window
         && top.score >= TAKE
         && reachable.first().is_none_or(|r| top.score - r.score >= MARGIN)
     {
