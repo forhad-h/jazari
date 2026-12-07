@@ -8,10 +8,10 @@
 pub(crate) mod accounts;
 mod audit;
 mod bridge;
-mod cadence;
+pub(crate) mod cadence;
 mod card;
 mod ci;
-mod classify;
+pub(crate) mod classify;
 pub mod commands;
 pub mod connections;
 pub mod dashboard;
@@ -23,7 +23,7 @@ mod git;
 mod intent;
 mod ledger;
 mod limits;
-mod llm;
+pub(crate) mod llm;
 pub mod manifest;
 mod model_choice;
 mod personas;
@@ -37,7 +37,7 @@ pub mod secrets;
 pub(crate) mod service;
 mod spinner;
 pub(crate) mod shell;
-mod store;
+pub(crate) mod store;
 mod supervisor;
 pub mod telegram;
 mod worker;
@@ -1320,7 +1320,7 @@ fn queue_task(store: &store::Store, product: &str, title: &str, role: &str, prio
 }
 
 /// `~/code/shop` → the folder in the home folder.
-fn expand_home(path: &str) -> PathBuf {
+pub(crate) fn expand_home(path: &str) -> PathBuf {
     match path.strip_prefix("~/") {
         Some(rest) => std::env::var_os("HOME").map(|h| PathBuf::from(h).join(rest)).unwrap_or_else(|| PathBuf::from(path)),
         None => PathBuf::from(path),

@@ -49,6 +49,8 @@ mod project;
 mod prompt_view;
 mod reply_view;
 mod report;
+#[allow(dead_code)]
+mod request;
 mod risk;
 mod rules;
 mod settings;
