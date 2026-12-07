@@ -814,6 +814,13 @@ impl App {
     /// update check, no store. Tests build their app from here.
     #[cfg(test)]
     fn for_tests() -> Self {
+        Self::for_tests_in(&std::env::temp_dir().join("jazari-app-for-tests-never-created"))
+    }
+
+    /// [`App::for_tests`] beside a data folder that it must not read, so a test can fill that
+    /// folder and check that nothing of it shows up. The paths the app watches are in `nowhere`.
+    #[cfg(test)]
+    fn for_tests_in(_data: &Path) -> Self {
         let nowhere = std::env::temp_dir().join("jazari-app-for-tests-never-created");
         Self::assemble(Sources {
             sessions: HashMap::new(),
@@ -2390,19 +2397,15 @@ mod tests {
     #[test]
     fn a_test_app_reads_nothing_from_the_data_folder() {
         let home = std::env::temp_dir().join(format!("jazari-guard-{}", std::process::id()));
-        let claude = home.join("claude");
-        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
         let event = r#"{"session_id":"real-one","hook_event_name":"SessionStart","ts":1.0,"cwd":"/x/real"}"#;
         for log in ["events.1.jsonl", "events.jsonl"] {
-            std::fs::write(claude.join(log), format!("{event}\n")).unwrap();
+            std::fs::write(home.join(log), format!("{event}\n")).unwrap();
         }
-        // SAFETY: the other tests that read JAZARI_HOME only need it to name some folder.
-        unsafe { std::env::set_var("JAZARI_HOME", &home) };
-        let mut test = App::for_tests();
-        unsafe { std::env::remove_var("JAZARI_HOME") };
-        std::fs::remove_dir_all(&home).ok();
+        let mut test = App::for_tests_in(&home);
         assert!(test.sessions.is_empty() && !test.hooks_installed && test.update.is_none(), "App::for_tests reads no session, settings or update state");
         assert!(test.log.read_new().is_empty(), "the test app's event log is not the data folder's");
+        std::fs::remove_dir_all(&home).ok();
     }
 
     /// A session in folder `/x/<project>`; a `role` makes it a jazari worker of that product.
