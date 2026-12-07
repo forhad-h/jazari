@@ -1035,16 +1035,16 @@ pub fn hold_lines(store: &super::store::Store, now: f64) -> anyhow::Result<Vec<S
     Ok(holds(store, now)?.into_iter().map(|h| format!("{} can't start work (next try {}): {}", h.product, clock(h.until), h.why)).collect())
 }
 
-/// Gives the desk-hours tracker the 7-day readings of the founder's own account: jazari's last
-/// run there, and the status line of the founder's newest session. From them the tracker learns
-/// how much of the 7-day window one office day uses.
+/// Gives the desk-hours tracker the 7-day reading of the founder's own account: the newer of
+/// jazari's last run there and the status line of the founder's newest session, when that report
+/// is from the same account ([`schedule::reading`]). From these readings the tracker learns how
+/// much of the 7-day window one office day uses.
 fn measure_desk_use(d: &Deps, tokens: &schedule::Tokens, now: f64) {
     let setting = desk::settings();
     if !setting.on {
         return;
     }
-    let mut readings: Vec<limits::Window> = tokens.list.iter().filter(|t| t.mine()).filter_map(|t| limits::reading_on(d.store, &t.id).seven_day).collect();
-    readings.extend(desk::founder_reading());
+    let readings: Vec<limits::Window> = tokens.list.iter().filter(|t| t.mine()).filter_map(|t| schedule::reading(d.store, t, &setting, now).seven_day).collect();
     if let Err(e) = desk::observe(d.store, &setting, &readings, now) {
         eprintln!("jazari: can't record the use in desk hours: {e:#}");
     }

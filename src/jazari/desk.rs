@@ -547,18 +547,81 @@ pub fn per_day(store: &Store) -> (f64, String) {
     estimate(&tracker(store).days)
 }
 
-/// The 7-day window from the status line of the founder's newest session, for [`observe`].
-#[cfg(not(test))]
-pub fn founder_reading() -> Option<Window> {
-    let snap = crate::usage_guard::newest_reading(&crate::statusline::status_dir())?;
-    let w = snap.seven_day?;
-    Some(Window { used_pct: w.used_pct, resets_at: w.resets_at?, allowed: true })
+/// The newest status line report of the founder's sessions: its windows, when the figures were
+/// taken, and the account it belongs to.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Seen {
+    pub limits: Limits,
+    pub ts: f64,
+    pub account: Option<String>,
 }
 
-/// No status line in tests.
+/// The newest status line report. [`crate::usage_guard::newest_reading`] keeps only reports of
+/// the account that is signed in now ([`crate::account::Filter`]), so the report's account is
+/// that one.
+#[cfg(not(test))]
+pub fn founder_seen() -> Option<Seen> {
+    let snap = crate::usage_guard::newest_reading(&crate::statusline::status_dir())?;
+    let window = |r: Option<crate::model::RateWindow>| r.and_then(|r| Some(Window { used_pct: r.used_pct, resets_at: r.resets_at?, allowed: true }));
+    let limits = Limits { five_hour: window(snap.five_hour), seven_day: window(snap.seven_day) };
+    Some(Seen { limits, ts: snap.ts, account: crate::account::current() })
+}
+
 #[cfg(test)]
-pub fn founder_reading() -> Option<Window> {
-    None
+thread_local! {
+    static TEST_SEEN: std::cell::RefCell<Option<Seen>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The report that a test chose with [`set_seen_for_tests`]; none by default.
+#[cfg(test)]
+pub fn founder_seen() -> Option<Seen> {
+    TEST_SEEN.with(|s| s.borrow().clone())
+}
+
+#[cfg(test)]
+pub fn set_seen_for_tests(seen: Option<Seen>) {
+    TEST_SEEN.with(|s| *s.borrow_mut() = seen);
+}
+
+fn account_key(token: &str) -> String {
+    format!("desk:account:{token}")
+}
+
+/// jazari's own last reading on the founder's token (`own`), with the founder's status line
+/// report (`seen`) where that report is newer. jazari doesn't run in desk hours, so its own
+/// reading gets out of date while the founder works.
+///
+/// The report counts only when it belongs to the token's account. jazari knows that in two ways:
+/// - The report's 7-day window is the same window as in jazari's own reading: it resets at the
+///   same time. Then jazari remembers the report's account for this token.
+/// - The report names the account that jazari remembered for this token, as
+///   [`crate::account::Filter`] checks it.
+///
+/// Within one window, the higher use is the newer one, because use only grows until the reset.
+/// A window that resets later is a newer window.
+pub fn freshest(store: &Store, token: &str, own: &Limits, seen: Option<&Seen>, now: f64) -> Limits {
+    let Some(seen) = seen else { return *own };
+    let open = |w: Option<Window>| w.filter(|w| w.resets_at > now);
+    let same_week = matches!((open(own.seven_day), open(seen.limits.seven_day)), (Some(a), Some(b)) if same(a.resets_at, b.resets_at));
+    let key = account_key(token);
+    let known = store.get(&key).ok().flatten();
+    if same_week
+        && let Some(account) = &seen.account
+        && known.as_deref() != Some(account.as_str())
+    {
+        let _ = store.put(&key, account);
+    }
+    let named = seen.account.is_some() && known.is_some_and(|k| crate::account::Filter { current: Some(k), changed_at: None }.accepts(seen.account.as_deref(), seen.ts));
+    if !same_week && !named {
+        return *own;
+    }
+    let newer = |o: Option<Window>, s: Option<Window>| match (open(o), open(s)) {
+        (Some(o), Some(s)) if same(o.resets_at, s.resets_at) => Some(Window { used_pct: o.used_pct.max(s.used_pct), ..o }),
+        (Some(o), Some(s)) => Some(if s.resets_at > o.resets_at { s } else { o }),
+        (None, Some(s)) => Some(s),
+        _ => o,
+    };
+    Limits { five_hour: newer(own.five_hour, seen.limits.five_hour), seven_day: newer(own.seven_day, seen.limits.seven_day) }
 }
 
 /// The setting from `settings.json`.
@@ -929,6 +992,32 @@ mod tests {
         let before = tr.clone();
         tr.observe(&Desk::default(), &[w(99.0, r3)], t(14, 12, 0));
         assert_eq!(tr, before);
+    }
+
+    #[test]
+    fn the_status_line_reading_counts_only_for_the_same_account() {
+        let s = Store::memory();
+        let (now, reset) = (t(7, 18, 30), t(11, 12, 0));
+        // jazari's own reading is from its last night run: 40% of the 7-day window, and an old
+        // 5-hour window.
+        let own = Limits { five_hour: Some(w(90.0, t(7, 4, 0))), seven_day: Some(w(40.0, reset)) };
+        let seen = |account: &str, five: Option<Window>, seven: Window| Seen { limits: Limits { five_hour: five, seven_day: Some(seven) }, ts: now - 60.0, account: Some(account.into()) };
+        let founder = seen("acct-a", Some(w(30.0, t(7, 21, 0))), w(80.0, reset));
+        let l = freshest(&s, super::super::limits::DEFAULT_TOKEN, &own, Some(&founder), now);
+        assert_eq!((l.five_hour.unwrap().used_pct, l.seven_day.unwrap().used_pct), (30.0, 80.0), "the same 7-day window: the newer figures count");
+        // A report from another account, with another 7-day window, is ignored.
+        let other = seen("acct-b", Some(w(70.0, t(7, 20, 0))), w(85.0, t(9, 3, 0)));
+        assert_eq!(freshest(&s, super::super::limits::DEFAULT_TOKEN, &own, Some(&other), now), own);
+        // After a 7-day reset, jazari's reading is old, and the account it learned still matches.
+        let next_week = seen("acct-a", None, w(5.0, reset + SEVEN_DAYS));
+        let after = t(11, 13, 0);
+        assert_eq!(freshest(&s, super::super::limits::DEFAULT_TOKEN, &own, Some(&next_week), after).seven_day.unwrap().used_pct, 5.0);
+        let stranger = seen("acct-b", None, w(5.0, reset + SEVEN_DAYS));
+        assert_eq!(freshest(&s, super::super::limits::DEFAULT_TOKEN, &own, Some(&stranger), after), own);
+        // An older report of the same window never lowers jazari's figure.
+        let older = seen("acct-a", None, w(35.0, reset));
+        assert_eq!(freshest(&s, super::super::limits::DEFAULT_TOKEN, &own, Some(&older), now).seven_day.unwrap().used_pct, 40.0);
+        assert_eq!(freshest(&s, super::super::limits::DEFAULT_TOKEN, &own, None, now), own);
     }
 
     #[test]

@@ -182,7 +182,7 @@ impl Candidate {
 pub fn candidates(store: &Store, tasks: &[Task], free: &dyn Fn(&Task) -> bool, on: &[OnToken], diff: &dyn Fn(&Task) -> Option<Diff>, now: f64) -> anyhow::Result<Vec<Candidate>> {
     let history = store.cost_history(HISTORY)?;
     let rooms: Vec<Option<(f64, f64)>> =
-        on.iter().map(|o| limits::room_5h(store, &o.token.profile, &o.token.caps, &o.token.id, o.desk.as_ref().map(|d| d.stop_5h), now)).collect();
+        on.iter().map(|o| limits::room_5h(&o.reading, &o.token.profile, &o.token.caps, o.desk.as_ref().map(|d| d.stop_5h), now)).collect();
     let allowed: Vec<Vec<&'static str>> = on.iter().map(|o| model_choice::allowed(store, o.token.profile.plan, &o.token.id, now)).collect();
     tasks
         .iter()
@@ -463,6 +463,8 @@ pub struct OnToken<'a> {
     pub gate: Option<Gate>,
     /// What desk hours allow on this token: only on the founder's own account, with desk hours on.
     pub desk: Option<Ceiling>,
+    /// The usage reading that the stops use ([`reading`]).
+    pub reading: limits::Limits,
     pub budget: Budget,
     pub was_low: bool,
 }
@@ -471,10 +473,12 @@ pub struct OnToken<'a> {
 /// `backoff_until:<id>`, [`limits::spent_on`]). `named`: the stop's reason names the token.
 /// `pace`: whether the weekly pace may stop it ([`Tokens::pace`]).
 pub fn on_token<'a>(store: &Store, token: &'a Token, named: bool, pace: bool, now: f64) -> OnToken<'a> {
-    let desk = desk_now(store, token, now);
+    let setting = desk::settings();
+    let l = reading(store, token, &setting, now);
+    let desk = desk_ceiling(&l, store, token, &setting, now);
     let gate = match limits::backoff_until(store, &token.id).filter(|t| *t > now) {
         Some(until) => Some((until, "a usage limit refused the last run".to_string(), format!("backoff:{until:.0}"))),
-        None => match limits::check_token(store, &token.profile, &token.caps, &token.id, pace, desk.as_ref(), now) {
+        None => match limits::check_token(store, &l, &token.profile, &token.caps, &token.id, pace, desk.as_ref(), now) {
             Decision::Sleep { until, reason, key } => Some((until, reason, key)),
             Decision::Go => None,
         },
@@ -484,23 +488,35 @@ pub fn on_token<'a>(store: &Store, token: &'a Token, named: bool, pace: bool, no
         true => (until, format!("{}: {reason}", token.name), format!("{}:{key}", token.id)),
         false => (until, reason, key),
     });
-    OnToken { token, gate, desk, budget: limits::budget(store, &token.caps, &token.id, now), was_low: was_low(store, &token.id) }
+    OnToken { token, gate, desk, reading: l, budget: limits::budget(store, &token.caps, &token.id, now), was_low: was_low(store, &token.id) }
+}
+
+/// The usage reading that the stops on a token use. With desk hours on, on the founder's own
+/// account, it is the newer of jazari's own last run there and the founder's status line
+/// ([`desk::freshest`]). Otherwise it is jazari's own reading, as before.
+pub fn reading(store: &Store, token: &Token, setting: &desk::Desk, now: f64) -> limits::Limits {
+    let own = limits::reading_on(store, &token.id);
+    if !setting.on || !token.mine() {
+        return own;
+    }
+    desk::freshest(store, &token.id, &own, desk::founder_seen().as_ref(), now)
 }
 
 /// What desk hours allow on a token now, from the saved setting: None when they are off, or on
 /// an account that the founder's own sessions don't use.
 pub fn desk_now(store: &Store, token: &Token, now: f64) -> Option<Ceiling> {
-    desk_ceiling(store, token, &desk::settings(), now)
+    let setting = desk::settings();
+    desk_ceiling(&reading(store, token, &setting, now), store, token, &setting, now)
 }
 
-/// What desk hours allow on a token now: None when they are off, or on an account that the
-/// founder's own sessions don't use.
-fn desk_ceiling(store: &Store, token: &Token, setting: &desk::Desk, now: f64) -> Option<Ceiling> {
+/// What desk hours allow on a token with the reading `l`: None when they are off, or on an
+/// account that the founder's own sessions don't use.
+fn desk_ceiling(l: &limits::Limits, store: &Store, token: &Token, setting: &desk::Desk, now: f64) -> Option<Ceiling> {
     if !setting.on || !token.mine() {
         return None;
     }
     let reserve = (token.profile.reserve_5h, token.profile.reserve_7d);
-    desk::ceiling(setting, now, &limits::reading_on(store, &token.id), desk::per_day(store).0, reserve)
+    desk::ceiling(setting, now, l, desk::per_day(store).0, reserve)
 }
 
 /// The candidate on a token whose desk hours hold new work: a task that needs tokens and is not
@@ -1084,6 +1100,36 @@ mod tests {
         desk::set_for_tests(desk::Desk::default());
         assert_eq!(would(&s, &mine, MONDAY_10).unwrap(), Decision::Go);
         assert!(report(&s, &mine, MONDAY_10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn with_desk_hours_the_stops_use_the_founder_s_newer_status_line_reading() {
+        desk::set_for_tests(desk::Desk { on: true, ..Default::default() });
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        s.add_task(&NewTask { product: "shop", role: "engineer", title: "Build it", ..Default::default() }, 0.0).unwrap();
+        let mine = Tokens::single(Caps::default(), limits::Plan::Max5.profile());
+        // Monday 18:30. The 7-day window resets on Friday at 12:00, so Tuesday to Thursday are
+        // left: 45% is kept for them, and work stops at 55%.
+        let evening = MONDAY_10 + 8.5 * 3600.0;
+        let reset = MONDAY_10 + 4.0 * 86_400.0 + 7200.0;
+        let week = |pct: f64| limits::Window { used_pct: pct, resets_at: reset, allowed: true };
+        limits::save_reading(&s, DEFAULT_TOKEN, &limits::Limits { five_hour: None, seven_day: Some(week(40.0)) }).unwrap();
+        assert_eq!(would(&s, &mine, evening).unwrap(), Decision::Go, "jazari's own reading from last night says 40%");
+        // The founder's sessions on the same account report 85%.
+        let seen = |account: &str| desk::Seen { limits: limits::Limits { five_hour: None, seven_day: Some(week(85.0)) }, ts: evening - 60.0, account: Some(account.into()) };
+        desk::set_seen_for_tests(Some(seen("acct-a")));
+        let Decision::Sleep { reason, .. } = would(&s, &mine, evening).unwrap() else { panic!() };
+        assert_eq!(reason, "7-day usage is 85%, and 45% is kept for your 3 office days before the 7-day window resets");
+        // A report from another account is ignored. Its 7-day window is another one.
+        let other = desk::Seen { limits: limits::Limits { five_hour: None, seven_day: Some(limits::Window { resets_at: reset + 86_400.0, ..week(85.0) }) }, ..seen("acct-b") };
+        desk::set_seen_for_tests(Some(other));
+        assert_eq!(would(&s, &mine, evening).unwrap(), Decision::Go);
+        // With desk hours off, only jazari's own reading counts, as before.
+        desk::set_seen_for_tests(Some(seen("acct-a")));
+        desk::set_for_tests(desk::Desk::default());
+        assert_eq!(would(&s, &mine, evening).unwrap(), Decision::Go);
+        desk::set_seen_for_tests(None);
     }
 
     #[test]

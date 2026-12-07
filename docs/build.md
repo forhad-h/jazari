@@ -555,6 +555,11 @@ them in desk hours.
   desk hours. jazari takes the 90th percentile of your last 30 office days and adds 3 points. So it also
   covers a busy day. Until jazari has measured 5 office days, it keeps 15% per office day. jazari does not
   measure a day without new use, or a day with the override on.
+- jazari does not run in desk hours, so the reading from its own last run gets out of date. So for
+  these rules jazari also reads your sessions' status line, and it uses the newer figures. A status
+  line report counts only when it is from the same account as jazari's token. jazari knows that when
+  the report's 7-day window resets at the same time as the window in its own reading. After that, it
+  remembers the account, and it ignores a report that names another account.
 - The override lets jazari work in desk hours too, for example while you watch its work. Then only the
   95% stop and your caps count. New work does not wait for the end of desk hours. jazari does not time the
   5-hour window, and it keeps no 7-day share. `--override today` ends when today's desk hours end. On a day off, it ends when the
