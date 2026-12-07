@@ -61,6 +61,8 @@ impl ReplyView {
             KeyCode::Char('t') => return Key::Message,
             KeyCode::Down | KeyCode::Char('j') => self.scroll_by(1),
             KeyCode::Up | KeyCode::Char('k') => self.scroll_by(-1),
+            KeyCode::Char('J') => self.scroll_by(crate::keys::SCROLL_STEP),
+            KeyCode::Char('K') => self.scroll_by(-crate::keys::SCROLL_STEP),
             KeyCode::PageDown | KeyCode::Char(' ') => self.scroll_by(20),
             KeyCode::PageUp => self.scroll_by(-20),
             KeyCode::Home | KeyCode::Char('g') => self.scroll = 0,
@@ -77,7 +79,7 @@ impl ReplyView {
     pub fn keys(&self) -> Vec<(&'static str, String)> {
         let t = if self.ended { "session ended" } else { "message this session" };
         vec![
-            ("↑↓", "scroll".into()),
+            ("↑↓ J/K", "scroll".into()),
             ("g/G", "top/bottom".into()),
             ("y", "copy reply".into()),
             ("t", t.into()),
@@ -171,5 +173,23 @@ mod tests {
         assert_eq!(v.keys()[3], ("t", "message this session".to_string()));
         s.status = Status::Ended;
         assert_eq!(ReplyView::open(&s).unwrap().keys()[3], ("t", "session ended".to_string()));
+    }
+
+    #[test]
+    fn capital_j_and_k_scroll_three_lines_without_the_page_keys() {
+        let mut v = ReplyView::open(&session()).unwrap();
+        v.max_scroll.set(30);
+        v.on_key(KeyCode::Char('J'));
+        assert_eq!(v.scroll, 3);
+        v.on_key(KeyCode::Char('K'));
+        v.on_key(KeyCode::Char('K'));
+        assert_eq!(v.scroll, 0, "stops at the top");
+        v.on_key(KeyCode::Char('G'));
+        assert_eq!(v.scroll, 30);
+        v.on_key(KeyCode::Char('J'));
+        assert_eq!(v.scroll, 30, "stops at the bottom");
+        v.on_key(KeyCode::Char('g'));
+        assert_eq!(v.scroll, 0);
+        assert!(v.keys().iter().any(|(k, _)| k.contains("J/K")), "the footer names them");
     }
 }

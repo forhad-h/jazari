@@ -519,7 +519,7 @@ mod tests {
             v.conn_open = true;
             let screen = render(&v, w, h);
             let border = |needle: &str| screen.lines().any(|r| r.contains('╰') && r.contains(needle));
-            for needle in ["↑↓ pgup pgdn scroll", "r read again", "S supervisor", "L/q/esc close"] {
+            for needle in ["↑↓ J/K scroll", "r read again", "S supervisor", "L/q/esc close"] {
                 assert!(border(needle), "{w}x{h}: {needle}\n{screen}");
             }
             // The place in the text keeps its end of the border, and the close key still shows.

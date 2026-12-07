@@ -18,7 +18,7 @@ const REFRESH: Duration = Duration::from_secs(2);
 /// A reply longer than this, or with more than one line or with buttons, opens the reply box
 /// instead of the status line.
 const SHORT_REPLY: usize = 100;
-/// The lines that PageUp and PageDown scroll the reply box.
+/// The lines that PageUp, PageDown and Space scroll the reply box.
 const PAGE: u16 = 10;
 /// How often the connections are read again when nothing changes. The read can start processes
 /// (the secret store, `systemctl`), so it runs on its own thread and not every frame.
@@ -444,6 +444,8 @@ impl BuildView {
             KeyCode::Esc | KeyCode::Char('q' | 'L') => (self.conn_open, self.conn_scroll) = (false, 0),
             KeyCode::Down | KeyCode::Char('j') => self.conn_scroll = by(self.conn_scroll, 1),
             KeyCode::Up | KeyCode::Char('k') => self.conn_scroll = by(self.conn_scroll, -1),
+            KeyCode::Char('J') => self.conn_scroll = by(self.conn_scroll, crate::keys::SCROLL_STEP),
+            KeyCode::Char('K') => self.conn_scroll = by(self.conn_scroll, -crate::keys::SCROLL_STEP),
             KeyCode::PageDown | KeyCode::Char(' ') => self.conn_scroll = by(self.conn_scroll, PAGE.into()),
             KeyCode::PageUp => self.conn_scroll = by(self.conn_scroll, -i32::from(PAGE)),
             KeyCode::Char('g') => self.conn_scroll = 0,
@@ -708,9 +710,24 @@ impl BuildView {
         self.line_plain = true;
     }
 
+    /// Scrolls what shows over the panes while a text box has the focus, where `J` and `K` are
+    /// letters: the reply box, else the details. Shift+↑/↓ does it.
+    fn scroll_while_typing(&mut self, key: KeyEvent) -> bool {
+        let Some(d) = crate::keys::shift_scroll(key) else { return false };
+        match self.reply.as_mut() {
+            Some(r) => r.scroll_by(d),
+            None if self.details => self.scroll_by(d),
+            None => return false,
+        }
+        true
+    }
+
     fn on_line_key(&mut self, key: KeyEvent) {
         if key.code == KeyCode::Esc {
             self.line_open = false;
+            return;
+        }
+        if self.scroll_while_typing(key) {
             return;
         }
         match self.line.key(key) {
@@ -829,8 +846,12 @@ impl BuildView {
             KeyCode::Esc | KeyCode::Char('q') => self.reply = None,
             KeyCode::Down | KeyCode::Char('j') => r.scroll_by(1),
             KeyCode::Up | KeyCode::Char('k') => r.scroll_by(-1),
+            KeyCode::Char('J') => r.scroll_by(crate::keys::SCROLL_STEP),
+            KeyCode::Char('K') => r.scroll_by(-crate::keys::SCROLL_STEP),
             KeyCode::PageDown | KeyCode::Char(' ') => r.scroll_by(PAGE.into()),
             KeyCode::PageUp => r.scroll_by(-i32::from(PAGE)),
+            KeyCode::Char('g') => r.scroll = 0,
+            KeyCode::Char('G') => r.scroll = r.last_row(),
             KeyCode::Char(c @ '1'..='9') if !r.buttons.is_empty() => {
                 let n = c as usize - '1' as usize;
                 if let Some((_, cmd)) = r.buttons.get(n) {
@@ -890,8 +911,8 @@ impl BuildView {
                 self.move_by(-1);
                 self.open_details();
             }
-            KeyCode::Char('J') if self.details => self.scroll_by(3),
-            KeyCode::Char('K') if self.details => self.scroll_by(-3),
+            KeyCode::Char('J') if self.details => self.scroll_by(crate::keys::SCROLL_STEP),
+            KeyCode::Char('K') if self.details => self.scroll_by(-crate::keys::SCROLL_STEP),
             KeyCode::PageDown if self.details => self.scroll_by(PAGE.into()),
             KeyCode::PageUp if self.details => self.scroll_by(-i32::from(PAGE)),
             KeyCode::Char('g') if self.details => self.scroll = 0,
@@ -960,6 +981,9 @@ impl BuildView {
     }
 
     fn on_input_key(&mut self, key: KeyEvent) {
+        if self.scroll_while_typing(key) {
+            return;
+        }
         let Some(input) = self.input.as_mut() else { return };
         match key.code {
             KeyCode::Esc => self.input = None,
@@ -1010,11 +1034,23 @@ impl BuildView {
         if let Some(chat) = &self.chat {
             return chat.keys();
         }
+        // Over a reply box or the details, Shift+↑/↓ scroll them while the text box has the keys.
+        let scrolls = self.reply.is_some() || self.details;
         if self.line_open {
-            return vec![("enter", if self.line_plain { "send" } else { "run" }), ("↑↓", "earlier lines"), ("esc", "close")];
+            let mut keys = vec![("enter", if self.line_plain { "send" } else { "run" }), ("↑↓", "earlier lines")];
+            if scrolls {
+                keys.push(("shift+↑↓", "scroll"));
+            }
+            keys.push(("esc", "close"));
+            return keys;
         }
         if self.input.is_some() {
-            return vec![("enter", "send"), ("esc", "cancel")];
+            let mut keys = vec![("enter", "send")];
+            if scrolls {
+                keys.push(("shift+↑↓", "scroll"));
+            }
+            keys.push(("esc", "cancel"));
+            return keys;
         }
         if let Some(p) = &self.pending {
             return match p.what {
@@ -1023,10 +1059,10 @@ impl BuildView {
             };
         }
         if self.conn_open {
-            return vec![("↑↓ pgup pgdn", "scroll"), ("r", "read again"), ("S", "supervisor"), ("L/q/esc", "close")];
+            return vec![("↑↓ J/K", "scroll"), ("r", "read again"), ("S", "supervisor"), ("L/q/esc", "close")];
         }
         if let Some(r) = &self.reply {
-            let mut keys = vec![("↑↓ pgup pgdn", "scroll")];
+            let mut keys = vec![("↑↓ J/K", "scroll")];
             if !r.buttons.is_empty() {
                 keys.push(("1-9", "choose"));
             }
@@ -2217,7 +2253,7 @@ mod tests {
         assert!(v.keys().contains(&("L", "connections")));
         v.on_key(key('L'));
         assert!(v.conn_open);
-        assert_eq!(v.keys()[0], ("↑↓ pgup pgdn", "scroll"));
+        assert_eq!(v.keys()[0], ("↑↓ J/K", "scroll"));
         // The box takes the keys that act on a task, and scrolls with the same keys as the others.
         v.conn_scroll_max.set(5);
         for k in ['1', 'a', 'y', 'n', 'c'] {
@@ -2285,5 +2321,62 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().background.supervisor.running);
         drop(poke);
         t.join().unwrap();
+    }
+
+    #[test]
+    fn capital_j_k_and_g_scroll_the_reply_and_connections_boxes_and_shift_arrows_scroll_while_typing() {
+        let text = (1..=30).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+        let run: Runner = Arc::new(move |_: &str, _: Option<&str>| Outcome::Reply(text.clone().into()));
+        let (mut v, _, _) = BuildView::for_tests_with(snap(), true, run);
+        v.on_key(key('/'));
+        typed(&mut v, "status");
+        v.on_key(code(KeyCode::Enter));
+        wait(&mut v);
+        let scroll = |v: &BuildView| v.reply.as_ref().unwrap().scroll;
+        v.on_key(key('J'));
+        assert_eq!(scroll(&v), 3);
+        v.on_key(key('K'));
+        assert_eq!(scroll(&v), 0);
+        v.on_key(key('G'));
+        assert_eq!(scroll(&v), v.reply.as_ref().unwrap().last_row());
+        v.on_key(key('g'));
+        assert_eq!(scroll(&v), 0);
+        assert!(v.keys().contains(&("↑↓ J/K", "scroll")));
+
+        // In the command line J and K are letters; Shift+↑/↓ scroll the box under it.
+        v.on_key(key('/'));
+        typed(&mut v, "JK");
+        assert_eq!((v.line.line().as_str(), scroll(&v)), ("/JK", 0));
+        v.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+        assert_eq!(scroll(&v), 3);
+        v.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+        assert_eq!((scroll(&v), v.line.line().as_str()), (0, "/JK"));
+        assert!(v.keys().contains(&("shift+↑↓", "scroll")));
+        v.on_key(code(KeyCode::Esc));
+
+        v.reply = None;
+        (v.conn_open, v.conn_scroll) = (true, 0);
+        v.conn_scroll_max.set(8);
+        v.on_key(key('J'));
+        assert_eq!(v.conn_scroll, 3);
+        v.on_key(key('J'));
+        v.on_key(key('J'));
+        assert_eq!(v.conn_scroll, 8, "stops at the last row");
+        v.on_key(key('K'));
+        assert_eq!(v.conn_scroll, 5);
+    }
+
+    #[test]
+    fn shift_arrows_scroll_the_details_while_the_command_line_takes_text() {
+        let (mut v, _, _) = BuildView::for_tests(snap(), true);
+        v.on_key(code(KeyCode::Down));
+        v.on_key(code(KeyCode::Enter));
+        v.scroll_max.set(9);
+        v.on_key(key('/'));
+        typed(&mut v, "JK");
+        v.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+        assert_eq!(v.scroll, 3);
+        assert!(v.line.line().ends_with("JK"), "J and K were typed: {}", v.line.line());
+        assert!(v.keys().contains(&("shift+↑↓", "scroll")));
     }
 }

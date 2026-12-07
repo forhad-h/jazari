@@ -100,7 +100,7 @@ impl HelpView {
     /// Every key of the window, for its bottom border and the footer. Letters, digits and `?` are always typed, so every
     /// action uses a key that types nothing.
     pub fn keys(&self) -> Vec<(&'static str, &'static str)> {
-        vec![("enter", "ask"), ("↑↓ pgup/pgdn", "scroll"), ("ctrl+l or /clear", "new chat"), ("esc", "close")]
+        vec![("enter", "ask"), ("↑↓ shift+↑↓", "scroll"), ("ctrl+l or /clear", "new chat"), ("esc", "close")]
     }
 
     /// The line over the input box. The bool is true for an error.
@@ -109,7 +109,7 @@ impl HelpView {
             return Some((e.clone(), true));
         }
         if self.scroll.is_some_and(|s| s < self.last_row.get()) {
-            return Some(("You scrolled up. ↓ or pgdn goes back to the newest answer.".into(), false));
+            return Some(("You scrolled up. ↓ goes back to the newest answer.".into(), false));
         }
         self.notice.clone().map(|n| (n, false))
     }
@@ -137,7 +137,9 @@ impl HelpView {
         match key.code {
             KeyCode::Esc => self.open = false,
             KeyCode::Char('l') if ctrl => self.clear(),
-            // The box has one line, so the arrows and the page keys always scroll.
+            // The box has one line, so the arrows always scroll: one line each, and three with Shift.
+            // The page keys stay as an extra.
+            KeyCode::Up | KeyCode::Down if crate::keys::shift_scroll(key).is_some() => self.scroll_by(crate::keys::shift_scroll(key).unwrap_or(0)),
             KeyCode::Up => self.scroll_by(-1),
             KeyCode::Down => self.scroll_by(1),
             KeyCode::PageUp => self.scroll_by(-PAGE),
@@ -300,5 +302,21 @@ mod tests {
         assert_eq!(v.input.text(), "two", "the second question waits in the box");
         assert!(v.error.is_some());
         wait(&mut v);
+    }
+
+    #[test]
+    fn shift_arrows_scroll_three_lines_while_typing() {
+        let mut v = HelpView::new(Arc::new(|_: &str, _: &[Exchange], _: &str| Ok(String::new())));
+        v.show("the session list");
+        v.last_row.set(20);
+        typed(&mut v, "JK");
+        assert_eq!(v.input.text(), "JK", "J and K are letters");
+        v.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+        assert_eq!(v.scroll, Some(17));
+        v.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+        assert_eq!(v.scroll, None);
+        v.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        typed(&mut v, ">");
+        assert_eq!(v.input.text(), ">JK");
     }
 }

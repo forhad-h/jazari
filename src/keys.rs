@@ -5,6 +5,24 @@
 
 use crate::app::App;
 use crate::model::{Group, Session, Status};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+/// The lines that `J`/`K` scroll in a view that is not typed into, and that Shift+↑/↓ scroll in a
+/// view that is. Neither needs PgUp, PgDn, Home or End, which a laptop keyboard lacks.
+pub const SCROLL_STEP: i32 = 3;
+
+/// How far Shift+↑/↓ scroll while a text box has the focus, where `J` and `K` are letters. None for
+/// any other key. Ctrl and Alt are left out: macOS takes Ctrl+↑/↓, and terminals often drop Alt.
+pub fn shift_scroll(key: KeyEvent) -> Option<i32> {
+    if !key.modifiers.contains(KeyModifiers::SHIFT) || key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+        return None;
+    }
+    match key.code {
+        KeyCode::Up => Some(-SCROLL_STEP),
+        KeyCode::Down => Some(SCROLL_STEP),
+        _ => None,
+    }
+}
 
 /// One row of a key table.
 #[derive(Clone, Debug, PartialEq)]
@@ -182,13 +200,13 @@ pub fn history(roles: bool, team_run: bool, roles_focus: bool, filter: &str) -> 
 
 /// The shared board (`b`).
 pub fn board() -> Vec<Key> {
-    ranked([("↑↓", "scroll"), ("g/G", "top/bottom"), ("c", "launch command"), ("q/esc", "back")])
+    ranked([("↑↓", "scroll"), ("J/K", "scroll faster"), ("g/G", "top/bottom"), ("c", "launch command"), ("q/esc", "back")])
 }
 
 /// The usage history (`u`), or one session's runs in it (`drill`).
 pub fn usage(drill: bool, period: &str) -> Vec<Key> {
     if drill {
-        return ranked([("↑↓", "scroll"), ("g/G", "top/bottom"), ("q/esc", "back")]);
+        return ranked([("↑↓", "scroll"), ("J/K", "scroll faster"), ("g/G", "top/bottom"), ("q/esc", "back")]);
     }
     ranked([
         ("tab".to_string(), "pane".to_string()),
@@ -335,5 +353,28 @@ mod tests {
         assert!(APP.contains("(View::List, KeyCode::Char('q')) => return Action::Quit"));
         assert_eq!(APP.matches("Action::Quit").count(), 2, "the list's q, and the run loop that ends on it");
         assert!(!APP.contains("(View::List, KeyCode::Esc) => return Action::Quit"));
+    }
+
+    #[test]
+    fn shift_with_the_arrows_scrolls_and_nothing_else_does() {
+        let k = |code, m| KeyEvent::new(code, m);
+        assert_eq!(shift_scroll(k(KeyCode::Down, KeyModifiers::SHIFT)), Some(SCROLL_STEP));
+        assert_eq!(shift_scroll(k(KeyCode::Up, KeyModifiers::SHIFT)), Some(-SCROLL_STEP));
+        assert_eq!(shift_scroll(k(KeyCode::Up, KeyModifiers::NONE)), None, "a plain arrow keeps its own job");
+        assert_eq!(shift_scroll(k(KeyCode::Up, KeyModifiers::SHIFT | KeyModifiers::CONTROL)), None, "macOS takes Ctrl+arrows");
+        assert_eq!(shift_scroll(k(KeyCode::Down, KeyModifiers::SHIFT | KeyModifiers::ALT)), None);
+        assert_eq!(shift_scroll(k(KeyCode::Char('J'), KeyModifiers::SHIFT)), None, "J is a letter in a text box");
+    }
+
+    #[test]
+    fn j_and_k_scroll_every_main_view_that_scrolls_and_the_tables_say_so() {
+        for (view, scope, table) in [("board", "View::Board", board()), ("details", "View::History", history(false, false, false, "all"))] {
+            let h = handled(APP, scope);
+            assert!(h.contains(&'J') && h.contains(&'K') && h.contains(&'g') && h.contains(&'G'), "{view}: J/K and g/G are handled");
+            let named = named(&table);
+            assert!(named.contains(&'J') && named.contains(&'K') && named.contains(&'g') && named.contains(&'G'), "{view}: the table names them");
+        }
+        let drill = usage(true, "");
+        assert!(named(&drill).contains(&'J') && handled(include_str!("usage.rs"), "KeyCode::Char").contains(&'J'));
     }
 }

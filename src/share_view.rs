@@ -270,8 +270,8 @@ impl ShareView {
     /// The keys the footer offers now.
     pub fn keys(&self) -> Vec<(&'static str, &'static str)> {
         match &self.phase {
-            Phase::Preview => vec![("enter", "share to LinkedIn"), ("v", "next variant"), ("c", "copy text"), ("s", "save image"), ("e", "edit line"), ("E", "edit post"), ("r", "regenerate"), ("↑↓", "scroll"), ("q/esc", "cancel")],
-            Phase::Editing { .. } => vec![("enter", "keep"), ("esc", "discard")],
+            Phase::Preview => vec![("enter", "share to LinkedIn"), ("v", "next variant"), ("c", "copy text"), ("s", "save image"), ("e", "edit line"), ("J/K", "scroll"), ("E", "edit post"), ("r", "regenerate"), ("q/esc", "cancel")],
+            Phase::Editing { .. } => vec![("enter", "keep"), ("shift+↑↓", "scroll"), ("esc", "discard")],
             Phase::Drafting(_) => vec![("m", "hide"), ("q/esc", "cancel")],
             Phase::Regenerating(_) => vec![("m", "hide"), ("esc", "keep the current line"), ("q", "cancel")],
             Phase::Saving(_) | Phase::Opening { .. } => vec![],
@@ -500,6 +500,12 @@ impl ShareView {
 
     pub fn on_key(&mut self, key: KeyEvent) -> Outcome {
         let code = key.code;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT);
+        // Editing the line: letters are text, so Shift+↑/↓ scroll the preview.
+        if let (Phase::Editing { .. }, Some(d)) = (&self.phase, crate::keys::shift_scroll(key)) {
+            self.scroll_by(d);
+            return Outcome::Stay;
+        }
         match &mut self.phase {
             Phase::Drafting(_) | Phase::Regenerating(_) if code == KeyCode::Char('m') => return Outcome::Hide,
             Phase::Drafting(_) => {
@@ -530,8 +536,12 @@ impl ShareView {
                 KeyCode::Char('v') => self.next_variant(),
                 KeyCode::Down | KeyCode::Char('j') => self.scroll_by(1),
                 KeyCode::Up | KeyCode::Char('k') => self.scroll_by(-1),
+                KeyCode::Char('J') => self.scroll_by(crate::keys::SCROLL_STEP),
+                KeyCode::Char('K') => self.scroll_by(-crate::keys::SCROLL_STEP),
                 KeyCode::PageDown | KeyCode::Char(' ') => self.scroll_by(10),
                 KeyCode::PageUp => self.scroll_by(-10),
+                KeyCode::Char('g') => self.scroll = 0,
+                KeyCode::Char('G') => self.scroll = self.max_scroll.get(),
                 _ => {}
             },
             Phase::Editing { text, cursor } => match code {
@@ -558,10 +568,16 @@ impl ShareView {
                 KeyCode::Delete if *cursor < text.len() => {
                     text.remove(*cursor);
                 }
+                // Home, End and Delete have a twin that every keyboard has.
+                KeyCode::Char('d') if ctrl && *cursor < text.len() => {
+                    text.remove(*cursor);
+                }
                 KeyCode::Left => *cursor = cursor.saturating_sub(1),
                 KeyCode::Right => *cursor = (*cursor + 1).min(text.len()),
                 KeyCode::Home => *cursor = 0,
+                KeyCode::Char('a') if ctrl => *cursor = 0,
                 KeyCode::End => *cursor = text.len(),
+                KeyCode::Char('e') if ctrl => *cursor = text.len(),
                 _ => {}
             },
             Phase::Saving(_) | Phase::Opening { .. } => {}
@@ -1070,5 +1086,48 @@ pub(crate) mod tests {
         let mut v = ShareView::start(e);
         settle(&mut v);
         assert_eq!(v.background(), Background::Failed, "a failed share shows as failed");
+    }
+
+    #[test]
+    fn j_k_g_and_capital_g_scroll_the_preview_and_shift_arrows_scroll_while_editing() {
+        let dir = scratch("scroll-keys");
+        let (mut v, _) = preview(&dir);
+        v.max_scroll.set(20);
+        v.on_key(key(KeyCode::Char('J')));
+        assert_eq!(v.scroll, 3);
+        v.on_key(key(KeyCode::Char('K')));
+        assert_eq!(v.scroll, 0);
+        v.on_key(key(KeyCode::Char('G')));
+        assert_eq!(v.scroll, 20);
+        v.on_key(key(KeyCode::Char('g')));
+        assert_eq!(v.scroll, 0);
+        assert!(v.keys().iter().any(|(k, _)| k.contains("J/K")));
+
+        // Editing: J and K are letters, and Shift+↑/↓ scroll.
+        v.on_key(key(KeyCode::Char('e')));
+        v.on_key(key(KeyCode::Char('J')));
+        v.on_key(key(KeyCode::Char('K')));
+        assert_eq!(v.scroll, 0);
+        assert!(matches!(v.screen(), Screen::Preview { editing: Some((t, _)), .. } if t.ends_with(&['J', 'K'])), "J and K were typed");
+        v.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+        assert_eq!(v.scroll, 3);
+        v.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+        assert_eq!(v.scroll, 0);
+        assert!(v.keys().iter().any(|(k, _)| *k == "shift+↑↓"));
+    }
+
+    #[test]
+    fn ctrl_a_ctrl_e_and_ctrl_d_edit_the_line_like_home_end_and_delete() {
+        let dir = scratch("ctrl-edit");
+        let (mut v, _) = preview(&dir);
+        v.on_key(key(KeyCode::Char('e')));
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        v.on_key(ctrl('a'));
+        v.on_key(ctrl('d'));
+        v.on_key(key(KeyCode::Char('>')));
+        v.on_key(ctrl('e'));
+        v.on_key(key(KeyCode::Char('!')));
+        v.on_key(key(KeyCode::Enter));
+        assert_eq!(v.line, "> shipped a parser with two agents.!", "{}", v.line);
     }
 }

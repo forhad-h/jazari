@@ -263,7 +263,7 @@ impl ChatView {
         if !self.offers().is_empty() {
             keys.push((SETTLE_KEYS, "settle"));
         }
-        keys.extend([("↑↓ pgup/pgdn", "scroll"), ("ctrl+g/ctrl+e", "top/bottom"), ("ctrl+t", "threads"), ("ctrl+d", "close thread"), ("esc", "back")]);
+        keys.extend([("↑↓ shift+↑↓", "scroll"), ("ctrl+g/ctrl+e", "top/bottom"), ("ctrl+t", "threads"), ("ctrl+d", "close thread"), ("esc", "back")]);
         keys
     }
 
@@ -350,7 +350,9 @@ impl ChatView {
             KeyCode::Char(c @ '1'..='3') if (ctrl || alt) && !(ctrl && alt) => self.pick(c as usize - '1' as usize),
             KeyCode::Char('g') if ctrl && !alt => self.scroll = (self.last_row.get() > 0).then_some(0),
             KeyCode::Char('e') if ctrl && !alt => self.scroll = None,
-            // The box has one line, so the arrows and the page keys always scroll.
+            // The box has one line, so the arrows always scroll: one line each, and three with Shift.
+            // The page keys stay as an extra.
+            KeyCode::Up | KeyCode::Down if crate::keys::shift_scroll(key).is_some() => self.scroll_by(crate::keys::shift_scroll(key).unwrap_or(0)),
             KeyCode::Up => self.scroll_by(-1),
             KeyCode::Down => self.scroll_by(1),
             KeyCode::PageUp => self.scroll_by(-PAGE),
@@ -799,5 +801,23 @@ pub(crate) mod tests {
         v.on_key(code(KeyCode::Enter));
         until(&mut v, |v| v.thread.as_ref().is_some_and(|t| t.product == "cafe"));
         assert_eq!(v.header(), "💬 cafe · project");
+    }
+
+    #[test]
+    fn shift_arrows_scroll_three_lines_while_typing_and_ctrl_a_moves_to_the_start() {
+        let talk = Arc::new(FakeTalk::default());
+        let (mut v, _) = open(talk, true);
+        v.last_row.set(20);
+        typed(&mut v, "JK");
+        assert_eq!((v.input.text().as_str(), v.scroll), ("JK", None), "J and K are letters");
+        v.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+        assert_eq!(v.scroll, Some(17));
+        v.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+        assert_eq!(v.scroll, None, "back at the bottom it follows again");
+        assert_eq!(v.input.text(), "JK");
+        v.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        typed(&mut v, ">");
+        assert_eq!(v.input.text(), ">JK");
+        assert!(v.keys().iter().any(|(k, _)| k.contains("shift+↑↓")));
     }
 }
