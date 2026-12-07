@@ -308,7 +308,8 @@ pub fn draw(f: &mut Frame, app: &App) {
             let entries: Vec<_> = s.timeline().into_iter().filter(|e| e.agent == crate::model::MAIN_AGENT).collect();
             let ended = s.status == Status::Ended;
             let waiting = crate::session_view::waiting_lines(app.waiting_prompt(), crate::answer::enabled(), ended);
-            crate::session_view::draw(f, body, s, &entries, waiting, app.session_scroll, &app.session_last);
+            let why = why_of(app, s);
+            crate::session_view::draw(f, body, s, &entries, crate::session_view::Notes { why: why.as_ref(), waiting }, app.session_scroll, &app.session_last);
             crate::keys::session()
         }
         (View::History, Some(s)) => {
@@ -329,7 +330,8 @@ pub fn draw(f: &mut Frame, app: &App) {
         Some(reply) => {
             // In the list, the reply is already drawn in the session box.
             if !reply_in_list(app) {
-                crate::reply_view::draw(f, body, reply, None);
+                let why = app.selected_session().and_then(|s| why_of(app, s));
+                crate::reply_view::draw(f, body, reply, why_block(why.as_ref()));
             }
             ranked(reply.keys())
         }
@@ -883,7 +885,19 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, listed: &[&Session]) {
             draw_table(f, rect, app, listed);
         }
     };
-    draw_list_parts(f, area, app.selected_session(), reply, app.system.as_ref(), table);
+    let why = app.selected_session().and_then(|s| why_of(app, s));
+    draw_list_parts(f, area, app.selected_session(), why.as_ref(), reply, app.system.as_ref(), table);
+}
+
+/// The summary of why the selected session `s` stopped, with the prompt that waits for an answer.
+fn why_of(app: &App, s: &Session) -> Option<crate::why::Why> {
+    crate::why::of_session(s, &crate::why::Ctx { now: crate::now(), resume_on: crate::after_reset::resume_on(), compact_window: app.compact_window, prompt: app.waiting_prompt() })
+}
+
+/// The lines above the last reply: why the session stopped, what waits for the founder and how to
+/// go on. The reply under them has the report itself, so where the work stands is left out.
+fn why_block(why: Option<&crate::why::Why>) -> Option<Vec<Line<'static>>> {
+    why.map(|w| w.lines(crate::why::Parts { stands: false, waiting: true }))
 }
 
 /// The list's three parts: the table, then below it the selected session's box and the machine's.
@@ -893,12 +907,13 @@ fn draw_list_parts(
     f: &mut Frame,
     area: Rect,
     selected: Option<&Session>,
+    why: Option<&crate::why::Why>,
     reply: Option<&crate::reply_view::ReplyView>,
     system: Option<&crate::system::Snapshot>,
     table: impl FnOnce(&mut Frame, Rect),
 ) {
     // Session info on the left, the machine on the right; the taller side sets the height.
-    let session_rows = selected.map_or(0, |s| 5 + u16::from(s.flag.is_some()) + u16::from(s.said.is_some() || s.waiting > 0 || s.stop_requested || s.limit_resumed.is_some()));
+    let session_rows = selected.map_or(0, |s| 5 + u16::from(why.is_some()) + u16::from(s.flag.is_some()) + u16::from(s.said.is_some() || s.waiting > 0 || s.stop_requested || s.limit_resumed.is_some()));
     let system_rows = system.map_or(1, |s| 3 + u16::from(s.disk.is_some()) + u16::from(s.swap_total > 0));
     let natural = 2 + session_rows.max(system_rows);
     // The open reply grows the session box to two thirds of the screen.
@@ -909,9 +924,8 @@ fn draw_list_parts(
         Some(s) => {
             let [details, machine] = Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(bottom);
             match reply {
-                // The block above the reply is for a note on why the session stopped.
-                Some(reply) => crate::reply_view::draw(f, details, reply, None),
-                None => draw_details(f, details, s),
+                Some(reply) => crate::reply_view::draw(f, details, reply, why_block(why)),
+                None => draw_details(f, details, s, why),
             }
             // The machine's box keeps its height at the bottom edge.
             let rows = natural.min(machine.height);
@@ -2062,6 +2076,15 @@ fn group_header(group: Group, count: usize, active: usize, waiting: usize, folde
     Row::new(vec![Cell::from(Line::from(spans))])
 }
 
+/// The reason that a session stopped, in a few words for its list row. A prompt that waits has
+/// no reason here, because the status column says it, and a team's row has none.
+fn row_reason(s: &Session, now: f64, compact_window: Option<u64>) -> Option<String> {
+    if s.team().is_some() || s.status.needs_user() {
+        return None;
+    }
+    crate::why::short(s, &crate::why::Ctx { now, resume_on: crate::after_reset::resume_on(), compact_window, prompt: None })
+}
+
 fn session_row<'a>(app: &App, s: &'a Session, now: f64) -> Row<'a> {
     let (style, label) = status_style(s.status);
     let running = s.subagents.values().filter(|a| a.running).count();
@@ -2081,6 +2104,7 @@ fn session_row<'a>(app: &App, s: &'a Session, now: f64) -> Row<'a> {
     if let Some(w) = s.worker().filter(|w| !w.role.is_empty()) {
         name.push(dim(format!(" · {}", w.role)));
     }
+    name.extend(row_reason(s, now, app.compact_window).map(|r| dim(format!(" · {r}"))));
     // A team shows the work that waits; with no run now, it has no context, time or tokens.
     let mut run = true;
     if let Some(t) = s.team() {
@@ -2198,7 +2222,7 @@ fn context_line(s: &Session, app: &App) -> Line<'static> {
     Line::from(spans)
 }
 
-fn draw_details(f: &mut Frame, area: Rect, s: &Session) {
+fn draw_details(f: &mut Frame, area: Rect, s: &Session, why: Option<&crate::why::Why>) {
     let width = area.width.saturating_sub(2) as usize;
     let now = now_line(s, width);
     // A team's row has the id of the run it shows, which `y` copies.
@@ -2210,6 +2234,7 @@ fn draw_details(f: &mut Frame, area: Rect, s: &Session) {
     let model = s.snapshot.as_ref().and_then(|x| x.model.clone()).or(s.model.clone());
     let model = vec![label("model"), model.map_or_else(|| dim("not known yet"), Span::raw)];
     let mut lines = vec![now, reply_line(s, width), type_line(s), Line::from(id), Line::from(model)];
+    lines.extend(why.map(|w| why_line(w, width)));
     lines.extend(flag_line(s));
     lines.extend(channel_line(s));
     let block = Block::bordered()
@@ -2218,6 +2243,13 @@ fn draw_details(f: &mut Frame, area: Rect, s: &Session) {
         .title(session_heading(s));
     // Each line keeps to one row; a long one is cut rather than pushing the others out.
     f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// Why the session stopped, in one line: the whole reason when it fits, else the short one.
+fn why_line(w: &crate::why::Why, width: usize) -> Line<'static> {
+    let room = width.saturating_sub(10);
+    let text = if w.reason.chars().count() <= room { w.reason.clone() } else { crate::hook::truncate(&w.short, room) };
+    Line::from(vec![label("why"), Span::styled(text, Style::new().fg(w.tone_color()))])
 }
 
 /// Who runs the session. For a jazari worker: its role, task and product, and the keys that act
@@ -3375,7 +3407,7 @@ mod tests {
                         f.render_widget(Block::bordered().title(" sessions ").title_bottom(" end of table "), rect);
                         f.render_widget(Paragraph::new("NAME  STATUS  CONTEXT"), Rect { x: rect.x + 1, y: rect.y + 1, width: rect.width - 2, height: 1 });
                     };
-                    draw_list_parts(f, f.area(), Some(&s), reply, None, table);
+                    draw_list_parts(f, f.area(), Some(&s), None, reply, None, table);
                 })
             };
             let closed = draw_with(None);
@@ -3392,6 +3424,41 @@ mod tests {
             assert!(view.max_scroll.get() > 0, "{w}x{h}: a long reply scrolls");
             assert!(open.iter().any(|r| r.chars().nth(w as usize / 2 - 1) == Some('█')), "{w}x{h}: the scrollbar sits on the box's right edge");
             assert!(open.len() == closed.len() && closed.iter().all(|r| !r.contains("Last reply")), "{w}x{h}: closed, the box is the session box");
+        }
+    }
+
+    #[test]
+    fn the_summary_shows_in_the_list_the_details_and_above_the_reply() {
+        use crate::model::{Event, EventKind, IdleCause, TokenUsage};
+        let mut s = Session::new("s1", 0.0);
+        s.cwd = "/work/shop".into();
+        s.stats.timeline = vec![
+            Event { at: Some("2026-12-07T10:00:00Z".into()), kind: EventKind::Prompt("go".into()), tokens: TokenUsage::default() },
+            Event { at: Some("2026-12-07T10:09:00Z".into()), kind: EventKind::Response("## Report\nThe dark mode switch works.\n\n".to_string() + &"More text.\n".repeat(40)), tokens: TokenUsage::default() },
+        ];
+        s.set_idle(IdleCause::Finished, 10.0);
+        let ctx = crate::why::Ctx { now: crate::now(), resume_on: true, compact_window: None, prompt: None };
+        assert_eq!(row_reason(&s, ctx.now, None).as_deref(), Some("done"), "the list row says why in a few words");
+        s.set_status(Status::Approve, 11.0);
+        assert_eq!(row_reason(&s, ctx.now, None), None, "a waiting prompt is in the status column");
+        s.set_idle(IdleCause::Finished, 12.0);
+        let why = crate::why::of_session(&s, &ctx);
+        assert!(why.is_some());
+        let view = crate::reply_view::ReplyView::open(&s).unwrap();
+        for (w, h) in [(182, 37), (110, 33)] {
+            let draw_with = |reply: Option<&crate::reply_view::ReplyView>| {
+                screen(w, h, |f| {
+                    let table = |f: &mut Frame, rect: Rect| f.render_widget(Block::bordered().title(" sessions "), rect);
+                    draw_list_parts(f, f.area(), Some(&s), why.as_ref(), reply, None, table);
+                })
+            };
+            let left = |rows: &[String]| rows.iter().map(|r| r.chars().take(w as usize / 2).collect::<String>()).collect::<Vec<_>>().join("\n");
+            let details = left(&draw_with(None));
+            assert!(details.contains("why") && details.contains("It finished its turn."), "{w}x{h}: the details have the reason\n{details}");
+            let open = left(&draw_with(Some(&view)));
+            let at = |needle: &str| open.find(needle).unwrap_or_else(|| panic!("{w}x{h}: {needle}\n{open}"));
+            assert!(at("Why it stopped") < at("To go on") && at("To go on") < at("Report"), "{w}x{h}: the summary is above the reply\n{open}");
+            assert!(!open.contains("Where the work stands"), "{w}x{h}: the reply under it has the report, so it is not repeated");
         }
     }
 

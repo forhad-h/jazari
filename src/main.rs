@@ -76,6 +76,7 @@ mod update;
 mod usage;
 mod usage_guard;
 mod watch;
+mod why;
 
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;

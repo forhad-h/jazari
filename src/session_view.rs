@@ -164,10 +164,22 @@ pub fn waiting_lines(req: Option<&Request>, answering_on: bool, ended: bool) -> 
     Some(("Waiting for you · question".into(), lines))
 }
 
-/// The screen: a header line, the conversation and the waiting part.
-pub fn draw(f: &mut Frame, area: Rect, s: &Session, entries: &[TimelineEntry], waiting: Option<(String, Vec<Line<'static>>)>, scroll: Option<u16>, last_row: &std::cell::Cell<u16>) {
+/// The parts under the conversation: the summary of why the session stopped, and the box for the
+/// prompt that waits.
+pub struct Notes<'a> {
+    pub why: Option<&'a crate::why::Why>,
+    pub waiting: Option<(String, Vec<Line<'static>>)>,
+}
+
+/// The screen: a header line, the conversation and the notes under it.
+pub fn draw(f: &mut Frame, area: Rect, s: &Session, entries: &[TimelineEntry], notes: Notes, scroll: Option<u16>, last_row: &std::cell::Cell<u16>) {
+    let Notes { why, waiting } = notes;
     let wait_h = waiting.as_ref().map_or(0, |(_, l)| l.len() as u16 + 2);
-    let [head, talk, wait] = Layout::vertical([Constraint::Length(1), Constraint::Min(3), Constraint::Length(wait_h)]).areas(area);
+    // The box that waits for an answer already lists what waits, so the summary leaves that out.
+    let why_text = why.map(|w| Paragraph::new(w.lines(crate::why::Parts { stands: true, waiting: waiting.is_none() })).wrap(Wrap { trim: false }));
+    // The conversation keeps at least a third of the screen.
+    let why_h = why_text.as_ref().map_or(0, |p| (p.line_count(area.width.saturating_sub(4)) as u16 + 2).min(area.height.saturating_sub(wait_h + 1) * 2 / 3));
+    let [head, talk, why_area, wait] = Layout::vertical([Constraint::Length(1), Constraint::Min(3), Constraint::Length(why_h), Constraint::Length(wait_h)]).areas(area);
     let status = format!("{:?}", s.status).to_uppercase();
     let header = Line::from(vec![
         Span::styled(format!(" {} ", s.name()), Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
@@ -184,6 +196,10 @@ pub fn draw(f: &mut Frame, area: Rect, s: &Session, entries: &[TimelineEntry], w
     let top = scroll.unwrap_or(last).min(last);
     f.render_widget(text.scroll((top, 0)), inner);
     crate::ui::scrollbar(f, talk, rows.into(), top.into(), inner.height.into());
+    if let (Some(text), Some(w)) = (why_text, why) {
+        let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(w.tone_color())).title(Span::styled(" Summary ", Style::new().fg(w.tone_color()).add_modifier(Modifier::BOLD))).padding(ratatui::widgets::Padding::horizontal(1));
+        f.render_widget(text.block(block), why_area);
+    }
     if let Some((title, lines)) = waiting {
         let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(Color::Yellow)).title(Span::styled(format!(" {title} "), Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)));
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }).block(block), wait);
@@ -244,5 +260,57 @@ mod tests {
         assert_eq!(title, "Answering is off");
         assert!(waiting_lines(None, true, false).is_none());
         assert_eq!(waiting_lines(None, true, true).unwrap().0, "Ended");
+    }
+
+    /// A session that stopped at the usage limit after a report that ends with a question.
+    fn stopped_session() -> Session {
+        use crate::model::{Event, IdleCause, TokenUsage};
+        let mut s = Session::new("s1", 0.0);
+        s.cwd = "/work/shop".into();
+        let at = "2026-12-07T10:00:00Z".to_string();
+        let report = "## Report\nThe dark mode switch works.\nThe tests pass.\n\nNext: the docs.\n\nShould I also update the docs?";
+        s.stats.timeline = vec![
+            Event { at: Some(at.clone()), kind: EventKind::Prompt("add dark mode".into()), tokens: TokenUsage::default() },
+            Event { at: Some(at), kind: EventKind::Response(report.into()), tokens: TokenUsage::default() },
+        ];
+        s.set_idle(IdleCause::Finished, 10.0);
+        s.stopped = true;
+        s.last_hook = 20.0;
+        s.limit_stop = Some(crate::usage_guard::LimitStop { kind: crate::usage_guard::Kind::FiveHour, resets_at: crate::now() + 3600.0, at: 10.0 });
+        s
+    }
+
+    fn render(s: &Session, w: u16, h: u16) -> Vec<String> {
+        let ctx = crate::why::Ctx { now: crate::now(), resume_on: true, compact_window: None, prompt: None };
+        let why = crate::why::of_session(s, &ctx);
+        let entries: Vec<_> = s.timeline().into_iter().filter(|e| e.agent == crate::model::MAIN_AGENT).collect();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        term.draw(|f| draw(f, f.area(), s, &entries, Notes { why: why.as_ref(), waiting: None }, None, &std::cell::Cell::new(0))).unwrap();
+        let b = term.backend().buffer().clone();
+        (0..h).map(|y| (0..w).map(|x| b[(x, y)].symbol().to_string()).collect::<String>().trim_end().to_string()).collect()
+    }
+
+    #[test]
+    fn the_session_screen_shows_why_it_stopped_in_the_summary_order() {
+        let s = stopped_session();
+        for (w, h) in [(182, 37), (110, 33)] {
+            let rows = render(&s, w, h);
+            let screen = rows.join("\n");
+            let row = |needle: &str| rows.iter().position(|r| r.contains(needle)).unwrap_or_else(|| panic!("{w}x{h}: {needle}\n{screen}"));
+            let at = crate::model::fmt_reset(s.limit_stop.unwrap().resets_at);
+            assert!(rows[row("Why it stopped")..].iter().any(|r| r.contains(&format!("The window resets at {at}"))), "{w}x{h}\n{screen}");
+            let order = [row("Conversation"), row("Summary"), row("Why it stopped"), row("Where the work stands"), row("Waiting for you"), row("1. Should I also update the docs?"), row("To go on")];
+            assert!(order.windows(2).all(|p| p[0] < p[1]), "{w}x{h}: {order:?}\n{screen}");
+            assert!(screen.contains("jazari wakes this session by itself"), "{w}x{h}\n{screen}");
+            assert!(screen.contains("The tests pass.") && !screen.contains("• Should I also"), "{w}x{h}\n{screen}");
+            assert!(rows.len() == h as usize && rows[row("To go on")..].iter().all(|r| !r.contains("Waiting for you · ")), "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn a_working_session_has_no_summary_box() {
+        let mut s = stopped_session();
+        s.set_status(crate::model::Status::Active, 30.0);
+        assert!(!render(&s, 110, 33).join("\n").contains("Why it stopped"));
     }
 }

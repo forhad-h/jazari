@@ -346,6 +346,32 @@ and model, plus any command check finding or waiting message. Its `reply` line s
 session's last reply and how long ago it came. Press `→` with an empty field for its details. They show the full
 context gauge, tokens, permission mode, folder, agents and skills. The history comes after them.
 
+### Why a session stopped
+
+A session that does not work shows one summary of why it stopped. This also holds after it finished
+its work. jazari writes the summary from its own records, and no model is involved. The summary has
+four parts, always in this order:
+
+1. The reason. It can be the usage limit, or a halt by jazari (a stop, or a full disk). It can be a stop
+   that waits for the next tool call. It can also be an error, a command that the check refused, or a
+   full context. The last two reasons are a prompt that waits for you and the plain end of a turn.
+2. At most 5 lines of where the work stands, cut from the last reply. A longer reply shows its first
+   line, `…` and its last 3 lines.
+3. A numbered "Waiting for you" list. It has the permission prompt or the question that waits. It
+   also has the questions that the last reply ends with.
+4. How to go on. After a usage stop, it shows the reset time and says that jazari wakes the session
+   by itself. For a handoff, it shows the `resume` command of jazari with the id of the handoff.
+
+The summary shows in four places:
+
+- The box under the conversation on the session screen.
+- One `why` line in the details.
+- The top of the last reply (`o`).
+- A few words after the session's name in the list row, such as `usage limit, resets 2:10pm` or `done`.
+
+The Build view shows the same summary in the details of a task. A task can be done, failed, blocked
+or cancelled. It can also be paused for desk hours or for the usage.
+
 These exact figures come from Claude Code's status line feed. So `jazari install` sets
 `statusLine` to `jazari statusline`. That command prints a compact
 `ctx 42% · 412k left · 5h 23% · 7d 41%`. If you already had a status line, jazari wraps it. Your

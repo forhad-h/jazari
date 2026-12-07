@@ -458,9 +458,17 @@ fn draw_details_with(f: &mut Frame, area: Rect, t: &TaskRow, v: &BuildView, more
         Line::from(vec![label("status"), Span::styled(t.status.clone(), status_style(&t.status)), dim(format!(" · {}", t.role))]),
     ];
     let step = crate::build_view::task_step(t, crate::now());
-    // A question or an approval has its own lines further down.
-    if !step.is_empty() && !t.waits() {
-        lines.push(Line::from(vec![label(if t.status == "running" { "now" } else { "reason" }), Span::raw(step)]));
+    // Why the task stopped, then where it stands and how to go on. A question or an approval has
+    // its own lines further down, so the summary leaves out what they show.
+    let why = crate::why::of_task(t, &v.snap.limits);
+    match &why {
+        Some(w) => {
+            lines.push(Line::default());
+            lines.extend(w.lines(crate::why::Parts { stands: !t.waits(), waiting: false }));
+            lines.push(Line::default());
+        }
+        None if !step.is_empty() && !t.waits() => lines.push(Line::from(vec![label(if t.status == "running" { "now" } else { "reason" }), Span::raw(step)])),
+        None => {}
     }
     if let Some(m) = t.model_why.as_ref().filter(|_| ["queued", "running"].contains(&t.status.as_str())) {
         lines.push(Line::from(vec![label("model"), Span::raw(m.clone())]));
@@ -745,6 +753,28 @@ mod tests {
                 assert!(screen.contains(needle), "{w}x{h}: {needle}\n{screen}");
             }
             assert!(!screen.contains("duration_ms") && !screen.contains("```") && !screen.contains("The original spec") && !screen.contains("The worker changed"), "{w}x{h}\n{screen}");
+        }
+    }
+
+    #[test]
+    fn a_task_that_stopped_says_why_where_it_stands_and_how_to_go_on() {
+        let base = TaskRow { question: None, approval: None, branch: None, ..failing_task(0) };
+        let done = TaskRow { status: "done".into(), summary: "Added gift cards.\nThe checks pass.".into(), ..base.clone() };
+        let failed = TaskRow { status: "failed".into(), attempts: 3, summary: "not ok 3 - the gate passes\nexit code 1".into(), ..base.clone() };
+        let paused = TaskRow { status: "queued".into(), model_why: Some("paused: Opus needed, 5h window resets in 1h 20m".into()), ..base.clone() };
+        let asked = failing_task(0);
+        for (w, h) in [(182, 37), (110, 33)] {
+            for (t, needles) in [
+                (&done, vec!["Why it stopped  The task is done.", "Where the work stands", "Added gift cards.", "The checks pass."]),
+                (&failed, vec!["The task failed after 3 tries: not ok 3 - the gate passes", "To go on  jazari build retry 119"]),
+                (&paused, vec!["The task is paused: Opus needed, 5h window resets in 1h 20m.", "jazari starts it by itself"]),
+                (&asked, vec!["Why it stopped  The task waits for your answer.", "To go on  jazari build answer 119", "1. Allow `dl.k6.io` (recommended)"]),
+            ] {
+                let screen = render_details(t, false, w, h);
+                for needle in needles {
+                    assert!(screen.contains(needle), "{w}x{h}: {needle}\n{screen}");
+                }
+            }
         }
     }
 
