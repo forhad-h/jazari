@@ -1009,7 +1009,7 @@ mod tests {
 
     #[test]
     fn the_strip_shows_the_engine_step_until_the_answer_comes() {
-        let mut app = App::new();
+        let mut app = App::for_tests();
         app.help.asked("why is #119 blocked?");
         app.bar.strip = true;
         app.take_turn(Turn::Step("reading the report of #119…".into()));
@@ -1028,7 +1028,7 @@ mod tests {
 
     #[test]
     fn offline_the_dashboard_reads_no_asks_and_lists_no_rules() {
-        let mut app = App::new();
+        let mut app = App::for_tests();
         assert!(!app.answer_asks("1 yes"), "tests never open jazari's store");
         app.help.asked("standing rules");
         app.run_window("rules.list", &Args::new(), None);
@@ -1038,7 +1038,7 @@ mod tests {
     #[test]
     fn a_note_shows_in_the_strip_unless_a_request_waits() {
         use crate::control::notes::{Kind, Note};
-        let mut app = App::new();
+        let mut app = App::for_tests();
         let note = Note { task: Some(104), ..Note::new(Kind::Duplicate, "14:02 #104 may repeat #97: Add the cart", 1.0) };
         app.show_note(&note);
         assert_eq!(app.help.last().map(|t| (t.question.as_str(), t.answer.as_deref())), Some(("", Some("14:02 #104 may repeat #97: Add the cart"))));
@@ -1057,7 +1057,7 @@ mod tests {
 
     #[test]
     fn what_happened_lists_the_notes_with_no_model_call() {
-        let mut app = App::new();
+        let mut app = App::for_tests();
         app.send_request("what happened?");
         assert_eq!(app.help.last().and_then(|t| t.answer.clone()).as_deref(), Some("This dashboard reads no build events."));
         assert!(app.bar.thinking.is_none(), "no model step started");
