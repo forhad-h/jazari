@@ -292,6 +292,14 @@ They also include a wrong command in docs and an unproven security finding. `--s
 with the role's prompt version. If a changed role passes clearly less often than its earlier versions, jazari
 tells you.
 
+`jazari build evals --chat` checks the chat instead of the team. It asks 4 questions in fake worlds:
+- a task is blocked because its branch is behind main.
+- the supervisor made a decision that is out of date after a cap change.
+- two queued tasks repeat finished work.
+- follow-up tasks start before a milestone that has a deadline.
+
+Each question runs on Sonnet and on Opus with the real model, and jazari prints a score for each run. The score counts the tools that the chat read, the shape of the answer (the state line first, a numbered cause, numbered yes/no asks) and the actions that it proposed. The command spends Claude usage, so set `JAZARI_HOME` to a scratch folder. jazari saves the run there, in `chat-evals/`. `cargo test` runs the same scenarios with a fake model.
+
 **Two modes, set per product.**
 - **Normal (the default):** jazari does the tasks from your ideas and answers, then stops.
 - **Autonomous:** when none of your tasks can start, jazari keeps improving the product. This includes the time when

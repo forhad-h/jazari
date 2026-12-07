@@ -5,6 +5,7 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- `jazari build evals --chat` runs 4 scenarios of the chat on Sonnet and Opus and prints a score for each
 - A plain message in Telegram goes to jazari's chat, which reads jazari's state and answers; reply "1 yes" or "1 no" to its numbered questions
 - The dashboard footer shows a short note when a task is blocked or fails, the supervisor waits, or a session waits for you for 2 minutes
 - Telegram gets a message only when you must decide: a question, a task that waits for you, a fix that failed twice, or a wait that only a higher cap ends
