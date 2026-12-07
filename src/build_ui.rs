@@ -96,7 +96,7 @@ pub fn draw_with(f: &mut Frame, area: Rect, v: &BuildView, resumes: &[String]) {
         Constraint::Length(input_h),
         // One line per Claude token when there are several (token wiring), then the plans for
         // after the usage reset.
-        Constraint::Length(1 + v.snap.limits.lines().count().clamp(1, 4) as u16 + resumes.len().min(MAX_RESUMES) as u16),
+        Constraint::Length(1 + limit_rows(&v.snap.limits, inner.width as usize).len() as u16 + resumes.len().min(MAX_RESUMES) as u16),
     ])
     .areas(inner);
 
@@ -129,6 +129,54 @@ pub fn draw_with(f: &mut Frame, area: Rect, v: &BuildView, resumes: &[String]) {
         draw_input(f, input_area, input);
     }
     draw_status(f, status_area, v, resumes);
+}
+
+/// The most rows the limits text takes in the status area.
+const MAX_LIMIT_ROWS: usize = 5;
+
+/// The limits text as rows that fit `width` columns, each with its leading space. A row breaks
+/// between the " · " parts first; a part that is still too wide breaks at spaces. Rows after the
+/// first of a line are indented. Past `MAX_LIMIT_ROWS` the last row ends with "…".
+fn limit_rows(text: &str, width: usize) -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let mut rows: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        for part in line.split(" · ") {
+            if !cur.is_empty() && cur.chars().count() + 3 + part.chars().count() <= width {
+                cur.push_str(" · ");
+                cur.push_str(part);
+                continue;
+            }
+            if !cur.is_empty() {
+                rows.push(std::mem::take(&mut cur));
+            }
+            cur = if rows.is_empty() { " ".into() } else { "   ".into() };
+            for word in part.split(' ') {
+                let filled = !cur.trim().is_empty();
+                if filled && cur.chars().count() + 1 + word.chars().count() > width {
+                    rows.push(std::mem::replace(&mut cur, "   ".into()));
+                } else if filled {
+                    cur.push(' ');
+                }
+                cur.push_str(word);
+            }
+        }
+        if !cur.is_empty() {
+            rows.push(cur);
+        }
+        all.extend(rows);
+    }
+    if all.is_empty() {
+        all.push(String::new());
+    }
+    if all.len() > MAX_LIMIT_ROWS {
+        all.truncate(MAX_LIMIT_ROWS);
+        let last = all.last_mut().unwrap();
+        *last = last.chars().take(width.saturating_sub(1)).collect::<String>().trim_end().to_string();
+        last.push('…');
+    }
+    all
 }
 
 /// The most plans for after the usage reset that the status area shows.
@@ -458,8 +506,8 @@ fn draw_status(f: &mut Frame, area: Rect, v: &BuildView, resumes: &[String]) {
         None if !v.checks => Line::from(dim(" This computer can't ask for Touch ID, so approvals are refused here. Answers are sent and recorded in the actions log.")),
         None => Line::default(),
     });
-    for l in v.snap.limits.lines() {
-        lines.push(Line::from(dim(format!(" {l}"))));
+    for l in limit_rows(&v.snap.limits, area.width as usize) {
+        lines.push(Line::from(dim(l)));
     }
     for l in resumes.iter().take(MAX_RESUMES) {
         lines.push(Line::from(Span::styled(format!(" {}", cut(l, (area.width as usize).saturating_sub(2))), Style::new().fg(Color::Yellow))));
@@ -476,6 +524,25 @@ mod tests {
         t.draw(|f| draw(f, f.area(), v)).unwrap();
         let b = t.backend().buffer().clone();
         (0..h).map(|y| (0..w).map(|x| b[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn a_long_limits_line_wraps_so_the_wait_reason_is_readable() {
+        let reason = "#216 paused: Opus needed, but only Sonnet is allowed on this account until the 7-day window resets tomorrow morning";
+        let limits = format!("5-hour 28% used · 7-day 37% used · jazari tokens 5h 2M of 2M, 7d 6.7M of 15M · jazari would wait: {reason}");
+        for (w, h) in [(182u16, 37u16), (110, 33)] {
+            let mut v = BuildView::for_render();
+            v.snap.limits = limits.clone();
+            let screen = render(&v, w, h);
+            assert!(screen.contains("tomorrow morning"), "{w}x{h}\n{screen}");
+            assert!(screen.contains("jazari would wait: #216"), "{w}x{h}\n{screen}");
+        }
+        // Text past the maximum ends with an ellipsis and keeps the panes.
+        let mut v = BuildView::for_render();
+        v.snap.limits = format!("{limits} {}", "word ".repeat(200));
+        assert_eq!(limit_rows(&v.snap.limits, 60).len(), MAX_LIMIT_ROWS);
+        assert!(limit_rows(&v.snap.limits, 60).last().unwrap().ends_with('…'));
+        assert!(render(&v, 110, 33).contains('…'));
     }
 
     #[test]
