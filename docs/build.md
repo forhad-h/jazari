@@ -492,6 +492,12 @@ and jazari says so when it builds that image.
   median rise of the window over those runs instead. The task keeps its model and shows why it waits, for
   example `paused: Opus needed, 5h window resets in 1h 20m`. A smaller task that fits can start first.
 - `jazari build limits` shows the last reading, your caps, jazari's own tokens and whether it would start a task.
+- `jazari build limits` also shows the share of the 5-hour window of each model that the token can use. A reading
+  has only the 5-hour and the 7-day window of the account, so the share of a model is what one run of that model
+  takes from the 5-hour window. The line says whether a run fits in the points left before work stops. When it
+  does not fit, the line gives the time to the reset and the points left, for example
+  `Fable 6% (waits for the reset in 2h 9m, 4% left)`. In the JSON, `models` lists `model`, `run_pct`, `left_pct`,
+  `fits` and `resets_at` for the token in use, and each entry of `tokens` has the same list.
 
 **Usage caps.** You can set your own limits in place of the plan's share. jazari saves them in `settings.json`,
 and the supervisor reads them before each task, so a change needs no restart.
