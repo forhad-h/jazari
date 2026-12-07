@@ -11,6 +11,8 @@ GitHub release. Keep each bullet to one short line.
 - `jazari watch tell` between sessions: the same text once an hour, at most 30 messages an hour from a session and 10 to a session
 - A session asks you before it writes Claude Code's transcripts or session files
 - While the supervisor is stopped, the Telegram bridge sends the waiting cards itself
+- `/lock` in Telegram locks Telegram control at once; only the computer can unlock it
+- A request from a session can be confirmed in Telegram only in away mode, with the authenticator code and your PIN in one message
 
 ## Unreleased
 

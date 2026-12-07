@@ -29,6 +29,8 @@ pub trait Ops: commands::Ops {
     fn focus_tap(&self, r: &mut Request, code: &str, tap: Tap) -> bool;
     /// The authenticator secret, for a code that confirms a request from a session.
     fn totp_secret(&self) -> Option<Vec<u8>>;
+    /// The record of the founder's PIN, which a confirmation from Telegram also needs.
+    fn pin_record(&self) -> Option<String>;
     /// Whether the process `pid` still runs and started at `started`.
     fn alive(&self, pid: u32, started: u64) -> bool;
 }
@@ -50,6 +52,10 @@ impl Ops for Machine {
 
     fn totp_secret(&self) -> Option<Vec<u8>> {
         crate::totp::load()
+    }
+
+    fn pin_record(&self) -> Option<String> {
+        crate::totp::load_pin()
     }
 
     fn alive(&self, pid: u32, started: u64) -> bool {
@@ -227,8 +233,8 @@ pub fn serve_once<T: Transport>(bot: &Bot<T>, chat: i64, offset: Option<i64>, op
         }
         let now = crate::now();
         let tapped = u.form == Form::Tap;
-        // A code for a request from a session: the ledger keeps a note, never the code.
-        let code = (u.form == Form::Typed && looks_like_totp(&u.text) && code_wait(store, now).is_some()).then(|| u.text.clone());
+        // A code and a PIN for a request from a session: the ledger keeps a note, never them.
+        let code = (u.form == Form::Typed && code_wait(store, now).is_some()).then(|| code_and_pin(&u.text)).flatten();
         // A message that is never acted on is stored as ignored, in the same step as it is
         // stored, so a restart can't run it as a command.
         let (form, refusal) = match u.form {
@@ -245,7 +251,7 @@ pub fn serve_once<T: Transport>(bot: &Bot<T>, chat: i64, offset: Option<i64>, op
             chat_message_id: if tapped { None } else { u.message_id },
             form,
             reply_to: u.reply_to,
-            text: if code.is_some() { "(an authenticator code)" } else { &u.raw },
+            text: if code.is_some() { "(an authenticator code and a PIN)" } else { &u.raw },
             tapped,
             card: None,
             refusal: refusal.as_ref().map(|(kind, why)| (*kind, why.as_str())),
@@ -261,8 +267,31 @@ pub fn serve_once<T: Transport>(bot: &Bot<T>, chat: i64, offset: Option<i64>, op
             acknowledge(bot, chat, store, id, u.message_id, "", &[], None)?;
             continue;
         }
-        if let Some(code) = &code {
-            request_code(bot, chat, store, ops, id, code, u.message_id, now)?;
+        if let Some((code, pin)) = &code {
+            // The PIN must not stay in the chat: the message goes as soon as it is read.
+            if let Some(own) = u.message_id {
+                let _ = bot.transport.call("deleteMessage", &[("chat_id", chat.to_string()), ("message_id", own.to_string())], 0);
+            }
+            request_code(bot, chat, store, ops, id, code, pin, now)?;
+            continue;
+        }
+        // The panic lock works always, and with no code: it only takes power away.
+        if !tapped && is_lock(&u.text) {
+            let fresh = crate::instruct::lock(store, "telegram", "/lock from Telegram", now)?;
+            store.delete(CODE_FOR)?;
+            ledger::understood(store, id, "command", None, None, now)?;
+            ledger::result(store, id, "changed", if fresh { "Telegram control locked" } else { "Telegram control was locked already" }, now)?;
+            acknowledge(bot, chat, store, id, u.message_id, &format!("Locked. Away mode is off, and Telegram refuses every instruction now. {}", crate::instruct::LOCKED.trim_start_matches("Telegram control is locked. ")), &[], None)?;
+            continue;
+        }
+        // While Telegram control is locked, every other message and tap does nothing.
+        if crate::instruct::phone(store, now)?.locked.is_some() {
+            if let Some(cb) = &u.callback {
+                bot.answer_button_saying(cb, crate::instruct::LOCKED);
+            }
+            ledger::understood(store, id, "other", None, None, now)?;
+            ledger::ignored(store, id, crate::instruct::LOCKED, now)?;
+            acknowledge(bot, chat, store, id, u.message_id, "", &[], None)?;
             continue;
         }
         if let Some(cb) = &u.callback {
@@ -312,6 +341,12 @@ pub fn serve_once<T: Transport>(bot: &Bot<T>, chat: i64, offset: Option<i64>, op
 fn act_on<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, ops: &dyn Ops, id: i64, text: &str, tapped: bool, target: Option<i64>, reply_to: Option<i64>) -> anyhow::Result<()> {
     let now = crate::now();
     let mut text = text.to_string();
+    // A message left from before a restart: the lock holds for it too.
+    if crate::instruct::phone(store, now)?.locked.is_some() {
+        ledger::understood(store, id, "other", None, None, now)?;
+        ledger::ignored(store, id, crate::instruct::LOCKED, now)?;
+        return acknowledge(bot, chat, store, id, target, "", &[], None);
+    }
     if tapped && crate::focus::parse_tap(&text).is_some() {
         // Only a restart brings a tap on the card that asks to close apps here. It is never a
         // command, and that request has most likely ended.
@@ -463,24 +498,29 @@ const CODE_FOR: &str = "telegram:code-for";
 /// How long the chat waits for the code after the tap: 5 minutes, or less when the request
 /// expires sooner.
 const CODE_WAIT_SECS: f64 = 300.0;
-/// Wrong codes allowed after one tap.
-const CODE_TRIES: u64 = 3;
-
-/// The request that a typed code confirms now: (message, card, until, wrong codes so far).
-fn code_wait(store: &Store, now: f64) -> Option<(i64, i64, f64, u64)> {
+/// The request that a typed code confirms now: (message, card, until).
+fn code_wait(store: &Store, now: f64) -> Option<(i64, i64, f64)> {
     let v: serde_json::Value = serde_json::from_str(&store.get(CODE_FOR).ok()??).ok()?;
-    let wait = (v["message"].as_i64()?, v["card"].as_i64()?, v["until"].as_f64()?, v["tries"].as_u64().unwrap_or(0));
+    let wait = (v["message"].as_i64()?, v["card"].as_i64()?, v["until"].as_f64()?);
     (wait.2 > now).then_some(wait)
 }
 
-fn save_code_wait(store: &Store, message: i64, card: i64, until: f64, tries: u64) -> anyhow::Result<()> {
-    store.put(CODE_FOR, &serde_json::json!({ "message": message, "card": card, "until": until, "tries": tries }).to_string())
+fn save_code_wait(store: &Store, message: i64, card: i64, until: f64) -> anyhow::Result<()> {
+    store.put(CODE_FOR, &serde_json::json!({ "message": message, "card": card, "until": until }).to_string())
 }
 
-/// Whether a typed text has the shape of an authenticator code: 6 digits, spaces allowed.
-fn looks_like_totp(text: &str) -> bool {
-    let digits: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-    digits.len() == crate::totp::DIGITS as usize && digits.bytes().all(|b| b.is_ascii_digit())
+/// The authenticator code and the PIN of one typed reply: the code's 6 digits first, then the
+/// PIN after a space. None when the text doesn't start with 6 digits.
+fn code_and_pin(text: &str) -> Option<(String, String)> {
+    let text = text.trim();
+    let (code, pin) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    (code.len() == crate::totp::DIGITS as usize && code.bytes().all(|b| b.is_ascii_digit())).then(|| (code.to_string(), pin.trim().to_string()))
+}
+
+/// Whether a typed text is the panic lock, `/lock`.
+fn is_lock(text: &str) -> bool {
+    let first = text.split_whitespace().next().unwrap_or("");
+    first == "/lock" || first.starts_with("/lock@")
 }
 
 /// The request that a confirm card's button names: (confirm, message).
@@ -513,6 +553,11 @@ fn request_tap<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, id: i64, ta
         ledger::ignored(store, id, &why, now)?;
         return acknowledge(bot, chat, store, id, target, "", &[], None);
     };
+    if confirm && let Some(why) = crate::instruct::phone_refusal(store, now)? {
+        // The request still waits, for a confirmation at the computer.
+        ledger::ignored(store, id, &why, now)?;
+        return acknowledge(bot, chat, store, id, target, "", &[], None);
+    }
     if !confirm {
         if let Err(why) = crate::instruct::refuse_request(store, request, now)? {
             ledger::ignored(store, id, &why, now)?;
@@ -526,44 +571,49 @@ fn request_tap<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, id: i64, ta
         return acknowledge(bot, chat, store, id, target, "", &[], None);
     }
     let until = m.expires.unwrap_or(now).min(now + CODE_WAIT_SECS);
-    save_code_wait(store, request, tap.card, until, 0)?;
-    ledger::result(store, id, "recorded", &format!("waits for your code for M{request}"), now)?;
-    let body = format!("Type the current 6-digit code from your authenticator app now. It confirms only M{request}, until {}.", clock(until));
+    save_code_wait(store, request, tap.card, until)?;
+    ledger::result(store, id, "recorded", &format!("waits for your code and PIN for M{request}"), now)?;
+    let body = format!(
+        "Type the current 6-digit code from your authenticator app, a space, and your PIN, in one message, for example `123456 your-pin`. jazari deletes that message after it reads it. It confirms only M{request}, until {}.",
+        clock(until)
+    );
     acknowledge(bot, chat, store, id, target, &body, &[], None)
 }
 
-/// A typed code after a tap on Confirm. A right code confirms that one request, and the command
-/// that the request holds runs now, from Telegram. A wrong code can be typed again, up to
-/// [`CODE_TRIES`] times.
+/// A typed code and PIN after a tap on Confirm. The right code and PIN confirm that one request,
+/// and the command that the request holds runs now, from Telegram. A wrong code or PIN counts
+/// toward the lockout (see `instruct::confirm_with_code`); until then, the founder can type both
+/// again while the wait lasts.
 #[allow(clippy::too_many_arguments)]
-fn request_code<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, ops: &dyn Ops, id: i64, code: &str, target: Option<i64>, now: f64) -> anyhow::Result<()> {
+fn request_code<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, ops: &dyn Ops, id: i64, code: &str, pin: &str, now: f64) -> anyhow::Result<()> {
     ledger::understood(store, id, "command", None, None, now)?;
-    let Some((request, card, until, tries)) = code_wait(store, now) else {
+    let Some((request, card, _)) = code_wait(store, now) else {
         ledger::ignored(store, id, "no request waits for a code. Tap Confirm on its card first.", now)?;
-        return acknowledge(bot, chat, store, id, target, "", &[], None);
+        return acknowledge(bot, chat, store, id, None, "", &[], None);
     };
-    let secret = ops.totp_secret();
-    let checked = crate::instruct::confirm_with_code(store, request, code, &format!("telegram:C{card}"), secret.as_deref(), &|pid, started| ops.alive(pid, started), now)?;
-    let m = match checked {
+    let (secret, record) = (ops.totp_secret(), ops.pin_record());
+    let c = crate::instruct::Code {
+        code,
+        pin: (!pin.is_empty()).then_some(pin),
+        via: &format!("telegram:C{card}"),
+        secret: secret.as_deref(),
+        pin_record: record.as_deref(),
+        alive: &|pid, started| ops.alive(pid, started),
+    };
+    // The founder's message is deleted, so the reply goes to the chat, not to that message.
+    let m = match crate::instruct::confirm_with_code(store, request, &c, now)? {
         Ok(m) => m,
         Err(why) => {
-            let wrong = why.contains("wrong");
-            if wrong && tries + 1 < CODE_TRIES {
-                save_code_wait(store, request, card, until, tries + 1)?;
-            } else {
+            let gone = ledger::message(store, request)?.is_none_or(|m| m.status != "awaiting_confirm");
+            if gone || crate::instruct::phone(store, now)?.locked.is_some() {
                 store.delete(CODE_FOR)?;
-                if wrong {
-                    // The card keeps its buttons, so a new tap starts a new wait.
-                    let note = format!("{CODE_TRIES} wrong codes, so M{request} was not confirmed. Tap Confirm to try again.");
-                    store.conn().execute("UPDATE cards SET note = ?2 WHERE id = ?1", rusqlite::params![card, note])?;
-                }
             }
             ledger::ignored(store, id, &why, now)?;
-            return acknowledge(bot, chat, store, id, target, "", &[], None);
+            return acknowledge(bot, chat, store, id, None, "", &[], None);
         }
     };
     store.delete(CODE_FOR)?;
-    close_confirm_card(store, card, &format!("Confirmed with your code (M{id}) at {}.", clock(now)))?;
+    close_confirm_card(store, card, &format!("Confirmed from Telegram with your code and PIN (M{id}) at {}.", clock(now)))?;
     let reply = commands::reply(commands::parse(&m.text, &ops.context()), Surface::Telegram, ops, true);
     let first = crate::hook::truncate(reply.text.lines().next().unwrap_or_default(), 100);
     if reply.failed {
@@ -572,7 +622,7 @@ fn request_code<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, ops: &dyn 
         ledger::result(store, request, "changed", &first, now)?;
     }
     ledger::result(store, id, "changed", &format!("confirmed M{request}"), now)?;
-    acknowledge(bot, chat, store, id, target, &reply.text, &[], None)?;
+    acknowledge(bot, chat, store, id, None, &reply.text, &[], None)?;
     if let Err(e) = ledger::sync(bot, chat, store, now) {
         eprintln!("[jazari] couldn't update the chat: {e}");
     }
@@ -1123,6 +1173,10 @@ mod tests {
         fn totp_secret(&self) -> Option<Vec<u8>> {
             Some(TEST_SECRET.to_vec())
         }
+        fn pin_record(&self) -> Option<String> {
+            static RECORD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            Some(RECORD.get_or_init(|| crate::totp::pin_record_with(TEST_PIN, (8, 1, 1)).unwrap()).clone())
+        }
         fn alive(&self, _: u32, _: u64) -> bool {
             true
         }
@@ -1130,11 +1184,16 @@ mod tests {
 
     /// The RFC 6238 test secret, as the fake machine's authenticator secret.
     const TEST_SECRET: &[u8] = b"12345678901234567890";
+    /// The fake founder's PIN.
+    const TEST_PIN: &str = "blue heron 7";
 
     /// A request from a linked session that waits for the founder's code, with its confirm card.
     /// Returns (request, card).
     fn waiting_request(store: &Store, command: &str, expires: f64) -> (i64, i64) {
         let now = crate::now();
+        if store.get("phone:away-until").unwrap().is_none() {
+            store.put("phone:away-until", &(now + 3600.0).to_string()).unwrap();
+        }
         let incoming = ledger::SessionIncoming { direction: "in", peer: "sess-1", thread: "task:16", tier: 2, proof: "none", kind: "approval", product: None, task: Some(16), text: command, expires: None, reply_to: None };
         let request = ledger::session_message(store, &incoming, now).unwrap();
         ledger::awaiting_confirm(store, request, "waits for your code", expires, now).unwrap();
@@ -1146,15 +1205,25 @@ mod tests {
 
     /// Runs one round of the bridge on these updates and returns the texts that it sent.
     fn round(store: &Store, ops: &FakeOps, updates: Vec<serde_json::Value>) -> Vec<String> {
+        round_calls(store, ops, updates).into_iter().filter(|c| c.0 == "sendMessage").filter_map(|c| c.1.iter().find(|(k, _)| k == "text").map(|(_, v)| v.clone())).collect()
+    }
+
+    /// Every Telegram call of one round of the bridge on these updates.
+    fn round_calls(store: &Store, ops: &FakeOps, updates: Vec<serde_json::Value>) -> Vec<crate::jazari::telegram::tests::Call> {
         let bot = Bot::new(Fake::default());
         bot.transport.replies.borrow_mut().push(json!(updates));
         serve_once(&bot, 42, None, ops, store, &mut |_| {}).unwrap();
-        let calls = bot.transport.calls.borrow();
-        calls.iter().filter(|c| c.0 == "sendMessage").filter_map(|c| c.1.iter().find(|(k, _)| k == "text").map(|(_, v)| v.clone())).collect()
+        bot.transport.calls.borrow().clone()
     }
 
+    /// The current code and the PIN, in one reply.
     fn code_now() -> String {
-        crate::totp::code_at(TEST_SECRET, crate::now())
+        format!("{} {TEST_PIN}", crate::totp::code_at(TEST_SECRET, crate::now()))
+    }
+
+    /// A typed message with its own chat message id.
+    fn typed(id: i64, chat: i64, text: &str) -> serde_json::Value {
+        json!({"update_id": id, "message": {"message_id": 900 + id, "chat": {"id": chat, "type": "private"}, "text": text}})
     }
 
     /// What the fake machine approved, denied or resumed.
@@ -1171,13 +1240,13 @@ mod tests {
         assert!(sent[0].contains(&format!("It confirms only M{request}")), "{sent:?}");
         assert!(decided(&ops).is_empty(), "a tap alone changes nothing");
         let code = code_now();
-        let spaced = format!("{} {}", &code[..3], &code[3..]);
-        round(&store, &ops, vec![msg(2, 42, "private", &spaced)]);
+        let calls = round_calls(&store, &ops, vec![typed(2, 42, &code)]);
         assert_eq!(decided(&ops), ["decide 16 true"], "the request's command ran from Telegram");
+        assert!(calls.iter().any(|c| c.0 == "deleteMessage" && c.1.contains(&("message_id".into(), "902".into()))), "the message with the PIN is deleted: {calls:?}");
         let m = ledger::message(&store, request).unwrap().unwrap();
         assert_eq!((m.status.as_str(), m.proof.as_deref()), ("result", Some(format!("telegram:C{card}").as_str())));
         let stored = ledger::list(&store, None, None).unwrap();
-        assert!(stored.iter().all(|m| !m.text.contains(&code)), "the ledger never keeps the code");
+        assert!(stored.iter().all(|m| !m.text.contains(&code[..6]) && !m.text.contains(TEST_PIN)), "the ledger never keeps the code or the PIN");
         // A second tap and the same code again do nothing.
         round(&store, &ops, vec![tap(3, 42, &format!("c:{card}:0")), msg(4, 42, "private", &code)]);
         assert_eq!(decided(&ops).len(), 1, "it runs once");
@@ -1191,11 +1260,14 @@ mod tests {
         let (request, card) = waiting_request(&store, "/approve 16", crate::now() + 900.0);
         round(&store, &ops, vec![tap(1, 42, &format!("c:{card}:0"))]);
         let right = code_now();
-        let wrong = format!("{:06}", (right.parse::<u32>().unwrap() + 500_000) % 1_000_000);
-        let sent = round(&store, &ops, vec![msg(2, 42, "private", &wrong)]);
-        assert!(sent[0].contains("wrong"), "{sent:?}");
+        let wrong_pin = format!("{} not my pin", &right[..6]);
+        let sent = round(&store, &ops, vec![msg(2, 42, "private", &wrong_pin)]);
+        assert!(sent[0].contains("wrong") && sent[0].contains("1 of 3"), "{sent:?}");
+        let no_pin = right[..6].to_string();
+        let sent = round(&store, &ops, vec![msg(3, 42, "private", &no_pin)]);
+        assert!(sent[0].contains("2 of 3"), "a code alone is a wrong try: {sent:?}");
         assert!(decided(&ops).is_empty());
-        round(&store, &ops, vec![msg(3, 42, "private", &right)]);
+        round(&store, &ops, vec![msg(4, 42, "private", &right)]);
         assert_eq!(decided(&ops), ["decide 16 true"]);
         assert_eq!(ledger::message(&store, request).unwrap().unwrap().status, "result");
     }
@@ -1242,6 +1314,50 @@ mod tests {
         round(&store, &ops, vec![tap(3, 42, &format!("c:{card}:0"))]);
         round(&store, &ops, vec![msg(4, 999, "private", &code_now())]);
         assert!(decided(&ops).is_empty(), "only the paired chat's code counts");
+    }
+
+    #[test]
+    fn three_wrong_tries_lock_all_telegram_control() {
+        let store = Store::memory();
+        let ops = FakeOps::default();
+        let (request, card) = waiting_request(&store, "/approve 16", crate::now() + 900.0);
+        round(&store, &ops, vec![tap(1, 42, &format!("c:{card}:0"))]);
+        for i in 0..3 {
+            round(&store, &ops, vec![msg(2 + i, 42, "private", &format!("000000 {TEST_PIN}"))]);
+        }
+        assert!(crate::instruct::phone(&store, crate::now()).unwrap().locked.is_some());
+        // Now even the right code and PIN, a new tap and a plain command do nothing.
+        round(&store, &ops, vec![tap(10, 42, &format!("c:{card}:0")), msg(11, 42, "private", &code_now()), msg(12, 42, "private", "/approve 16"), msg(13, 42, "private", "/status")]);
+        assert!(decided(&ops).is_empty() && !ops.log.borrow().iter().any(|l| l.contains("status")), "{:?}", ops.log.borrow());
+        assert_eq!(ledger::message(&store, request).unwrap().unwrap().status, "awaiting_confirm", "it can still be confirmed at the computer");
+    }
+
+    #[test]
+    fn lock_from_telegram_needs_no_code_and_stops_everything() {
+        let store = Store::memory();
+        let ops = FakeOps::default();
+        let (_, card) = waiting_request(&store, "/approve 16", crate::now() + 900.0);
+        let sent = round(&store, &ops, vec![msg(1, 42, "private", "/lock")]);
+        assert!(sent[0].contains("Locked"), "{sent:?}");
+        let p = crate::instruct::phone(&store, crate::now()).unwrap();
+        assert!(p.locked.is_some() && p.away_until.is_none());
+        let sent = round(&store, &ops, vec![msg(2, 42, "private", "/approve 16"), tap(3, 42, &format!("c:{card}:0"))]);
+        assert!(sent.iter().all(|t| t.contains("locked")), "{sent:?}");
+        assert!(decided(&ops).is_empty());
+        round(&store, &ops, vec![msg(4, 999, "private", "/lock")]);
+        assert_eq!(ledger::list(&store, None, None).unwrap().iter().filter(|m| m.text == "Telegram control locked").count(), 1, "another chat can't even lock");
+    }
+
+    #[test]
+    fn outside_away_mode_a_confirm_tap_does_nothing() {
+        let store = Store::memory();
+        let ops = FakeOps::default();
+        let (request, card) = waiting_request(&store, "/approve 16", crate::now() + 900.0);
+        store.delete("phone:away-until").unwrap();
+        let sent = round(&store, &ops, vec![tap(1, 42, &format!("c:{card}:0")), msg(2, 42, "private", &code_now())]);
+        assert!(sent[0].contains("Away mode is off"), "{sent:?}");
+        assert!(decided(&ops).is_empty());
+        assert_eq!(ledger::message(&store, request).unwrap().unwrap().status, "awaiting_confirm");
     }
 
     #[test]

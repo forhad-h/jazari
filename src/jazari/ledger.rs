@@ -752,6 +752,17 @@ pub fn unlink(store: &Store, session: &str, now: f64) -> anyhow::Result<usize> {
     Ok(store.conn().execute("UPDATE session_links SET ended = ?2 WHERE session = ?1 AND ended IS NULL", params![session, now])?)
 }
 
+/// The requests from sessions that the founder confirmed from Telegram since `since`, newest first:
+/// the dashboard lists each with its time and its command.
+pub fn telegram_confirmed(store: &Store, since: f64) -> anyhow::Result<Vec<Message>> {
+    query(store, &format!("channel = '{SESSION}' AND proof LIKE 'telegram:%' AND updated >= ?1 ORDER BY id DESC"), [since])
+}
+
+/// Ends every session link, as `jazari build lock --rotate` does. Gives how many it ended.
+pub fn unlink_all(store: &Store, now: f64) -> anyhow::Result<usize> {
+    Ok(store.conn().execute("UPDATE session_links SET ended = ?1 WHERE ended IS NULL", [now])?)
+}
+
 /// How long a halted thread stays halted: 1 hour.
 pub const HALT_SECS: f64 = 3600.0;
 
@@ -1547,6 +1558,25 @@ mod tests {
         assert_eq!(message(&s, req).unwrap().unwrap().status, "ignored");
         assert_eq!(message(&s, out).unwrap().unwrap().status, "failed");
         assert!(confirmed(&s, req, "totp", "approved", 101.0).is_err(), "an expired request can't be confirmed");
+    }
+
+    #[test]
+    fn telegram_confirmed_requests_are_listed_for_the_dashboard() {
+        let s = Store::memory();
+        let a = session_message(&s, &SessionIncoming { tier: 2, kind: "approval", ..from_session("s1", "task:14", "/approve 14", "none") }, 1.0).unwrap();
+        let b = session_message(&s, &SessionIncoming { tier: 2, kind: "approval", ..from_session("s1", "task:15", "/approve 15", "none") }, 1.0).unwrap();
+        for id in [a, b] {
+            awaiting_confirm(&s, id, "waits", 900.0, 1.0).unwrap();
+        }
+        confirmed(&s, a, "telegram:C3", "confirmed from Telegram", 5.0).unwrap();
+        confirmed(&s, b, "totp", "confirmed at the computer", 6.0).unwrap();
+        let listed = telegram_confirmed(&s, 0.0).unwrap();
+        assert_eq!(listed.iter().map(|m| (m.id, m.text.as_str())).collect::<Vec<_>>(), [(a, "/approve 14")]);
+        assert!(telegram_confirmed(&s, 10.0).unwrap().is_empty());
+        link(&s, "s1", 1, 1.0, "presence", 100.0, 1.0).unwrap();
+        link(&s, "s2", 2, 1.0, "presence", 100.0, 1.0).unwrap();
+        assert_eq!(unlink_all(&s, 2.0).unwrap(), 2);
+        assert!(live_links(&s, 3.0).unwrap().is_empty());
     }
 
     #[test]

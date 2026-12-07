@@ -378,7 +378,7 @@ fn is_jazari_message(cmd: &str, me: &Me) -> bool {
     }
     match (words.get(1).map(String::as_str), words.get(2).map(String::as_str)) {
         (Some("watch"), Some("tell" | "say")) => true,
-        (Some("build"), Some(sub)) => matches!(sub, "link" | "note" | "answer" | "approve" | "deny" | "cancel" | "stop" | "pause" | "inbox" | "messages"),
+        (Some("build"), Some(sub)) => matches!(sub, "link" | "note" | "answer" | "approve" | "deny" | "cancel" | "stop" | "pause" | "lock" | "inbox" | "messages"),
         _ => false,
     }
 }
@@ -704,6 +704,7 @@ mod tests {
             "jazari build link",
             "jazari build inbox --format json",
             "jazari build messages M41",
+            "jazari build lock",
         ] {
             assert_eq!(edit_like(ok), None, "{ok}");
         }

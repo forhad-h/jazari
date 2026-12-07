@@ -9,6 +9,10 @@
 //! so a code that someone saw can't be used again. A used code also stays bound to the request it
 //! confirmed, so the refusal can say that it confirmed another request.
 //!
+//! A confirmation from Telegram also needs a PIN or passphrase that the founder remembers, because
+//! one phone holds both Telegram and the authenticator app. jazari keeps only a slow argon2id hash
+//! of the PIN, beside the secret.
+//!
 //! The secret lives in the macOS Keychain, or in a file under jazari's data folder that only the
 //! user can read (mode 0600) on Linux and Windows. Any process of the same user can read that file,
 //! and on macOS any process of the user can read the Keychain entry with the `security` tool. So on
@@ -271,16 +275,105 @@ pub fn is_set_up() -> bool {
 }
 
 /// The secret from the Keychain, without the environment override that other secrets have.
-#[cfg(target_os = "macos")]
 fn keychain_get() -> Option<String> {
-    let out = std::process::Command::new("security").args(["find-generic-password", "-s", SERVICE, "-w"]).stderr(std::process::Stdio::null()).output().ok()?;
+    keychain_get_service(SERVICE)
+}
+
+/// A Keychain entry, without the environment override that other secrets have.
+#[cfg(target_os = "macos")]
+fn keychain_get_service(service: &str) -> Option<String> {
+    let out = std::process::Command::new("security").args(["find-generic-password", "-s", service, "-w"]).stderr(std::process::Stdio::null()).output().ok()?;
     let v = String::from_utf8(out.stdout).ok()?.trim().to_string();
     (out.status.success() && !v.is_empty()).then_some(v)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn keychain_get() -> Option<String> {
+fn keychain_get_service(_service: &str) -> Option<String> {
     None
+}
+
+// ---------- the PIN ----------
+
+/// The Keychain service of the PIN's hash on macOS.
+pub const PIN_SERVICE: &str = "jazari-pin-hash";
+/// The fewest characters a PIN or passphrase has.
+pub const PIN_MIN: usize = 6;
+/// argon2id's cost for a PIN: 19 MiB of memory, 2 passes, 1 lane, as OWASP recommends.
+const PIN_COST: (u32, u32, u32) = (19 * 1024, 2, 1);
+
+/// The record that jazari keeps of a PIN: `argon2id$<memory>$<passes>$<lanes>$<salt>$<hash>`,
+/// with the salt and the hash in base32. The PIN itself is never kept.
+pub fn pin_record(pin: &str) -> anyhow::Result<String> {
+    pin_record_with(pin, PIN_COST)
+}
+
+/// [`pin_record`] with another cost, so tests stay fast.
+pub fn pin_record_with(pin: &str, cost: (u32, u32, u32)) -> anyhow::Result<String> {
+    anyhow::ensure!(pin.chars().count() >= PIN_MIN, "A PIN or passphrase needs at least {PIN_MIN} characters.");
+    anyhow::ensure!(!pin.chars().any(char::is_control), "A PIN can't hold control characters.");
+    let mut salt = [0u8; 16];
+    random(&mut salt);
+    let hash = argon2id(pin.as_bytes(), &salt, cost)?;
+    Ok(format!("argon2id${}${}${}${}${}", cost.0, cost.1, cost.2, base32(&salt), base32(&hash)))
+}
+
+fn argon2id(pin: &[u8], salt: &[u8], (m, t, p): (u32, u32, u32)) -> anyhow::Result<[u8; 32]> {
+    let params = argon2::Params::new(m, t, p, Some(32)).map_err(|e| anyhow::anyhow!("argon2: {e}"))?;
+    let blocks = vec![argon2::Block::new(); params.block_count()];
+    let mut out = [0u8; 32];
+    argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
+        .hash_password_into_with_memory(pin, salt, &mut out, blocks)
+        .map_err(|e| anyhow::anyhow!("argon2: {e}"))?;
+    Ok(out)
+}
+
+/// Whether `pin` matches the record. A record that can't be read never matches.
+pub fn pin_matches(record: &str, pin: &str) -> bool {
+    let parts: Vec<&str> = record.trim().split('$').collect();
+    let [kind, m, t, p, salt, hash] = parts.as_slice() else { return false };
+    let (Ok(m), Ok(t), Ok(p), Some(salt), Some(want)) = (m.parse(), t.parse(), p.parse(), from_base32(salt), from_base32(hash)) else { return false };
+    // argon2 itself refuses a cost below these minimums.
+    if *kind != "argon2id" || m < 8 || t < 1 || want.len() != 32 {
+        return false;
+    }
+    let Ok(got) = argon2id(pin.as_bytes(), &salt, (m, t, p)) else { return false };
+    got.iter().zip(want.iter()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+}
+
+/// The PIN's record, when a PIN is set: in the Keychain on macOS, otherwise in a 0600 file.
+pub fn load_pin() -> Option<String> {
+    if cfg!(target_os = "macos") {
+        return keychain_get_service(PIN_SERVICE);
+    }
+    let path = crate::data_dir().join("pin.hash");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::metadata(&path).ok()?.permissions().mode() & 0o077 != 0 {
+            return None;
+        }
+    }
+    std::fs::read_to_string(path).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Saves a PIN's record in place of any older one.
+pub fn save_pin(record: &str) -> anyhow::Result<()> {
+    if cfg!(target_os = "macos") {
+        return crate::jazari::secrets::set(PIN_SERVICE, record);
+    }
+    write_file(&crate::data_dir().join("pin.hash"), record)
+}
+
+/// Removes the PIN's record. Returns whether there was one.
+pub fn remove_pin() -> anyhow::Result<bool> {
+    if cfg!(target_os = "macos") {
+        return crate::jazari::secrets::delete(PIN_SERVICE);
+    }
+    match std::fs::remove_file(crate::data_dir().join("pin.hash")) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// What setup shows once: the secret for typing in, and the link for a QR code.
@@ -412,6 +505,26 @@ mod tests {
         assert_eq!(uri, "otpauth://totp/jazari:mymac?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=jazari&algorithm=SHA1&digits=6&period=30");
         let text = setup_text(RFC, "mac");
         assert!(text.contains("GEZD GNBV") && text.contains(&otpauth_uri(RFC, "mac")), "{text}");
+    }
+
+    /// A cheap cost, so the tests stay fast; the real cost is [`PIN_COST`].
+    const CHEAP: (u32, u32, u32) = (8, 1, 1);
+
+    #[test]
+    fn a_pin_is_kept_only_as_a_slow_hash() {
+        let record = pin_record_with("correct horse", CHEAP).unwrap();
+        assert!(record.starts_with("argon2id$8$1$1$") && !record.contains("correct"), "{record}");
+        assert!(pin_matches(&record, "correct horse"));
+        assert!(!pin_matches(&record, "correct horsE"));
+        assert!(!pin_matches(&record, ""));
+        assert_ne!(record, pin_record_with("correct horse", CHEAP).unwrap(), "each record has its own salt");
+        assert!(pin_record_with("12345", CHEAP).is_err(), "too short");
+        assert!(pin_record_with("123456\n", CHEAP).is_err(), "a control character");
+        for bad in ["", "argon2i$8$1$1$AA$BB", "argon2id$x$1$1$AA$BB", "argon2id$8$1$1$AA"] {
+            assert!(!pin_matches(bad, "correct horse"), "{bad}");
+        }
+        let real = pin_record("123456").unwrap();
+        assert!(real.starts_with("argon2id$19456$2$1$") && pin_matches(&real, "123456"), "the real cost: {real}");
     }
 
     #[cfg(unix)]

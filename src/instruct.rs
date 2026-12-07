@@ -403,7 +403,9 @@ fn human_step(store: &Store, env: &Env, message: i64, session: &str, who: &str, 
         return refuse(NO_SECOND_FACTOR);
     }
     let until = now + CONFIRM_SECS;
-    let telegram = (env.telegram)() && !matches!(req.action, Action::Link);
+    // Telegram gets a card only in away mode, and never for a command past the hard limits.
+    let command = ledger::message(store, message)?.map(|m| m.text).unwrap_or_default();
+    let telegram = (env.telegram)() && !matches!(req.action, Action::Link) && phone_refusal(store, now)?.is_none() && phone_forbidden(&command, None).is_none();
     let card = if telegram {
         // The card has no task, so it never closes the task's own question card.
         let (text, buttons) = crate::jazari::commands::confirm_card(message, &what, &clock(until));
@@ -499,32 +501,258 @@ fn quote_check(store: &Store, env: &Env, session: &str, link: &ledger::Link, thr
     Ok(Ok(proof))
 }
 
+/// The code (and, from Telegram, the PIN) that confirms a waiting request.
+pub struct Code<'a> {
+    pub code: &'a str,
+    /// The PIN or passphrase, typed in the same Telegram reply as the code.
+    pub pin: Option<&'a str>,
+    /// `telegram:C<card>`, or `totp` for jazari's own prompt at the computer.
+    pub via: &'a str,
+    pub secret: Option<&'a [u8]>,
+    /// The PIN's record ([`crate::totp::pin_record`]).
+    pub pin_record: Option<&'a str>,
+    /// Whether a process still runs: [`alive`] outside tests.
+    pub alive: &'a dyn Fn(u32, u64) -> bool,
+}
+
 /// Confirms a waiting request with an authenticator code: from the paired Telegram chat after a
-/// tap on its card (`via` = `telegram:C<card>`), or from jazari's own prompt (`via` = `totp`).
-/// The code is bound to this request and works once. Gives the request, whose text is the command
-/// to run now, or the reason the code did not count. `alive` is [`alive`] outside tests.
-pub fn confirm_with_code(store: &Store, id: i64, code: &str, via: &str, secret: Option<&[u8]>, alive: &dyn Fn(u32, u64) -> bool, now: f64) -> anyhow::Result<Result<ledger::Message, String>> {
+/// tap on its card, or from jazari's own prompt at the computer. The code is bound to this request
+/// and works once. Gives the request, whose text is the command to run now, or the reason the code
+/// did not count.
+///
+/// From Telegram, a lost or stolen phone holds both the chat and the authenticator app. So
+/// Telegram also needs away mode on, no lock, a command inside the hard limits
+/// ([`phone_forbidden`]), and the founder's PIN. A wrong code or PIN counts as a failure, and the
+/// third failure in 24 hours locks Telegram control until the founder unlocks it at the computer.
+pub fn confirm_with_code(store: &Store, id: i64, c: &Code, now: f64) -> anyhow::Result<Result<ledger::Message, String>> {
     let Some(m) = ledger::message(store, id)? else { return Ok(Err(format!("No request M{id}."))) };
     if m.channel != ledger::SESSION || m.status != "awaiting_confirm" {
         return Ok(Err(format!("M{id} doesn't wait for a confirmation ({}).", m.status.replace('_', " "))));
     }
-    if via.starts_with("telegram") && m.kind == "link" {
-        return Ok(Err("A session link is confirmed only at the computer.".into()));
+    let phone = c.via.starts_with("telegram");
+    if phone {
+        if m.kind == "link" {
+            return Ok(Err("A session link is confirmed only at the computer.".into()));
+        }
+        if let Some(why) = phone_refusal(store, now)? {
+            return Ok(Err(why));
+        }
+        let approval = m.task.map(|t| store.task(t)).transpose()?.flatten().and_then(|t| t.approval);
+        if let Some(why) = phone_forbidden(&m.text, approval.as_deref()) {
+            return Ok(Err(why));
+        }
     }
     let pending = crate::totp::Pending { id: format!("M{id}"), expires: m.expires.unwrap_or(0.0) };
-    let check = crate::totp::verify(secret, &pending, code, now, |step, request| ledger::claim_totp_step(store, step, request, now))?;
+    if now >= pending.expires {
+        ledger::expire(store, now)?;
+        return Ok(Err(crate::totp::Check::Expired.refusal().unwrap_or_default()));
+    }
+    if phone {
+        let pin_ok = match (c.pin_record, c.pin) {
+            (None, _) => return Ok(Err("No PIN is set, so Telegram can't confirm. Set one at the computer first.".into())),
+            (Some(record), Some(pin)) => crate::totp::pin_matches(record, pin.trim()),
+            (Some(_), None) => false,
+        };
+        let code_ok = c.secret.is_some_and(|s| crate::totp::matching_step(s, c.code, now).is_some());
+        if !(pin_ok && code_ok) {
+            return Ok(Err(phone_failure(store, &format!("a wrong code or PIN for M{id}"), now)?));
+        }
+    }
+    let check = crate::totp::verify(c.secret, &pending, c.code, now, |step, request| ledger::claim_totp_step(store, step, request, now))?;
     if let Some(why) = check.refusal() {
-        if check == crate::totp::Check::Expired {
-            ledger::expire(store, now)?;
+        if phone && matches!(check, crate::totp::Check::Reused | crate::totp::Check::OtherRequest(_)) {
+            return Ok(Err(format!("{why} {}", phone_failure(store, &format!("a used code for M{id}"), now)?)));
         }
         return Ok(Err(why));
     }
     if m.kind == "link" {
         let peer = m.peer.clone().unwrap_or_default();
-        link_now(store, alive, id, &peer, "totp", now)?;
+        link_now(store, c.alive, id, &peer, "totp", now)?;
     }
-    ledger::confirmed(store, id, via, "confirmed with your code", now)?;
+    ledger::confirmed(store, id, c.via, if phone { "confirmed from Telegram with your code and PIN" } else { "confirmed with your code" }, now)?;
     Ok(Ok(ledger::message(store, id)?.expect("the request")))
+}
+
+// ---------- Telegram control: away mode, the lock, the hard limits ----------
+
+/// How long away mode lasts when the founder names no time: 12 hours.
+pub const AWAY_DEFAULT_SECS: f64 = 12.0 * 3600.0;
+/// The longest away mode: 72 hours.
+pub const AWAY_MAX_SECS: f64 = 72.0 * 3600.0;
+/// Wrong codes or PINs from Telegram that lock Telegram control, within [`PHONE_TRIES_SECS`].
+pub const PHONE_TRIES: i64 = 3;
+pub const PHONE_TRIES_SECS: f64 = 24.0 * 3600.0;
+
+const AWAY_KEY: &str = "phone:away-until";
+const LOCK_KEY: &str = "phone:locked";
+const RESET_KEY: &str = "phone:reset";
+/// The gate events that count Telegram failures.
+const FAILS: (&str, &str) = ("telegram", "fail");
+
+/// What Telegram may do now, for the dashboard's header and for the checks.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Phone {
+    /// Away mode ends at this time, while it is on.
+    pub away_until: Option<f64>,
+    /// When and why Telegram control was locked, while it is.
+    pub locked: Option<(f64, String)>,
+    /// Wrong codes or PINs that count toward the lockout now.
+    pub failures: i64,
+}
+
+/// The state of Telegram control now.
+pub fn phone(store: &Store, now: f64) -> anyhow::Result<Phone> {
+    let locked = store.get(LOCK_KEY)?.and_then(|v| serde_json::from_str::<serde_json::Value>(&v).ok()).map(|v| (v["at"].as_f64().unwrap_or(0.0), v["why"].as_str().unwrap_or("").to_string()));
+    let away_until = store.get(AWAY_KEY)?.and_then(|v| v.parse::<f64>().ok()).filter(|t| *t > now && locked.is_none());
+    let since = store.get(RESET_KEY)?.and_then(|v| v.parse::<f64>().ok()).unwrap_or(f64::NEG_INFINITY).max(now - PHONE_TRIES_SECS);
+    let failures = ledger::gate_events_since(store, Some(FAILS.0), FAILS.1, since)?;
+    Ok(Phone { away_until, locked, failures })
+}
+
+/// The requests from sessions that the founder confirmed from Telegram since `since`, newest first,
+/// for the dashboard: each with its time (`updated`) and its command (`text`).
+pub fn telegram_actions(store: &Store, since: f64) -> anyhow::Result<Vec<ledger::Message>> {
+    ledger::telegram_confirmed(store, since)
+}
+
+/// Why Telegram may not confirm a request now: control is locked, or away mode is off.
+pub fn phone_refusal(store: &Store, now: f64) -> anyhow::Result<Option<String>> {
+    let p = phone(store, now)?;
+    Ok(if p.locked.is_some() {
+        Some(LOCKED.into())
+    } else if p.away_until.is_none() {
+        Some("Away mode is off, so Telegram can't confirm requests from your sessions. Confirm at the computer, or turn on away mode there first.".into())
+    } else {
+        None
+    })
+}
+
+/// What Telegram says to every instruction while control is locked.
+pub const LOCKED: &str = "Telegram control is locked. Unlock it at the computer with `jazari build unlock` (it asks for Touch ID or your password).";
+const UNLOCK: &str = "Unlock it at the computer with `jazari build unlock` (it asks for Touch ID or your password).";
+
+/// Records an event of Telegram control in the message ledger, so the dashboard's message list and
+/// the audit record show it. `outcome` is the detail of a change, or the reason of a refusal.
+fn phone_event(store: &Store, channel: &str, text: &str, outcome: Result<&str, &str>, now: f64) -> anyhow::Result<()> {
+    let incoming = crate::jazari::ledger::Incoming { channel, text, ..Default::default() };
+    let Some(id) = ledger::received(store, &incoming, now)? else { return Ok(()) };
+    ledger::understood(store, id, "command", None, None, now)?;
+    match outcome {
+        Ok(detail) => ledger::result(store, id, "changed", detail, now),
+        Err(why) => ledger::ignored(store, id, why, now),
+    }
+}
+
+/// Asks for Touch ID or the password: the founder's step at the computer. Where the computer can't
+/// ask, the step is refused, because no phone may stand in for it.
+fn at_the_computer(env: &Env, what: &str) -> anyhow::Result<()> {
+    anyhow::ensure!((env.presence)(), "This needs Touch ID or your password, and this computer can't ask for them.");
+    anyhow::ensure!((env.confirm)(&format!("jazari: {what}")), "Not confirmed, so nothing changed.");
+    Ok(())
+}
+
+/// Turns on away mode at the computer for `secs` (default 12 hours, at most 72 hours). Only in away
+/// mode can Telegram confirm a request from a session. Gives the time that it ends.
+pub fn set_away(store: &Store, env: &Env, secs: Option<f64>, now: f64) -> anyhow::Result<f64> {
+    let secs = secs.unwrap_or(AWAY_DEFAULT_SECS);
+    anyhow::ensure!(secs > 0.0 && secs <= AWAY_MAX_SECS, "Away mode lasts at most 72 hours.");
+    anyhow::ensure!(phone(store, now)?.locked.is_none(), "Telegram control is locked. Unlock it first.");
+    let until = now + secs;
+    at_the_computer(env, &format!("turn on away mode until {}", clock(until)))?;
+    store.put(AWAY_KEY, &until.to_string())?;
+    phone_event(store, "terminal", "away mode on", Ok(&format!("away mode on until {}", clock(until))), now)?;
+    Ok(until)
+}
+
+/// Ends away mode now. It only takes power away, so it needs no step.
+pub fn end_away(store: &Store, channel: &str, now: f64) -> anyhow::Result<()> {
+    store.delete(AWAY_KEY)?;
+    phone_event(store, channel, "away mode off", Ok("away mode off"), now)
+}
+
+/// The panic lock (`/lock` from Telegram, `jazari build lock` at the computer): away mode ends,
+/// and Telegram refuses every instruction until the founder unlocks at the computer. It only takes
+/// power away, so it needs no code. Returns false when it was locked already.
+pub fn lock(store: &Store, channel: &str, why: &str, now: f64) -> anyhow::Result<bool> {
+    store.delete(AWAY_KEY)?;
+    if phone(store, now)?.locked.is_some() {
+        return Ok(false);
+    }
+    store.put(LOCK_KEY, &serde_json::json!({ "at": now, "why": why }).to_string())?;
+    phone_event(store, channel, "Telegram control locked", Err(&format!("locked: {why}")), now)?;
+    Ok(true)
+}
+
+/// Unlocks Telegram control at the computer, and starts the failure count again. Away mode stays
+/// off until the founder turns it on again.
+pub fn unlock(store: &Store, env: &Env, now: f64) -> anyhow::Result<()> {
+    at_the_computer(env, "unlock Telegram control")?;
+    store.delete(LOCK_KEY)?;
+    store.put(RESET_KEY, &now.to_string())?;
+    phone_event(store, "terminal", "Telegram control unlocked", Ok("unlocked at the computer"), now)
+}
+
+/// Counts a wrong code or PIN from Telegram, and locks Telegram control at the third in 24 hours.
+/// Gives what the founder reads.
+pub fn phone_failure(store: &Store, what: &str, now: f64) -> anyhow::Result<String> {
+    ledger::gate_event(store, FAILS.0, FAILS.1, now)?;
+    let failures = phone(store, now)?.failures;
+    phone_event(store, "telegram", "a failed confirmation", Err(&format!("{what} ({failures} of {PHONE_TRIES} in 24 hours)")), now)?;
+    if failures >= PHONE_TRIES {
+        lock(store, "telegram", &format!("{PHONE_TRIES} wrong codes or PINs in 24 hours"), now)?;
+        return Ok(format!("The code or the PIN is wrong. That was wrong try {PHONE_TRIES} in 24 hours, so Telegram control is now locked. {UNLOCK}"));
+    }
+    Ok(format!("The code or the PIN is wrong ({failures} of {PHONE_TRIES} tries in 24 hours). Type both again in one message."))
+}
+
+/// What `jazari build lock --rotate` changes outside the store.
+pub struct Rotate<'a> {
+    /// Removes every Telegram pairing; gives how many it removed.
+    pub unpair: &'a dyn Fn() -> anyhow::Result<usize>,
+    /// Deletes the authenticator secret and the PIN's record.
+    pub forget: &'a dyn Fn() -> anyhow::Result<()>,
+}
+
+/// `jazari build lock --rotate`: locks Telegram control, removes every pairing, deletes the
+/// authenticator secret and the PIN, and ends every session link. Setting them up again needs
+/// Touch ID or the password. It only takes power away, so it needs no step itself.
+pub fn rotate(store: &Store, ops: &Rotate, now: f64) -> anyhow::Result<String> {
+    lock(store, "terminal", "lock --rotate", now)?;
+    let unpaired = (ops.unpair)()?;
+    (ops.forget)()?;
+    ledger::forget_totp_steps(store)?;
+    let links = ledger::unlink_all(store, now)?;
+    let text = format!("Telegram control is locked. Removed {unpaired} Telegram pairing(s), the authenticator key and the PIN, and ended {links} session link(s).");
+    phone_event(store, "terminal", "lock --rotate", Ok(&text), now)?;
+    Ok(text)
+}
+
+/// Sets the PIN or passphrase at the computer (Touch ID or the password). `save` keeps the record
+/// ([`crate::totp::save_pin`] outside tests).
+pub fn pin_setup(store: &Store, env: &Env, pin: &str, save: &dyn Fn(&str) -> anyhow::Result<()>) -> anyhow::Result<()> {
+    let record = crate::totp::pin_record(pin)?;
+    at_the_computer(env, "set the PIN for Telegram confirmations")?;
+    save(&record)?;
+    phone_event(store, "terminal", "PIN set", Ok("a new PIN for Telegram confirmations"), (env.now)())
+}
+
+/// The build shell commands that a Telegram confirmation may run. Everything else needs the
+/// computer: CI and branch pushes, the plan and the limits, links and threads, and every setting
+/// of Telegram control itself.
+const PHONE_COMMANDS: [&str; 13] = ["/approve", "/accept", "/retry", "/resume", "/answer", "/new", "/idea", "/task", "/job", "/run", "/mode", "/autoanswer", "/auto-answer"];
+
+/// Why Telegram may never run this command, even in away mode with the code and the PIN: it is not
+/// on the list of [`PHONE_COMMANDS`], or its words or the task's approval would push or merge into
+/// main, or delete data or a branch. `approval` is the task's stored approval request.
+pub fn phone_forbidden(command: &str, approval: Option<&str>) -> Option<String> {
+    let first = command.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    if !PHONE_COMMANDS.contains(&first.as_str()) {
+        return Some(format!("Telegram can't run `{first}`. It needs the computer."));
+    }
+    let risky = regex::Regex::new(r"(?i)\b(push|merge|force[- ]?push)\b.{0,40}\b(main|master)\b|\b(main|master)\b.{0,20}\b(push|merge)\b|\b(delete|remove|drop|wipe|erase|destroy|rm)\b.{0,30}\b(branch|branches|data|database|db|table|repo|repository|files?|volume|bucket|backups?)\b|\brm\s+-[a-z]*r|\bgit\s+push\b").expect("a valid pattern");
+    [Some(command), approval].into_iter().flatten().any(|t| risky.is_match(t)).then(|| {
+        "From Telegram, jazari never pushes or merges into main, deletes data or a branch, or runs a shell command in your session. Confirm it at the computer.".to_string()
+    })
 }
 
 /// `jazari build totp setup` (and a reset): asks for Touch ID or the password where this computer
@@ -874,6 +1102,7 @@ mod tests {
         m.telegram.set(true);
         assert_eq!(reason(&check(&s, &m.env(), &req(Action::Approve { task: 15 }, "/approve 15", None)).unwrap()), NO_SECOND_FACTOR, "Telegram alone is not enough");
         m.totp.set(true);
+        away(&s, NOW + AWAY_DEFAULT_SECS);
         let Outcome::Waiting { message, card: Some(card), until } = check(&s, &m.env(), &req(Action::Approve { task: 16 }, "/approve 16", None)).unwrap() else { panic!() };
         assert_eq!(until, NOW + CONFIRM_SECS);
         let c = ledger::card(&s, card).unwrap().unwrap();
@@ -890,6 +1119,23 @@ mod tests {
         assert!(reason(&o).contains("already wait for you"), "at most 3 wait: {o:?}");
     }
 
+    const SECRET: &[u8] = b"12345678901234567890";
+
+    /// The test PIN's record, made once with a cheap cost.
+    fn pin_record() -> &'static str {
+        static RECORD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        RECORD.get_or_init(|| crate::totp::pin_record_with("my secret pin", (8, 1, 1)).unwrap())
+    }
+
+    fn code<'a>(code: &'a str, via: &'a str, pin: Option<&'a str>) -> Code<'a> {
+        Code { code, pin, via, secret: Some(SECRET), pin_record: Some(pin_record()), alive: &|_, _| true }
+    }
+
+    /// Away mode on until `until`, as `set_away` leaves it.
+    fn away(s: &Store, until: f64) {
+        s.put(AWAY_KEY, &until.to_string()).unwrap();
+    }
+
     #[test]
     fn a_code_confirms_a_waiting_request_once() {
         let m = Machine::new();
@@ -897,25 +1143,203 @@ mod tests {
         m.totp.set(true);
         m.telegram.set(true);
         let s = linked(&m);
+        away(&s, NOW + AWAY_DEFAULT_SECS);
         let Outcome::Waiting { message, card: Some(card), .. } = check(&s, &m.env(), &req(Action::Approve { task: 14 }, "/approve 14", None)).unwrap() else { panic!() };
-        let secret = b"12345678901234567890";
         let now = NOW + 60.0;
-        let wrong = confirm_with_code(&s, message, "000000", "telegram:C1", Some(secret), &|_, _| true, now).unwrap();
+        let via = format!("telegram:C{card}");
+        let right = crate::totp::code_at(SECRET, now);
+        let wrong = confirm_with_code(&s, message, &code("000000", &via, Some("my secret pin")), now).unwrap();
         assert!(wrong.unwrap_err().contains("wrong"));
-        let code = crate::totp::code_at(secret, now);
-        let ok = confirm_with_code(&s, message, &code, &format!("telegram:C{card}"), Some(secret), &|_, _| true, now).unwrap().unwrap();
-        assert_eq!((ok.text.as_str(), ok.status.as_str(), ok.proof.as_deref()), ("/approve 14", "acted", Some(format!("telegram:C{card}").as_str())));
-        assert!(confirm_with_code(&s, message, &code, "telegram:C1", Some(secret), &|_, _| true, now).unwrap().unwrap_err().contains("doesn't wait"), "it runs once");
-        // The same code can't confirm another request.
+        let ok = confirm_with_code(&s, message, &code(&right, &via, Some("my secret pin")), now).unwrap().unwrap();
+        assert_eq!((ok.text.as_str(), ok.status.as_str(), ok.proof.as_deref()), ("/approve 14", "acted", Some(via.as_str())));
+        assert!(confirm_with_code(&s, message, &code(&right, &via, Some("my secret pin")), now).unwrap().unwrap_err().contains("doesn't wait"), "it runs once");
+        // The same code can't confirm another request, from the computer either.
         m.later(DIALOG_SECS);
         let Outcome::Waiting { message: other, .. } = check(&s, &m.env(), &req(Action::Approve { task: 15 }, "/approve 15", None)).unwrap() else { panic!() };
-        let again = confirm_with_code(&s, other, &code, "totp", Some(secret), &|_, _| true, now + 1.0).unwrap().unwrap_err();
+        let again = confirm_with_code(&s, other, &code(&right, "totp", None), now + 1.0).unwrap().unwrap_err();
         assert!(again.contains(&format!("M{message}")), "{again}");
         // An expired request takes no code.
         let late = NOW + DIALOG_SECS + CONFIRM_SECS + 1.0;
-        let expired = confirm_with_code(&s, other, &crate::totp::code_at(secret, late), "totp", Some(secret), &|_, _| true, late).unwrap().unwrap_err();
+        let expired = confirm_with_code(&s, other, &code(&crate::totp::code_at(SECRET, late), "totp", None), late).unwrap().unwrap_err();
         assert!(expired.contains("expired"), "{expired}");
         assert_eq!(ledger::message(&s, other).unwrap().unwrap().status, "ignored");
+    }
+
+    #[test]
+    fn outside_away_mode_telegram_gets_no_card_and_can_t_confirm() {
+        let m = Machine::new();
+        m.presence.set(false);
+        m.totp.set(true);
+        m.telegram.set(true);
+        let s = linked(&m);
+        let Outcome::Waiting { message, card: None, .. } = check(&s, &m.env(), &req(Action::Approve { task: 14 }, "/approve 14", None)).unwrap() else { panic!("no card outside away mode") };
+        let right = crate::totp::code_at(SECRET, NOW);
+        let refused = confirm_with_code(&s, message, &code(&right, "telegram:C1", Some("my secret pin")), NOW).unwrap().unwrap_err();
+        assert!(refused.contains("Away mode is off"), "{refused}");
+        assert_eq!(phone(&s, NOW).unwrap().failures, 0, "not a failure");
+        // At the computer, the code alone confirms it.
+        assert!(confirm_with_code(&s, message, &code(&right, "totp", None), NOW).unwrap().is_ok());
+        // Away mode ends by itself.
+        away(&s, NOW + 10.0);
+        assert!(phone(&s, NOW + 5.0).unwrap().away_until.is_some());
+        assert!(phone(&s, NOW + 10.0).unwrap().away_until.is_none());
+    }
+
+    #[test]
+    fn telegram_needs_the_pin_with_the_code() {
+        let m = Machine::new();
+        m.presence.set(false);
+        m.totp.set(true);
+        let s = linked(&m);
+        away(&s, NOW + AWAY_DEFAULT_SECS);
+        let Outcome::Waiting { message, .. } = check(&s, &m.env(), &req(Action::Resume, "/resume", None)).unwrap() else { panic!() };
+        let right = crate::totp::code_at(SECRET, NOW);
+        for pin in [None, Some("wrong pin!")] {
+            let e = confirm_with_code(&s, message, &code(&right, "telegram:C1", pin), NOW).unwrap().unwrap_err();
+            assert!(e.contains("code or the PIN is wrong"), "{e}");
+        }
+        let unset = Code { pin_record: None, ..code(&right, "telegram:C1", Some("my secret pin")) };
+        assert!(confirm_with_code(&s, message, &unset, NOW).unwrap().unwrap_err().contains("No PIN is set"));
+        assert!(confirm_with_code(&s, message, &code(&right, "telegram:C1", Some(" my secret pin ")), NOW).unwrap().is_ok(), "the right code and PIN");
+    }
+
+    #[test]
+    fn three_wrong_tries_lock_telegram_until_the_computer_unlocks_it() {
+        let m = Machine::new();
+        m.presence.set(false);
+        m.totp.set(true);
+        let s = linked(&m);
+        away(&s, NOW + AWAY_DEFAULT_SECS);
+        let Outcome::Waiting { message, .. } = check(&s, &m.env(), &req(Action::Resume, "/resume", None)).unwrap() else { panic!() };
+        for i in 1..PHONE_TRIES {
+            let e = confirm_with_code(&s, message, &code("000000", "telegram:C1", Some("my secret pin")), NOW + i as f64).unwrap().unwrap_err();
+            assert!(e.contains(&format!("{i} of 3")), "{e}");
+        }
+        let e = confirm_with_code(&s, message, &code("000000", "telegram:C1", Some("bad")), NOW + 5.0).unwrap().unwrap_err();
+        assert!(e.contains("now locked"), "{e}");
+        let p = phone(&s, NOW + 6.0).unwrap();
+        assert!(p.locked.is_some() && p.away_until.is_none(), "the lock ends away mode: {p:?}");
+        let right = crate::totp::code_at(SECRET, NOW + 6.0);
+        assert_eq!(confirm_with_code(&s, message, &code(&right, "telegram:C1", Some("my secret pin")), NOW + 6.0).unwrap().unwrap_err(), LOCKED, "even the right code and PIN");
+        assert!(set_away(&s, &m.env(), None, NOW + 7.0).is_err(), "no away mode while locked");
+        // The failures and the lock are in the message ledger, which the dashboard and the audit read.
+        let texts: Vec<String> = ledger::list(&s, None, None).unwrap().into_iter().map(|m| format!("{} {}", m.text, m.detail)).collect();
+        assert_eq!(texts.iter().filter(|t| t.contains("a failed confirmation")).count(), 3, "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("Telegram control locked")), "{texts:?}");
+        // Unlocking needs Touch ID or the password; a computer without them can't unlock.
+        assert!(unlock(&s, &m.env(), NOW + 8.0).is_err());
+        m.presence.set(true);
+        m.pass.set(false);
+        assert!(unlock(&s, &m.env(), NOW + 9.0).is_err());
+        m.pass.set(true);
+        unlock(&s, &m.env(), NOW + 10.0).unwrap();
+        let p = phone(&s, NOW + 11.0).unwrap();
+        assert_eq!((p.locked, p.away_until, p.failures), (None, None, 0), "unlocked, away mode still off, and the count starts again");
+    }
+
+    #[test]
+    fn failures_older_than_a_day_do_not_count() {
+        let s = Store::memory();
+        phone_failure(&s, "x", NOW).unwrap();
+        phone_failure(&s, "x", NOW + 1.0).unwrap();
+        assert_eq!(phone(&s, NOW + 2.0).unwrap().failures, 2);
+        assert_eq!(phone(&s, NOW + PHONE_TRIES_SECS + 0.5).unwrap().failures, 1);
+        phone_failure(&s, "x", NOW + PHONE_TRIES_SECS + 1.0).unwrap();
+        assert!(phone(&s, NOW + PHONE_TRIES_SECS + 2.0).unwrap().locked.is_none(), "only two in the last 24 hours");
+    }
+
+    #[test]
+    fn away_mode_is_set_at_the_computer_for_at_most_72_hours() {
+        let m = Machine::new();
+        let s = Store::memory();
+        assert_eq!(set_away(&s, &m.env(), None, NOW).unwrap(), NOW + AWAY_DEFAULT_SECS);
+        assert_eq!(m.dialogs.borrow().len(), 1, "it asks for Touch ID");
+        assert!(set_away(&s, &m.env(), Some(AWAY_MAX_SECS + 1.0), NOW).is_err());
+        assert_eq!(set_away(&s, &m.env(), Some(AWAY_MAX_SECS), NOW).unwrap(), NOW + AWAY_MAX_SECS);
+        m.pass.set(false);
+        assert!(set_away(&s, &m.env(), Some(60.0), NOW).is_err());
+        assert_eq!(phone(&s, NOW).unwrap().away_until, Some(NOW + AWAY_MAX_SECS), "a failed step changes nothing");
+        m.presence.set(false);
+        assert!(set_away(&s, &m.env(), None, NOW).unwrap_err().to_string().contains("can't ask"), "no phone stands in for the computer");
+        end_away(&s, "telegram", NOW + 1.0).unwrap();
+        assert!(phone(&s, NOW + 1.0).unwrap().away_until.is_none());
+    }
+
+    #[test]
+    fn the_panic_lock_and_rotate_take_every_power_away() {
+        let m = Machine::new();
+        let s = linked(&m);
+        away(&s, NOW + AWAY_DEFAULT_SECS);
+        assert!(lock(&s, "telegram", "/lock from Telegram", NOW).unwrap());
+        assert!(!lock(&s, "telegram", "again", NOW).unwrap(), "locked already");
+        let p = phone(&s, NOW).unwrap();
+        assert!(p.locked.is_some() && p.away_until.is_none());
+        ledger::claim_totp_step(&s, 10, "M1", NOW).unwrap();
+        let (unpaired, forgot) = (Cell::new(0), Cell::new(false));
+        let ops = Rotate {
+            unpair: &|| {
+                unpaired.set(unpaired.get() + 1);
+                Ok(2)
+            },
+            forget: &|| {
+                forgot.set(true);
+                Ok(())
+            },
+        };
+        let text = rotate(&s, &ops, NOW + 1.0).unwrap();
+        assert!(text.contains("Removed 2 Telegram pairing(s)") && text.contains("ended 1 session link(s)"), "{text}");
+        assert!(unpaired.get() == 1 && forgot.get());
+        assert!(ledger::live_links(&s, NOW + 2.0).unwrap().is_empty());
+        assert_eq!(ledger::claim_totp_step(&s, 1, "M2", NOW).unwrap(), None, "the old used codes are gone with the key");
+    }
+
+    #[test]
+    fn the_hard_limits_hold_even_with_away_mode_the_code_and_the_pin() {
+        for ok in ["/approve 14", "/resume", "/task shop add a cart page", "/answer 14 override: use the EU region", "/mode shop autonomous"] {
+            assert_eq!(phone_forbidden(ok, None), None, "{ok}");
+        }
+        assert_eq!(phone_forbidden("/approve 14", Some("Deploy v1 to fly.io")), None);
+        for no in ["/ci shop on", "/plan max5", "/limits off", "/link 1 2", "/thread task:1 --open", "/telegram unpair", "/totp setup", "/away 72h", "/pin 1234", "/shell ls"] {
+            assert!(phone_forbidden(no, None).is_some(), "{no}");
+        }
+        for (cmd, approval) in [
+            ("/task shop merge the release branch into main", None),
+            ("/task shop force-push to master", None),
+            ("/answer 14 override: delete the old branch", None),
+            ("/task shop drop the users table", None),
+            ("/idea run rm -rf build", None),
+            ("/approve 14", Some("Push the hotfix to main")),
+            ("/approve 14", Some("Delete the staging database")),
+        ] {
+            assert!(phone_forbidden(cmd, approval).is_some(), "{cmd} {approval:?}");
+        }
+        // A request past the limits gets no Telegram card at all.
+        let m = Machine::new();
+        m.presence.set(false);
+        m.totp.set(true);
+        m.telegram.set(true);
+        let s = linked(&m);
+        away(&s, NOW + AWAY_DEFAULT_SECS);
+        let Outcome::Waiting { card, .. } = check(&s, &m.env(), &req(Action::NewWork { product: Some("shop".into()) }, "/task shop merge it into main", None)).unwrap() else { panic!() };
+        assert_eq!(card, None);
+    }
+
+    #[test]
+    fn a_pin_is_set_only_at_the_computer() {
+        let m = Machine::new();
+        let s = Store::memory();
+        let saved = RefCell::new(None);
+        let save = |r: &str| -> anyhow::Result<()> {
+            *saved.borrow_mut() = Some(r.to_string());
+            Ok(())
+        };
+        assert!(pin_setup(&s, &m.env(), "12345", &save).is_err(), "too short");
+        m.presence.set(false);
+        assert!(pin_setup(&s, &m.env(), "123456", &save).is_err(), "no phone stands in for the computer");
+        assert!(saved.borrow().is_none());
+        m.presence.set(true);
+        pin_setup(&s, &m.env(), "123456", &save).unwrap();
+        assert!(crate::totp::pin_matches(saved.borrow().as_deref().unwrap(), "123456"));
     }
 
     #[test]
@@ -927,7 +1351,7 @@ mod tests {
         let Outcome::Waiting { message, .. } = check(&s, &m.env(), &req(Action::Resume, "/resume", None)).unwrap() else { panic!() };
         assert_eq!(refuse_request(&s, message, NOW + 1.0).unwrap(), Ok(()));
         assert!(refuse_request(&s, message, NOW + 2.0).unwrap().is_err());
-        assert!(confirm_with_code(&s, message, "123456", "totp", Some(b"k"), &|_, _| true, NOW + 3.0).unwrap().unwrap_err().contains("doesn't wait"));
+        assert!(confirm_with_code(&s, message, &code("123456", "totp", None), NOW + 3.0).unwrap().unwrap_err().contains("doesn't wait"));
     }
 
     #[test]
@@ -1016,6 +1440,7 @@ mod tests {
         m.totp.set(true);
         m.telegram.set(true);
         let s = linked(&m);
+        away(&s, NOW + AWAY_DEFAULT_SECS);
         let Outcome::Waiting { message, card: Some(card), .. } = check(&s, &m.env(), &req(Action::NewWork { product: Some("shop".into()) }, "/task shop add a cart", None)).unwrap() else { panic!() };
         assert!(ledger::card(&s, card).unwrap().unwrap().text.contains("It runs: /task shop add a cart"));
         assert_eq!(ledger::message(&s, message).unwrap().unwrap().text, "/task shop add a cart");

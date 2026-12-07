@@ -1048,6 +1048,9 @@ fn build_acting(sub: &str, args: &[&str]) -> Option<&'static str> {
         "job" | "run-job" if value => Some("queues a scheduled job as new work, which spends usage"),
         "mode" if value => Some("changes how a product works (autonomous keeps adding work)"),
         "auto-answer" | "autoanswer" if value => Some("changes whether jazari answers worker questions on its own"),
+        "away" | "unlock" | "pin" | "totp" => Some("changes what Telegram may confirm"),
+        "lock" if args.contains(&"--rotate") => Some("removes the Telegram pairing, the authenticator key, the PIN and every session link"),
+        "link" => Some("links this session to send instructions to the builder"),
         _ => None,
     }
 }
@@ -1383,6 +1386,12 @@ jazari watch system --wait >/dev/null 2>&1; cargo test --locked probe_tmp -- --n
             "jazari build mode shop autonomous",
             "jazari build auto-answer off",
             "jazari build autoanswer shop on",
+            "jazari build away 12h",
+            "jazari build unlock",
+            "jazari build pin",
+            "jazari build totp setup",
+            "jazari build lock --rotate",
+            "jazari build link",
             "cd /tmp && /usr/local/bin/jazari build approve 14",
         ] {
             assert!(asks(cmd), "{cmd}");
@@ -1425,6 +1434,7 @@ jazari watch system --wait >/dev/null 2>&1; cargo test --locked probe_tmp -- --n
             "jazari build report 12",
             "jazari build deny 14",
             "jazari build cancel 12",
+            "jazari build lock",
             "jazari watch answer --help",
             "jazari watch answering",
         ] {
