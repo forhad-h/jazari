@@ -1226,7 +1226,9 @@ pub fn draw(f: &mut Frame, area: Rect, v: &SettingsView) {
     // Scrolls only when the selected row would leave the list, with one line of room below it.
     let height = list.height as usize;
     let top = (selected_line + 2).saturating_sub(height).min(lines.len().saturating_sub(height));
+    let total = lines.len();
     f.render_widget(Paragraph::new(lines).scroll((top as u16, 0)), list);
+    crate::ui::scrollbar_beside(f, list, total, top, height);
 
     let row = v.row();
     let status = match (&v.pending, &v.note) {

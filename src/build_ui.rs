@@ -218,6 +218,7 @@ fn draw_connections_box(f: &mut Frame, area: Rect, v: &BuildView) {
         f.render_widget(Paragraph::new(Line::from(dim(more))), at);
     }
     f.render_widget(text.scroll((scroll, 0)), inner);
+    crate::ui::scrollbar(f, area, rows.into(), scroll.into(), inner.height.into());
 }
 
 /// One line: what the supervisor does now.
@@ -424,7 +425,10 @@ fn draw_reply(f: &mut Frame, area: Rect, r: &crate::build_view::ReplyBox, keys: 
     let choices: Vec<Line> = r.buttons.iter().enumerate().map(|(i, (label, _))| Line::from(vec![Span::styled(format!("{} ", i + 1), Style::new().fg(ACCENT).bold()), Span::raw(label.clone())])).collect();
     let [text_area, choice_area] = Layout::vertical([Constraint::Min(1), Constraint::Length(choices.len() as u16)]).areas(inner);
     r.width.set(text_area.width);
-    f.render_widget(r.paragraph().style(style).scroll((r.scroll.min(r.last_row()), 0)), text_area);
+    let top = r.scroll.min(r.last_row());
+    let total = r.paragraph().line_count(text_area.width);
+    f.render_widget(r.paragraph().style(style).scroll((top, 0)), text_area);
+    crate::ui::scrollbar_beside(f, text_area, total, top.into(), text_area.height.into());
     f.render_widget(Paragraph::new(choices), choice_area);
 }
 

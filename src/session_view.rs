@@ -181,7 +181,9 @@ pub fn draw(f: &mut Frame, area: Rect, s: &Session, entries: &[TimelineEntry], w
     let rows = text.line_count(inner.width).min(u16::MAX.into()) as u16;
     let last = rows.saturating_sub(inner.height);
     last_row.set(last);
-    f.render_widget(text.scroll((scroll.unwrap_or(last).min(last), 0)), inner);
+    let top = scroll.unwrap_or(last).min(last);
+    f.render_widget(text.scroll((top, 0)), inner);
+    crate::ui::scrollbar(f, talk, rows.into(), top.into(), inner.height.into());
     if let Some((title, lines)) = waiting {
         let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(Color::Yellow)).title(Span::styled(format!(" {title} "), Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)));
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }).block(block), wait);

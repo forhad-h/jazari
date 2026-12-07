@@ -430,6 +430,7 @@ pub fn draw_strip(f: &mut Frame, area: Rect, lines: Vec<Line<'static>>) {
     let total: u16 = lines.iter().map(|l| (l.width().max(1).div_ceil(inner.width.max(1) as usize)) as u16).sum();
     let scroll = total.saturating_sub(inner.height);
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((scroll, 0)).block(block), area);
+    crate::ui::scrollbar(f, area, total.into(), scroll.into(), inner.height.into());
 }
 
 #[cfg(test)]

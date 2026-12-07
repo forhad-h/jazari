@@ -182,6 +182,47 @@ fn context_spans(ctx: &ContextInfo, width: usize, long: bool) -> Vec<Span<'stati
 pub const MIN_COLS: u16 = 100;
 pub const MIN_ROWS: u16 = 24;
 
+/// Draws a scrollbar on the right border of `area`, a bordered box, between its corners, so it
+/// takes no column from the text. `total` rows of content, `visible` of them shown, from row
+/// `offset`. When everything fits, it draws nothing. Every scrolling view uses it, so they all
+/// look the same: a dim track and a brighter thumb, with plain characters and no arrows.
+pub fn scrollbar(f: &mut Frame, area: Rect, total: usize, offset: usize, visible: usize) {
+    if area.width < 2 || area.height < 3 {
+        return;
+    }
+    let track = Rect { x: area.x + area.width - 1, y: area.y + 1, width: 1, height: area.height - 2 };
+    scrollbar_in(f, track, total, offset, visible);
+}
+
+/// [`scrollbar`] in the column just right of `inner`: a box's border, or the margin between the
+/// text and the border. At the right edge of the screen, it takes the last column of `inner`.
+pub fn scrollbar_beside(f: &mut Frame, inner: Rect, total: usize, offset: usize, visible: usize) {
+    let x = inner.x + inner.width;
+    let track = if x < f.area().x + f.area().width { Rect { x, width: 1, ..inner } } else { inner };
+    scrollbar_in(f, track, total, offset, visible);
+}
+
+/// [`scrollbar`] in a column of its own: the last column of `area`, for a box with no border.
+/// The caller leaves that column free of text.
+pub fn scrollbar_in(f: &mut Frame, area: Rect, total: usize, offset: usize, visible: usize) {
+    if total <= visible || area.width == 0 || area.height == 0 {
+        return;
+    }
+    let track = Rect { x: area.x + area.width - 1, width: 1, ..area };
+    // One position for each first row that can show, so the last position puts the thumb at the
+    // bottom.
+    let positions = total - visible + 1;
+    let mut state = ScrollbarState::new(positions).position(offset.min(positions - 1)).viewport_content_length(visible);
+    let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .track_symbol(Some("│"))
+        .thumb_symbol("█")
+        .track_style(Style::new().fg(Color::Indexed(240)))
+        .thumb_style(Style::new().fg(MUTED));
+    f.render_stateful_widget(bar, track, &mut state);
+}
+
 pub fn too_small(area: Rect) -> bool {
     area.width < MIN_COLS || area.height < MIN_ROWS
 }
@@ -781,7 +822,9 @@ fn draw_clean(f: &mut Frame, area: Rect, v: &crate::clean_view::CleanView, sys: 
         lines.push(Line::from(dim(format!(" {msg}"))));
     }
     let skip = selected_line.saturating_sub(list.height.saturating_sub(2) as usize);
+    let total = lines.len();
     f.render_widget(Paragraph::new(lines).scroll((skip as u16, 0)), list);
+    scrollbar_beside(f, list, total, skip, list.height as usize);
 
     let mut out = Vec::new();
     let spin = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][(tick as usize) % 10];
@@ -1118,7 +1161,9 @@ fn draw_rules_picker(f: &mut Frame, area: Rect, picker: &crate::app::RulesPicker
     // A long library scrolls so the highlighted prompt and its summary stay in view.
     let visible = inner.height as usize;
     let scroll = (cursor_line + 2).saturating_sub(visible).min(body_len.saturating_sub(1));
+    let total = lines.len();
     f.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), inner);
+    scrollbar_beside(f, inner, total, scroll, visible);
 }
 
 /// The row for "Working with jazari" at the top of the prompts: every launch file starts with it,
@@ -1258,7 +1303,9 @@ fn draw_prompt_idea(
     let rows: Vec<Line> = cursor_lines(idea, field == Field::Idea).into_iter().flat_map(|l| wrap_line(l, inner.width as usize)).collect();
     // Typing happens at the end, so a long idea shows its last rows.
     let scroll = rows.len().saturating_sub(inner.height as usize) as u16;
+    let total = rows.len();
     f.render_widget(Paragraph::new(rows).scroll((scroll, 0)), inner);
+    scrollbar_beside(f, inner, total, scroll.into(), inner.height.into());
     f.render_widget(labelled("Name (optional)", field == Field::Name), name_label);
     let block = boxed(field == Field::Name);
     let inner = block.inner(name_box);
@@ -1424,7 +1471,9 @@ fn draw_prompt_review(
             f.render_widget(block, box_area);
             // Typing happens at the end, so a long request shows its last rows.
             let scroll = (rows.len() as u16).saturating_sub(inner.height);
+            let total = rows.len();
             f.render_widget(Paragraph::new(rows).scroll((scroll, 0)), inner);
+            scrollbar_beside(f, inner, total, scroll.into(), inner.height.into());
             rest
         }
         None => area,
@@ -1442,7 +1491,9 @@ fn draw_prompt_review(
     f.render_widget(block, draft_area);
     let rows: Vec<Line> = markdown_lines(&draft.body).into_iter().flat_map(|l| wrap_line(l, inner.width as usize)).collect();
     view.max_scroll.set((rows.len() as u16).saturating_sub(inner.height));
-    f.render_widget(Paragraph::new(rows).scroll((view.scroll.min(view.max_scroll.get()), 0)), inner);
+    let (total, top) = (rows.len(), view.scroll.min(view.max_scroll.get()));
+    f.render_widget(Paragraph::new(rows).scroll((top, 0)), inner);
+    scrollbar_beside(f, inner, total, top.into(), inner.height.into());
     // The name input is last, so a long side panel keeps it in view.
     let scroll = (side.len() as u16).saturating_sub(side_area.height);
     f.render_widget(Paragraph::new(side).scroll((if key_line.is_some() { scroll } else { 0 }, 0)), side_area);
@@ -1680,7 +1731,9 @@ fn draw_share_preview(f: &mut Frame, area: Rect, share: &ShareView, post: &str, 
     }
     let rows: Vec<Line> = post.lines().flat_map(|l| wrap_line(Line::from(l.to_string()), width)).collect();
     share.max_scroll.set((rows.len() as u16).saturating_sub(body.height));
-    f.render_widget(Paragraph::new(rows).scroll((share.scroll.min(share.max_scroll.get()), 0)), body);
+    let (total, top) = (rows.len(), share.scroll.min(share.max_scroll.get()));
+    f.render_widget(Paragraph::new(rows).scroll((top, 0)), body);
+    scrollbar_beside(f, body, total, top.into(), body.height.into());
     f.render_widget(Paragraph::new(status), status_area);
     let n = post.chars().count();
     let style = if n > crate::share_view::MAX_POST { Style::new().fg(Color::Red).bold() } else { Style::new().fg(MUTED) };
@@ -1797,7 +1850,9 @@ fn draw_board(f: &mut Frame, area: Rect, app: &App) {
     let rows: Vec<Line> = lines.into_iter().flat_map(|l| wrap_line(l, inner.width as usize)).collect();
     state.max_scroll.set(rows.len().saturating_sub(inner.height as usize));
     let scroll = state.scroll.min(state.max_scroll.get()) as u16;
+    let total = rows.len();
     f.render_widget(Paragraph::new(rows).scroll((scroll, 0)), inner);
+    scrollbar_beside(f, inner, total, scroll.into(), inner.height.into());
 }
 
 fn plural(n: usize, word: &str) -> String {
@@ -2036,9 +2091,12 @@ fn draw_table(f: &mut Frame, area: Rect, app: &App, listed: &[&Session]) {
         .border_type(BorderType::Rounded)
         .border_style(FRAME).title_style(TITLE)
         .title(Line::from(" Sessions ").fg(ACCENT));
+    let len = rows.len();
     let table = styled_table(rows, &widths, block).header(header);
     let mut state = TableState::default().with_selected(selected);
     f.render_stateful_widget(table, area, &mut state);
+    // Borders and header take three rows.
+    scrollbar(f, area, len, state.offset(), area.height.saturating_sub(3) as usize);
 }
 
 fn usage_spans(u: &TokenUsage) -> Vec<Span<'static>> {
@@ -2255,14 +2313,7 @@ fn draw_roles(f: &mut Frame, area: Rect, t: &Team, scroll: u16, focused: bool) {
         .title_bottom(Line::from(hint).alignment(Alignment::Right));
     let len = lines.len();
     f.render_widget(Paragraph::new(lines).scroll((scroll, 0)).block(block), area);
-    if len > inner as usize {
-        let mut sb = ScrollbarState::new(len.saturating_sub(inner as usize) + 1).position(scroll as usize);
-        f.render_stateful_widget(
-            Scrollbar::new(ScrollbarOrientation::VerticalRight).style(Style::new().fg(MUTED)),
-            area.inner(Margin { vertical: 1, horizontal: 0 }),
-            &mut sb,
-        );
-    }
+    scrollbar(f, area, len, scroll.into(), inner as usize);
 }
 
 fn run_lines(s: &Session, tick: u64, project: Option<&crate::app::ProjectSet>) -> Vec<Line<'static>> {
@@ -2643,7 +2694,10 @@ fn draw_history(f: &mut Frame, area: Rect, app: &App, s: &Session) {
     let scroll = app.detail_scroll.min(lines.len().saturating_sub(1) as u16);
     let hint = if app.scrolls_roles() { vec![dim(" tab "), Span::raw("scroll here ")] } else { vec![dim(" J/K "), Span::raw("scroll ")] };
     let detail_block = detail_block.title_bottom(Line::from(hint).alignment(Alignment::Right));
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((scroll, 0)).block(detail_block), detail);
+    let para = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let total = para.line_count(detail.width.saturating_sub(2));
+    f.render_widget(para.scroll((scroll, 0)).block(detail_block), detail);
+    scrollbar(f, detail, total, scroll.into(), detail.height.saturating_sub(2).into());
 }
 
 /// Renders a bordered table with a header, selecting row `scroll`, plus a scrollbar
@@ -2652,17 +2706,8 @@ fn render_scrolled(f: &mut Frame, table: Table<'static>, area: Rect, len: usize,
     let scroll = scroll.min(len.saturating_sub(1));
     let mut state = TableState::default().with_selected(Some(scroll));
     f.render_stateful_widget(table, area, &mut state);
-
     // Borders and header take three rows.
-    if len <= area.height.saturating_sub(3) as usize {
-        return;
-    }
-    let mut sb = ScrollbarState::new(len).position(scroll);
-    f.render_stateful_widget(
-        Scrollbar::new(ScrollbarOrientation::VerticalRight).style(Style::new().fg(MUTED)),
-        area.inner(Margin { vertical: 1, horizontal: 0 }),
-        &mut sb,
-    );
+    scrollbar(f, area, len, state.offset(), area.height.saturating_sub(3) as usize);
 }
 
 const AGENT_WIDTHS: [Constraint; 10] = [
@@ -2796,14 +2841,7 @@ fn draw_subagents(f: &mut Frame, area: Rect, s: &Session, selected: Option<&str>
     let table = styled_table(rows, &AGENT_WIDTHS, block).header(Row::new(AGENT_HEADER).style(Style::new().fg(MUTED)));
     let mut state = TableState::default().with_selected(highlight);
     f.render_stateful_widget(table, area, &mut state);
-    if len > area.height.saturating_sub(3) as usize {
-        let mut sb = ScrollbarState::new(len).position(highlight.unwrap_or(0));
-        f.render_stateful_widget(
-            Scrollbar::new(ScrollbarOrientation::VerticalRight).style(Style::new().fg(MUTED)),
-            area.inner(Margin { vertical: 1, horizontal: 0 }),
-            &mut sb,
-        );
-    }
+    scrollbar(f, area, len, state.offset(), area.height.saturating_sub(3) as usize);
 }
 
 fn pane_block(title: &'static str, focused: bool) -> Block<'static> {
@@ -2914,8 +2952,11 @@ fn draw_usage(f: &mut Frame, area: Rect, u: &Usage) {
         title = title.title_bottom(Line::from(Span::styled(format!(" {} ", crate::hook::truncate(e, 28)), Style::new().fg(Color::Red))));
     }
     let widths = [Constraint::Length(11), Constraint::Length(8), Constraint::Fill(1)];
+    let len = rows.len();
     let table = styled_table(rows, &widths, title);
-    f.render_stateful_widget(table, left, &mut TableState::default().with_selected(Some(u.day_index())));
+    let mut state = TableState::default().with_selected(Some(u.day_index()));
+    f.render_stateful_widget(table, left, &mut state);
+    scrollbar(f, left, len, state.offset(), left.height.saturating_sub(2) as usize);
 
     let scope = u.day.as_deref().map(fmt_day).unwrap_or_else(|| u.period_label());
 
@@ -2947,8 +2988,11 @@ fn draw_usage(f: &mut Frame, area: Rect, u: &Usage) {
     let block = pane_block("Sessions", u.focus == Pane::Sessions)
         .title(Line::from(dim(format!(" {scope} · {} ", u.sessions.len()))).alignment(Alignment::Right));
     let sel = (u.focus == Pane::Sessions && !u.sessions.is_empty()).then_some(u.session_idx);
+    let len = rows.len();
     let table = styled_table(rows, &widths, block).header(header);
-    f.render_stateful_widget(table, sessions_area, &mut TableState::default().with_selected(sel));
+    let mut state = TableState::default().with_selected(sel);
+    f.render_stateful_widget(table, sessions_area, &mut state);
+    scrollbar(f, sessions_area, len, state.offset(), sessions_area.height.saturating_sub(3) as usize);
 
     // Skills
     let max_k = u.skills.first().map(|s| s.total).unwrap_or(0);
@@ -2974,8 +3018,11 @@ fn draw_usage(f: &mut Frame, area: Rect, u: &Usage) {
     let block = pane_block("Skills", u.focus == Pane::Skills)
         .title(Line::from(dim(format!(" {scope} · ≈ tokens inside skill windows "))).alignment(Alignment::Right));
     let sel = (u.focus == Pane::Skills && !u.skills.is_empty()).then_some(u.skill_idx);
+    let len = rows.len();
     let table = styled_table(rows, &widths, block).header(header);
-    f.render_stateful_widget(table, skills_area, &mut TableState::default().with_selected(sel));
+    let mut state = TableState::default().with_selected(sel);
+    f.render_stateful_widget(table, skills_area, &mut state);
+    scrollbar(f, skills_area, len, state.offset(), skills_area.height.saturating_sub(3) as usize);
 }
 
 /// One session from history: per-day totals and every skill run.
@@ -3021,7 +3068,7 @@ fn draw_drill(f: &mut Frame, area: Rect, u: &Usage) {
         return;
     }
     let max = d.runs.iter().map(|r| r.total).max().unwrap_or(0) as u64;
-    let rows = d
+    let rows: Vec<Row<'static>> = d
         .runs
         .iter()
         .enumerate()
@@ -3030,13 +3077,37 @@ fn draw_drill(f: &mut Frame, area: Rect, u: &Usage) {
             run_row(i, Some(&r.at), &r.agent_type, &r.skill, r.via, turns, r.output as u64, r.total as u64, max)
         })
         .collect();
+    let len = rows.len();
     let table = runs_table(rows, block);
-    f.render_stateful_widget(table, list, &mut TableState::default().with_selected(Some(d.scroll)));
+    let mut state = TableState::default().with_selected(Some(d.scroll));
+    f.render_stateful_widget(table, list, &mut state);
+    scrollbar(f, list, len, state.offset(), list.height.saturating_sub(3) as usize);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The column of a scrollbar drawn on the right border of a box `h` rows high.
+    fn bar_rows(total: usize, offset: usize, visible: usize, h: u16) -> String {
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(10, h)).unwrap();
+        t.draw(|f| scrollbar(f, f.area(), total, offset, visible)).unwrap();
+        let buf = t.backend().buffer().clone();
+        (1..h - 1).map(|y| buf[(9, y)].symbol().to_string()).collect()
+    }
+
+    #[test]
+    fn the_scrollbar_shows_only_when_the_content_does_not_fit() {
+        assert_eq!(bar_rows(10, 0, 10, 12), " ".repeat(10), "everything fits: no bar");
+        assert_eq!(bar_rows(5, 0, 10, 12), " ".repeat(10));
+        let top = bar_rows(100, 0, 10, 12);
+        assert!(top.starts_with('█') && top.ends_with('│'), "{top}");
+        let bottom = bar_rows(100, 90, 10, 12);
+        assert!(bottom.starts_with('│') && bottom.ends_with('█'), "{bottom}");
+        let middle = bar_rows(100, 45, 10, 12);
+        assert!(middle.starts_with('│') && middle.ends_with('│') && middle.contains('█'), "{middle}");
+        assert!(!top.contains('▲') && !top.contains('↑'), "no arrows");
+    }
 
     #[test]
     fn a_session_stopped_at_the_limit_says_what_it_waits_for_and_then_that_it_went_on() {

@@ -8,7 +8,7 @@ use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Padding, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap};
+use ratatui::widgets::{Block, BorderType, Padding, Paragraph, Wrap};
 use std::cell::Cell;
 
 const ACCENT: Color = Color::Cyan;
@@ -110,10 +110,7 @@ pub fn draw(f: &mut Frame, area: Rect, v: &ReplyView) {
     v.max_scroll.set(max);
     let scroll = v.scroll.min(max);
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((scroll, 0)).block(block), area);
-    if max > 0 {
-        let mut sb = ScrollbarState::new(max as usize + 1).position(scroll as usize);
-        f.render_stateful_widget(Scrollbar::new(ScrollbarOrientation::VerticalRight).style(Style::new().fg(MUTED)), area.inner(ratatui::layout::Margin { vertical: 1, horizontal: 0 }), &mut sb);
-    }
+    crate::ui::scrollbar(f, area, rows, scroll.into(), inner.height.into());
 }
 
 #[cfg(test)]
