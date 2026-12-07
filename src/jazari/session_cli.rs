@@ -503,6 +503,16 @@ mod tests {
     }
 
     #[test]
+    fn plain_english_requests_never_reach_the_security_commands() {
+        use crate::request::registry::{Reach, Risk, find};
+        for name in ["totp", "pin", "away", "unlock", "link", "note", "stop", "confirm", "refuse", "thread", "inbox"] {
+            assert!(find(name).is_none(), "a request in plain English must not reach `jazari build {name}`");
+        }
+        let lock = find("lock").expect("the panic lock has a row");
+        assert_eq!((lock.reach, lock.risk), (Reach::All, Risk::Change), "lock works from everywhere, and only takes power away");
+    }
+
+    #[test]
     fn the_session_commands_parse() {
         use clap::Parser;
         #[derive(Parser)]
