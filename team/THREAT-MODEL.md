@@ -1,6 +1,6 @@
 # Threat model
 
-Scope: jazari 1.0.15, the `watch` and `build` parts, on a developer's own machine.
+Scope: jazari 1.1, the `watch` and `build` parts, on a developer's own machine.
 
 ## Assets
 
@@ -10,6 +10,8 @@ Scope: jazari 1.0.15, the `watch` and `build` parts, on a developer's own machin
 4. The usage history and the audit record in `~/.jazari`.
 5. The developer's attention and trust: a false status or a false claim does harm.
 6. The Telegram chat link, when paired.
+7. The authenticator key, the PIN's hash and the session links, which let an instruction from a
+   founder session or from Telegram change the builder's work.
 
 ## Trust boundaries
 
@@ -19,6 +21,10 @@ Scope: jazari 1.0.15, the `watch` and `build` parts, on a developer's own machin
 - Worker branch to `main`: only gated commits cross.
 - jazari to the outside: `claude -p`, Telegram, GitHub update checks, the share flow.
 - Other programs of the same user: they can write files in the data folder.
+- Founder session to the builder: a session's model can be injected, so an instruction from it is
+  not proof that the founder meant it.
+- The founder's phone to jazari: the phone holds both Telegram and the authenticator app, so it can
+  be lost or taken together.
 
 ## STRIDE
 
@@ -33,6 +39,14 @@ Scope: jazari 1.0.15, the `watch` and `build` parts, on a developer's own machin
 | Denial of service | A full disk or memory stops work. | Disk and memory guards warn and stop sessions at set levels. The event log rotates at 20 MB. |
 | Elevation of privilege | A worker escapes its container, or runs git hooks on the host. | Workers run in a container with a fresh clone and no `.git` of the user. Host git commands turn off hooks and fsmonitor. |
 | Elevation of privilege | Risky commands run in a session. | A check before each tool call asks or refuses, and uses an evaluator for unclear cases. |
+| Spoofing | An injected founder session runs `jazari build approve 14`. | A high-risk build command needs the founder's own step in the command's own process: Touch ID or the password, or a code typed outside the session. The caller comes from the process tree, never from `CLAUDE_CODE_SESSION_ID`. An unlinked session can only read. |
+| Spoofing | A session sends a note or an answer in the founder's name. | A low-risk instruction needs a linked session and `--quote` with words from a prompt that the transcript marks as typed (`origin.kind = "human"`), less than 30 minutes old, after the link and newer than the builder's last message on that thread. Peer messages and `claude -p` prompts never count. The session's own words are labelled as such. |
+| Tampering | A session forges a typed prompt in its transcript. | Writes to `~/.claude/projects` and `~/.claude/sessions` from a session ask the founder first. A low-risk instruction can only stop work or reach a worker as a note, and the gates before a merge still apply. |
+| Tampering | A Telegram card runs another command than the one it shows. | The command that a confirmation runs is made from the action, not from the session's text. A free-text command is shown in full on the card. |
+| Spoofing | Someone with the founder's lost phone confirms requests. | Telegram confirms only in away mode (set at the computer with Touch ID, at most 72 hours), and only with the authenticator code and a PIN that the phone does not store. Three wrong tries in 24 hours lock Telegram control until the computer unlocks it. `/lock` and `jazari build lock --rotate` take every power away. |
+| Elevation of privilege | Telegram reaches what only the computer may do. | An allow list of commands for Telegram confirmations. Never a push or merge into main, the deletion of data or a branch, a change to pairing, the key, the PIN, away mode or the limits, a session link, or a shell command in a session. |
+| Repudiation | A Telegram confirmation or a failed try leaves no trace. | Each instruction, confirmation, failed try and lock is a row in the message ledger, which the dashboard lists and the audit record copies. |
+| Denial of service | A session and the builder reply to each other forever. | A low-risk instruction needs a new typed prompt for each turn. Limits: 30 instructions an hour from a session, 10 on a thread, 6 builder messages to a session on a thread, the same text once an hour, one wake-up per 10 minutes. A limit halts the thread for an hour. `watch tell` between sessions has the same kind of limits. |
 
 ## Known gaps and open items
 
@@ -41,11 +55,22 @@ Scope: jazari 1.0.15, the `watch` and `build` parts, on a developer's own machin
 - Windows has no private socket, so messages there are always "not confirmed".
 - A program that starts jazari outside any Claude session still passes the peer check. The check is a
   second layer, not the only one.
-- Telegram control of sessions that the user starts by hand: waits for the founder.
+- Telegram never controls a session that the founder started by hand. Since the decision of
+  2026-12-07, Telegram can confirm a builder request that such a session made, only as described
+  above.
+- Any program that runs as the same user can read the authenticator key: on macOS with the
+  `security` tool, on Linux and Windows from its file. So at the computer a code proves little on its
+  own. In Telegram it counts only with the PIN, the paired chat and away mode.
+- The typed-prompt check reads Claude Code's transcript. A program that writes it without the shell
+  command check (for example, from outside any session) can still forge a prompt.
+- jazari keeps only an argon2id hash of the PIN, but a same-user program can read the hash and guess
+  short PINs offline. A PIN needs at least 6 characters; a passphrase is better.
+- The bridge and a supervisor that is just starting can send the same card twice.
 - Status depends on Claude Code's hooks. A format change can show a wrong status.
 
 ## Review rule
 
-Changes to hooks, the socket, the risk check, the answer feature or the build pipeline need a security
-review. Day 2 and day 3 of the roadmap add `doctor` and `build setup`. Both read secrets' presence only
-and must never print a token.
+Changes to hooks, the socket, the risk check, the answer feature, the build pipeline, the
+instruction gate (`instruct.rs`) or Telegram confirmation need a security review. Day 2 and day 3
+of the roadmap add `doctor` and `build setup`. Both read secrets' presence only and must never print
+a token.
