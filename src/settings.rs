@@ -143,7 +143,7 @@ pub fn set_mouse_wheel(on: bool) -> anyhow::Result<()> {
 }
 
 /// Preferences an export carries; anything else in the file stays on this machine.
-const PORTABLE: &[&str] = &["retention_days", "alerts", "context_warning_pct", "context_block_pct", "usage_warning_pct", "usage_block_pct", "usage_reserve_pts", "usage_resume", "rules", "launch_mode", "generator_model", "skill_check", "mouse_wheel"];
+const PORTABLE: &[&str] = &["retention_days", "alerts", "context_warning_pct", "context_block_pct", "usage_warning_pct", "usage_block_pct", "usage_reserve_pts", "usage_handoff_left", "usage_resume", "rules", "launch_mode", "generator_model", "skill_check", "mouse_wheel"];
 
 /// Where versions before 0.4 kept the retention.
 fn legacy_retention_path() -> PathBuf {
