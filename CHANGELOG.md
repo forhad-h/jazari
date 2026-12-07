@@ -9,7 +9,7 @@ GitHub release. Keep each bullet to one short line.
 - `jazari ask` and the build shell from a Claude session only read, also when the session gives them a terminal
 - A branch that renames `team/checks.sh` or `team/EGRESS` is no longer updated on its own
 - The Touch ID text of a session's `limits`, `new` or `task` shows every option, and what runs is exactly that text
-- Settle buttons of a discussion run only commands that Telegram is allowed to run, never an approve or a deny
+- A settle button of a discussion runs only an answer, idea, task, feedback or preference, and shows "A yes runs: …"
 - Each numbered question of the chat shows the line "A yes runs: …", which code writes from the action
 - `jazari build desk` with an option asks for Touch ID, and a session can't change the desk hours
 - A session's `usage-guard --handoff-left`, `--cancel` or `--resume` asks for your yes first

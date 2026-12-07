@@ -219,7 +219,7 @@ pub fn say_with(store: &Store, id: i64, text: &str, now: f64, llm: Llm, repo: &d
     let ctx = Ctx { products: store.products()?.into_iter().map(|p| p.name).collect(), current: Some(thread.product.clone()) };
     let mut settle = valid_settles(&v["settle"], &thread, &ctx, &waiting(store)?);
     let backend: Option<&dyn crate::request::settings::Backend> = if cfg!(test) { None } else { Some(&crate::request::settings::Real) };
-    let mut reply = reply;
+    let mut reply = format!("{reply}{}", button_lines(&settle, &ctx));
     if let Some((card, run)) = valid_change(&v["change"], &ctx, now, backend) {
         reply = format!("{reply}\n\nChange: {card}");
         settle.insert(0, run);
@@ -254,6 +254,7 @@ pub fn say_engine(store: &Store, id: i64, text: &str, now: f64, engine: Engine, 
     let (settle, elsewhere) = engine_settles(&answer.asks, &thread, &ctx, &waiting(store)?);
     answer.asks.clear();
     let mut reply = answer.render();
+    reply.push_str(&button_lines(&settle, &ctx));
     if !elsewhere.is_empty() {
         reply.push_str(&format!("\n\nAsk in the field at the bottom of the dashboard for: {}", elsewhere.join("; ")));
     }
@@ -261,12 +262,11 @@ pub fn say_engine(store: &Store, id: i64, text: &str, now: f64, engine: Engine, 
     Ok(Turn { who: Who::Jazari, text: reply, at: now, settle })
 }
 
-/// The engine's proposals as ways to settle: each one whose action is a build command line that
-/// parses as a real command of the same name. The line is made from the action's own details
-/// only. A button can reach Telegram, so it keeps only a command that Telegram may run, and never
-/// one that the model may not propose, nor a decision (approve or deny). A settle command keeps
-/// the rules of [`canonical`]. The others, such as a message to a session, are named for the
-/// dashboard's input field.
+/// The engine's proposals as ways to settle: each one whose action is a settle command
+/// ([`settles`]) that parses as a real command of the same name, kept by the rules of
+/// [`canonical`]. The line is made from the action's own details only. A button can reach
+/// Telegram, so it keeps only a command that Telegram may run and that the model may propose. The
+/// others, such as a cancel or a message to a session, are named for the dashboard's input field.
 fn engine_settles(asks: &[crate::control::shape::Ask], thread: &Thread, ctx: &Ctx, waiting: &[i64]) -> (Vec<Settle>, Vec<String>) {
     use crate::request::{gate, registry};
     let (mut settle, mut elsewhere): (Vec<Settle>, Vec<String>) = (Vec::new(), Vec::new());
@@ -281,15 +281,12 @@ fn engine_settles(asks: &[crate::control::shape::Ask], thread: &Thread, ctx: &Ct
             .filter(|(spec, own)| gate::group(spec, own, gate::Tier::One) != Some(gate::Group::Never))
             .map(|(spec, own)| (spec.name, registry::same_as(spec, &own)))
             .filter(|(_, l)| l.starts_with('/'));
-        let command = line.and_then(|(name, l)| {
-            let cmd = commands::parse(&l, ctx);
-            match cmd {
-                Command::Unknown(_) | Command::HostOnly | Command::Plain(_) | Command::Confirm { .. } | Command::Decide { .. } => None,
-                // A command that Telegram refuses with these details, such as setting the plan.
-                c if c.spec().is_none_or(|s| s.name != name) || c.scope() != commands::Scope::Both => None,
-                c if settles(&c) => canonical(&c, thread, waiting),
-                _ => Some(one_line(&l)),
-            }
+        let command = line.and_then(|(name, l)| match commands::parse(&l, ctx) {
+            // Only a settle command: a button runs as a typed command, with no other step.
+            c if !settles(&c) => None,
+            // A command that Telegram refuses with these details.
+            c if c.spec().is_none_or(|s| s.name != name) || c.scope() != commands::Scope::Both => None,
+            c => canonical(&c, thread, waiting),
         });
         match command {
             Some(command) if settle.len() < MAX_SETTLES && settle.iter().all(|s| s.command != command) => settle.push(Settle { label: crate::hook::truncate(ask.question.trim_end_matches(" (yes/no)"), 40), command }),
@@ -298,6 +295,27 @@ fn engine_settles(asks: &[crate::control::shape::Ask], thread: &Thread, ctx: &Ct
         }
     }
     (settle, elsewhere)
+}
+
+/// The lines under a reply for its settle buttons: each button's label and what a tap runs. Code
+/// writes the second line from the command, never from the model's label. Empty with no button.
+fn button_lines(settle: &[Settle], ctx: &Ctx) -> String {
+    let lines: Vec<String> = settle
+        .iter()
+        .filter_map(|s| {
+            let what = match commands::parse(&s.command, ctx) {
+                Command::Answer { task, .. } => format!("answer task #{task}"),
+                Command::Idea { product, .. } => format!("give {product} the idea"),
+                Command::Task { product, .. } => format!("queue a task for {product}"),
+                Command::Feedback { product, .. } if product == "all" => "give feedback for every product".to_string(),
+                Command::Feedback { product, .. } => format!("give {product} feedback"),
+                Command::Prefer { product, area, .. } => format!("set a {area} preference for {product}"),
+                _ => return None,
+            };
+            Some(format!("{}\n   A yes runs: {what} (same as {})", s.label, s.command))
+        })
+        .collect();
+    if lines.is_empty() { String::new() } else { format!("\n\nButtons:\n{}", lines.join("\n")) }
 }
 
 /// Closes a discussion: `settled` when the founder decided, or only closed.
@@ -688,10 +706,11 @@ mod tests {
         let seen = RefCell::new(String::new());
         let llm = model(json!({"reply": "Stripe is the recommended option.", "settle": [{"label": "Use Stripe", "command": "/answer 1 Stripe"}]}), &seen);
         let turn = say_with(&s, id, "  which one is cheaper?  ", 2.0, &llm, &FakeRepo).unwrap();
-        assert_eq!(turn.text, "Stripe is the recommended option.");
+        let text = format!("Stripe is the recommended option.\n\nButtons:\nUse Stripe\n   A yes runs: answer task #{t} (same as /answer {t} Stripe)");
+        assert_eq!(turn.text, text);
         assert_eq!(turn.settle, [Settle { label: "Use Stripe".into(), command: format!("/answer {t} Stripe") }]);
         let all = turns(&s, id).unwrap();
-        assert_eq!(all.iter().map(|t| (t.who, t.text.as_str())).collect::<Vec<_>>(), [(Who::Founder, "which one is cheaper?"), (Who::Jazari, "Stripe is the recommended option.")]);
+        assert_eq!(all.iter().map(|t| (t.who, t.text.as_str())).collect::<Vec<_>>(), [(Who::Founder, "which one is cheaper?"), (Who::Jazari, text.as_str())]);
         assert_eq!(all[1].settle, turn.settle, "the offers are stored with the turn");
 
         let p = seen.borrow().clone();
@@ -731,8 +750,8 @@ mod tests {
             crate::control::Read { answer: Answer::from_model(&reply, &actions), sources: Vec::new(), question: "q1".into() }
         };
         let turn = say_engine(&s, id, "and now?", 3.0, &engine, &FakeRepo).unwrap();
-        assert_eq!(turn.settle, [Settle { label: "Answer with Stripe?".into(), command: format!("/answer {t} Stripe") }, Settle { label: "Cancel #99?".into(), command: "/cancel 99".into() }]);
-        assert_eq!(turn.text, "Stripe is the recommended option.\n\nAsk in the field at the bottom of the dashboard for: Tell the login session?; Answer another task?");
+        assert_eq!(turn.settle, [Settle { label: "Answer with Stripe?".into(), command: format!("/answer {t} Stripe") }]);
+        assert_eq!(turn.text, format!("Stripe is the recommended option.\n\nButtons:\nAnswer with Stripe?\n   A yes runs: answer task #{t} (same as /answer {t} Stripe)\n\nAsk in the field at the bottom of the dashboard for: Cancel #99?; Tell the login session?; Answer another task?"));
         let (q, place, memory) = seen.borrow().clone().unwrap();
         assert_eq!((q.as_str(), place.task, place.product.as_deref()), ("and now?", Some(t), Some("shop")));
         assert!(memory.contains("```untrusted\nWhich provider?") && memory.contains("Founder: which one?"), "the task and the discussion: {memory}");
@@ -756,7 +775,43 @@ mod tests {
         let answer = Answer::from_model(&reply, &crate::control::proposable(&crate::request::From::Dashboard));
         let (settle, _) = engine_settles(&answer.asks, &thread, &ctx, &waiting(&s).unwrap());
         let commands: Vec<&str> = settle.iter().map(|s| s.command.as_str()).collect();
-        assert_eq!(commands, ["/use shop", "/cancel 3"], "only the spec's own details, and only what Telegram may run");
+        assert!(commands.is_empty(), "no settle command among them: {commands:?}");
+    }
+
+    #[test]
+    fn an_engine_settle_is_only_a_settle_command_and_shows_what_a_tap_runs() {
+        use crate::control::shape::Answer;
+        let (s, t) = shop();
+        let id = start(&s, "shop", Some(t), 1.0).unwrap();
+        let ask = |q: &str, action: &str, args: Value| json!({"question": q, "propose": {"action": action, "args": args, "why": "x"}});
+        let actions = crate::control::proposable(&crate::request::From::Dashboard);
+        let thread = Thread { id: 1, product: "shop".into(), task: Some(t), title: String::new(), status: "open".into(), updated: 0.0 };
+        let ctx = Ctx { products: vec!["shop".into()], current: Some("shop".into()) };
+        let others = json!({"state": "x", "asks": [
+            ask("Fewer questions?", "autoanswer", json!({"product": "shop", "switch": "on"})),
+            ask("Quieter builds?", "ci", json!({"product": "shop", "switch": "off"})),
+            ask("Take a break?", "pause", json!({})),
+            ask("Do it first?", "priority", json!({"task": 9, "value": "high"})),
+            ask("Let it run alone?", "mode", json!({"product": "shop", "mode": "autonomous"})),
+        ]});
+        let (settle, elsewhere) = engine_settles(&Answer::from_model(&others, &actions).asks, &thread, &ctx, &waiting(&s).unwrap());
+        assert!(settle.is_empty(), "no button for a command that is not a settle command: {settle:?}");
+        assert_eq!(elsewhere.len(), 5);
+        let reply = json!({"state": "Here is what I would do.", "asks": [
+            ask("Look at it later?", "cancel", json!({"task": 14})),
+            ask("Try once more?", "retry", json!({"task": 9})),
+            ask("Go with Stripe?", "answer", json!({"task": t, "text": "Stripe"})),
+            ask("Keep the idea?", "idea", json!({"product": "shop", "text": "gift cards"})),
+        ]});
+        let engine = |_: &str, _: &crate::request::Place, _: String| crate::control::Read { answer: Answer::from_model(&reply, &actions), sources: Vec::new(), question: "q1".into() };
+        let turn = say_engine(&s, id, "what now?", 2.0, &engine, &FakeRepo).unwrap();
+        let commands: Vec<&str> = turn.settle.iter().map(|s| s.command.as_str()).collect();
+        assert_eq!(commands, [format!("/answer {t} Stripe").as_str(), "/idea shop gift cards"], "only settle commands become buttons");
+        for s in &turn.settle {
+            assert!(turn.text.contains(&format!("{}\n   A yes runs: ", s.label)), "every button shows what a tap runs: {}", turn.text);
+        }
+        assert!(turn.text.contains("A yes runs: give shop the idea (same as /idea shop gift cards)"), "{}", turn.text);
+        assert!(turn.text.contains("Look at it later?; Try once more?"), "the others go to the dashboard's field: {}", turn.text);
     }
 
     #[test]
