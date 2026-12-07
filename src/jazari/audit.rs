@@ -129,6 +129,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_timestamp_reads_back_to_the_same_hash() {
+        // Without exact float parsing, serde_json read this time back one bit off, so the
+        // entry's hash didn't match and a whole record looked changed.
+        let dir = std::env::temp_dir().join(format!("jazari-audit-ts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("audit.jsonl");
+        let mut t = tail(&path);
+        append(&path, &mut t, 1796521756.3178875, "message.received", json!({ "at": 1796521697.7779958 })).unwrap();
+        append(&path, &mut t, 1796521756.3181357, "message.understood", json!({ "at": 1796521697.8014677 })).unwrap();
+        assert_eq!(check(&path).map(|w| w.count), Ok(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_chain_catches_an_edited_or_removed_entry() {
         let dir = std::env::temp_dir().join(format!("jazari-audit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

@@ -1,6 +1,6 @@
 [package]
 name = "jazari"
-version = "1.1.20"
+version = "1.1.21"
 edition = "2024"
 description = "An AI software team on your Claude subscription, and a live dashboard for every Claude Code session"
 license = "MIT"
@@ -20,7 +20,7 @@ regex = "1.13.1"
 resvg = { version = "0.48.1", default-features = false, features = ["text"] }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.151", features = ["preserve_order"] }
+serde_json = { version = "1.0.151", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.10.9"
 sysinfo = "0.39.6"
 unicode-width = "0.2.2"

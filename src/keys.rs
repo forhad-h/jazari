@@ -123,6 +123,7 @@ pub fn list(st: &ListState) -> Vec<Key> {
         Key::new("y", "copy name+id", 20),
         Key::new("u", "usage", 15),
         Key::new("D", "disk cleanup", 16),
+        Key::new(":", "ask jazari", 17),
         Key::new("B", build, if st.build > 0 { 1 } else { 21 }),
         Key::new(",", "settings", 22),
         // While a share is hidden, `p` opens it again; a ready line comes first.

@@ -12,6 +12,15 @@ GitHub release. Keep each bullet to one short line.
 - `jazari watch carry <session>` copies a session without its thinking and resumes it, after a switch to another Claude account; such a session gets a note with the command
 - `jazari watch status --format json` has a `note` field for each session
 
+## 1.1.21 - 2026-12-06
+
+- `:` in the dashboard: ask jazari in plain English, such as "start a new product" or "add my project"
+- jazari asks for each missing detail, such as the folder and the name, then shows the command with a Run it button
+- `/clean`: how full the disk is and what can go; "Free" removes only caches that rebuild themselves
+- Telegram: a plain message gets a plain chat reply, without the `M25 · message` line or command tips
+- A one-off note such as "I'll allow GitHub tomorrow" is no longer saved as a preference
+- `jazari build audit` and the supervisor no longer report a changed audit record when a timestamp reads back one bit off
+
 ## 1.1.20 - 2026-12-06
 
 - `jazari build status`, `/status`, `jazari build limits` and the Build view show the error that stops a product's work, such as a missing Docker
