@@ -65,11 +65,11 @@ impl Event {
     }
 
     /// The kind of the audit entry: `priority`, or the event's own kind for a branch check or
-    /// update (`branch.checks`, `branch.update`).
+    /// update (`branch.checks`, `branch.update`) and for an action of the chat (`control.auto`).
     pub fn audit_kind(&self) -> &str {
         match self.kind.as_str() {
             PRIORITY => "priority",
-            k if k.starts_with("branch.") => k,
+            k if k.starts_with("branch.") || k.starts_with("control.") => k,
             _ => "build.event",
         }
     }
