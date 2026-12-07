@@ -665,7 +665,6 @@ const DECISION: &str = "supervisor:decision";
 const DISAGREE: &str = "supervisor:disagree";
 /// How long the supervisor's last decision may disagree with the current settings before the
 /// founder gets a note: 5 minutes, which is one long sleep of the supervisor loop.
-#[allow(dead_code)]
 pub const STALE_SECS: f64 = 300.0;
 
 /// Keeps what the supervisor decided at the end of a tick: `sleeping` is true when it decided to
@@ -681,7 +680,6 @@ pub fn record_decision(store: &Store, sleeping: bool, now: f64) {
 /// dashboard's "jazari would start a task now" ([`Outlook::decision`]) against the supervisor's
 /// own last decision. One event for one decision: the state is the decision's time. True when it
 /// wrote the event.
-#[allow(dead_code)] // the supervisor's heartbeat will call it
 pub fn note_stale(store: &Store, tokens: &Tokens, now: f64) -> anyhow::Result<bool> {
     let last: Option<(f64, bool)> = store.get(DECISION)?.and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).map(|v| (v["at"].as_f64().unwrap_or(0.0), v["sleeping"].as_bool().unwrap_or(false)));
     let disagree = match last {

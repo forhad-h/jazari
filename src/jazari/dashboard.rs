@@ -424,6 +424,9 @@ impl Heartbeat {
             let Ok(store) = super::open() else { return };
             loop {
                 let _ = store.put(ALIVE, &crate::now().to_string());
+                // Notes the supervisor's decision when it is out of date. This thread has its own
+                // store and never blocks the dashboard.
+                let _ = super::schedule::note_stale(&store, &super::schedule::saved(), crate::now());
                 for _ in 0..BEAT_SECS {
                     if flag.load(Ordering::Relaxed) {
                         let _ = store.put(ALIVE, "0");
