@@ -21,6 +21,7 @@ mod clean_judge;
 mod clean_view;
 mod clipboard;
 mod context;
+mod control;
 mod disk;
 mod events;
 mod focus;
