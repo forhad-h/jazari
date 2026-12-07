@@ -58,11 +58,25 @@ pub fn tool_shells(sys: &mut System, pids: &[u32]) -> HashMap<u32, Vec<crate::mo
 }
 
 /// Attaches the latest status line report (exact context window, rate limits) to each session.
+/// A report that names another account than the one signed in loses its limits.
 pub fn load_snapshots(sessions: &mut HashMap<String, Session>) {
-    let dir = crate::statusline::status_dir();
-    for s in sessions.values_mut().filter(|s| s.status != Status::Ended || s.snapshot.is_none()) {
-        if let Some(snap) = crate::statusline::load(&dir.join(format!("{}.json", s.id))) {
+    load_snapshots_for(sessions, &crate::account::Filter::now());
+}
+
+/// [`load_snapshots`] for the account that `filter` describes. The limits are checked again on
+/// every call, so a session that ended before a switch of account also loses its old limits.
+pub fn load_snapshots_for(sessions: &mut HashMap<String, Session>, filter: &crate::account::Filter) {
+    load_snapshots_in(sessions, &crate::statusline::status_dir(), filter);
+}
+
+fn load_snapshots_in(sessions: &mut HashMap<String, Session>, dir: &std::path::Path, filter: &crate::account::Filter) {
+    for s in sessions.values_mut() {
+        let wanted = s.status != Status::Ended || s.snapshot.is_none();
+        if let Some(snap) = wanted.then(|| crate::statusline::load(&dir.join(format!("{}.json", s.id)))).flatten() {
             s.snapshot = Some(snap);
+        }
+        if let Some(snap) = s.snapshot.as_mut() {
+            filter.clean(snap);
         }
     }
 }
@@ -210,6 +224,8 @@ pub struct App {
     readers: HashMap<PathBuf, TranscriptReader>,
     sys: System,
     last_slow_refresh: Instant,
+    /// The signed-in Claude account. `/login` in a running session changes it.
+    account: crate::account::Watcher,
     pub counter: Counter,
     /// Disk, memory and CPU for the header meters, sampled once a second.
     pub system: Option<crate::system::Snapshot>,
@@ -792,6 +808,7 @@ impl App {
             readers: HashMap::new(),
             sys: System::new(),
             last_slow_refresh: Instant::now() - Duration::from_secs(60),
+            account: crate::account::Watcher::new(crate::account::config_path()),
             counter: Counter::default(),
             system: None,
             clean: None,
@@ -1690,7 +1707,10 @@ impl App {
     }
 
     fn refresh_snapshots(&mut self) {
-        load_snapshots(&mut self.sessions);
+        if self.account.poll(crate::now()) {
+            self.info = Some("the Claude account changed: usage limits show again with its next report ".into());
+        }
+        load_snapshots_for(&mut self.sessions, &self.account.filter);
     }
 
     fn refresh_transcripts(&mut self) {
@@ -2368,6 +2388,55 @@ mod tests {
             s.origin = crate::model::Origin::Worker(crate::model::Worker { product: project.into(), task: 1, role: role.into(), title: id.into() });
         }
         s
+    }
+
+    fn report(dir: &std::path::Path, id: &str, ts: f64, five: f64, account: Option<&str>) {
+        let v = serde_json::json!({
+            "ts": ts,
+            "model": {"id": "claude-opus-5-5"},
+            "context_window": {"context_window_size": 200000, "used_percentage": 10},
+            "rate_limits": {"five_hour": {"used_percentage": five, "resets_at": 5000.0}},
+            "account": account,
+        });
+        std::fs::write(dir.join(format!("{id}.json")), v.to_string()).unwrap();
+    }
+
+    #[test]
+    fn a_switch_of_account_drops_the_old_accounts_limits_without_a_restart() {
+        let dir = std::env::temp_dir().join(format!("jazari-app-account-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join(".claude.json");
+        let login = |account: &str| std::fs::write(&config, serde_json::json!({"oauthAccount": {"accountUuid": account, "organizationUuid": "o"}}).to_string()).unwrap();
+        let mut sessions: HashMap<String, Session> = ["a", "b", "ended"].into_iter().map(|id| (id.to_string(), Session::new(id, 0.0))).collect();
+        sessions.get_mut("ended").unwrap().status = Status::Ended;
+        let used = |s: &HashMap<String, Session>| latest_rate_limits(s).and_then(|(five, _)| five).map(|w| w.used_pct);
+
+        login("old");
+        let mut watcher = crate::account::Watcher::new(config.clone());
+        report(&dir, "a", 100.0, 80.0, Some("old/o"));
+        report(&dir, "ended", 90.0, 70.0, Some("old/o"));
+        load_snapshots_in(&mut sessions, &dir, &watcher.filter);
+        assert_eq!(used(&sessions), Some(80.0));
+
+        // /login switches the account. Session "b" has not answered since, so it reports no limits.
+        login("new-account");
+        assert!(watcher.poll(200.0));
+        std::fs::write(dir.join("b.json"), serde_json::json!({"ts": 210.0, "model": {"id": "m"}, "account": "new-account/o"}).to_string()).unwrap();
+        load_snapshots_in(&mut sessions, &dir, &watcher.filter);
+        assert_eq!(used(&sessions), None, "the old account's 80% and 70% no longer show");
+        assert!(sessions["a"].snapshot.as_ref().is_some_and(|s| s.window.is_some()), "the context figures stay");
+
+        // The new account's first report brings its own figures.
+        report(&dir, "b", 220.0, 5.0, Some("new-account/o"));
+        load_snapshots_in(&mut sessions, &dir, &watcher.filter);
+        assert_eq!(used(&sessions), Some(5.0));
+
+        // Back on the first account, its reports count again.
+        login("old");
+        assert!(watcher.poll(300.0));
+        load_snapshots_in(&mut sessions, &dir, &watcher.filter);
+        assert_eq!(used(&sessions), Some(80.0));
     }
 
     /// `sessions` sorted by `key` and put in group order, as the session list shows them.

@@ -41,16 +41,21 @@ fn save(raw: &Value) -> anyhow::Result<()> {
     };
     let dir = status_dir();
     std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{id}.json"));
+    let now = crate::now();
     let slim = json!({
-        "ts": crate::now(),
+        "ts": now,
         "model": raw["model"],
         "context_window": raw["context_window"],
         "rate_limits": raw["rate_limits"],
+        // The limits belong to the account, and /login can change it while a session runs.
+        "account": crate::account::current(),
+        "limits_history": crate::usage_guard::limits_history(&path, &raw["rate_limits"], now),
     });
     // Write then rename so the dashboard never reads a half-written file.
     let tmp = dir.join(format!("{id}.json.tmp"));
     std::fs::write(&tmp, serde_json::to_vec(&slim)?)?;
-    std::fs::rename(tmp, dir.join(format!("{id}.json")))?;
+    std::fs::rename(tmp, path)?;
     Ok(())
 }
 
@@ -58,6 +63,7 @@ pub fn load(path: &Path) -> Option<StatusSnapshot> {
     let v: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
     let mut snap = parse(&v)?;
     snap.ts = v["ts"].as_f64().unwrap_or(0.0);
+    snap.account = v["account"].as_str().map(str::to_string);
     Some(snap)
 }
 
@@ -86,6 +92,7 @@ fn parse(v: &Value) -> Option<StatusSnapshot> {
         model,
         five_hour: rate("five_hour"),
         seven_day: rate("seven_day"),
+        account: None,
     })
 }
 
@@ -203,5 +210,18 @@ mod tests {
         assert_eq!(s.five_hour.unwrap().used_pct, 23.5);
         assert!(s.seven_day.is_none());
         assert_eq!(s.model.as_deref(), Some("claude-opus-5-5"));
+    }
+
+    #[test]
+    fn a_report_keeps_the_account_it_was_written_for() {
+        let path = std::env::temp_dir().join(format!("jazari-statusline-account-{}.json", std::process::id()));
+        let report = |account: Value| json!({"ts": 5.0, "model": {"id": "m"}, "account": account}).to_string();
+        std::fs::write(&path, report(json!("acc/org"))).unwrap();
+        assert_eq!(load(&path).unwrap().account.as_deref(), Some("acc/org"));
+        std::fs::write(&path, report(Value::Null)).unwrap();
+        assert_eq!(load(&path).unwrap().account, None);
+        std::fs::write(&path, r#"{"ts": 5.0, "model": {"id": "m"}}"#).unwrap();
+        assert_eq!(load(&path).unwrap().account, None, "a report from before the account was recorded");
+        let _ = std::fs::remove_file(&path);
     }
 }

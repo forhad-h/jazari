@@ -42,6 +42,8 @@ pub struct Snapshot {
     pub block: Option<u32>,
     pub usage_warn: Option<u32>,
     pub usage_block: Option<u32>,
+    /// Points of a usage window kept for the handoff.
+    pub usage_reserve: u32,
     pub usage_resume: bool,
     pub handoff_pick: bool,
     pub handoff_close: bool,
@@ -92,6 +94,7 @@ impl Snapshot {
             block: crate::settings::context_block(),
             usage_warn: crate::settings::usage_warning(),
             usage_block: crate::settings::usage_block(),
+            usage_reserve: crate::settings::usage_reserve(),
             usage_resume: crate::settings::usage_resume(),
             handoff_pick: crate::handoff::pick_on(),
             handoff_close: crate::handoff::auto_close(),
@@ -132,6 +135,7 @@ pub enum Id {
     Block,
     UsageWarn,
     UsageBlock,
+    UsageReserve,
     UsageResume,
     HandoffPick,
     HandoffClose,
@@ -177,7 +181,8 @@ pub const ROWS: &[Row] = &[
     Row { id: Id::HandoffPick, area: "Context and handoff", name: "Handoff picks skills", help: "A small model adds prompts and skills for the next step to a session that starts from a handoff." },
     Row { id: Id::HandoffClose, area: "Context and handoff", name: "Handoff ends old session", help: "A handoff ends the old session after the new one opens. Any change asks for Touch ID or your password, because it decides whether jazari ends sessions." },
     Row { id: Id::UsageWarn, area: "Usage limit", name: "Usage limit warning", help: "Tells each session once to write a handoff when the 5-hour or 7-day usage window reaches this percent. Each press makes it earlier, then off. Turning it off asks for Touch ID or your password." },
-    Row { id: Id::UsageBlock, area: "Usage limit", name: "Usage limit block", help: "Refuses tool calls except reading, searching and the handoff when a usage window reaches this percent, until it resets. Each press makes it earlier, then off. Turning it off asks for Touch ID or your password." },
+    Row { id: Id::UsageBlock, area: "Usage limit", name: "Usage limit block", help: "Refuses heavy work (builds, test runs, installs, containers, new subagents, web research) when a usage window reaches this percent, until it resets. Each press makes it earlier, then off. Turning it off asks for Touch ID or your password." },
+    Row { id: Id::UsageReserve, area: "Usage limit", name: "Handoff reserve", help: "Points of the usage window kept for the handoff, plus what the account uses in 3 minutes at the current rate. In the reserve only reading, searching and the handoff run; before it, small steps go on. Each press makes it larger, then back to the default. A smaller reserve asks for Touch ID or your password." },
     Row { id: Id::UsageResume, area: "Usage limit", name: "Resume after the reset", help: "After the usage window resets, jazari goes on with each session that stopped at the limit and still waits at its prompt. If its context is at the handoff warning or above and it saved a handoff, a fresh session starts from the handoff and the old one ends. Otherwise the session is told to go on. The session list shows the plan before the reset, and C cancels it. For an agent team, only the lead is told; it tells its teammates. It works while the dashboard is closed." },
     Row { id: Id::SkillCheck, area: "Skills", name: "Skill timing check", help: "A skill can list the steps that it must be loaded before: a commit, a PR, a .md file or a long final reply. jazari refuses such a step until the session has loaded the skill. Turning it off asks for Touch ID or your password." },
     Row { id: Id::AutoClean, area: "Disk", name: "Auto-clean tier A", help: "Removes caches that rebuild on their own when the disk reaches the warning level. At the critical level jazari removes them either way. Turning it on asks for Touch ID or your password." },
@@ -214,6 +219,7 @@ pub enum Write {
     Block(Option<u32>),
     UsageWarn(Option<u32>),
     UsageBlock(Option<u32>),
+    UsageReserve(u32),
     UsageResume(bool),
     HandoffPick(bool),
     HandoffClose(bool),
@@ -233,6 +239,13 @@ const BLOCK_STEPS: &[u32] = &[95, 90, 80];
 const USAGE_WARN_STEPS: &[u32] = &[95, 90, 80];
 /// The usage limit block's steps.
 const USAGE_BLOCK_STEPS: &[u32] = &[99, 98, 95];
+/// The handoff reserve's steps in points, each one larger (stricter) than the one before it.
+const USAGE_RESERVE_STEPS: &[u32] = &[1, 2, 3, 5, 10];
+
+/// The next reserve: the next larger step, then back to the smallest.
+fn next_reserve(now: u32) -> u32 {
+    USAGE_RESERVE_STEPS.iter().copied().find(|s| *s > now).unwrap_or(USAGE_RESERVE_STEPS[0])
+}
 
 /// The next step of a percent setting: off, then each step from the latest to the earliest, then
 /// off again. Every move is stricter except the one back to off.
@@ -272,6 +285,7 @@ pub fn value(id: Id, s: &Snapshot) -> String {
         Id::Block => pct_label(s.block),
         Id::UsageWarn => pct_label(s.usage_warn),
         Id::UsageBlock => pct_label(s.usage_block),
+        Id::UsageReserve => format!("{} point{}", s.usage_reserve, if s.usage_reserve == 1 { "" } else { "s" }),
         Id::UsageResume => on_off(s.usage_resume).into(),
         Id::HandoffPick => on_off(s.handoff_pick).into(),
         Id::HandoffClose => on_off(s.handoff_close).into(),
@@ -314,6 +328,7 @@ pub fn next(id: Id, s: &Snapshot) -> Option<Write> {
         Id::Block => Write::Block(next_pct(s.block, BLOCK_STEPS)),
         Id::UsageWarn => Write::UsageWarn(next_pct(s.usage_warn, USAGE_WARN_STEPS)),
         Id::UsageBlock => Write::UsageBlock(next_pct(s.usage_block, USAGE_BLOCK_STEPS)),
+        Id::UsageReserve => Write::UsageReserve(next_reserve(s.usage_reserve)),
         Id::UsageResume => Write::UsageResume(!s.usage_resume),
         Id::HandoffPick => Write::HandoffPick(!s.handoff_pick),
         Id::HandoffClose => Write::HandoffClose(!s.handoff_close),
@@ -353,6 +368,8 @@ pub fn needs_presence(w: Write, s: &Snapshot) -> bool {
         Write::Block(p) => later(s.block, p),
         Write::UsageWarn(p) => later(s.usage_warn, p),
         Write::UsageBlock(p) => later(s.usage_block, p),
+        // A smaller reserve hands off later, so it is the looser change.
+        Write::UsageReserve(p) => p < s.usage_reserve,
         Write::Alerts(_) | Write::MouseWheel(_) | Write::LaunchMode(_) | Write::Resume | Write::HandoffPick(_) | Write::FocusAuto(_) | Write::UsageResume(_) => false,
     }
 }
@@ -371,6 +388,7 @@ pub fn write_command(w: Write) -> String {
         Write::Block(p) => format!("jazari watch context --block {}", p.map_or("off".into(), |p| p.to_string())),
         Write::UsageWarn(p) => format!("jazari watch usage-guard --warn {}", p.map_or("off".into(), |p| p.to_string())),
         Write::UsageBlock(p) => format!("jazari watch usage-guard --block {}", p.map_or("off".into(), |p| p.to_string())),
+        Write::UsageReserve(p) => format!("jazari watch usage-guard --reserve {p}"),
         Write::UsageResume(on) => format!("jazari watch usage-guard --resume {}", on_off(on)),
         Write::HandoffPick(on) => format!("jazari build handoff --pick {}", on_off(on)),
         Write::HandoffClose(on) => format!("jazari build handoff --auto-close {}", on_off(on)),
@@ -470,6 +488,7 @@ fn apply(w: Write) -> anyhow::Result<()> {
         Write::Block(p) => crate::settings::set_context_block(p),
         Write::UsageWarn(p) => crate::settings::set_usage_warning(p),
         Write::UsageBlock(p) => crate::settings::set_usage_block(p),
+        Write::UsageReserve(p) => crate::settings::set_usage_reserve(p),
         Write::UsageResume(on) => crate::settings::set_usage_resume(on),
         Write::HandoffPick(on) => crate::settings::set(crate::handoff::PICK_SETTING, json!(on)),
         Write::HandoffClose(on) => crate::settings::set(crate::handoff::CLOSE_SETTING, json!(on)),
@@ -1102,6 +1121,7 @@ fn after(id: Id, w: Write, s: &Snapshot) -> String {
         Write::Block(v) => s.block = v,
         Write::UsageWarn(v) => s.usage_warn = v,
         Write::UsageBlock(v) => s.usage_block = v,
+        Write::UsageReserve(v) => s.usage_reserve = v,
         Write::UsageResume(v) => s.usage_resume = v,
         Write::HandoffPick(v) => s.handoff_pick = v,
         Write::HandoffClose(v) => s.handoff_close = v,
@@ -1419,6 +1439,7 @@ mod tests {
             block: Some(90),
             usage_warn: Some(90),
             usage_block: Some(98),
+            usage_reserve: 1,
             tokens: vec![("default".into(), true), ("work".into(), true)],
             bots: vec![("default".into(), Some("jazari_bot".into())), ("spare".into(), None)],
             bot_in_use: "default".into(),
@@ -1534,6 +1555,19 @@ mod tests {
         assert!(needs_presence(Write::UsageBlock(Some(99)), &s) && needs_presence(Write::UsageBlock(None), &s));
         assert!(needs_presence(Write::UsageWarn(None), &s) && !needs_presence(Write::UsageWarn(Some(90)), &Snapshot { usage_warn: None, ..s.clone() }));
         assert_eq!(write_command(Write::UsageBlock(None)), "jazari watch usage-guard --block off");
+    }
+
+    #[test]
+    fn the_handoff_reserve_grows_for_free_and_only_a_smaller_one_asks() {
+        let s = safe();
+        assert_eq!(next(Id::UsageReserve, &s), Some(Write::UsageReserve(2)));
+        assert_eq!(next_reserve(10), 1, "past the largest step it goes back to the default");
+        assert_eq!(next_reserve(0), 1);
+        assert!(!needs_presence(Write::UsageReserve(2), &s));
+        assert!(needs_presence(Write::UsageReserve(0), &s) && needs_presence(Write::UsageReserve(1), &Snapshot { usage_reserve: 5, ..s.clone() }));
+        assert_eq!(write_command(Write::UsageReserve(3)), "jazari watch usage-guard --reserve 3");
+        assert_eq!(value(Id::UsageReserve, &s), "1 point");
+        assert_eq!(value(Id::UsageReserve, &Snapshot { usage_reserve: 3, ..s }), "3 points");
     }
 
     #[test]

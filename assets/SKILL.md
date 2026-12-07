@@ -23,6 +23,8 @@ Each session has `status` (`approve`, `question`, `error`, `active`, `idle`, `en
 auto-compact; `context_estimated: true` means the window size was inferred from the model id), and
 `tokens_total`. The top-level `rate_limits.five_hour` / `seven_day` give `used_pct` and `resets_at`
 (Unix seconds), from the most recent status line report (claude.ai Pro/Max only; null otherwise).
+`note` in `jazari watch status --format json` is null, or a note for the user, such as the hint to run
+`jazari watch carry <session>` after an account switch.
 Live data is not in the usage database; use `jazari watch status` for it.
 
 ## Talking to jazari and to other sessions
@@ -181,11 +183,15 @@ EOF
 ```
 
 It prints the `jazari build handoff resume <id>` command that continues the work later. Tell the
-user where the work stands. At `block_pct` (default 98), jazari refuses every tool call except
-reading, searching, `git status|diff|log`, `jazari watch context|usage-guard|status|system|say` and
-the handoff. A subagent is refused too, and it should stop and report back. The block ends when the
-window resets or the user switches to another Claude account. Only the user changes the levels
-(`--warn <pct|off>`, `--block <pct|off>`).
+user where the work stands. At `block_pct` (default 98), jazari refuses heavy work (builds, test
+runs, installs, containers, new subagents, web research, background jobs); small steps go on, then
+write the handoff. In the handoff reserve (`reserve_points`, default 1, plus 3 minutes of use at the
+current rate; 99% when the rate is unknown), jazari refuses every tool call except reading,
+searching, `git status|diff|log`, `jazari watch context|usage-guard|status|system|say` and the
+handoff. The JSON output has `stage`, `reserve_points` and `pct_per_min`. A subagent that is refused
+should stop and report back. The block ends when the window resets or the user switches to another
+Claude account. Only the user changes the levels (`--warn <pct|off>`, `--block <pct|off>`,
+`--reserve <points>`).
 
 When `resume` is true (the default), jazari continues the work of a session that stopped at the limit
 after the reset. Sometimes the session's context is at the handoff warning or higher, and it saved a
@@ -195,6 +201,12 @@ with the work from where you stopped". Read your handoff and continue from its n
 says that your context is nearly full and you have no saved handoff, write the handoff first. If you
 lead an agent team, tell your teammates to continue. Only the user turns this off (`--resume off`).
 The user can also cancel it for one session (`jazari watch usage-guard --cancel <session>`).
+
+```sh
+jazari watch carry <session> --no-launch   # after /login to another account: a copy without the old thinking, and the command that resumes it
+```
+
+Run it only when the user asks. It writes a new transcript into `~/.claude/projects`.
 
 ## Several sessions in one repo
 
