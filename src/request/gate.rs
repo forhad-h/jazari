@@ -28,8 +28,8 @@ pub enum Tier {
     Two,
 }
 
-/// What the founder must do before the action runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What the founder must do before the action runs, from the least to the most.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Ask {
     Nothing,
     /// A tap on "Run it" (a y/n in a terminal).
@@ -200,5 +200,124 @@ pub fn redeem(p: &Proposal, proof: Proof) -> Result<Ticket, String> {
         (Ruling::Confirm { ask: Ask::Presence, .. }, Proof::NoPresence) => Err("Not done: this computer can't ask for Touch ID or your password.".into()),
         (Ruling::Confirm { ask: Ask::Presence, .. }, _) => Err("Not done: this needs Touch ID or your password.".into()),
         (Ruling::Confirm { ask: Ask::Code, .. }, _) => Err("Not done: this needs your authenticator code.".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::registry::{self, ACTIONS};
+    use super::*;
+    use crate::jazari::commands::{self, Scope};
+
+    fn args(pairs: &[(&str, &str)]) -> Args {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    fn ruling(name: &str, a: &Args, from: &From, sure: bool, presence: bool) -> Ruling {
+        let spec = registry::find(name).unwrap();
+        rule(&Proposal { action: spec, args: a, what: "w", same_as: "s", from, floor: floor(spec, a), sure, presence })
+    }
+
+    fn ask_of(r: &Ruling) -> Ask {
+        match r {
+            Ruling::Go(_) => Ask::Nothing,
+            Ruling::Confirm { ask, .. } => *ask,
+            Ruling::Refuse(why) => panic!("refused: {why}"),
+        }
+    }
+
+    #[test]
+    fn telegram_never_reaches_a_session_or_a_computer_only_action() {
+        for a in ACTIONS.iter() {
+            let ok = allowed(a, &From::Telegram).is_ok();
+            assert_eq!(ok, a.reach == Reach::All, "{}", a.name);
+            if a.reach == Reach::Sessions {
+                assert_eq!(allowed(a, &From::Telegram), Err(commands::HOST_ONLY.into()), "{}", a.name);
+            }
+        }
+        for s in commands::SPECS.iter().filter(|s| s.scope != Scope::Both) {
+            assert!(allowed(registry::find(s.name).unwrap(), &From::Telegram).is_err(), "/{}", s.name);
+        }
+    }
+
+    #[test]
+    fn a_pipe_a_session_and_a_cli_without_a_terminal_never_run_a_change() {
+        for from in [From::Shell { tty: false }, From::Cli { tty: false }, From::Session(None)] {
+            for a in ACTIONS.iter().filter(|a| a.risk != Risk::Read) {
+                let r = ruling(a.name, &Args::new(), &from, true, false);
+                assert!(matches!(r, Ruling::Refuse(_)), "{} from {from:?}: {r:?}", a.name);
+            }
+        }
+        let r = ruling("pause", &Args::new(), &From::Shell { tty: false }, true, false);
+        assert!(matches!(r, Ruling::Refuse(ref why) if why.contains("Run `s` instead")), "{r:?}");
+    }
+
+    #[test]
+    fn the_build_shell_never_reaches_a_session() {
+        for a in ACTIONS.iter().filter(|a| a.reach == Reach::Sessions || a.reach == Reach::Window) {
+            assert!(allowed(a, &From::Shell { tty: true }).is_err(), "{}", a.name);
+        }
+    }
+
+    /// Today's confirmations, as the keys and commands ask for them. No ruling is weaker.
+    #[test]
+    fn no_confirmation_is_weaker_than_today() {
+        let here = [From::Dashboard, From::Shell { tty: true }, From::Cli { tty: true }];
+        for from in &here {
+            let session = matches!(from, From::Dashboard | From::Cli { .. });
+            if session {
+                // `x` and `X` ask y/n, even for the exact words.
+                for name in ["session.stop", "session.interrupt"] {
+                    assert!(ask_of(&ruling(name, &args(&[("session", "s1")]), from, true, false)) >= Ask::Button, "{name} {from:?}");
+                }
+            }
+            // A command that asks for Touch ID today still does, typed or not.
+            for line in ["/approve 14", "/new shop A shop", "/task shop Add login", "/retry 12", "/mode shop normal", "/autoanswer shop on", "/ci shop off"] {
+                let cmd = commands::parse(line, &commands::Ctx { products: vec!["shop".into()], current: Some("shop".into()) });
+                assert!(cmd.needs_presence(), "{line}");
+                let name = cmd.spec().unwrap().name;
+                assert_eq!(ask_of(&ruling(name, &args(&[("line", line)]), from, true, true)), Ask::Presence, "{line} {from:?}");
+            }
+            // Cancelling a task asks first, as stopping a session does.
+            assert!(ask_of(&ruling("cancel", &args(&[("task", "12")]), from, true, false)) >= Ask::Button);
+            // A guess of the matcher or the model always asks.
+            assert!(ask_of(&ruling("pause", &Args::new(), from, false, false)) >= Ask::Button);
+        }
+        // Telegram asks before it stops or cancels anything.
+        assert!(ask_of(&ruling("cancel", &args(&[("task", "12")]), &From::Telegram, true, false)) >= Ask::Button);
+    }
+
+    #[test]
+    fn the_founders_tier_2_actions_ask_the_most() {
+        let auto = args(&[("product", "shop"), ("mode", "autonomous")]);
+        assert_eq!(floor(registry::find("mode").unwrap(), &auto), Tier::Two);
+        assert_eq!(floor(registry::find("mode").unwrap(), &args(&[("line", "/mode shop autonomous")])), Tier::Two);
+        assert_eq!(floor(registry::find("mode").unwrap(), &args(&[("mode", "normal")])), Tier::One);
+        // Stopping one session stays a quick y/n.
+        assert_eq!(floor(registry::find("session.stop").unwrap(), &Args::new()), Tier::One);
+        let r = ruling("mode", &auto, &From::Dashboard, true, false);
+        assert!(matches!(r, Ruling::Confirm { tier: Tier::Two, ask: Ask::Presence }), "{r:?}");
+    }
+
+    #[test]
+    fn only_the_right_proof_makes_a_ticket() {
+        let spec = registry::find("approve").unwrap();
+        let a = args(&[("line", "/approve 14")]);
+        let p = Proposal { action: spec, args: &a, what: "w", same_as: "s", from: &From::Dashboard, floor: Tier::One, sure: true, presence: true };
+        assert_eq!(redeem(&p, Proof::Presence(false)).unwrap_err(), NOT_CONFIRMED);
+        assert!(redeem(&p, Proof::Tapped).is_err());
+        assert!(redeem(&p, Proof::NoPresence).is_err(), "an approval needs the check");
+        assert_eq!(redeem(&p, Proof::Presence(true)).unwrap().action(), "approve");
+        // An answer is sent without the check where the computer can't ask, and is marked.
+        let spec = registry::find("answer").unwrap();
+        let a = args(&[("line", "/answer 3 Stripe")]);
+        let p = Proposal { action: spec, args: &a, what: "w", same_as: "s", from: &From::Shell { tty: true }, floor: Tier::One, sure: true, presence: true };
+        assert!(redeem(&p, Proof::NoPresence).unwrap().unchecked());
+        // A y/n needs the tap.
+        let spec = registry::find("session.stop").unwrap();
+        let a = args(&[("session", "s1")]);
+        let p = Proposal { action: spec, args: &a, what: "w", same_as: "s", from: &From::Dashboard, floor: Tier::One, sure: true, presence: false };
+        assert!(redeem(&p, Proof::Presence(false)).is_err());
+        assert!(redeem(&p, Proof::Tapped).is_ok());
     }
 }
