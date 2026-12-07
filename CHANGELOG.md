@@ -5,6 +5,14 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- Ask a question in any window, such as "why is #119 blocked?". The chat reads jazari's state and answers with the cause and numbered questions
+- While the chat reads, the strip over the input field shows each step, such as "reading the report of #119…"
+- Answer the chat's numbered questions with "1 yes 2 no" or "yes to both". A yes runs the action with the same checks as a typed request
+- One yes can send a message to several of your sessions. The question lists each session and the full text
+- Requests from your sessions that wait for you show as numbered questions in the chat
+- "standing rules" lists the chat's rules, and "remove rule 2" removes one
+- The Build chat reads jazari's state in the same way. Its proposals are buttons that you pick with alt+1-3
+
 - `/setting chat_budget_5h` and `chat_budget_7d` cap the chat's own tokens (400k per 5 hours, 1.5M per 7 days); `chat_auto` turns its own fixes on or off
 - `jazari build limits` shows the share of the 5-hour window of each model (Haiku, Sonnet, Opus, Fable): what one run takes, whether it fits, and when the window resets; the JSON has a `models` list
 - A follow-up task that a worker queues never gets a higher priority than its milestone task

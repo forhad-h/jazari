@@ -1,7 +1,8 @@
 //! The Build view's chat view: one discussion as a transcript, with an input box that is always
 //! ready to type. `c` opens the discussion about the selected task, `C` the product's discussion,
-//! and `/discuss` in the command line opens it too. Each message makes one model call on a
-//! thread, and the reply comes back through a channel read in `tick()`. The ways to settle under
+//! and `/discuss` in the command line opens it too. Each message goes to the chat engine on a
+//! thread: it reads jazari's state with its tools, and each tool that runs shows in the status
+//! line. The reply comes back through a channel read in `tick()`. The ways to settle under
 //! jazari's last reply are numbered buttons. A button runs its command through the same runner
 //! as the Build view's command line, so the same presence checks apply.
 
@@ -36,9 +37,13 @@ pub trait Talk: Send + Sync {
     /// `About::Current` uses when no discussion is open.
     fn start(&self, about: &About, current: Option<&str>) -> Result<i64, String>;
     fn load(&self, id: i64) -> Result<(Thread, Vec<Turn>), String>;
-    /// Records the founder's turn and returns jazari's reply. It can take up to
-    /// [`discuss::TIMEOUT_SECS`].
+    /// Records the founder's turn and returns jazari's reply. It can take a few minutes.
     fn say(&self, id: i64, text: &str) -> Result<Turn, String>;
+    /// [`Talk::say`], showing each step of the work through `step`.
+    fn say_with_steps(&self, id: i64, text: &str, step: crate::control::Progress) -> Result<Turn, String> {
+        let _ = step;
+        self.say(id, text)
+    }
     fn close(&self, id: i64, settled: bool) -> Result<(), String>;
     fn threads(&self) -> Result<Vec<Thread>, String>;
 }
@@ -62,8 +67,29 @@ impl Talk for Live {
     }
 
     fn say(&self, id: i64, line: &str) -> Result<Turn, String> {
+        self.say_with_steps(id, line, Box::new(|_: &str| {}))
+    }
+
+    /// The chat engine answers, with the sessions on this computer.
+    fn say_with_steps(&self, id: i64, line: &str, step: crate::control::Progress) -> Result<Turn, String> {
         let store = discuss::live_store().map_err(text)?;
-        discuss::say(&store, id, line, crate::now(), &discuss::live_model).map_err(text)
+        let step = std::sync::Mutex::new(Some(step));
+        let engine = |question: &str, place: &crate::request::Place, memory: String| {
+            let window = crate::model::auto_compact_window();
+            let rows = crate::live::load_sessions(false).values().map(|s| crate::control::sessions::Row::of(s, window)).collect();
+            match crate::control::Live::open(rows) {
+                Ok(live) => {
+                    let live = live.with_memory(memory);
+                    let live = match step.lock().ok().and_then(|mut s| s.take()) {
+                        Some(f) => live.reporting(f),
+                        None => live,
+                    };
+                    crate::control::read(question, &crate::request::From::Dashboard, place, &live)
+                }
+                Err(e) => crate::control::Read { answer: crate::control::Answer::code(&format!("Couldn't open jazari's data: {e:#}")), sources: Vec::new() },
+            }
+        };
+        discuss::say_engine(&store, id, line, crate::now(), &engine, &discuss::Git).map_err(text)
     }
 
     fn close(&self, id: i64, settled: bool) -> Result<(), String> {
@@ -81,6 +107,8 @@ enum Msg {
     Loaded(Result<(Thread, Vec<Turn>), String>),
     /// jazari's reply to a turn in the discussion with this id.
     Said(i64, Result<Turn, String>),
+    /// A step of the work on that reply, such as "reading the report of #119…".
+    Step(i64, String),
     /// A command's reply. The label is set when the command was a way to settle.
     Ran(Option<String>, Outcome),
     Closed(Result<String, String>),
@@ -100,6 +128,8 @@ pub struct ChatView {
     pub input: TextBox,
     /// When the message that waits for jazari's reply was sent.
     pub thinking: Option<Instant>,
+    /// The step of the work on that reply, such as "reading the report of #119…".
+    pub step: Option<String>,
     /// What the status line says while a command runs.
     pub running: Option<String>,
     /// The last result, for the status line. Err is shown in red.
@@ -137,6 +167,7 @@ impl ChatView {
             turns: Vec::new(),
             input: TextBox::default(),
             thinking: None,
+            step: None,
             running: None,
             note: None,
             scroll: None,
@@ -177,8 +208,13 @@ impl ChatView {
                     }
                 }
                 Msg::Loaded(Err(e)) => self.note = Some(Err(format!("Couldn't open the discussion: {e}"))),
+                Msg::Step(id, line) => {
+                    if self.thinking.is_some() && self.thread.as_ref().is_some_and(|t| t.id == id) {
+                        self.step = Some(line);
+                    }
+                }
                 Msg::Said(id, result) => {
-                    self.thinking = None;
+                    (self.thinking, self.step) = (None, None);
                     match result {
                         Ok(turn) if self.thread.as_ref().is_some_and(|t| t.id == id) => self.turns.push(turn),
                         Ok(_) => {}
@@ -281,7 +317,8 @@ impl ChatView {
             return Some((r.clone(), false));
         }
         if let Some(at) = self.thinking {
-            return Some((format!("jazari is thinking… {}s (up to {} s). You can scroll and type your next message.", at.elapsed().as_secs(), discuss::TIMEOUT_SECS), false));
+            let step = self.step.as_deref().map(|s| format!("{s} ")).unwrap_or_default();
+            return Some((format!("jazari is thinking… {step}{}s. You can scroll and type your next message.", at.elapsed().as_secs()), false));
         }
         if let Some(Ok(n)) = &self.note {
             return Some((n.clone(), false));
@@ -421,7 +458,11 @@ impl ChatView {
         (self.thinking, self.note, self.scroll) = (Some(Instant::now()), None, None);
         let (talk, tx) = (self.talk.clone(), self.tx.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(Msg::Said(id, talk.say(id, &text)));
+            let steps = tx.clone();
+            let step: crate::control::Progress = Box::new(move |line: &str| {
+                let _ = steps.send(Msg::Step(id, line.to_string()));
+            });
+            let _ = tx.send(Msg::Said(id, talk.say_with_steps(id, &text, step)));
         });
     }
 
@@ -536,6 +577,11 @@ pub(crate) mod tests {
             let reply = Turn { who: Who::Jazari, text: format!("About {text}: it waits for you."), at: 0.0, settle: self.settle.clone() };
             self.turns.lock().unwrap().extend([founder, reply.clone()]);
             Ok(reply)
+        }
+        /// The engine's first step, then the reply.
+        fn say_with_steps(&self, id: i64, text: &str, step: crate::control::Progress) -> Result<Turn, String> {
+            step(&format!("reading #{id}…"));
+            self.say(id, text)
         }
         fn close(&self, id: i64, settled: bool) -> Result<(), String> {
             self.log.lock().unwrap().push(format!("close {id} {settled}"));
@@ -667,6 +713,23 @@ pub(crate) mod tests {
         go.send(()).unwrap();
         until(&mut v, |v| v.thinking.is_none() && v.turns.len() == 4);
         assert_eq!(talk.log.lock().unwrap()[1..], ["say 24 why is it blocked?", "say 24 and then?"]);
+    }
+
+    #[test]
+    fn the_status_line_shows_the_tool_that_runs() {
+        let (go, gate) = channel();
+        let talk = Arc::new(FakeTalk { gate: Mutex::new(Some(gate)), ..Default::default() });
+        let (mut v, _) = open(talk, true);
+        typed(&mut v, "why is #24 blocked?");
+        v.on_key(code(KeyCode::Enter));
+        until(&mut v, |v| v.step.is_some());
+        assert!(v.status().unwrap().0.starts_with("jazari is thinking… reading #24…"), "{:?}", v.status());
+        for (w, h) in [(182, 37), (110, 33)] {
+            assert!(screen(&v, w, h).contains("reading #24…"), "{w}x{h}");
+        }
+        go.send(()).unwrap();
+        until(&mut v, |v| v.thinking.is_none());
+        assert_eq!(v.step, None, "the step ends with the reply");
     }
 
     #[test]

@@ -250,7 +250,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     let bar = app.bar_shown();
     let strip = match app.help.last() {
         Some(t) if bar && app.bar.strip && !app.help.open => {
-            let lines = crate::input_bar::strip_lines(&t.question, t.answer.as_deref(), &app.bar.choices);
+            let lines = crate::input_bar::strip_lines(&t.question, t.answer.as_deref(), app.bar.step.as_deref(), &app.bar.choices);
             let h = crate::input_bar::strip_height(&lines, f.area().width);
             Some((lines, h))
         }

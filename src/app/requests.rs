@@ -1,7 +1,15 @@
 //! The dashboard's side of the input field: the keys that the field passes on, requests sent to
-//! the request layer, and the actions that only a dashboard window can run.
+//! the request layer and the chat engine, the founder's answers to the chat's numbered asks, and
+//! the actions that only a dashboard window can run.
+//!
+//! A text goes, in order:
+//! 1. to the chat's open numbered asks ("1 yes 2 no"), read by code (`control::memory`);
+//! 2. to the request layer's steps with no model call (`request::quick`);
+//! 3. on a thread, to the small sorting call or the chat engine (`request::slow_to`). The
+//!    engine's steps and its answer come back as turns through the channel that `refresh()` reads.
 
 use super::{Action, App, Control, View, workers};
+use crate::control::{self, memory, sessions};
 use crate::input_bar::Key;
 use crate::model::{Group, SortKey, Status};
 use crate::request::{self, Args, From, Place, Request, Turn, gate};
@@ -128,6 +136,9 @@ impl App {
     fn send_request_with(&mut self, text: &str, images: Vec<(usize, std::path::PathBuf)>) {
         self.help.asked(text);
         self.bar.strip = true;
+        if images.is_empty() && self.answer_asks(text) {
+            return;
+        }
         let req = Request { text: text.to_string(), from: From::Dashboard, place: self.request_place(), images };
         let env = self.request_env();
         match request::quick(&req, &env) {
@@ -135,8 +146,17 @@ impl App {
                 self.bar.thinking = Some(std::time::Instant::now());
                 self.help.thinking = self.bar.thinking;
                 let tx = self.turn_tx.clone();
+                // The chat engine needs jazari's store and the model, so tests stay offline.
+                let rows = self.requests_online.then(|| self.session_rows());
                 std::thread::spawn(move || {
-                    let _ = tx.send(request::slow(&req, &env));
+                    let turn = match rows {
+                        Some(rows) => {
+                            let engine = || engine_turn(&req, &env, rows.clone(), tx.clone());
+                            request::slow_to(&req, &env, Some(&engine))
+                        }
+                        None => request::slow(&req, &env),
+                    };
+                    let _ = tx.send(turn);
                 });
             }
             turn => {
@@ -145,11 +165,143 @@ impl App {
         }
     }
 
+    /// The sessions of the list, as the chat engine reads them.
+    pub(crate) fn session_rows(&self) -> Vec<sessions::Row> {
+        let mut rows: Vec<sessions::Row> = self.sessions.values().map(|s| sessions::Row::of(s, self.compact_window)).collect();
+        rows.sort_by(|a, b| a.id.cmp(&b.id));
+        rows
+    }
+
+    /// The founder's answer to the chat's numbered asks, such as "1 yes 2 no". Code reads it with
+    /// no model call. False: the text is not such an answer, so it goes on as a request.
+    fn answer_asks(&mut self, text: &str) -> bool {
+        if !self.requests_online {
+            return false;
+        }
+        let store = match crate::jazari::open() {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        match memory::decide(&store, text, &From::Dashboard, crate::now()) {
+            Ok(memory::Answered::Not) => false,
+            Ok(memory::Answered::Say(why)) => {
+                self.take_turn(Turn::answer(why));
+                true
+            }
+            Ok(memory::Answered::Decided(ds)) => {
+                for d in ds {
+                    self.run_decision(d);
+                }
+                true
+            }
+            Err(e) => {
+                self.take_turn(Turn::Refused { why: format!("Couldn't read the open questions: {e:#}") });
+                true
+            }
+        }
+    }
+
+    /// Runs the founder's yes or no to one numbered ask.
+    fn run_decision(&mut self, d: memory::Decision) {
+        let action = d.ask.action.clone();
+        if action == sessions::REQUEST {
+            // A yes asks for Touch ID or the password, which blocks, so it runs on a thread.
+            let (tx, now) = (self.turn_tx.clone(), crate::now());
+            std::thread::spawn(move || {
+                let turn = match crate::jazari::open() {
+                    Ok(store) => {
+                        let machine = crate::jazari::commands::Machine::default();
+                        let mut run = |m: &crate::jazari::ledger::Message| crate::jazari::commands::execute_cli(crate::jazari::commands::parse(&m.text, &crate::jazari::commands::Ops::context(&machine)), &machine, false);
+                        match sessions::answer_request(&store, &crate::instruct::Env::real(), &d, &From::Dashboard, now, &mut run) {
+                            Ok(Ok(text)) => Turn::Done { text, choices: Vec::new() },
+                            Ok(Err(why)) => Turn::Refused { why },
+                            Err(e) => Turn::Refused { why: format!("Couldn't settle the request: {e:#}") },
+                        }
+                    }
+                    Err(e) => Turn::Refused { why: format!("Couldn't open jazari's data: {e:#}") },
+                };
+                let _ = tx.send(turn);
+            });
+            return;
+        }
+        if action.starts_with("session.") {
+            return self.run_card(d);
+        }
+        if action == memory::RULE_ADD {
+            let rule = d.ask.args.get("text").cloned().unwrap_or_default();
+            self.take_turn(Turn::answer(if d.yes { format!("Added the standing rule: {rule}") } else { "OK. No rule was added.".to_string() }));
+            return;
+        }
+        match d.ask.held {
+            Some(key) => self.confirm_request(key, d.yes),
+            None => {
+                self.take_turn(Turn::answer("That question has nothing to run."));
+            }
+        }
+    }
+
+    /// Runs the founder's yes or no to a session card. One y sends to each session of the card
+    /// with its own ticket. A text that needs Touch ID asks for it on a thread first.
+    fn run_card(&mut self, d: memory::Decision) {
+        let rows = self.session_rows();
+        let card = match sessions::Card::from_ask(&d.ask, &rows) {
+            Ok(c) => c,
+            Err(why) => {
+                self.take_turn(Turn::Refused { why });
+                return;
+            }
+        };
+        if !d.yes {
+            self.take_turn(Turn::answer("OK. Nothing was sent."));
+            return;
+        }
+        let factor = request::Env::factor(&self.request_env());
+        match card.rule(&From::Dashboard, factor) {
+            gate::Ruling::Refuse(why) => {
+                self.take_turn(Turn::Refused { why });
+            }
+            gate::Ruling::Confirm { ask: gate::Ask::Presence, .. } => {
+                let (tx, online) = (self.turn_tx.clone(), self.requests_online);
+                let reason = card.question();
+                self.bar.thinking = Some(std::time::Instant::now());
+                std::thread::spawn(move || {
+                    let proof = if online && crate::presence::available() { gate::Proof::Presence(crate::presence::confirm(&reason)) } else { gate::Proof::NoPresence };
+                    let sent = sessions::answer_card(&d, &rows, &From::Dashboard, factor, proof, &mut |action, args, ticket| {
+                        let _ = tx.send(Turn::Window { action: window_action(action), args: args.clone(), ticket: Some(ticket) });
+                        String::new()
+                    });
+                    if let Err(why) = sent {
+                        let _ = tx.send(Turn::Refused { why });
+                    }
+                });
+            }
+            gate::Ruling::Confirm { ask: gate::Ask::Code, .. } => {
+                self.take_turn(Turn::Refused { why: "This text needs Touch ID, and this computer can't ask for it. Send it from the session's screen instead.".into() });
+            }
+            _ => {
+                let mut sends: Vec<(&'static str, Args, gate::Ticket)> = Vec::new();
+                let sent = sessions::answer_card(&d, &rows, &From::Dashboard, factor, gate::Proof::Tapped, &mut |action, args, ticket| {
+                    sends.push((window_action(action), args.clone(), ticket));
+                    String::new()
+                });
+                if let Err(why) = sent {
+                    self.take_turn(Turn::Refused { why });
+                }
+                for (action, args, ticket) in sends {
+                    self.run_window(action, &args, Some(ticket));
+                }
+            }
+        }
+    }
+
     /// A turn of the request layer: a reply in the strip, a confirmation in the field, or an
     /// action that this window runs.
     pub(super) fn take_turn(&mut self, turn: Turn) -> Action {
-        self.bar.thinking = None;
-        self.help.thinking = None;
+        if !matches!(turn, Turn::Step(_)) {
+            self.bar.thinking = None;
+            self.help.thinking = None;
+            self.bar.step = None;
+        }
         match turn {
             Turn::Answer { text, choices } | Turn::Done { text, choices } | Turn::Ask { question: text, choices } => {
                 self.help.replied(&text);
@@ -174,6 +326,12 @@ impl App {
                 }
             }
             Turn::Window { action, args, ticket } => return self.run_window(action, &args, ticket),
+            Turn::Step(line) => {
+                // The engine still works: the strip shows its step until the answer comes.
+                self.bar.thinking = Some(self.bar.thinking.unwrap_or_else(std::time::Instant::now));
+                self.help.thinking = self.bar.thinking;
+                self.bar.step = Some(line);
+            }
             Turn::Model => {}
         }
         Action::None
@@ -592,6 +750,14 @@ impl App {
                 self.set_sort(self.sort, !self.sort_reversed);
                 Some("The sort is reversed.".into())
             }
+            ("rules.list", _) => Some(self.standing_rules(None)),
+            ("rules.remove", Some(_)) => {
+                let n = args.get("id").and_then(|n| n.trim().trim_start_matches('#').parse::<usize>().ok());
+                Some(match n {
+                    Some(n) => self.standing_rules(Some(n)),
+                    None => "Which rule? Give its number, as \"remove rule 2\".".into(),
+                })
+            }
             ("app.quit", _) => return Action::Quit,
             (_, None) => Some("That needs a confirmation first.".into()),
             _ => Some("That works only in another window.".into()),
@@ -669,6 +835,34 @@ impl App {
         }
     }
 
+    /// The chat's standing rules, numbered, after removing the rule `remove` when it is given.
+    fn standing_rules(&self, remove: Option<usize>) -> String {
+        if !self.requests_online {
+            return "The standing rules are in jazari's data, which this dashboard doesn't read.".into();
+        }
+        let store = match crate::jazari::open() {
+            Ok(s) => s,
+            Err(e) => return format!("Couldn't open jazari's data: {e:#}"),
+        };
+        let mut out = Vec::new();
+        if let Some(n) = remove {
+            match memory::remove_rule(&store, n) {
+                Ok(rule) => out.push(format!("Removed rule {n}: {rule}")),
+                Err(e) => return format!("{}.", capitalized(&format!("{e:#}"))),
+            }
+        }
+        match memory::rules(&store) {
+            Ok(rules) if rules.is_empty() => out.push("There are no standing rules. The chat proposes one when you ask for it, and adds it after your yes.".into()),
+            Ok(rules) => {
+                out.push(format!("The chat's standing rules ({} of {}):", rules.len(), memory::MAX_RULES));
+                out.extend(rules.iter().enumerate().map(|(i, r)| format!("{}. {r}", i + 1)));
+                out.push("\"remove rule <number>\" removes one.".into());
+            }
+            Err(e) => out.push(format!("Couldn't read the rules: {e:#}")),
+        }
+        out.join("\n")
+    }
+
     /// Answers the selected session's waiting prompt. `reply` is the answer as JSON, from the
     /// session screen; without it, the full answer view opens.
     fn answer_session(&mut self, reply: Option<&str>) -> Option<String> {
@@ -685,5 +879,74 @@ impl App {
             Some(Err(e)) => Some(format!("Couldn't answer: {e:#}")),
             None => Some("Another jazari dashboard answers prompts, or this system can't.".into()),
         }
+    }
+}
+
+/// The window action of a session card's action, as `run_window` names it.
+fn window_action(action: &str) -> &'static str {
+    request::registry::find(action).map_or("session.message", |a| a.name)
+}
+
+fn capitalized(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map_or_else(String::new, |f| f.to_uppercase().collect::<String>() + c.as_str())
+}
+
+/// The chat engine's turn for a request that the sorting call can't place, on jazari's store and
+/// the real model. Each step goes to the strip as it happens.
+fn engine_turn(req: &Request, env: &request::cli::Local, rows: Vec<sessions::Row>, tx: std::sync::mpsc::Sender<Turn>) -> Turn {
+    let live = match control::Live::open(rows.clone()) {
+        Ok(l) => l.reporting(Box::new(move |line: &str| {
+            let _ = tx.send(Turn::Step(line.to_string()));
+        })),
+        Err(e) => return Turn::Refused { why: format!("Couldn't open jazari's data: {e:#}") },
+    };
+    let settings = live.settings();
+    control::turn(req, env, &live, &settings, live.store(), &rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn screen(app: &App, w: u16, h: u16) -> String {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        term.draw(|f| crate::ui::draw(f, app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn the_strip_shows_the_engine_step_until_the_answer_comes() {
+        let mut app = App::new();
+        app.help.asked("why is #119 blocked?");
+        app.bar.strip = true;
+        app.take_turn(Turn::Step("reading the report of #119…".into()));
+        assert!(app.bar.thinking.is_some(), "the engine still works");
+        for (w, h) in [(182, 37), (110, 33)] {
+            let s = screen(&app, w, h);
+            assert!(s.contains("reading the report of #119…") && s.contains("why is #119 blocked?"), "{w}x{h}:\n{s}");
+        }
+        app.take_turn(Turn::answer("#119 is blocked: its branch is behind main.\nCause:\n1. The checks of main have 2 new stages."));
+        assert_eq!((app.bar.step.as_deref(), app.bar.thinking), (None, None));
+        for (w, h) in [(182, 37), (110, 33)] {
+            let s = screen(&app, w, h);
+            assert!(s.contains("#119 is blocked: its branch is behind main.") && !s.contains("reading the report"), "{w}x{h}:\n{s}");
+        }
+    }
+
+    #[test]
+    fn offline_the_dashboard_reads_no_asks_and_lists_no_rules() {
+        let mut app = App::new();
+        assert!(!app.answer_asks("1 yes"), "tests never open jazari's store");
+        app.help.asked("standing rules");
+        app.run_window("rules.list", &Args::new(), None);
+        assert!(app.help.last().and_then(|t| t.answer.clone()).unwrap().contains("doesn't read"));
+    }
+
+    #[test]
+    fn a_card_action_names_its_window_action() {
+        assert_eq!(window_action("session.wake"), "session.wake");
+        assert_eq!(window_action("session.message"), "session.message");
     }
 }

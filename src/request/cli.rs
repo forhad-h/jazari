@@ -158,7 +158,7 @@ pub fn render(turn: &Turn) -> (String, bool) {
         Turn::Ask { question, choices } => (format!("{question}\n{}", numbered(choices)), true),
         Turn::Confirm { what, same_as, .. } => (format!("{what}? (same as {same_as})"), true),
         Turn::Refused { why } => (why.clone(), false),
-        Turn::Window { .. } | Turn::Model => (String::new(), true),
+        Turn::Window { .. } | Turn::Model | Turn::Step(_) => (String::new(), true),
     }
 }
 
@@ -199,10 +199,34 @@ pub fn run(words: &[String]) -> anyhow::Result<()> {
     let mut env = Local::new(known(&live));
     env.place = "the command line".into();
     let mut req = Request { text, from: From::Cli { tty }, place: Place::default(), images: Vec::new() };
+    // An answer to the chat's numbered asks, such as "1 yes 2 no". Only the founder at a terminal
+    // answers them, so a session's `jazari ask` never confirms one.
+    if tty && let Some(said) = answer_asks(&req.text, &env, &live)? {
+        println!("{said}");
+        return Ok(());
+    }
     loop {
-        let turn = super::handle(&req, &env);
+        let turn = match super::quick(&req, &env) {
+            Turn::Model => {
+                let engine = || engine_turn(&req, &env, &live);
+                super::slow_to(&req, &env, Some(&engine))
+            }
+            t => t,
+        };
         let (out, _) = render(&turn);
         match turn {
+            // The chat engine opened numbered asks: the founder answers them on the next line.
+            Turn::Answer { .. } if tty && asks_open() => {
+                println!("{out}");
+                print!("› ");
+                let _ = std::io::stdout().flush();
+                let Some(line) = read_line().filter(|l| !l.trim().is_empty()) else { return Ok(()) };
+                match answer_asks(&line, &env, &live)? {
+                    Some(said) => println!("{said}"),
+                    None => println!("That is not an answer to the questions. Ask again with `jazari ask`."),
+                }
+                return Ok(());
+            }
             Turn::Ask { choices, .. } => {
                 println!("{out}");
                 if !tty {
@@ -244,6 +268,100 @@ pub fn run(words: &[String]) -> anyhow::Result<()> {
     }
 }
 
+/// The sessions on this computer, as the chat engine reads them.
+fn rows(live: &HashMap<String, crate::model::Session>) -> Vec<crate::control::sessions::Row> {
+    let window = crate::model::auto_compact_window();
+    let mut rows: Vec<_> = live.values().map(|s| crate::control::sessions::Row::of(s, window)).collect();
+    rows.sort_by(|a, b| a.id.cmp(&b.id));
+    rows
+}
+
+/// The chat engine's turn. Its steps go to stderr, so that stdout keeps only the answer.
+fn engine_turn(req: &Request, env: &Local, live: &HashMap<String, crate::model::Session>) -> Turn {
+    let rows = rows(live);
+    let engine = match crate::control::Live::open(rows.clone()) {
+        Ok(l) => l.reporting(Box::new(|line: &str| eprintln!("{line}"))),
+        Err(e) => return Turn::Refused { why: format!("Couldn't open jazari's data: {e:#}") },
+    };
+    let settings = engine.settings();
+    crate::control::turn(req, env, &engine, &settings, engine.store(), &rows)
+}
+
+/// Whether the chat waits for an answer to its numbered asks.
+fn asks_open() -> bool {
+    crate::jazari::open().is_ok_and(|s| crate::control::memory::open_asks(&s, crate::now()).is_ok_and(|a| !a.is_empty()))
+}
+
+/// Runs the founder's answer to the chat's numbered asks. None: the text is not such an answer.
+fn answer_asks(text: &str, env: &Local, live: &HashMap<String, crate::model::Session>) -> anyhow::Result<Option<String>> {
+    use crate::control::memory;
+    let store = crate::jazari::open()?;
+    let from = From::Cli { tty: true };
+    let now = crate::now();
+    let decided = match memory::decide(&store, text, &from, now)? {
+        memory::Answered::Not => return Ok(None),
+        memory::Answered::Say(s) => return Ok(Some(s)),
+        memory::Answered::Decided(d) => d,
+    };
+    let mut out = Vec::new();
+    for d in decided {
+        out.push(format!("{}. {}", d.ask.number, decision(&d, &store, env, live, &from, now)));
+    }
+    Ok(Some(out.join("\n")))
+}
+
+/// Runs one yes or no: a held action through the gate, a session card, a request that a session
+/// waits with, or a standing rule.
+fn decision(d: &crate::control::memory::Decision, store: &crate::jazari::store::Store, env: &Local, live: &HashMap<String, crate::model::Session>, from: &From, now: f64) -> String {
+    use crate::control::{memory, sessions};
+    let text = |r: Result<String, String>| r.unwrap_or_else(|e| e);
+    let action = d.ask.action.as_str();
+    if action == sessions::REQUEST {
+        let mut run = |m: &crate::jazari::ledger::Message| crate::jazari::commands::execute_cli(crate::jazari::commands::parse(&m.text, &env.machine.context()), env.machine.as_ref(), false);
+        return match sessions::answer_request(store, &crate::instruct::Env::real(), d, from, now, &mut run) {
+            Ok(r) => text(r),
+            Err(e) => format!("Couldn't settle the request: {e:#}"),
+        };
+    }
+    if action.starts_with("session.") {
+        let rows = rows(live);
+        let factor = Env::factor(env);
+        let proof = match sessions::Card::from_ask(&d.ask, &rows).map(|c| (c.rule(from, factor), c.question())) {
+            Ok((gate::Ruling::Confirm { ask: gate::Ask::Presence, .. }, q)) if d.yes => gate::Proof::Presence(crate::presence::available() && crate::presence::confirm(&q)),
+            _ => gate::Proof::Tapped,
+        };
+        return match sessions::answer_card(d, &rows, from, factor, proof, &mut |action, args, ticket| text(run_window(action, args, Some(ticket), live))) {
+            Ok(said) => said.join("\n"),
+            Err(why) => why,
+        };
+    }
+    if action == memory::RULE_ADD {
+        return if d.yes { format!("Added the standing rule: {}", d.ask.args.get("text").cloned().unwrap_or_default()) } else { "No rule was added.".into() };
+    }
+    let Some(key) = d.ask.held.as_deref() else { return "That question has nothing to run.".into() };
+    if !d.yes {
+        return render(&super::decline(key, env)).0;
+    }
+    let Some(pending) = env.state.lock().ok().and_then(|s| s.held.get(key).cloned()) else {
+        return "That choice is too old or was already used. Ask again.".into();
+    };
+    let proof = match super::asks(&pending, env) {
+        gate::Ask::Presence if !crate::presence::available() => gate::Proof::NoPresence,
+        gate::Ask::Presence => gate::Proof::Presence(crate::presence::confirm(&super::reason(&pending, env))),
+        gate::Ask::Code => {
+            use std::io::Write;
+            print!("Authenticator code: ");
+            let _ = std::io::stdout().flush();
+            gate::Proof::Code(read_line().unwrap_or_default())
+        }
+        _ => gate::Proof::Tapped,
+    };
+    match super::confirm(key, proof, env) {
+        Turn::Window { action, args, ticket } => text(run_window(action, &args, ticket, live)),
+        t => render(&t).0,
+    }
+}
+
 fn finish(turn: Turn, live: &HashMap<String, crate::model::Session>) -> anyhow::Result<()> {
     let result = match turn {
         Turn::Window { action, args, ticket } => run_window(action, &args, ticket, live),
@@ -266,6 +384,33 @@ mod tests {
     use super::super::tests::{Fake, req};
     use super::super::{View, handle};
     use super::*;
+
+    #[test]
+    fn jazari_ask_runs_a_yes_or_a_no_to_the_chat_s_asks() {
+        use crate::control::memory;
+        let store = crate::jazari::store::Store::memory();
+        let mut env = Local::new(Vec::new());
+        env.offline = true;
+        let live = HashMap::new();
+        let from = From::Cli { tty: true };
+        let p = Pending { action: "pause".into(), args: super::super::Args::new(), from: from.clone(), at: crate::now(), sure: false, alias: None, by_model: true, auto: false };
+        let key = env.hold(&p).unwrap();
+        let rule = memory::NewAsk { question: "Add the rule?".into(), action: memory::RULE_ADD.into(), args: super::super::Args::from([("text".to_string(), "Fix blocked tasks.".to_string())]), held: None };
+        let held = memory::NewAsk { question: "Pause?".into(), action: "pause".into(), args: super::super::Args::new(), held: Some(key.clone()) };
+        memory::open(&store, &[rule, held], 1.0).unwrap();
+        let memory::Answered::Decided(ds) = memory::decide(&store, "1 yes 2 no", &from, 2.0).unwrap() else { panic!() };
+        assert_eq!(decision(&ds[0], &store, &env, &live, &from, 2.0), "Added the standing rule: Fix blocked tasks.");
+        assert_eq!(decision(&ds[1], &store, &env, &live, &from, 2.0), "OK. Nothing was done.");
+        assert!(env.state.lock().unwrap().held.is_empty(), "the no dropped the held action");
+        assert_eq!(decision(&ds[1], &store, &env, &live, &from, 2.0), "OK. Nothing was done.", "a second answer runs nothing");
+        let yes = memory::Decision { yes: true, ..ds[1].clone() };
+        assert_eq!(decision(&yes, &store, &env, &live, &from, 2.0), "That choice is too old or was already used. Ask again.", "a held action lives only in its own `jazari ask`");
+    }
+
+    #[test]
+    fn an_engine_step_prints_nothing() {
+        assert_eq!(render(&Turn::Step("reading #4…".into())), (String::new(), true));
+    }
 
     #[test]
     fn with_no_terminal_a_change_prints_its_command_line_and_runs_nothing() {

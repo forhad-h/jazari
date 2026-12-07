@@ -233,6 +233,65 @@ pub fn say_with(store: &Store, id: i64, text: &str, now: f64, llm: Llm, repo: &d
     Ok(Turn { who: Who::Jazari, text: reply, at: now, settle })
 }
 
+/// Asks the chat engine about a discussion: the question, where the founder is, and what the
+/// model reads as the chat so far (the task's or the product's context and the discussion).
+pub type Engine<'a> = &'a dyn Fn(&str, &crate::request::Place, String) -> crate::control::Read;
+
+/// Records the founder's turn, asks the chat engine with the discussion as its memory, and
+/// records and returns jazari's reply. The engine reads jazari's state with its tools. Each
+/// action that it proposes becomes a way to settle when it is a build command line that the
+/// founder could type; the button runs it like a typed command, with the same checks.
+pub fn say_engine(store: &Store, id: i64, text: &str, now: f64, engine: Engine, repo: &dyn Repo) -> anyhow::Result<Turn> {
+    let thread: Thread = store.discussion(id)?.ok_or_else(|| anyhow::anyhow!("no discussion {id}. /threads lists them"))?.into();
+    anyhow::ensure!(thread.status == "open", "discussion {id} is {}. /discuss starts a new one", thread.status);
+    let text = super::telegram::redact(text.trim());
+    anyhow::ensure!(!text.is_empty(), "write what you want to discuss, as in /discuss why did it fail?");
+    let context = match thread.task {
+        Some(t) => task_context(store, t, repo)?,
+        None => product_context(store, &thread.product, repo)?,
+    };
+    let earlier = conversation(&turns(store, thread.id)?);
+    let memory = if earlier.is_empty() { context } else { format!("{context}\n\nThe discussion so far:\n{earlier}") };
+    store.add_discussion_turn(id, Who::Founder.key(), &text, "[]", now)?;
+    let place = crate::request::Place { view: Some(crate::request::View::Build), session: None, product: Some(thread.product.clone()), task: thread.task };
+    let mut answer = engine(&text, &place, memory).answer;
+    let ctx = Ctx { products: store.products()?.into_iter().map(|p| p.name).collect(), current: Some(thread.product.clone()) };
+    let (settle, elsewhere) = engine_settles(&answer.asks, &thread, &ctx, &waiting(store)?);
+    answer.asks.clear();
+    let mut reply = answer.render();
+    if !elsewhere.is_empty() {
+        reply.push_str(&format!("\n\nAsk in the field at the bottom of the dashboard for: {}", elsewhere.join("; ")));
+    }
+    store.add_discussion_turn(id, Who::Jazari.key(), &reply, &serde_json::to_string(&settle)?, now)?;
+    Ok(Turn { who: Who::Jazari, text: reply, at: now, settle })
+}
+
+/// The engine's proposals as ways to settle: each one whose action is a build command line that
+/// parses as a real command. A settle command keeps the rules of [`canonical`]. The others, such
+/// as a message to a session, are named for the dashboard's input field.
+fn engine_settles(asks: &[crate::control::shape::Ask], thread: &Thread, ctx: &Ctx, waiting: &[i64]) -> (Vec<Settle>, Vec<String>) {
+    use crate::request::registry;
+    let (mut settle, mut elsewhere): (Vec<Settle>, Vec<String>) = (Vec::new(), Vec::new());
+    for ask in asks {
+        let p = &ask.propose;
+        let line = registry::find(&p.action).map(|spec| registry::same_as(spec, &p.args)).filter(|l| l.starts_with('/'));
+        let command = line.and_then(|l| {
+            let cmd = commands::parse(&l, ctx);
+            match cmd {
+                Command::Unknown(_) | Command::HostOnly | Command::Plain(_) | Command::Confirm { .. } => None,
+                c if settles(&c) => canonical(&c, thread, waiting),
+                _ => Some(one_line(&l)),
+            }
+        });
+        match command {
+            Some(command) if settle.len() < MAX_SETTLES && settle.iter().all(|s| s.command != command) => settle.push(Settle { label: crate::hook::truncate(ask.question.trim_end_matches(" (yes/no)"), 40), command }),
+            Some(_) => {}
+            None => elsewhere.push(one_line(&ask.question)),
+        }
+    }
+    (settle, elsewhere)
+}
+
 /// Closes a discussion: `settled` when the founder decided, or only closed.
 pub fn close(store: &Store, id: i64, settled: bool, now: f64) -> anyhow::Result<()> {
     store.touch_discussion(id, Some(if settled { "settled" } else { "closed" }), now)
@@ -643,6 +702,34 @@ mod tests {
         assert!(say_with(&s, id, "hello?", 4.0, &empty, &FakeRepo).is_err(), "no answer is an error");
         close(&s, id, true, 5.0).unwrap();
         assert!(say_with(&s, id, "more", 6.0, &llm, &FakeRepo).unwrap_err().to_string().contains("is settled"));
+    }
+
+    #[test]
+    fn the_build_chat_asks_the_engine_and_keeps_its_settle_buttons() {
+        use crate::control::shape::Answer;
+        let (s, t) = shop();
+        let id = start(&s, "shop", Some(t), 1.0).unwrap();
+        say_with(&s, id, "which one?", 2.0, &model(json!({"reply": "Stripe.", "settle": []}), &RefCell::new(String::new())), &FakeRepo).unwrap();
+        let seen: RefCell<Option<(String, crate::request::Place, String)>> = RefCell::new(None);
+        let reply = json!({"state": "Stripe is the recommended option.", "cause": [], "more": null, "asks": [
+            {"question": "Answer with Stripe?", "propose": {"action": "answer", "args": {"task": t, "text": "Stripe"}, "why": "recommended"}},
+            {"question": "Cancel #99?", "propose": {"action": "cancel", "args": {"task": 99}, "why": "duplicate"}},
+            {"question": "Tell the login session?", "propose": {"action": "session.message", "args": {"session": "x", "text": "hi"}, "why": "x"}},
+            {"question": "Answer another task?", "propose": {"action": "answer", "args": {"task": 77, "text": "yes"}, "why": "not this one"}}
+        ]});
+        let actions = crate::control::proposable(&crate::request::From::Dashboard);
+        let engine = |q: &str, place: &crate::request::Place, memory: String| {
+            *seen.borrow_mut() = Some((q.to_string(), place.clone(), memory));
+            crate::control::Read { answer: Answer::from_model(&reply, &actions), sources: Vec::new() }
+        };
+        let turn = say_engine(&s, id, "and now?", 3.0, &engine, &FakeRepo).unwrap();
+        assert_eq!(turn.settle, [Settle { label: "Answer with Stripe?".into(), command: format!("/answer {t} Stripe") }, Settle { label: "Cancel #99?".into(), command: "/cancel 99".into() }]);
+        assert_eq!(turn.text, "Stripe is the recommended option.\n\nAsk in the field at the bottom of the dashboard for: Tell the login session?; Answer another task?");
+        let (q, place, memory) = seen.borrow().clone().unwrap();
+        assert_eq!((q.as_str(), place.task, place.product.as_deref()), ("and now?", Some(t), Some("shop")));
+        assert!(memory.contains("```untrusted\nWhich provider?") && memory.contains("Founder: which one?"), "the task and the discussion: {memory}");
+        assert!(!memory.contains("and now?"), "the question comes once, after the memory");
+        assert_eq!(turns(&s, id).unwrap().last().unwrap().settle, turn.settle, "the buttons are stored with the turn");
     }
 
     #[test]

@@ -296,6 +296,8 @@ const OWN: &[ActionSpec] = &[
     // the dashboard, because the checks take minutes.
     w("checks.run", "run main's checks on a task's branch in its container; it changes nothing", &["run the checks on", "check the branch of", "run checks for"], &[View::Build], &[Task], &[], Act, Reach::Computer),
     w("branch.update", "merge main into a task's branch when nothing conflicts and the checks pass, then move the branch", &["update the branch", "update branch", "merge main into"], &[View::Build], &[Task], &[], Act, Reach::Computer),
+    w("rules.list", "list the chat's standing rules", &["standing rules", "show standing rules", "list rules", "chat rules"], &[], &[], &[], Read, Reach::Window),
+    w("rules.remove", "remove one of the chat's standing rules", &["remove rule", "remove standing rule", "delete rule", "drop rule"], &[], &[Id], &[], Change, Reach::Window),
     w("aliases.forget", "forget the phrases jazari learned", &["forget my phrases", "forget phrases", "clear phrases"], &[], &[], &[], Change, Reach::Computer),
     w("app.quit", "quit the dashboard", &["quit", "exit", "close jazari"], &[View::List], &[], &[], Read, Reach::Window),
 ];
@@ -424,6 +426,7 @@ pub fn what(spec: &ActionSpec, args: &Args, session_name: &dyn Fn(&str) -> Strin
         "session.interrupt" => format!("interrupt '{}' now", session()),
         "session.answer" => format!("answer the prompt of '{}': {}", session(), a("reply")),
         "list.sort" => args.get("sort").map_or("sort the list by the next key".into(), |k| format!("sort the list by {k}")),
+        "rules.remove" => format!("remove the chat's standing rule {}", a("id")),
         _ if args.contains_key("line") => format!("run {}", a("line")),
         _ => spec.summary.to_string(),
     }

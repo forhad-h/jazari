@@ -143,6 +143,8 @@ pub struct InputBar {
     pub waiting: Option<Waiting>,
     /// The request that waits for the model.
     pub thinking: Option<Instant>,
+    /// What the chat engine does now for that request, such as "reading the report of #119…".
+    pub step: Option<String>,
     /// The reply strip shows the last exchange until esc closes it.
     pub strip: bool,
     /// A one-line note in the field, such as the new way to do what an old key did.
@@ -170,6 +172,7 @@ impl InputBar {
     pub fn replied(&mut self, choices: Vec<(String, String)>) {
         self.choices = choices;
         self.thinking = None;
+        self.step = None;
         self.strip = true;
     }
 
@@ -525,7 +528,8 @@ pub fn draw_field(f: &mut Frame, area: Rect, bar: &InputBar, label: &str) {
 }
 
 /// The lines of the reply strip: the last request and jazari's reply, with numbered choices.
-pub fn strip_lines(question: &str, answer: Option<&str>, choices: &[(String, String)]) -> Vec<Line<'static>> {
+/// Until the reply comes, `step` says what the chat engine does now.
+pub fn strip_lines(question: &str, answer: Option<&str>, step: Option<&str>, choices: &[(String, String)]) -> Vec<Line<'static>> {
     let who = |w: &str| Span::styled(format!("{w:<7}"), Style::new().fg(MUTED));
     let mut lines = vec![Line::from(vec![who("you"), Span::raw(question.to_string())])];
     match answer {
@@ -534,7 +538,7 @@ pub fn strip_lines(question: &str, answer: Option<&str>, choices: &[(String, Str
                 lines.push(Line::from(vec![if i == 0 { who("jazari") } else { Span::raw(" ".repeat(7)) }, Span::raw(l.to_string())]));
             }
         }
-        None => lines.push(Line::from(vec![who("jazari"), Span::styled("reading your request…", Style::new().fg(MUTED))])),
+        None => lines.push(Line::from(vec![who("jazari"), Span::styled(step.unwrap_or("reading your request…").to_string(), Style::new().fg(MUTED))])),
     }
     if !choices.is_empty() {
         let mut spans = vec![Span::raw(" ".repeat(7))];
@@ -567,6 +571,17 @@ pub fn draw_strip(f: &mut Frame, area: Rect, lines: Vec<Line<'static>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_strip_shows_the_engine_step_until_the_reply_and_replied_clears_it() {
+        let text = |lines: Vec<Line>| lines.iter().map(|l| l.spans.iter().map(|s| s.content.to_string()).collect::<String>()).collect::<Vec<_>>();
+        assert_eq!(text(strip_lines("why?", None, Some("reading the queue…"), &[]))[1], "jazari reading the queue…");
+        assert_eq!(text(strip_lines("why?", None, None, &[]))[1], "jazari reading your request…");
+        assert_eq!(text(strip_lines("why?", Some("It waits."), Some("reading the queue…"), &[]))[1], "jazari It waits.");
+        let mut bar = InputBar { step: Some("reading the queue…".into()), ..Default::default() };
+        bar.replied(Vec::new());
+        assert_eq!(bar.step, None);
+    }
 
     fn key(c: KeyCode) -> KeyEvent {
         KeyEvent::from(c)
