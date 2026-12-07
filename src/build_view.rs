@@ -668,8 +668,13 @@ impl BuildView {
 
     /// The product that the selection points at: the selected task's product, or the selected
     /// product.
-    fn selected_product(&self) -> Option<String> {
+    pub(crate) fn selected_product(&self) -> Option<String> {
         self.task().map(|t| t.product.clone()).or_else(|| self.product().map(|p| p.name.clone()))
+    }
+
+    /// The selected task's number, for a request that says "this task".
+    pub(crate) fn selected_task(&self) -> Option<i64> {
+        self.task().map(|t| t.id)
     }
 
     /// The product that commands use when they name none: the one selected when the command line
@@ -1273,6 +1278,12 @@ impl BuildView {
     /// scroll shouldn't type into or confirm.
     pub fn asking(&self) -> bool {
         self.input.is_some() || self.pending.is_some() || self.line_open || self.chat.is_some()
+    }
+
+    /// Whether a box, the command line, a y/n or the connections window of the view has the keys,
+    /// so the dashboard's input field hides.
+    pub fn owns_keys(&self) -> bool {
+        self.asking() || self.conn_open
     }
 }
 
@@ -2000,10 +2011,9 @@ mod tests {
     }
 
     #[test]
-    fn b_opens_the_view_from_the_list_and_has_no_other_use() {
-        let app = include_str!("app.rs");
-        assert_eq!(app.matches("Char('B')").count(), 1);
-        assert!(app.contains("(View::List, KeyCode::Char('B'))"));
+    fn the_request_build_opens_the_view_and_b_has_no_use() {
+        assert!(include_str!("app/requests.rs").contains("(\"view.build\", _) => {"));
+        assert_eq!(include_str!("app.rs").matches("Char('B')").count(), 0);
         for other in [include_str!("clean_view.rs"), include_str!("usage.rs"), include_str!("answer_view.rs"), include_str!("prompt_view.rs"), include_str!("share_view.rs")] {
             assert!(!other.contains("Char('B')"));
         }

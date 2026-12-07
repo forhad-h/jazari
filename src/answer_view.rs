@@ -247,6 +247,7 @@ impl AnswerView {
     }
 
     /// Whether the input line is open, so letters are text.
+    #[cfg(test)]
     pub fn typing(&self) -> bool {
         self.typing.is_some()
     }

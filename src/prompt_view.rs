@@ -318,6 +318,7 @@ impl PromptView {
     }
 
     /// Whether a text box has the keys: the idea form or a line under the draft.
+    #[cfg(test)]
     pub fn typing(&self) -> bool {
         matches!(self.phase, Phase::Idea | Phase::Line(..))
     }

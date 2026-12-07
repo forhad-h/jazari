@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
+mod requests;
 pub(crate) mod workers;
 
 /// Marks sessions whose Claude Code process is gone (crash, closed terminal) as ended. A jazari
@@ -193,9 +194,18 @@ pub struct App {
     note_shown: Option<(String, Instant)>,
     /// The launch command to copy by hand when the clipboard couldn't be reached; the next key clears it.
     pub copy_note: Option<CopyNote>,
-    /// The Help window (`?`): every key of the current view, and a chat that answers questions
-    /// from jazari's docs. Drawn over the view while open; the chat stays after it closes.
+    /// The conversation with jazari: each request and its reply. "show the chat" opens it over the
+    /// window, with every key of the window; it stays until the dashboard quits.
     pub help: crate::help_view::HelpView,
+    /// The input field at the bottom of every window.
+    pub bar: crate::input_bar::InputBar,
+    /// The request layer's open draft and held actions.
+    requests: std::sync::Arc<std::sync::Mutex<crate::request::cli::State>>,
+    /// Requests reach jazari's store and the model. `run()` turns it on, so tests stay offline.
+    requests_online: bool,
+    /// Turns that come back from a thread: the model step and confirmations with Touch ID.
+    turn_tx: std::sync::mpsc::Sender<crate::request::Turn>,
+    turn_rx: std::sync::mpsc::Receiver<crate::request::Turn>,
     /// The `c` picker for which rules the copied command loads, drawn over the current view while open.
     pub rules_picker: Option<RulesPicker>,
     /// Each session folder's project set, read for the history view's "started" line.
@@ -765,6 +775,7 @@ impl App {
         }
         let hooks_installed = std::fs::read_to_string(crate::claude_dir().join("settings.json"))
             .is_ok_and(|s| s.contains("jazari") && s.contains(" hook"));
+        let (turn_tx, turn_rx) = std::sync::mpsc::channel();
         Self {
             sessions,
             selected: None,
@@ -789,7 +800,12 @@ impl App {
             info: None,
             note_shown: None,
             copy_note: None,
-            help: crate::help_view::HelpView::real(),
+            help: crate::help_view::HelpView::default(),
+            bar: crate::input_bar::InputBar::default(),
+            requests: Default::default(),
+            requests_online: false,
+            turn_tx,
+            turn_rx,
             rules_picker: None,
             project_sets: HashMap::new(),
             prompt_view: None,
@@ -1463,11 +1479,9 @@ impl App {
         if let Some(stats) = self.usage.tick() {
             self.after_sync(stats);
         }
-        // An answer that comes back after the Help window was closed is named in the footer.
-        match self.help.tick() {
-            Some(Ok(note)) => self.info = Some(note),
-            Some(Err(note)) => self.error = Some(note),
-            None => {}
+        // A turn that a thread finished: the model step, or a confirmation with Touch ID.
+        while let Ok(turn) = self.turn_rx.try_recv() {
+            self.take_turn(turn);
         }
         if let Some(view) = self.prompt_view.as_mut() {
             view.tick();
@@ -1824,33 +1838,9 @@ impl App {
         }
     }
 
-    /// Whether a text box or a waiting question has the keys, so `?` is typed or answers it instead
-    /// of opening the Help window.
-    pub(crate) fn typing(&self) -> bool {
-        self.compose.is_some()
-            || self.control.is_some()
-            || self.answer_view.as_ref().is_some_and(|v| v.typing())
-            || self.prompt_view.as_ref().is_some_and(|v| v.typing())
-            || self.share.as_ref().is_some_and(|s| s.editing())
-            || self.rules_picker.as_ref().is_some_and(|p| p.deleting.is_some())
-            || (self.view == View::Clean && self.clean.as_ref().is_some_and(|c| c.confirm.is_some()))
-            || (self.view == View::Build && self.build.as_ref().is_some_and(|b| b.asking()))
-            || (self.view == View::Settings && self.settings.as_ref().is_some_and(|s| s.popup_open()))
-    }
-
-    /// Handles one key press. The Help window takes every key while open; after it, the share view
-    /// gets keys first, so `q` there cancels the share.
+    /// Handles one key press. The share view gets keys first, so `q` there cancels the share;
+    /// then a window's own box or question, then the input field.
     fn on_key(&mut self, key: KeyEvent) -> Action {
-        if self.help.open {
-            self.help.on_key(key);
-            return Action::None;
-        }
-        if opens_help(self.typing(), key) {
-            let place = self.place();
-            self.help.show(place);
-            (self.error, self.info, self.note_shown) = (None, None, None);
-            return Action::None;
-        }
         if let Some(share) = self.share.as_mut() {
             match share.on_key(key) {
                 Outcome::Stay => {}
@@ -1891,6 +1881,28 @@ impl App {
             self.on_reply_key(key.code);
             return Action::None;
         }
+        // A window's own text box or question gets every key while it is open.
+        if !self.bar_shown() {
+            return self.view_key(key);
+        }
+        // Esc dismisses a badge note before it does anything else.
+        if key.code == KeyCode::Esc && self.announcing() {
+            self.announcement = None;
+            return Action::None;
+        }
+        (self.error, self.info, self.note_shown, self.copy_note) = (None, None, None, None);
+        // The open conversation scrolls with the arrows, and esc closes it, while the field is empty.
+        if self.help.open && self.bar.is_empty() && self.bar.focus == crate::input_bar::Focus::Typing && self.help.on_key(key) {
+            return Action::None;
+        }
+        let list = self.view == View::List;
+        let k = self.bar.on_key(key, list);
+        self.on_bar_key(k)
+    }
+
+    /// A key for the open window itself: its own keys in window focus, or every key while its own
+    /// text box or question is open.
+    fn view_key(&mut self, key: KeyEvent) -> Action {
         // The Build view gets every key first, so its input box can take `q` and the other letters.
         if self.view == View::Build
             && let Some(build) = self.build.as_mut()
@@ -1908,19 +1920,7 @@ impl App {
             settings.on_key_event(key);
             return Action::None;
         }
-        // Esc dismisses a badge note before it does anything else.
-        if key.code == KeyCode::Esc && self.announcing() {
-            self.announcement = None;
-            return Action::None;
-        }
-        (self.error, self.info, self.note_shown, self.copy_note) = (None, None, None, None);
-        let quit_armed = std::mem::take(&mut self.quit_armed);
         match (self.view, key.code) {
-            (View::List, KeyCode::Char('q')) if self.quit_held(quit_armed) => {}
-            (View::List, KeyCode::Char('q')) => return Action::Quit,
-            (View::List, KeyCode::Char('n')) if self.prompt_hidden.is_some() => {
-                reopen_prompt(&mut self.prompt_view, &mut self.prompt_hidden);
-            }
             // Enter opens; it never goes back from a session's runs.
             (View::Usage, KeyCode::Enter) if self.usage.drill.is_some() => {}
             (View::Usage, code) => {
@@ -1929,66 +1929,11 @@ impl App {
                     self.view = View::List;
                 }
             }
-            (View::List, KeyCode::Char('u')) => {
-                self.view = View::Usage;
-                self.usage.reload();
-            }
-            (View::List, KeyCode::Char('t')) => match self.selected_session().filter(|s| s.status != Status::Ended) {
-                Some(s) if Group::of(s) == Group::Jazari => {
-                    self.info = Some("jazari's workers run headless and take no messages: answer their questions with r ".into());
-                }
-                Some(s) => self.compose = Some(Compose::open(s.id.clone(), s.project())),
-                None => {}
-            },
-            (View::List, KeyCode::Char('r')) => match self.selected_session().and_then(|s| s.team()).map(|t| (t.product.clone(), t.waiting().map(|w| w.id))) {
-                // A team answers its oldest waiting task first, as the Build view lists them.
-                Some((_, Some(task))) => self.open_build_at(task),
-                Some((product, None)) => self.info = Some(format!("{product}'s team has no question or approval waiting for you ")),
-                None => match self.selected_session().and_then(|s| Some((s.worker()?.task, s.status.needs_user()))) {
-                    Some((task, true)) => self.open_build_at(task),
-                    Some((task, false)) => self.info = Some(format!("task #{task} has no question or approval waiting for you ")),
-                    None => self.open_answer(),
-                },
-            },
-            (View::List | View::History, KeyCode::Char('o')) => self.open_reply(),
-            (View::List, KeyCode::Char('x' | 'X')) if self.selected_run().is_none() => self.no_run(),
-            // A team row stops the run it shows.
-            (View::List, KeyCode::Char(k @ ('x' | 'X'))) => match self.selected_run().filter(|s| s.status != Status::Ended) {
-                // A worker has one way to stop: its container restarts, so `X` does the same as `x`.
-                Some(s) if s.worker().is_some() && workers::stop_refusal(s, self.stop_rx.is_some()).is_some() => {
-                    self.info = workers::stop_refusal(s, self.stop_rx.is_some());
-                }
-                Some(s) => {
-                    let worker = s.worker().cloned();
-                    let name = if worker.is_some() { s.name() } else { s.project() };
-                    self.control = Some(Control { session: s.id.clone(), name, interrupt: k == 'X' && worker.is_none(), worker });
-                }
-                None => {}
-            },
-            (View::List, KeyCode::Char('C')) => self.cancel_resume(),
-            (View::List, KeyCode::Char('B')) => self.open_build(),
-            // A request in plain English, typed in the Build view's command line.
-            (View::List, KeyCode::Char(':')) => {
-                self.open_build();
-                if let Some(b) = self.build.as_mut() {
-                    b.open_ask();
-                }
-            }
-            (View::List, KeyCode::Char('D')) => {
-                // A view that still removes items is opened again, so its queue and progress stay.
-                if !self.clean.as_ref().is_some_and(|c| c.running) {
-                    self.clean = Some(crate::clean_view::CleanView::open());
-                }
-                self.view = View::Clean;
-            }
+            (View::History, KeyCode::Char('o')) => self.open_reply(),
             (View::Clean, code) => {
                 if !self.clean.as_mut().is_some_and(|c| c.on_key(code)) {
                     self.view = View::List;
                 }
-            }
-            (View::List, KeyCode::Char(',')) => {
-                self.settings = Some(crate::settings_view::SettingsView::open());
-                self.view = View::Settings;
             }
             (View::Settings, code) => {
                 if !self.settings.as_mut().is_some_and(|s| s.on_key(code)) {
@@ -1996,30 +1941,9 @@ impl App {
                     self.view = View::List;
                 }
             }
-            (View::List, KeyCode::Down | KeyCode::Char('j')) => self.move_selection(1),
-            (View::List, KeyCode::Up | KeyCode::Char('k')) => self.move_selection(-1),
-            (View::List, KeyCode::Home | KeyCode::Char('g')) => self.move_selection(isize::MIN / 2),
-            (View::List, KeyCode::End | KeyCode::Char('G')) => self.move_selection(isize::MAX / 2),
-            (View::List, KeyCode::Char('a')) => self.show_ended = !self.show_ended,
-            (View::List, KeyCode::Char('w')) => {
-                self.workers_folded = !self.workers_folded;
-                // Keep the row that is highlighted now, so showing the workers again doesn't
-                // jump back to a worker that was hidden.
-                self.selected = self.selected_session().map(|s| s.id.clone());
-            }
-            (View::List, KeyCode::Char('m')) => {
-                self.alerts_on = !self.alerts_on;
-                if let Err(e) = crate::settings::set_alerts(self.alerts_on) {
-                    self.error = Some(format!("couldn't save alerts setting: {e}"));
-                }
-            }
-            (View::List, KeyCode::Char('M')) => self.switch_mouse(crate::settings::set_mouse_wheel),
-            (View::List, KeyCode::Char('p')) => self.open_share(),
-            (View::List, KeyCode::Char('P')) => self.toggle_pin(),
-            (View::List | View::History, KeyCode::Char('y')) => self.copy_session_id(),
-            (View::List | View::History, KeyCode::Char('b')) => self.open_board(),
-            (View::List | View::Board, KeyCode::Char('c')) => self.open_rules_picker(),
-            (View::List, KeyCode::Char('n')) => self.prompt_view = Some(crate::prompt_view::PromptView::new(crate::prompt_view::Env::real(crate::rules::Kind::Prompt))),
+            (View::History, KeyCode::Char('y')) => self.copy_session_id(),
+            (View::History, KeyCode::Char('b')) => self.open_board(),
+            (View::Board, KeyCode::Char('c')) => self.open_rules_picker(),
             (View::Board, KeyCode::Esc | KeyCode::Char('q' | 'b') | KeyCode::Left | KeyCode::Char('h')) => self.view = View::List,
             (View::Board, KeyCode::Down | KeyCode::Char('j')) => self.board.scroll(1),
             (View::Board, KeyCode::Up | KeyCode::Char('k')) => self.board.scroll(-1),
@@ -2029,9 +1953,6 @@ impl App {
             (View::Board, KeyCode::PageUp) => self.board.scroll(-10),
             (View::Board, KeyCode::Home | KeyCode::Char('g')) => self.board.scroll(isize::MIN / 2),
             (View::Board, KeyCode::End | KeyCode::Char('G')) => self.board.scroll(isize::MAX / 2),
-            (View::List, KeyCode::Char('s')) => self.set_sort(self.sort.next(), false),
-            (View::List, KeyCode::Char('S')) => self.set_sort(self.sort, !self.sort_reversed),
-            (View::List, KeyCode::Enter | KeyCode::Right | KeyCode::Char('l')) => self.open(View::History),
             (View::History, KeyCode::Char('f')) => {
                 self.history_filter = self.history_filter.next();
                 self.history_scroll = 0;
@@ -2134,13 +2055,6 @@ fn history_of(s: &Session, filter: HistoryFilter) -> Vec<TimelineEntry<'_>> {
     list.retain(|e| filter.matches(&e.event.kind));
     list.reverse();
     list
-}
-
-/// Whether a key opens the Help window: `?`, except while a text box or a waiting question has the
-/// keys. Open, the window takes every key, and only esc closes it, because letters, `q` and `?` are
-/// typed into its input box.
-fn opens_help(typing: bool, key: KeyEvent) -> bool {
-    key.code == KeyCode::Char('?') && !typing && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
 }
 
 type Tui = ratatui::Terminal<crate::term::Aligned<ratatui::backend::CrosstermBackend<std::io::Stdout>>>;
@@ -2290,6 +2204,7 @@ fn edit_suspended(text: &str, kind: &str, ext: &str, wheel: bool) -> std::io::Re
 
 pub fn run() -> anyhow::Result<()> {
     let mut app = App::new();
+    app.requests_online = true;
     app.answers = crate::answer::server::start();
     app.build_watch = Some(crate::build_view::Watch::start());
     app.workers = Some(workers::Watch::start());
@@ -2309,8 +2224,8 @@ pub fn run() -> anyhow::Result<()> {
             if event::poll(Duration::from_millis(250))? {
                 match event::read()? {
                     Event::Paste(text) => {
-                        if app.help.open {
-                            app.help.on_paste(&text);
+                        if app.bar_shown() {
+                            app.bar.paste(&text);
                         } else if app.on_compose_paste(&text) {
                         } else if let Some(share) = app.share.as_mut() {
                             share.on_paste(&text);
@@ -2819,24 +2734,6 @@ mod tests {
         assert!(!c.attachments.exists(), "nothing saved");
     }
 
-    #[test]
-    fn question_mark_opens_help_except_in_a_text_box() {
-        let q = KeyEvent::from(KeyCode::Char('?'));
-        assert!(opens_help(false, q), "? opens the Help window");
-        assert!(!opens_help(true, q), "in a text box, ? is text");
-        assert!(!opens_help(false, KeyEvent::from(KeyCode::Char('j'))), "other keys go to the view");
-        assert!(!opens_help(false, KeyEvent::new(KeyCode::Char('?'), KeyModifiers::ALT)));
-        let mut help = crate::help_view::HelpView::new(std::sync::Arc::new(|_: &str, _: &[crate::help_chat::Exchange], _: &str| Ok(String::new())));
-        help.show("the session list");
-        for typed in ['q', '?', 'x'] {
-            help.on_key(KeyEvent::from(KeyCode::Char(typed)));
-            assert!(help.open, "{typed} is typed into the Ask box");
-        }
-        assert_eq!(help.input.text(), "q?x");
-        help.on_key(KeyEvent::from(KeyCode::Esc));
-        assert!(!help.open, "esc closes the window");
-    }
-
     fn rule(key: &str) -> crate::rules::Rule {
         crate::rules::Rule::new(key.into(), format!("{key} title"), "summary".into(), "body".into(), false, crate::rules::Kind::Prompt)
     }
@@ -3085,3 +2982,4 @@ mod tests {
         assert_eq!(state.scroll, 0);
     }
 }
+

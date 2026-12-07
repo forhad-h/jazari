@@ -114,18 +114,6 @@ impl Turn {
     pub fn answer(text: impl Into<String>) -> Turn {
         Turn::Answer { text: text.into(), choices: Vec::new() }
     }
-
-    /// The text of the turn, for a path that shows only text.
-    pub fn text(&self) -> String {
-        match self {
-            Turn::Answer { text, .. } | Turn::Done { text, .. } => text.clone(),
-            Turn::Ask { question, .. } => question.clone(),
-            Turn::Confirm { what, same_as, .. } => format!("{what}? (same as {same_as})"),
-            Turn::Refused { why } => why.clone(),
-            Turn::Window { action, .. } => action.to_string(),
-            Turn::Model => String::new(),
-        }
-    }
 }
 
 /// An action that waits for its confirmation.
@@ -573,6 +561,10 @@ pub fn decline(key: &str, env: &dyn Env) -> Turn {
 
 /// Runs an action. A change needs its ticket.
 fn execute(spec: &'static ActionSpec, args: &Args, ticket: Option<gate::Ticket>, text: &str, from: &From, env: &dyn Env) -> Turn {
+    // A ticket allows only the action that the gate ruled on.
+    if ticket.as_ref().is_some_and(|t| t.action() != spec.name) {
+        return Turn::Refused { why: "Not done: that confirmation was for another action.".into() };
+    }
     let surface = from.surface();
     match spec.run {
         Run::Help => Turn::answer(env.help(args.get("text").map_or(text, String::as_str))),

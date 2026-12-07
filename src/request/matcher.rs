@@ -76,11 +76,6 @@ pub fn words(text: &str) -> Vec<String> {
     tokens(text).into_iter().map(|t| t.norm).filter(|w| !FILLER.contains(&w.as_str())).collect()
 }
 
-/// The text as the alias memory keeps it: its words without filler, joined by one space.
-pub fn normal(text: &str) -> String {
-    words(text).join(" ")
-}
-
 /// Whether a text starts with a question word.
 pub fn is_question(text: &str) -> bool {
     tokens(text).first().is_some_and(|t| QUESTION.contains(&t.norm.as_str())) || text.trim_end().ends_with('?')

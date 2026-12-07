@@ -141,11 +141,6 @@ impl ActionSpec {
         self.slots.contains(&slot) || self.extra.contains(&slot)
     }
 
-    /// The build command's name for a build row.
-    pub fn command(&self) -> Option<&'static str> {
-        (self.run == Run::Build).then_some(self.name)
-    }
-
     /// The first phrase, for "Did you mean" questions.
     pub fn label(&self) -> &'static str {
         self.phrases.first().copied().unwrap_or(self.name)

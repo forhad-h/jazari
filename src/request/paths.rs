@@ -114,6 +114,7 @@ pub fn quick(text: &str, from: From, ops: &dyn Ops) -> Option<Reply> {
 }
 
 /// The hook of `commands::plain`: Telegram, or the build shell from the keyboard.
+#[allow(dead_code)]
 pub fn plain(text: &str, surface: Surface, ops: &dyn Ops) -> Option<Reply> {
     quick(text, if surface == Surface::Telegram { From::Telegram } else { From::Shell { tty: true } }, ops)
 }

@@ -1,11 +1,12 @@
-//! Draws the Help window over the current view: the view's keys at the top, then the chat about
-//! jazari, the status line and the input box. The footer keys come from `HelpView::keys()`.
+//! Draws the conversation with jazari over the current window: the window's keys at the top, then
+//! every request and reply, and a status line. The input field under it takes the text. The
+//! footer keys come from `HelpView::keys()`.
 
 use crate::help_view::HelpView;
 use crate::keys::Key;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 
@@ -29,31 +30,29 @@ pub fn draw(f: &mut Frame, area: Rect, v: &HelpView, keys: &[Key]) {
     let outer = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(ACCENT))
-        .title(Line::from(" Help ").bold())
+        .title(Line::from(" jazari · conversation ").bold())
         .title_bottom(own_keys(v, w.saturating_sub(4) as usize));
     let inner = outer.inner(rect);
     f.render_widget(outer, rect);
     // One column of space on each side, so the text doesn't touch the border.
     let inner = Rect { x: inner.x + 1, width: inner.width.saturating_sub(2), ..inner };
-    // Under the keys: the title row, the transcript, the status line and the input box.
-    let room = inner.height.saturating_sub(1 + 1 + MIN_TRANSCRIPT + 1 + 3);
+    // Under the keys: the title row, the transcript and the status line.
+    let room = inner.height.saturating_sub(1 + 1 + MIN_TRANSCRIPT + 1);
     let grid = key_grid(keys, inner.width as usize, room as usize);
-    let [keys_title, keys_area, chat_title, transcript, status, input] = Layout::vertical([
+    let [keys_title, keys_area, chat_title, transcript, status] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(grid.len() as u16),
         Constraint::Length(1),
         Constraint::Min(1),
         Constraint::Length(1),
-        Constraint::Length(3),
     ])
     .areas(inner);
     f.render_widget(Paragraph::new(Line::from(Span::styled("Keys in this view", Style::new().fg(ACCENT).bold()))), keys_title);
     f.render_widget(Paragraph::new(grid), keys_area);
-    let rule = Block::new().borders(Borders::TOP).border_style(FRAME).title(Line::from(vec![Span::styled(" Ask about jazari ", Style::new().fg(ACCENT).bold()), dim("· ctrl+l new chat ")]));
+    let rule = Block::new().borders(Borders::TOP).border_style(FRAME).title(Line::from(vec![Span::styled(" Conversation ", Style::new().fg(ACCENT).bold()), dim("· type in the field below ")]));
     f.render_widget(rule, chat_title);
     draw_transcript(f, transcript, v);
     draw_status(f, status, v);
-    draw_input(f, input, v);
 }
 
 /// The window's own keys, for its bottom border, so they show where the user looks. When the
@@ -121,25 +120,28 @@ fn answer_line(text: &str) -> Line<'static> {
 fn lines(v: &HelpView) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     if v.turns.is_empty() {
-        out.push(Line::from(dim("Ask any question about jazari. The answer comes from jazari's own docs.")));
-        out.push(Line::from(dim("For example: how do I connect a Telegram bot?  How do I start a new product?")));
-        out.push(Line::from(dim("Type a question, or /clear to start again.")));
+        out.push(Line::from(dim("Type what you want in the field below, in your own words.")));
+        out.push(Line::from(dim("For example: stop this · pause the build work for 2h · how do I connect a Telegram bot?")));
     }
     for (i, t) in v.turns.iter().enumerate() {
         if i > 0 {
             out.push(Line::default());
         }
-        out.push(Line::from(Span::styled("You", Style::new().fg(ACCENT).bold())));
-        out.extend(t.question.lines().map(|l| Line::from(Span::styled(l.to_string(), Style::new().fg(ACCENT)))));
+        if !t.question.is_empty() {
+            out.push(Line::from(Span::styled("You", Style::new().fg(ACCENT).bold())));
+            out.extend(t.question.lines().map(|l| Line::from(Span::styled(l.to_string(), Style::new().fg(ACCENT)))));
+        }
         if let Some(a) = &t.answer {
-            out.push(Line::default());
+            if !t.question.is_empty() {
+                out.push(Line::default());
+            }
             out.push(Line::from(Span::styled("jazari", Style::new().fg(Color::Green).bold())));
             out.extend(a.lines().map(answer_line));
         }
     }
     if let Some(at) = v.thinking {
         out.push(Line::default());
-        out.push(Line::from(Span::styled(format!("jazari is reading the docs and thinking… {}s", at.elapsed().as_secs()), Style::new().fg(MUTED).italic())));
+        out.push(Line::from(Span::styled(format!("jazari is reading your request… {}s", at.elapsed().as_secs()), Style::new().fg(MUTED).italic())));
     }
     out
 }
@@ -162,31 +164,11 @@ fn draw_status(f: &mut Frame, area: Rect, v: &HelpView) {
     f.render_widget(Paragraph::new(line).wrap(Wrap { trim: true }), area);
 }
 
-/// The input box: the text with the cursor, scrolled so that the cursor stays in view.
-fn draw_input(f: &mut Frame, area: Rect, v: &HelpView) {
-    let b = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(FRAME)
-        .title(Line::from(Span::styled(" Your question · enter asks ", Style::new().fg(ACCENT).bold())));
-    let inner = b.inner(area);
-    f.render_widget(b, area);
-    let chars = &v.input.chars;
-    let cursor = v.input.cursor.min(chars.len());
-    let w = inner.width.saturating_sub(2) as usize;
-    let start = (cursor + 1).saturating_sub(w);
-    let before: String = chars[start..cursor].iter().collect();
-    let at: String = chars.get(cursor).map(|c| c.to_string()).unwrap_or_else(|| " ".into());
-    let after: String = chars.iter().skip(cursor + 1).take(w.saturating_sub(cursor - start + 1)).collect();
-    let line = Line::from(vec![Span::raw(format!(" {before}")), Span::styled(at, Style::new().add_modifier(Modifier::REVERSED)), Span::raw(after)]);
-    f.render_widget(Paragraph::new(line), inner);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::help_view::Turn;
     use ratatui::backend::TestBackend;
-    use std::sync::Arc;
 
     fn screen(w: u16, h: u16, v: &HelpView, keys: &[Key]) -> Vec<String> {
         let mut t = ratatui::Terminal::new(TestBackend::new(w, h)).unwrap();
@@ -196,25 +178,25 @@ mod tests {
     }
 
     fn view() -> HelpView {
-        let mut v = HelpView::new(Arc::new(|_: &str, _: &[crate::help_chat::Exchange], _: &str| Ok(String::new())));
-        v.show("the session list");
+        let mut v = HelpView::default();
+        v.show();
         v
     }
 
     #[test]
-    fn the_window_shows_every_key_and_the_ask_box() {
+    fn the_window_shows_every_key_and_the_conversation() {
         let keys = crate::keys::list(&crate::keys::ListState::default());
         let v = view();
         for (w, h) in [(180, 35), (108, 31)] {
             let rows = screen(w, h, &v, &keys);
             let all = rows.join("|");
-            let bottom = rows.iter().rev().find(|r| r.contains("esc close")).unwrap();
-            assert!(bottom.contains("enter ask · ↑↓ shift+↑↓ scroll · ctrl+l or /clear new chat · esc close"), "{w}x{h}: {bottom}");
-            assert!(all.contains("Help") && all.contains("esc close") && all.contains("Ask about jazari · ctrl+l new chat") && all.contains("enter asks"), "{w}x{h}: {all}");
+            let bottom = rows.iter().rev().find(|r| r.contains("esc on empty close")).unwrap();
+            assert!(bottom.contains("↑↓ shift+↑↓ scroll · esc on empty close"), "{w}x{h}: {bottom}");
+            assert!(all.contains("jazari · conversation") && all.contains("Conversation · type in the field below"), "{w}x{h}: {all}");
             for Key { keys: k, label, .. } in &keys {
                 assert!(rows.iter().any(|r| r.contains(&format!("{k}  ")) && r.contains(label.as_str())), "{w}x{h}: {k} {label} missing");
             }
-            assert!(all.contains("Telegram bot") && all.contains("/clear to start again"), "{w}x{h}: the empty chat says what to ask");
+            assert!(all.contains("Telegram bot") && all.contains("in your own words"), "{w}x{h}: the empty chat says what to type");
         }
     }
 
@@ -223,9 +205,9 @@ mod tests {
         let keys = crate::keys::list(&crate::keys::ListState::default());
         let rows = screen(100, 16, &view(), &keys);
         let all = rows.join("|");
-        assert!(all.contains("more keys. Make the window taller") && all.contains("enter asks"), "{all}");
+        assert!(all.contains("more keys. Make the window taller") && all.contains("Conversation"), "{all}");
         let tiny = screen(40, 16, &view(), &keys).join("|");
-        assert!(tiny.contains("esc close") && !tiny.contains("enter ask ·"), "{tiny}");
+        assert!(tiny.contains("esc on empty close") && !tiny.contains("shift+↑↓ scroll ·"), "{tiny}");
     }
 
     #[test]

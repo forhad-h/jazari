@@ -30,6 +30,7 @@ mod help_chat;
 mod help_eval;
 mod help_ui;
 mod help_view;
+mod input_bar;
 mod hook;
 mod install;
 mod jazari;
@@ -49,7 +50,6 @@ mod project;
 mod prompt_view;
 mod reply_view;
 mod report;
-#[allow(dead_code)]
 mod request;
 mod risk;
 mod rules;

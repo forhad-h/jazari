@@ -75,26 +75,12 @@ pub fn footer(keys: &[Key]) -> (Vec<&Key>, bool) {
 pub struct ListState {
     /// Prompts that wait for an answer from the dashboard, in every session.
     pub waiting: usize,
-    /// Build questions and approvals that wait.
-    pub build: usize,
     /// The selected row is jazari's: a team or a worker.
     pub jazari: bool,
     /// The selected row has not ended.
     pub live: bool,
     /// `r` on the selected row answers something now.
     pub row_waits: bool,
-    /// The selected row has a plan for after the usage reset, which `C` cancels.
-    pub resume_plan: bool,
-    pub show_ended: bool,
-    pub pinned: bool,
-    pub workers_folded: bool,
-    pub alerts_on: bool,
-    pub mouse_wheel: bool,
-    pub sort: String,
-    /// The prompt writer hidden while Claude works: its noun, and whether its draft is ready.
-    pub hidden_writer: Option<(&'static str, bool)>,
-    /// The share view hidden while Claude drafts: whether its line is ready.
-    pub hidden_share: Option<bool>,
 }
 
 impl ListState {
@@ -102,70 +88,41 @@ impl ListState {
         let row = app.selected_session();
         ListState {
             waiting: app.answers.as_ref().map_or(0, |a| a.count()),
-            build: app.build_watch.as_ref().map_or(0, |w| w.waiting),
             jazari: row.is_some_and(|s| Group::of(s) == Group::Jazari),
             live: row.is_some_and(|s| s.status != Status::Ended),
             row_waits: row.is_some_and(|s| row_waits(app, s)),
-            resume_plan: row.is_some_and(|s| crate::after_reset::shown(s, crate::after_reset::resume_on()).is_some()),
-            show_ended: app.show_ended,
-            pinned: app.pin.is_some(),
-            workers_folded: app.workers_folded,
-            alerts_on: app.alerts_on,
-            mouse_wheel: app.mouse_wheel,
-            sort: app.sort.label().to_string(),
-            hidden_writer: app.prompt_hidden.as_ref().map(|v| (v.kind().noun(), v.background() == crate::prompt_view::Background::Ready)),
-            hidden_share: app.share_hidden.as_ref().map(|v| v.background() == crate::share_view::Background::Ready),
         }
     }
 }
 
-/// The session list. The selected row decides which keys come first: `r` for a row that waits for
-/// an answer, `r` and `x` for a jazari team, `t` and `x` for a live session of the user's.
+/// The session list: the input field's keys in typing focus, then the single keys of window
+/// focus (after esc on an empty field). Every other action is a request typed into the field,
+/// such as "usage" or "sort by tokens". A row that waits for an answer puts `r` first.
 pub fn list(st: &ListState) -> Vec<Key> {
     let (r_label, r_rank) = match () {
         _ if st.row_waits => ("answer".to_string(), 0),
-        _ if st.waiting > 0 => (format!("answer ({} waiting)", st.waiting), 1),
-        _ if st.jazari => ("answer".to_string(), 2),
+        _ if st.waiting > 0 => (format!("answer ({} waiting)", st.waiting), 2),
+        _ if st.jazari => ("answer".to_string(), 3),
         _ => ("answer".to_string(), 40),
     };
-    let build = if st.build > 0 { format!("build ({} question{})", st.build, if st.build == 1 { "" } else { "s" }) } else { "build".into() };
     vec![
-        Key::new("↑↓", "select", 10),
-        Key::new("enter", "details", 11),
+        Key::new("enter", "send the request", 1),
+        Key::new("↑↓", "select", 4),
+        Key::new("enter on empty", "open the session", 5),
+        Key::new("→ on empty", "details", 6),
+        Key::new("ctrl+o", "last reply", 7),
+        Key::new("ctrl+y", "copy name+id", 8),
+        Key::new("ctrl+x", "stop (asks first)", if st.live { 9 } else { 45 }),
+        Key::new("ctrl+p/n", "earlier requests", 30),
+        Key::new("ctrl+u/w", "clear, delete a word", 31),
+        Key::new("esc on empty", "single keys", 32),
+        Key::new("j/k g/G", "move, top/bottom (single keys)", 33),
+        Key::new("l i", "open, details (single keys)", 34),
+        Key::new("o y x X", "reply, copy, stop, interrupt (single keys)", 35),
         Key::new("r", r_label, r_rank),
-        Key::new("t", "message", if st.live && !st.jazari { 12 } else { 44 }),
-        Key::new("x", "stop", if st.jazari { 3 } else if st.live { 13 } else { 45 }),
-        Key::new("X", "interrupt now", 46),
-        Key::new("C", "cancel resume", if st.resume_plan { 0 } else { 47 }),
-        Key::new("o", "last reply", 14),
-        Key::new("y", "copy name+id", 20),
-        Key::new("u", "usage", 15),
-        Key::new("D", "disk cleanup", 16),
-        Key::new(":", "ask jazari", 17),
-        Key::new("B", build, if st.build > 0 { 1 } else { 21 }),
-        Key::new(",", "settings", 22),
-        // While a share is hidden, `p` opens it again; a ready line comes first.
-        match st.hidden_share {
-            Some(true) => Key::new("p", "share ready", 0),
-            Some(false) => Key::new("p", "open share", 5),
-            None => Key::new("p", "share", 23),
-        },
-        Key::new("P", if st.pinned { "unpin" } else { "pin on top" }, 24),
-        Key::new("b", "board", 25),
-        Key::new("c", "launch cmd", 26),
-        // While a writer is hidden, `n` opens it again; a ready draft comes first.
-        match st.hidden_writer {
-            Some((noun, true)) => Key::new("n", format!("{noun} ready"), 0),
-            Some((noun, false)) => Key::new("n", format!("open {noun}"), 4),
-            None => Key::new("n", "new prompt", 27),
-        },
-        Key::new("a", if st.show_ended { "hide ended" } else { "show ended" }, 28),
-        Key::new("w", if st.workers_folded { "show jazari" } else { "hide jazari" }, 29),
-        Key::new("m", format!("alerts: {}", if st.alerts_on { "on" } else { "off" }), 30),
-        Key::new("M", format!("mouse: {}", crate::settings_view::mouse_label(st.mouse_wheel)), 31),
-        Key::new("s/S", format!("sort: {}", st.sort), 31),
-        Key::new("g/G", "top/bottom", 32),
-        Key::new("q", "quit", LEAVE),
+        Key::new("t", "message (single keys)", 36),
+        Key::new(":", "type again (single keys)", 37),
+        Key::new("q", "quit (single keys)", LEAVE),
     ]
 }
 
@@ -249,45 +206,13 @@ mod tests {
     #[test]
     fn the_selected_row_puts_its_keys_first() {
         let first = |st: &ListState| footer(&list(st)).0.iter().take(2).map(|k| k.keys.clone()).collect::<Vec<_>>();
-        assert_eq!(first(&ListState { row_waits: true, live: true, ..Default::default() }), ["r", "↑↓"]);
-        assert_eq!(first(&ListState { jazari: true, live: true, ..Default::default() }), ["r", "x"]);
-        assert_eq!(first(&ListState { live: true, ..Default::default() }), ["↑↓", "enter"]);
+        assert_eq!(first(&ListState { row_waits: true, live: true, ..Default::default() }), ["r", "enter"]);
+        assert_eq!(first(&ListState { jazari: true, live: true, ..Default::default() }), ["enter", "r"]);
+        assert_eq!(first(&ListState { live: true, ..Default::default() }), ["enter", "↑↓"]);
         let table = list(&ListState { live: true, ..Default::default() });
         let (shown, more) = footer(&table);
         assert_eq!(shown.len(), FOOTER_MAX);
         assert!(more && shown.last().is_some_and(|k| k.keys == "q"));
-    }
-
-    #[test]
-    fn n_names_a_hidden_prompt_writer() {
-        let n = |hidden| list(&ListState { hidden_writer: hidden, ..Default::default() }).into_iter().find(|k| k.keys == "n").map(|k| (k.label, k.rank)).unwrap();
-        assert_eq!(n(None), ("new prompt".to_string(), 27));
-        assert_eq!(n(Some(("prompt", false))), ("open prompt".to_string(), 4), "a hidden writer opens again");
-        assert_eq!(n(Some(("skill", true))), ("skill ready".to_string(), 0), "a ready draft comes first");
-    }
-
-    #[test]
-    fn p_names_a_hidden_share() {
-        let p = |hidden| list(&ListState { hidden_share: hidden, ..Default::default() }).into_iter().find(|k| k.keys == "p").map(|k| (k.label, k.rank)).unwrap();
-        assert_eq!(p(None), ("share".to_string(), 23));
-        assert_eq!(p(Some(false)), ("open share".to_string(), 5), "a hidden share opens again");
-        assert_eq!(p(Some(true)), ("share ready".to_string(), 0), "a ready line comes first");
-    }
-
-    #[test]
-    fn c_comes_first_on_a_row_with_a_plan_for_after_the_usage_reset() {
-        let c = |plan| list(&ListState { resume_plan: plan, live: true, ..Default::default() }).into_iter().find(|k| k.keys == "C").map(|k| k.rank).unwrap();
-        assert_eq!(c(true), 0);
-        assert!(c(false) > FOOTER_MAX as u8, "otherwise only the Help window lists it");
-        let table = list(&ListState { resume_plan: true, live: true, ..Default::default() });
-        assert_eq!(footer(&table).0[0].keys, "C", "the footer shows it first");
-    }
-
-    #[test]
-    fn the_list_names_the_mouse_key_with_the_current_mode() {
-        let label = |wheel| list(&ListState { mouse_wheel: wheel, ..Default::default() }).into_iter().find(|k| k.keys == "M").map(|k| k.label);
-        assert_eq!(label(false).as_deref(), Some("mouse: select text"));
-        assert_eq!(label(true).as_deref(), Some("mouse: scroll with the wheel"));
     }
 
     /// The chars a table names: `s/S` names `s` and `S`, `1-4` names 1 to 4, and `↑↓` names `j`
@@ -338,7 +263,8 @@ mod tests {
     #[test]
     fn every_key_the_main_views_handle_is_in_their_table() {
         // `h` and `l` move like the arrows, and space pages down: they stay out of the tables.
-        assert_named("list", &list(&ListState::default()), handled(APP, "(View::List"), &['h', 'l']);
+        // The list's single keys are the input field's; the Ctrl letters are named with ctrl+.
+        assert_named("list", &list(&ListState::default()), handled(include_str!("input_bar.rs"), "KeyCode::Char"), &['h', 'p', 'n', 'u', 'w', '@']);
         assert_named("details", &history(false, true, false, "all"), handled(APP, "View::History"), &['h', 'l', ' ']);
         assert_named("board", &board(), handled(APP, "View::Board"), &['h', 'b', ' ']);
         let both: Vec<Key> = usage(true, "").into_iter().chain(usage(false, "")).collect();
@@ -350,9 +276,11 @@ mod tests {
 
     #[test]
     fn q_leaves_every_sub_view_and_only_the_list_quits() {
-        assert!(APP.contains("(View::List, KeyCode::Char('q')) => return Action::Quit"));
-        assert_eq!(APP.matches("Action::Quit").count(), 2, "the list's q, and the run loop that ends on it");
-        assert!(!APP.contains("(View::List, KeyCode::Esc) => return Action::Quit"));
+        // Only the run loop ends on a quit; the list's `q` in window focus asks for it.
+        assert_eq!(APP.matches("Action::Quit").count(), 1);
+        let bar = include_str!("input_bar.rs");
+        assert!(bar.contains("KeyCode::Char('q') => Key::Quit"));
+        assert!(!bar.contains("KeyCode::Esc => Key::Quit"));
     }
 
     #[test]

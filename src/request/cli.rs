@@ -33,11 +33,13 @@ pub struct Local {
     pub place: String,
     /// The earlier questions and answers of the conversation, for the help answer.
     pub history: Vec<crate::help_chat::Exchange>,
+    /// No store, no model and no alias memory: the dashboard's tests.
+    pub offline: bool,
 }
 
 impl Local {
     pub fn new(sessions: Vec<Known>) -> Self {
-        Local { machine: Arc::new(Machine::default()), sessions, state: Arc::default(), data: crate::data_dir(), place: String::new(), history: Vec::new() }
+        Local { machine: Arc::new(Machine::default()), sessions, state: Arc::default(), data: crate::data_dir(), place: String::new(), history: Vec::new(), offline: false }
     }
 }
 
@@ -59,7 +61,7 @@ pub fn known(sessions: &HashMap<String, crate::model::Session>) -> Vec<Known> {
 
 impl Env for Local {
     fn ctx(&self) -> Ctx {
-        self.machine.context()
+        if self.offline { Ctx::default() } else { self.machine.context() }
     }
     fn sessions(&self) -> Vec<Known> {
         self.sessions.clone()
@@ -83,22 +85,32 @@ impl Env for Local {
         self.state.lock().ok()?.held.remove(key)
     }
     fn aliases(&self) -> Vec<(String, String)> {
+        if self.offline {
+            return Vec::new();
+        }
         model::load_aliases(&model::aliases_path(&self.data))
     }
     fn remember(&self, key: &str, action: &str) {
+        if self.offline {
+            return;
+        }
         if let Err(e) = model::save_alias(&model::aliases_path(&self.data), key, action) {
             eprintln!("jazari: couldn't save the phrase: {e:#}");
         }
     }
     fn ops(&self) -> Option<&dyn Ops> {
-        Some(self.machine.as_ref())
+        (!self.offline).then_some(self.machine.as_ref() as &dyn Ops)
     }
     fn help(&self, question: &str) -> String {
+        if self.offline {
+            return crate::help_chat::NOTHING_FOUND.into();
+        }
         match crate::help_chat::answer(question, &self.history, &self.place, &crate::help_chat::claude_runner()) {
             Ok(text) | Err(text) => text,
         }
     }
     fn model(&self, system: &str, prompt: &str, schema: &str) -> anyhow::Result<serde_json::Value> {
+        anyhow::ensure!(!self.offline, "offline");
         model::claude(system, prompt, schema)
     }
     fn forget_aliases(&self, _ticket: &gate::Ticket) -> Result<String, String> {

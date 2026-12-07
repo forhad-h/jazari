@@ -54,7 +54,11 @@ pub enum Proof {
 /// One action that the request layer wants to run.
 pub struct Proposal<'a> {
     pub action: &'a ActionSpec,
+    /// The details and the description, for the gate in `src/instruct.rs`, which records each
+    /// proposal.
+    #[allow(dead_code)]
     pub args: &'a Args,
+    #[allow(dead_code)]
     pub what: &'a str,
     pub same_as: &'a str,
     pub from: &'a From,
@@ -93,10 +97,6 @@ impl Ticket {
         self.unchecked
     }
 
-    #[cfg(test)]
-    pub fn for_tests(action: &str) -> Self {
-        Ticket { action: action.into(), unchecked: false }
-    }
 }
 
 /// The reply when the Touch ID or password check failed.

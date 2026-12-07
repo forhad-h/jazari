@@ -1,0 +1,485 @@
+//! The dashboard's side of the input field: the keys that the field passes on, requests sent to
+//! the request layer, and the actions that only a dashboard window can run.
+
+use super::{Action, App, Control, View, workers};
+use crate::input_bar::Key;
+use crate::model::{Group, SortKey, Status};
+use crate::request::{self, Args, From, Place, Request, Turn, gate};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+impl App {
+    /// Whether the input field is on the screen: every window shows it, except while a window's
+    /// own text box or question has the keys. Then only that box takes text.
+    pub(crate) fn bar_shown(&self) -> bool {
+        let own_box = self.compose.is_some()
+            || self.control.is_some()
+            || self.answer_view.is_some()
+            || self.prompt_view.is_some()
+            || self.share.is_some()
+            || self.rules_picker.is_some()
+            || self.reply.is_some()
+            || (self.view == View::Clean && self.clean.as_ref().is_some_and(|c| c.confirm.is_some()))
+            || (self.view == View::Build && self.build.as_ref().is_some_and(|b| b.owns_keys()))
+            || (self.view == View::Settings && self.settings.as_ref().is_some_and(|s| s.popup_open()));
+        !own_box
+    }
+
+    /// The label at the start of the field: where the text goes.
+    pub(crate) fn bar_label(&self) -> String {
+        match self.view {
+            View::Build => "build".into(),
+            View::Usage => "usage".into(),
+            View::Settings => "settings".into(),
+            View::Clean => "disk".into(),
+            _ => "jazari".into(),
+        }
+    }
+
+    /// The request layer's name of the open window.
+    fn request_view(&self) -> request::View {
+        match self.view {
+            View::List => request::View::List,
+            View::History => request::View::Details,
+            View::Usage => request::View::Usage,
+            View::Board => request::View::Board,
+            View::Clean => request::View::Disk,
+            View::Build => request::View::Build,
+            View::Settings => request::View::Settings,
+        }
+    }
+
+    /// Where a request is made: the window, and the session, product and task selected in it.
+    pub(crate) fn request_place(&self) -> Place {
+        let (product, task) = match (&self.view, &self.build) {
+            (View::Build, Some(b)) => (b.selected_product(), b.selected_task()),
+            _ => (None, None),
+        };
+        Place { view: Some(self.request_view()), session: self.selected_session().map(|s| s.id.clone()), product, task }
+    }
+
+    /// The place for a request: the sessions in the list, and jazari's products and the real
+    /// model once `run()` has turned requests on. Tests stay offline.
+    fn request_env(&self) -> request::cli::Local {
+        let mut env = request::cli::Local::new(request::cli::known(&self.sessions));
+        env.state = self.requests.clone();
+        env.place = self.place().to_string();
+        env.history = self.help.exchanges();
+        env.offline = !self.requests_online;
+        if let (View::Build, Some(b)) = (&self.view, &self.build) {
+            env.machine = std::sync::Arc::new(crate::jazari::commands::Machine { current: b.selected_product() });
+        }
+        env
+    }
+
+    /// Sends a request. Steps 1 to 4 run here; the model step runs on a thread, and its turn
+    /// comes back through a channel read in `refresh()`.
+    pub(crate) fn send_request(&mut self, text: &str) {
+        self.help.asked(text);
+        self.bar.strip = true;
+        let req = Request { text: text.to_string(), from: From::Dashboard, place: self.request_place() };
+        let env = self.request_env();
+        match request::quick(&req, &env) {
+            Turn::Model => {
+                self.bar.thinking = Some(std::time::Instant::now());
+                self.help.thinking = self.bar.thinking;
+                let tx = self.turn_tx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(request::slow(&req, &env));
+                });
+            }
+            turn => {
+                self.take_turn(turn);
+            }
+        }
+    }
+
+    /// A turn of the request layer: a reply in the strip, a confirmation in the field, or an
+    /// action that this window runs.
+    pub(super) fn take_turn(&mut self, turn: Turn) -> Action {
+        self.bar.thinking = None;
+        self.help.thinking = None;
+        match turn {
+            Turn::Answer { text, choices } | Turn::Done { text, choices } | Turn::Ask { question: text, choices } => {
+                self.help.replied(&text);
+                self.bar.replied(choices);
+            }
+            Turn::Refused { why } => {
+                self.help.replied(&why);
+                self.bar.replied(Vec::new());
+            }
+            Turn::Confirm { what, same_as, ask, tap, key } => {
+                let how = match ask {
+                    gate::Ask::Presence => "  It asks for Touch ID or your password.",
+                    gate::Ask::Code => "  Type your authenticator code.",
+                    _ => "",
+                };
+                self.help.replied(&format!("{what}?{how}\nSame as: {same_as}"));
+                if !tap && ask == gate::Ask::Presence {
+                    self.bar.replied(Vec::new());
+                    self.confirm_request(key, true);
+                } else {
+                    self.bar.confirm(key, ask);
+                }
+            }
+            Turn::Window { action, args, ticket } => return self.run_window(action, &args, ticket),
+            Turn::Model => {}
+        }
+        Action::None
+    }
+
+    /// The founder's answer to a waiting confirmation. Touch ID blocks, so it runs on a thread.
+    pub(crate) fn confirm_request(&mut self, key: String, yes: bool) {
+        let env = self.request_env();
+        if !yes {
+            let t = request::decline(&key, &env);
+            self.take_turn(t);
+            return;
+        }
+        let pending = request::Env::take(&env, &key);
+        let Some(pending) = pending else {
+            self.take_turn(Turn::answer("That choice is too old or was already used. Ask again."));
+            return;
+        };
+        let ask = request::asks(&pending, &env);
+        if ask == gate::Ask::Presence {
+            let reason = request::reason(&pending, &env);
+            let tx = self.turn_tx.clone();
+            let online = self.requests_online;
+            self.bar.thinking = Some(std::time::Instant::now());
+            std::thread::spawn(move || {
+                let proof = match () {
+                    _ if !online => gate::Proof::NoPresence,
+                    _ if !crate::presence::available() => gate::Proof::NoPresence,
+                    _ => gate::Proof::Presence(crate::presence::confirm(&reason)),
+                };
+                let _ = tx.send(request::confirm_pending(pending, proof, &env));
+            });
+            return;
+        }
+        let t = request::confirm_pending(pending, gate::Proof::Tapped, &env);
+        self.take_turn(t);
+    }
+
+    /// The authenticator code for a waiting confirmation.
+    pub(crate) fn confirm_code(&mut self, key: String, code: String) {
+        let env = self.request_env();
+        let t = request::confirm(&key, gate::Proof::Code(code), &env);
+        self.take_turn(t);
+    }
+
+    /// A key that the field passed on.
+    pub(super) fn on_bar_key(&mut self, k: Key) -> Action {
+        let list = self.view == View::List;
+        let forward = |app: &mut App, code: KeyCode| app.view_key(KeyEvent::new(code, KeyModifiers::NONE));
+        match k {
+            Key::None => Action::None,
+            Key::Send(text) => {
+                self.send_request(&text);
+                Action::None
+            }
+            Key::Confirm(key, yes) => {
+                self.confirm_request(key, yes);
+                Action::None
+            }
+            Key::Code(key, code) => {
+                self.confirm_code(key, code);
+                Action::None
+            }
+            Key::Up if list => {
+                self.move_selection(-1);
+                Action::None
+            }
+            Key::Down if list => {
+                self.move_selection(1);
+                Action::None
+            }
+            Key::Top if list => {
+                self.move_selection(isize::MIN / 2);
+                Action::None
+            }
+            Key::Bottom if list => {
+                self.move_selection(isize::MAX / 2);
+                Action::None
+            }
+            Key::Up => forward(self, KeyCode::Up),
+            Key::Down => forward(self, KeyCode::Down),
+            Key::Top => forward(self, KeyCode::Char('g')),
+            Key::Bottom => forward(self, KeyCode::Char('G')),
+            Key::Open if list => {
+                self.open_session_screen();
+                Action::None
+            }
+            Key::Open => forward(self, KeyCode::Enter),
+            Key::Details if list => {
+                self.open(View::History);
+                Action::None
+            }
+            Key::Details => forward(self, KeyCode::Right),
+            Key::Back if list => Action::None,
+            Key::Back => {
+                self.go_back();
+                Action::None
+            }
+            Key::Reply => {
+                self.open_reply();
+                Action::None
+            }
+            Key::Copy => {
+                self.copy_session_id();
+                Action::None
+            }
+            Key::Stop => {
+                self.send_request("stop this");
+                Action::None
+            }
+            Key::Interrupt => {
+                self.send_request("interrupt this");
+                Action::None
+            }
+            Key::Answer => {
+                self.answer_key();
+                Action::None
+            }
+            Key::Message => {
+                self.message_key();
+                Action::None
+            }
+            Key::Quit => {
+                let armed = std::mem::take(&mut self.quit_armed);
+                if self.quit_held(armed) { Action::None } else { Action::Quit }
+            }
+            Key::Window(key) => self.view_key(key),
+        }
+    }
+
+    /// Back to the list from any window.
+    pub(crate) fn go_back(&mut self) {
+        match self.view {
+            View::Settings => self.settings = None,
+            View::Build => {}
+            _ => {}
+        }
+        self.view = View::List;
+    }
+
+    /// `r`: answers the selected row's prompt, or opens the Build view at a worker's question.
+    pub(crate) fn answer_key(&mut self) {
+        match self.selected_session().and_then(|s| s.team()).map(|t| (t.product.clone(), t.waiting().map(|w| w.id))) {
+            Some((_, Some(task))) => self.open_build_at(task),
+            Some((product, None)) => self.info = Some(format!("{product}'s team has no question or approval waiting for you ")),
+            None => match self.selected_session().and_then(|s| Some((s.worker()?.task, s.status.needs_user()))) {
+                Some((task, true)) => self.open_build_at(task),
+                Some((task, false)) => self.info = Some(format!("task #{task} has no question or approval waiting for you ")),
+                None => self.open_answer(),
+            },
+        }
+    }
+
+    /// `t`: a message to the selected session.
+    pub(crate) fn message_key(&mut self) {
+        match self.selected_session().filter(|s| s.status != Status::Ended) {
+            Some(s) if Group::of(s) == Group::Jazari => {
+                self.info = Some("jazari's workers run headless and take no messages: answer their questions with r ".into());
+            }
+            Some(s) => self.compose = Some(super::Compose::open(s.id.clone(), s.project())),
+            None => {}
+        }
+    }
+
+    /// Selects the session that a request named.
+    fn select(&mut self, args: &Args) -> bool {
+        match args.get("session").filter(|id| self.sessions.contains_key(*id) || self.teams.iter().any(|t| &t.id == *id)) {
+            Some(id) => {
+                self.selected = Some(id.clone());
+                true
+            }
+            None => args.get("session").is_none(),
+        }
+    }
+
+    /// The stop or interrupt of a session that the gate allowed.
+    fn stop_session(&mut self, args: &Args, interrupt: bool, _ticket: &gate::Ticket) -> Option<String> {
+        if !self.select(args) {
+            return Some("That session is gone.".into());
+        }
+        let s = self.selected_run().filter(|s| s.status != Status::Ended)?;
+        if s.worker().is_some()
+            && let Some(why) = workers::stop_refusal(s, self.stop_rx.is_some())
+        {
+            return Some(why);
+        }
+        let worker = s.worker().cloned();
+        let name = if worker.is_some() { s.name() } else { s.project() };
+        let c = Control { session: s.id.clone(), name, interrupt: interrupt && worker.is_none(), worker };
+        self.apply_control(&c);
+        None
+    }
+
+    /// A message to a session that the gate allowed.
+    fn message_session(&mut self, args: &Args, _ticket: &gate::Ticket) -> String {
+        let id = args.get("session").cloned().unwrap_or_default();
+        let name = self.sessions.get(&id).map_or_else(|| id.chars().take(8).collect(), |s| s.name());
+        let text = args.get("text").cloned().unwrap_or_default();
+        match crate::channel::tell_and_wake_with(&id, &text, &[]) {
+            Ok(true) => format!("Queued for {name}, and sent a wake-up to the idle session."),
+            Ok(false) => format!("Queued for {name}: Claude reads it at the next tool call or when its turn ends."),
+            Err(e) => format!("Couldn't queue the message: {e:#}"),
+        }
+    }
+
+    /// Runs an action that only a window can run. A change needs the gate's ticket. The text, if
+    /// any, goes to the reply strip.
+    pub(super) fn run_window(&mut self, action: &str, args: &Args, ticket: Option<gate::Ticket>) -> Action {
+        let said = match (action, ticket.as_ref()) {
+            ("session.open", _) => {
+                self.select(args);
+                self.open_session_screen();
+                None
+            }
+            ("session.details", _) => {
+                self.select(args);
+                self.open(View::History);
+                None
+            }
+            ("session.reply", _) => {
+                self.select(args);
+                self.open_reply();
+                None
+            }
+            ("session.copy", _) => {
+                self.select(args);
+                self.copy_session_id();
+                None
+            }
+            ("session.answer", _) => {
+                self.select(args);
+                self.answer_key();
+                None
+            }
+            ("session.message", Some(t)) => Some(self.message_session(args, t)),
+            ("session.stop", Some(t)) => self.stop_session(args, false, t),
+            ("session.interrupt", Some(t)) => self.stop_session(args, true, t),
+            ("resume.cancel", Some(_)) => {
+                self.select(args);
+                self.cancel_resume();
+                None
+            }
+            ("view.list", _) => {
+                self.go_back();
+                None
+            }
+            ("view.usage", _) => {
+                self.view = View::Usage;
+                self.usage.reload();
+                None
+            }
+            ("view.disk", _) => {
+                if !self.clean.as_ref().is_some_and(|c| c.running) {
+                    self.clean = Some(crate::clean_view::CleanView::open());
+                }
+                self.view = View::Clean;
+                None
+            }
+            ("view.settings", _) => {
+                self.settings = Some(crate::settings_view::SettingsView::open());
+                self.view = View::Settings;
+                None
+            }
+            ("view.build", _) => {
+                self.open_build();
+                None
+            }
+            ("view.share", _) => {
+                self.open_share();
+                None
+            }
+            ("view.board", _) => {
+                self.open_board();
+                None
+            }
+            ("view.chat", _) => {
+                self.help.show();
+                None
+            }
+            ("view.launch", _) => {
+                self.open_rules_picker();
+                None
+            }
+            ("view.prompt", _) => {
+                if super::reopen_prompt(&mut self.prompt_view, &mut self.prompt_hidden).is_none() {
+                    self.prompt_view = Some(crate::prompt_view::PromptView::new(crate::prompt_view::Env::real(crate::rules::Kind::Prompt)));
+                }
+                None
+            }
+            ("alerts.on" | "alerts.off", Some(_)) => {
+                self.alerts_on = action == "alerts.on";
+                match crate::settings::set_alerts(self.alerts_on) {
+                    Ok(()) => Some(format!("Alerts are {}.", if self.alerts_on { "on" } else { "off" })),
+                    Err(e) => Some(format!("Couldn't save the alerts setting: {e}")),
+                }
+            }
+            ("mouse.toggle", Some(_)) => {
+                self.switch_mouse(crate::settings::set_mouse_wheel);
+                None
+            }
+            ("pin.toggle", Some(_)) => {
+                self.toggle_pin();
+                None
+            }
+            ("list.ended", Some(_)) => {
+                self.show_ended = !self.show_ended;
+                Some(if self.show_ended { "Ended sessions are shown." } else { "Ended sessions are hidden." }.into())
+            }
+            ("list.jazari", Some(_)) => {
+                self.workers_folded = !self.workers_folded;
+                self.selected = self.selected_session().map(|s| s.id.clone());
+                Some(if self.workers_folded { "jazari's rows are folded." } else { "jazari's rows are shown." }.into())
+            }
+            ("list.sort", Some(_)) => {
+                let key = match args.get("sort").map(String::as_str) {
+                    Some("status") => SortKey::Status,
+                    Some("project") => SortKey::Project,
+                    Some("context") => SortKey::Context,
+                    Some("time") => SortKey::Age,
+                    Some("tokens") => SortKey::Tokens,
+                    _ => self.sort.next(),
+                };
+                self.set_sort(key, false);
+                Some(format!("Sorted by {}.", key.label()))
+            }
+            ("list.reverse", Some(_)) => {
+                self.set_sort(self.sort, !self.sort_reversed);
+                Some("The sort is reversed.".into())
+            }
+            ("app.quit", _) => return Action::Quit,
+            (_, None) => Some("That needs a confirmation first.".into()),
+            _ => Some("That works only in another window.".into()),
+        };
+        match said {
+            Some(text) => {
+                self.help.replied(&text);
+                self.bar.replied(Vec::new());
+            }
+            // The window opened: the strip closes, so the window has the room.
+            None => {
+                self.help.replied("Done.");
+                self.bar.strip = false;
+            }
+        }
+        Action::None
+    }
+
+    /// The session screen of the selected session. A jazari row opens the Build view at its
+    /// waiting task.
+    pub(crate) fn open_session_screen(&mut self) {
+        let Some(s) = self.selected_session() else { return };
+        if Group::of(s) == Group::Jazari {
+            self.answer_key();
+            if self.view != View::Build {
+                self.open_build();
+            }
+            return;
+        }
+        self.open(View::History);
+    }
+}

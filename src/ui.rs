@@ -205,14 +205,32 @@ pub fn draw(f: &mut Frame, app: &App) {
     let listed = app.listed();
     let note_height = if app.copy_note.is_some() { 4 } else { 0 };
     let status = status_row(app);
-    let [header, body, copy_note, status_area, footer] = Layout::vertical([
+    // The input field under every window, and the reply strip over it.
+    let bar = app.bar_shown();
+    let strip = match app.help.last() {
+        Some(t) if bar && app.bar.strip && !app.help.open => {
+            let lines = crate::input_bar::strip_lines(&t.question, t.answer.as_deref(), &app.bar.choices);
+            let h = crate::input_bar::strip_height(&lines, f.area().width);
+            Some((lines, h))
+        }
+        _ => None,
+    };
+    let [header, body, copy_note, status_area, strip_area, field, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(4),
         Constraint::Length(note_height),
         Constraint::Length(u16::from(status.is_some())),
+        Constraint::Length(strip.as_ref().map_or(0, |s| s.1)),
+        Constraint::Length(u16::from(bar)),
         Constraint::Length(1),
     ])
     .areas(f.area());
+    if let Some((lines, _)) = strip {
+        crate::input_bar::draw_strip(f, strip_area, lines);
+    }
+    if bar {
+        crate::input_bar::draw_field(f, field, &app.bar, &app.bar_label());
+    }
     draw_header(f, header, app, &listed);
     if let Some(build) = status {
         // Reset times go first when the row doesn't fit.
@@ -297,12 +315,20 @@ pub fn draw(f: &mut Frame, app: &App) {
     } else if let Some(c) = &app.control {
         draw_control(f, body, c);
     }
-    // The Help window lists the whole table that the footer shows the best of, so the two never
-    // disagree. `? help` ends the footer wherever `?` opens the window.
-    let help = !app.help.open && !app.typing();
+    // The conversation lists the whole table of the window under it, so the footer and the
+    // table never disagree. The footer shows the field's keys while it has the keys.
+    let help = false;
+    let typing = bar && app.bar.focus == crate::input_bar::Focus::Typing;
     let keys = if app.help.open {
         crate::help_ui::draw(f, body, &app.help, &keys);
-        ranked(app.help.keys())
+        ranked(app.help.keys().into_iter().chain(app.bar.keys(false)))
+    } else if typing || (bar && app.view == View::List) {
+        ranked(app.bar.keys(app.view == View::List))
+    } else if bar {
+        // Window focus in a window: its own keys, and `:` to write.
+        let mut keys = keys;
+        keys.push(crate::keys::Key::new(":", "write", 9));
+        keys
     } else {
         keys
     };
