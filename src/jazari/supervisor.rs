@@ -1333,7 +1333,17 @@ fn run_task(d: &Deps, task: &Task, now: f64, estimate: Option<u64>, on: Option<&
         return Ok(Tick::Ran { task: task.id, kind: Kind::Failed });
     }
     // The worker's commits come back as a bundle the container writes; judges change nothing.
+    // A failed run's commits stay on the task branch too, so that the next run goes on from them.
+    // Without this, a run that stops at the turn limit loses its work, and every retry starts over.
+    // They pass no gate here: only a run that ends done sends the branch to the gates.
     let mut built = false;
+    if !judge && outcome.kind == Kind::Failed && !since.is_empty() {
+        let command: Vec<String> = ["git", "bundle", "create", &format!("{workdir}/{BUNDLE}"), &branch, &format!("^{since}")].map(String::from).to_vec();
+        if d.runner.run(&container, &workdir, &command, false, &mut |_| {}).is_ok_and(|code| code == 0) {
+            d.repo.import_bundle(&repo, &clone.join(BUNDLE), &branch)?;
+            (d.audit)("task.partial_kept", json!({ "task": task.id, "branch": branch }));
+        }
+    }
     if !judge && outcome.kind == Kind::Done && !since.is_empty() {
         let command: Vec<String> = ["git", "bundle", "create", &format!("{workdir}/{BUNDLE}"), &branch, &format!("^{since}")].map(String::from).to_vec();
         if d.runner.run(&container, &workdir, &command, false, &mut |_| {}).is_ok_and(|code| code == 0) {
@@ -3124,6 +3134,23 @@ mod tests {
         assert!(failed_ask(3, "cargo test failed: 2 tests").stored().ends_with("Recommended: Smaller steps"));
         w.paused.set(true);
         assert_eq!(w.tick(), Tick::Paused);
+    }
+
+    #[test]
+    fn a_failed_run_keeps_its_commits_on_the_branch_and_sends_them_to_no_gate() {
+        let w = World::new(vec![vec![], vec![]]);
+        let id = w.add("Long plan");
+        assert_eq!(w.tick(), Tick::Ran { task: id, kind: Kind::Failed });
+        assert_eq!(w.runner.of("bundle").len(), 1, "the failed run's commits come back");
+        assert_eq!(w.repo.imports.get(), 1);
+        assert_eq!(w.repo.head(Path::new("/r"), "refs/heads/jazari/task-1").as_deref(), Some("sha1"), "the next run starts from them");
+        assert!(w.runner.of("checks").is_empty(), "a failed run sends nothing to the gates");
+        assert!(w.audit.borrow().iter().any(|k| k == "task.partial_kept"));
+        assert_eq!(w.store.task(id).unwrap().unwrap().status, "queued");
+        // A run that made no commits leaves the branch as it was.
+        w.runner.no_bundle.set(true);
+        assert_eq!(w.tick(), Tick::Ran { task: id, kind: Kind::Failed });
+        assert_eq!(w.repo.imports.get(), 1);
     }
 
     #[test]
