@@ -23,6 +23,7 @@
 pub mod auto;
 pub mod brain;
 pub mod memory;
+pub mod notes;
 pub mod sessions;
 pub mod shape;
 pub mod snapshot;

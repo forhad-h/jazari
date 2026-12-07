@@ -5,6 +5,9 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- A plain message in Telegram goes to jazari's chat, which reads jazari's state and answers; reply "1 yes" or "1 no" to its numbered questions
+- The dashboard footer shows a short note when a task is blocked or fails, the supervisor waits, or a session waits for you for 2 minutes
+- Telegram gets a message only when you must decide: a question, a task that waits for you, a fix that failed twice, or a wait that only a higher cap ends
 - `/setting chat_budget_5h` and `chat_budget_7d` cap the chat's own tokens (400k per 5 hours, 1.5M per 7 days); `chat_auto` turns its own fixes on or off
 - `jazari build limits` shows the share of the 5-hour window of each model (Haiku, Sonnet, Opus, Fable): what one run takes, whether it fits, and when the window resets; the JSON has a `models` list
 - A follow-up task that a worker queues never gets a higher priority than its milestone task

@@ -8,6 +8,7 @@ use super::discuss;
 use super::ledger::{self, Incoming};
 use super::store::{ChatLink, Store, clock};
 use super::telegram::{Bot, Form, Transport};
+use crate::control::notes;
 use crate::focus::{Request, Tap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -33,6 +34,8 @@ pub trait Ops: commands::Ops {
     fn pin_record(&self) -> Option<String>;
     /// Whether the process `pid` still runs and started at `started`.
     fn alive(&self, pid: u32, started: u64) -> bool;
+    /// The chat engine's answer to a plain message from Telegram.
+    fn engine(&self, question: &str, place: &crate::request::Place) -> anyhow::Result<crate::control::Answer>;
 }
 
 impl Ops for Machine {
@@ -60,6 +63,11 @@ impl Ops for Machine {
 
     fn alive(&self, pid: u32, started: u64) -> bool {
         crate::instruct::alive(pid, started)
+    }
+
+    fn engine(&self, question: &str, place: &crate::request::Place) -> anyhow::Result<crate::control::Answer> {
+        let live = crate::control::Live::open()?;
+        Ok(crate::control::answer(question, &crate::request::From::Telegram, place, &live))
     }
 }
 
@@ -458,7 +466,10 @@ fn act_on<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, ops: &dyn Ops, i
         }
         let _ = bot.transport.call("sendChatAction", &[("chat_id", chat.to_string()), ("action", "typing".into())], 0);
     }
-    let mut reply = commands::reply(cmd.clone(), Surface::Telegram, ops, tapped);
+    let mut reply = match &cmd {
+        Command::Plain(said) if !tapped => talk(store, ops, said, now),
+        _ => commands::reply(cmd.clone(), Surface::Telegram, ops, tapped),
+    };
     settle(store, id, &cmd, kind, task, &reply, now)?;
     // A discussion's reply says which discussion it is, and has a button that closes it.
     let thread = match &cmd {
@@ -498,6 +509,135 @@ fn act_on<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, ops: &dyn Ops, i
         }
     }
     Ok(())
+}
+
+// ---------- the chat ----------
+
+/// The reply to a plain message. These steps run in order:
+/// 1. An answer to the chat's numbered asks, such as "1 yes 2 no". Code reads it with no model
+///    call.
+/// 2. The request layer: an open draft, a whole phrase or the fuzzy match, with no model call.
+/// 3. The chat engine. Its asks wait for the founder's answer as numbered asks.
+fn talk(store: &Store, ops: &dyn Ops, text: &str, now: f64) -> commands::Reply {
+    use crate::control::memory;
+    match memory::decide(store, text, &crate::request::From::Telegram, now) {
+        Ok(memory::Answered::Not) => {}
+        Ok(memory::Answered::Say(s)) => return s.into(),
+        Ok(memory::Answered::Decided(d)) => return decided(ops, &d),
+        Err(e) => return Err::<String, String>(format!("Couldn't read your answer: {e}")).into(),
+    }
+    if let Some(r) = crate::request::paths::plain(text, Surface::Telegram, ops) {
+        return r;
+    }
+    if let Some(hint) = super::classify::bare_command(text) {
+        return hint.into();
+    }
+    if let Err(why) = crate::instruct::telegram_may("ask") {
+        return Err::<String, String>(why).into();
+    }
+    let place = crate::request::Place { product: ops.context().current, ..Default::default() };
+    let mut answer = match ops.engine(text, &place) {
+        Ok(a) => a,
+        Err(e) => return Err::<String, String>(format!("Couldn't: {e}")).into(),
+    };
+    if let Err(e) = hold_asks(store, ops, text, &place, &mut answer, now) {
+        return Err::<String, String>(format!("Couldn't keep the questions for your answer: {e}")).into();
+    }
+    let body = answer.render();
+    for (who, said) in [(memory::Who::Founder, text), (memory::Who::Jazari, body.as_str())] {
+        if let Err(e) = memory::add_turn(store, who, said, now) {
+            eprintln!("[jazari] couldn't keep the chat's turn: {e}");
+        }
+    }
+    body.into()
+}
+
+/// Holds the action of each ask of the engine's answer, and opens the asks as numbered asks. An
+/// ask whose action the request layer refuses, or which misses a detail, is left out.
+fn hold_asks(store: &Store, ops: &dyn Ops, text: &str, place: &crate::request::Place, answer: &mut crate::control::Answer, now: f64) -> anyhow::Result<()> {
+    use crate::request::{self, Turn};
+    let remote = request::paths::Remote::new(ops, request::From::Telegram);
+    let req = request::Request { text: text.to_string(), from: request::From::Telegram, place: place.clone(), images: Vec::new() };
+    let mut kept = Vec::new();
+    let mut held = Vec::new();
+    for ask in std::mem::take(&mut answer.asks) {
+        let action = ask.propose.action.clone();
+        match request::by_key(&action, ask.propose.args.clone(), &req, &remote) {
+            Turn::Confirm { key, .. } => {
+                held.push(crate::control::memory::NewAsk { question: ask.question.clone(), action, args: ask.propose.args.clone(), held: Some(key) });
+                kept.push(ask);
+            }
+            Turn::Done { text, .. } => answer.ran(&action, &text),
+            other => {
+                // A question for a missing detail leaves a draft, which must not take the next
+                // message.
+                let _ = request::Env::set_draft(&remote, None);
+                answer.dropped.push(format!("{action}: {other:?}"));
+            }
+        }
+    }
+    answer.asks = kept;
+    crate::control::memory::open(store, &held, now)?;
+    Ok(())
+}
+
+/// Runs or declines the held action of each answered ask, and says what came of each one.
+fn decided(ops: &dyn Ops, decisions: &[crate::control::memory::Decision]) -> commands::Reply {
+    let mut lines = Vec::new();
+    let mut failed = 0;
+    for d in decisions {
+        let r: commands::Reply = match (&d.ask.held, d.yes) {
+            (Some(key), true) => match ops.take(key) {
+                Ok(Some(h)) => crate::request::paths::confirmed(&h.text, Surface::Telegram, ops, None),
+                _ => "That choice is too old or was already used. Ask again.".to_string().into(),
+            },
+            (Some(key), false) => {
+                let _ = ops.take(key);
+                "OK. Nothing was done.".to_string().into()
+            }
+            (None, true) => "Done.".to_string().into(),
+            (None, false) => "OK. Nothing was done.".to_string().into(),
+        };
+        failed += usize::from(r.failed);
+        lines.push(format!("{}. {}", d.ask.number, r.text.trim()));
+    }
+    commands::Reply { text: lines.join("\n"), buttons: Vec::new(), failed: !decisions.is_empty() && failed == decisions.len() }
+}
+
+// ---------- notes ----------
+
+/// The store key of the last build event that the bridge read for notes.
+const NOTES_AFTER: &str = "telegram:notes-after";
+
+/// Sends the notes that need the founder's decision ([`notes::pushes`]). The bridge reads the
+/// build events from where it stopped. At its first start, it starts at the newest event, so old
+/// events send nothing.
+fn push_notes<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, notes: &mut Option<notes::Notes>, now: f64) -> anyhow::Result<usize> {
+    let n = match notes {
+        Some(n) => n,
+        None => {
+            let after = match store.get(NOTES_AFTER)?.and_then(|s| s.parse().ok()) {
+                Some(id) => id,
+                None => super::feed::last_id(store)?,
+            };
+            notes.insert(notes::Notes::after(after))
+        }
+    };
+    let (events, waits) = notes::read(store, n.read())?;
+    n.take(&events, &|t| waits.contains(&t));
+    let mut sent = 0;
+    for note in n.ready(now) {
+        // A task that waits for the founder reaches Telegram as its card from the outbox.
+        if !notes::pushes(&note) || note.kind == notes::Kind::Waits {
+            continue;
+        }
+        match bot.send(chat, &note.text()) { // push: a note that the founder must decide on (notes::pushes)
+            Ok(()) => sent += 1,
+            Err(e) => eprintln!("[jazari] couldn't send a note: {e}"),
+        }
+    }
+    store.put(NOTES_AFTER, &n.safe_after().to_string())?;
+    Ok(sent)
 }
 
 // ---------- confirming a request from a session ----------
@@ -656,7 +796,7 @@ fn send_outbox<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, now: f64) -
     ledger::close_answered(store)?;
     let mut sent = 0;
     for c in ledger::outbox(store, now)? {
-        if c.task.is_some() && !c.open {
+        if c.task.is_some() && !c.open || !notes::pushes(&notes::Note::card(c.task, now)) {
             ledger::card_dropped(store, c.id, now)?;
             continue;
         }
@@ -959,7 +1099,7 @@ fn catch_up<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, ops: &dyn Ops)
 /// 10 minutes. The card is the only message: answers and results are edits of it.
 pub fn focus_round<T: Transport>(bot: &Bot<T>, chat: i64, ops: &dyn Ops, now: f64) -> anyhow::Result<()> {
     let Some(mut r) = ops.focus() else { return Ok(()) };
-    if r.message.is_none() && r.live(now) {
+    if r.message.is_none() && r.live(now) && notes::pushes(&notes::Note::new(notes::Kind::CloseApps, "memory is high", now)) {
         r.message = Some(send_card(bot, chat, &r)?); // push: memory is high, and the founder decides which apps to close
         r.bot = Some(bot.account.clone());
         ops.save_focus(&r);
@@ -1054,6 +1194,7 @@ pub fn run<T: Transport>(resolve: Resolve<T>, active: &dyn Fn() -> String, dir: 
     println!("Listening for commands from the paired chat. Ctrl-C stops the bridge.");
     let mut failures = 0u32;
     let mut refused: Option<String> = None;
+    let mut notes: Option<notes::Notes> = None;
     loop {
         let want = active();
         if want != bot.account && refused.as_deref() != Some(want.as_str()) {
@@ -1089,6 +1230,9 @@ pub fn run<T: Transport>(resolve: Resolve<T>, active: &dyn Fn() -> String, dir: 
             && let Err(e) = send_outbox(&bot, chat, &store, crate::now())
         {
             eprintln!("[jazari] couldn't send the cards in the outbox: {e}");
+        }
+        if let Err(e) = push_notes(&bot, chat, &store, &mut notes, crate::now()) {
+            eprintln!("[jazari] couldn't send the notes: {e}");
         }
         // Edits that show what came of each message and each card, also when a card's task was
         // answered in another place.
@@ -1208,6 +1352,33 @@ mod tests {
         fn alive(&self, _: u32, _: u64) -> bool {
             true
         }
+        fn engine(&self, question: &str, _: &crate::request::Place) -> anyhow::Result<crate::control::Answer> {
+            ENGINE.with(|e| {
+                let mut e = e.borrow_mut();
+                e.asked.push(question.to_string());
+                Ok(crate::control::Answer::from_model(&e.answer, &crate::control::proposable(&crate::request::From::Telegram)))
+            })
+        }
+    }
+
+    /// The fake chat engine of this test thread: the model's answer that it gives, and the
+    /// questions that reached it.
+    #[derive(Default)]
+    struct FakeEngine {
+        answer: serde_json::Value,
+        asked: Vec<String>,
+    }
+
+    thread_local! {
+        static ENGINE: RefCell<FakeEngine> = RefCell::new(FakeEngine::default());
+    }
+
+    fn engine_answers(answer: serde_json::Value) {
+        ENGINE.with(|e| *e.borrow_mut() = FakeEngine { answer, asked: Vec::new() });
+    }
+
+    fn engine_asked() -> Vec<String> {
+        ENGINE.with(|e| e.borrow().asked.clone())
     }
 
     /// The RFC 6238 test secret, as the fake machine's authenticator secret.
@@ -1651,11 +1822,17 @@ mod tests {
         assert!(get("scope").contains("all_private_chats"));
     }
 
+    /// The engine's answer that proposes queuing "add gift cards" as an idea for shop.
+    fn idea_answer() -> serde_json::Value {
+        json!({"state": "This sounds like an idea for shop.", "cause": [], "asks": [
+            {"question": "Queue it as an idea for shop?", "propose": {"action": "idea", "args": {"product": "shop", "text": "add gift cards"}, "why": "a new feature"}}
+        ], "more": null})
+    }
+
     #[test]
-    fn a_plain_message_shows_typing_and_its_reply_has_buttons() {
-        use crate::jazari::classify::{Kind, Verdict};
+    fn a_plain_message_shows_typing_and_the_chat_s_ask_waits_for_a_yes() {
         let ops = FakeOps { ctx: crate::jazari::commands::tests::ctx(&["shop"], Some("shop")), ..FakeOps::default() };
-        *ops.verdict.borrow_mut() = Some(Verdict { kind: Kind::Idea, answer: String::new(), task: None, product: None, action: None });
+        engine_answers(idea_answer());
         let fake = Fake::default();
         fake.replies.borrow_mut().push(json!([msg(1, 42, "private", "add gift cards")]));
         let bot = Bot::new(fake);
@@ -1663,10 +1840,70 @@ mod tests {
         serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
         let calls = bot.transport.calls.borrow();
         assert_eq!(calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["getUpdates", "sendChatAction", "sendMessage"]);
-        let (text, data) = card_of(&calls[2]);
-        assert_eq!(text, "M1 · message · held for 10 minutes until you choose\n\nQueue this as an idea for shop?");
-        assert_eq!(data, ["/confirm k1 idea", "/confirm k1 no"]);
-        assert!(!ops.log.borrow().iter().any(|l| l.starts_with("idea")), "nothing is queued before the tap");
+        let text = calls[2].1.iter().find(|(k, _)| k == "text").map(|(_, v)| v.clone()).unwrap_or_default();
+        assert!(!calls[2].1.iter().any(|(k, _)| k == "reply_markup"), "the asks are answered by typing, such as \"1 yes\"");
+        assert_eq!(text, "This sounds like an idea for shop.\nWaiting for your answer:\n1. Queue it as an idea for shop? (yes/no)\n   The text: \"add gift cards\"");
+        assert_eq!(engine_asked(), ["add gift cards"]);
+        assert!(!ops.log.borrow().iter().any(|l| l.starts_with("idea")), "nothing is queued before the yes");
+        let asks = crate::control::memory::open_asks(&store, crate::now()).unwrap();
+        assert_eq!(asks.iter().map(|a| (a.number, a.action.as_str())).collect::<Vec<_>>(), [(1, "idea")]);
+        assert!(asks[0].held.is_some(), "the action waits in the request layer");
+    }
+
+    #[test]
+    fn one_yes_runs_the_held_action_with_no_model_call() {
+        let store = Store::memory();
+        let ops = FakeOps { ctx: crate::jazari::commands::tests::ctx(&["shop"], Some("shop")), ..FakeOps::default() };
+        engine_answers(idea_answer());
+        let bot = Bot::new(Fake::default());
+        bot.transport.replies.borrow_mut().extend([json!([own(1, 300, "add gift cards")]), json!({"message_id": 900})]);
+        serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
+        bot.transport.replies.borrow_mut().extend([json!([own(2, 301, "1 yes")]), json!({"message_id": 901})]);
+        serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
+        assert_eq!(engine_asked(), ["add gift cards"], "the answer reached no model");
+        assert!(ops.log.borrow().iter().any(|l| l == "idea shop add gift cards"), "{:?}", ops.log.borrow());
+        assert!(crate::control::memory::open_asks(&store, crate::now()).unwrap().is_empty(), "the ask is closed");
+        // The same answer again finds no open ask, so it goes on as a new message.
+        bot.transport.replies.borrow_mut().extend([json!([own(3, 302, "1 yes")]), json!({"message_id": 902})]);
+        serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
+        assert_eq!(ops.log.borrow().iter().filter(|l| l.starts_with("idea")).count(), 1, "the idea is queued once");
+    }
+
+    #[test]
+    fn a_no_declines_and_an_ask_for_the_computer_is_refused() {
+        let store = Store::memory();
+        let ops = FakeOps { ctx: crate::jazari::commands::tests::ctx(&["shop"], Some("shop")), ..FakeOps::default() };
+        engine_answers(idea_answer());
+        let bot = Bot::new(Fake::default());
+        bot.transport.replies.borrow_mut().extend([json!([own(1, 300, "add gift cards")]), json!({"message_id": 900})]);
+        serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
+        bot.transport.replies.borrow_mut().extend([json!([own(2, 301, "no")]), json!({"message_id": 901})]);
+        serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
+        assert!(texts(&bot)[1].ends_with("1. OK. Nothing was done."), "{:?}", texts(&bot));
+        assert!(!ops.log.borrow().iter().any(|l| l.starts_with("idea")));
+        // An ask that the computer opened about a normal session: Telegram can't answer it.
+        let session = crate::control::memory::NewAsk { question: "Tell the login session to run the tests?".into(), action: "session.message".into(), args: Default::default(), held: Some("k9".into()) };
+        crate::control::memory::open(&store, &[session], crate::now()).unwrap();
+        bot.transport.replies.borrow_mut().extend([json!([own(3, 302, "yes")]), json!({"message_id": 902})]);
+        serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
+        assert_eq!(texts(&bot)[2], "Answer this at the computer.");
+        assert_eq!(crate::control::memory::open_asks(&store, crate::now()).unwrap().len(), 1, "the ask stays open for the computer");
+        assert_eq!(engine_asked(), ["add gift cards"]);
+    }
+
+    #[test]
+    fn the_engine_never_proposes_from_telegram_what_telegram_can_t_do() {
+        let store = Store::memory();
+        let ops = FakeOps { ctx: crate::jazari::commands::tests::ctx(&["shop"], Some("shop")), ..FakeOps::default() };
+        engine_answers(json!({"state": "Two sessions wait.", "asks": [
+            {"question": "Stop the login session?", "propose": {"action": "session.stop", "args": {"session": "1fe6aa00"}, "why": "x"}},
+            {"question": "Cancel #4?", "propose": {"action": "cancel", "args": {"task": 4}, "why": "x"}}
+        ]}));
+        let bot = Bot::new(Fake::default());
+        bot.transport.replies.borrow_mut().extend([json!([own(1, 300, "what is going on?")]), json!({"message_id": 900})]);
+        serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
+        assert_eq!(texts(&bot), ["Two sessions wait."], "both asks were dropped");
+        assert!(crate::control::memory::open_asks(&store, crate::now()).unwrap().is_empty());
     }
 
     fn own(id: i64, message_id: i64, text: &str) -> serde_json::Value {
@@ -1702,19 +1939,40 @@ mod tests {
     fn a_plain_message_gets_a_chat_reply_without_the_status_line() {
         let store = Store::memory();
         let ops = FakeOps::default();
-        *ops.verdict.borrow_mut() = Some(crate::jazari::classify::Verdict {
-            kind: crate::jazari::classify::Kind::Chat,
-            answer: "OK. The team goes on with the other queued tasks.".into(),
-            task: None,
-            product: None,
-            action: None,
-        });
+        engine_answers(json!({"state": "OK. The team goes on with the other queued tasks."}));
         let bot = Bot::new(Fake::default());
         bot.transport.replies.borrow_mut().extend([json!([own(20, 300, "I'll allow github tomorrow, continue with other tasks")]), json!({"message_id": 900})]);
         serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
         assert_eq!(texts(&bot), ["OK. The team goes on with the other queued tasks."]);
         let m = ledger::message(&store, 1).unwrap().unwrap();
         assert_eq!((m.status.as_str(), m.detail.as_str()), ("result", REPLIED), "the ledger still records it");
+        let thread = crate::control::memory::conversation(&store).unwrap();
+        assert!(thread.contains("continue with other tasks") && thread.contains("The team goes on"), "the chat keeps both turns: {thread}");
+    }
+
+    #[test]
+    fn only_notes_that_need_a_decision_reach_telegram() {
+        let store = Store::memory();
+        let bot = Bot::new(Fake::default());
+        let mut notes = None;
+        let add = |kind: &str, task: Option<i64>, detail: &str, data: serde_json::Value| crate::jazari::feed::add(&store, kind, Some("shop"), task, detail, &data, 100.0).unwrap();
+        // An event from before the first start sends nothing.
+        add(notes::AUTO_STOPPED, Some(1), "old", json!({}));
+        assert_eq!(push_notes(&bot, 42, &store, &mut notes, 0.0).unwrap(), 0);
+        add("task.failed", Some(2), "Ship", json!({"to": "failed"}));
+        add(notes::AUTO_STOPPED, Some(3), "#3: the auto fixes failed twice, so I stopped. Look at it?", json!({}));
+        add(notes::PAUSED, None, "The supervisor waits for the 5-hour cap.", json!({"reason": "the 5-hour cap", "cap_only": false}));
+        add(notes::PAUSED, None, "Only a higher cap ends the wait.", json!({"reason": "the 7-day cap", "cap_only": true}));
+        add(notes::SESSION_REQUEST, None, "A session asks to approve #16.", json!({"session": "1fe6aa00"}));
+        add(notes::USAGE_RISING, None, "jazari used 80% of the 5-hour cap.", json!({"window": "14:00"}));
+        assert_eq!(push_notes(&bot, 42, &store, &mut notes, 120.0).unwrap(), 0, "the notes wait 60 seconds for more events");
+        assert_eq!(push_notes(&bot, 42, &store, &mut notes, 200.0).unwrap(), 2);
+        let sent = texts(&bot);
+        assert!(sent[0].ends_with("#3: the auto fixes failed twice, so I stopped. Look at it?") && sent[1].ends_with("Only a higher cap ends the wait."), "{sent:?}");
+        // A restart reads on from where the bridge stopped.
+        let mut fresh = None;
+        assert_eq!(push_notes(&bot, 42, &store, &mut fresh, 300.0).unwrap(), 0);
+        assert_eq!(texts(&bot).len(), 2);
     }
 
     #[test]
@@ -2017,21 +2275,19 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_message_goes_on_with_a_recent_discussion_and_is_sorted_otherwise() {
-        use crate::jazari::classify::{Kind, Verdict};
+    fn a_plain_message_goes_on_with_a_recent_discussion_and_goes_to_the_chat_otherwise() {
         let store = Store::memory();
         let (t, _) = asked(&store);
         let ops = FakeOps { ctx: crate::jazari::commands::tests::ctx(&["shop"], Some("shop")), ..FakeOps::default() };
-        *ops.verdict.borrow_mut() = Some(Verdict { kind: Kind::Feedback, answer: String::new(), task: None, product: None, action: None });
+        engine_answers(json!({"state": "Noted."}));
         let bot = Bot::new(Chat::default());
-        // No discussion: the model sorts it, as before.
+        // No discussion: the chat engine answers it.
         send_round(&bot, &ops, &store, json!([own(1, 10, "shorter replies please")]));
-        assert!(ops.log.borrow()[0].starts_with("sort shorter replies please"), "{:?}", ops.log.borrow());
+        assert_eq!(engine_asked(), ["shorter replies please"]);
         // A discussion used 40 minutes ago is too old to follow.
         let d = crate::jazari::discuss::start(&store, "shop", Some(t), crate::now() - 2400.0).unwrap();
-        ops.log.borrow_mut().clear();
         send_round(&bot, &ops, &store, json!([own(2, 20, "and the colours?")]));
-        assert!(ops.log.borrow()[0].starts_with("sort "), "{:?}", ops.log.borrow());
+        assert_eq!(engine_asked(), ["shorter replies please", "and the colours?"]);
         // Used now: the message goes into it, and the reply says which one.
         store.touch_discussion(d, None, crate::now()).unwrap();
         ops.log.borrow_mut().clear();
@@ -2046,10 +2302,12 @@ mod tests {
         assert!(text.contains(&format!("💬 #{t} · Rust\n\n[shop] Stripe is cheaper.")), "{text}");
         let markup = get(&sent[0], "reply_markup");
         assert!(markup.contains("/answer 39 Stripe") && markup.contains("\"callback_data\":\"/done\""), "{markup}");
+        assert_eq!(engine_asked().len(), 2, "the discussion's message is not the chat's");
         // A bare command word still gets its hint, not the discussion.
         ops.log.borrow_mut().clear();
         send_round(&bot, &ops, &store, json!([own(4, 40, "status")]));
         assert!(ops.log.borrow().is_empty());
+        assert_eq!(engine_asked().len(), 2);
     }
 
     #[test]
