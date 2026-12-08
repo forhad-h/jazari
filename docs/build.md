@@ -68,8 +68,9 @@ A product name that does not exist gets the list of products, for example:
 **What to run next.** After a command that starts work, jazari names the next command, for example
 `Next: jazari build tasks shows the queue.` The supervisor starts the tasks. If it is not running,
 `status`, `new`, `idea`, `task`, `job` and `retry` say so. To start it, run `jazari build supervisor`.
-To start it at login, run `jazari build service install supervisor`. `S` in the Build view also starts
-and stops it. See "Starting the supervisor from the Build view".
+To start it at login, run `jazari build service install supervisor`. On the jazari build row of the
+dashboard, `/supervisor start` and `/supervisor stop` also start and stop it. See "Starting the
+supervisor from the Build view".
 Running `jazari build service install supervisor` again is safe. If the service is loaded, jazari unloads it,
 waits until it has exited (up to 150 seconds, because it finishes its task first), and loads the new one. If it
 can't load it, jazari removes the service file, says that no supervisor runs, and names the command to try
@@ -104,7 +105,7 @@ jazari build · shop (normal) · supervisor running · #42 qa-engineer: Test the
   Telegram. You type the number of a choice, such as `1` for "Queue it".
 - The shell asks for Touch ID or the Mac password first.
   It applies to an answer, an approval, an accepted proposal, new work, `/retry`, `/resume_task` and `/close`. The Build view in the dashboard does the same.
-  It asks for its keys and for its command line. A deny, `/cancel`, `/top` and `/pause_task` need no check.
+  It asks for its `/` commands. A deny, `/cancel`, `/top` and `/pause_task` need no check.
   On a computer that can't ask for Touch ID or the password, an answer is sent without the check,
   and the actions log (`jazari watch actions`) records it. An approval and new work are still refused there.
 - `/quit` or Ctrl-D leaves after the running task finishes. Press Ctrl-D again to stop at once: the
@@ -325,7 +326,7 @@ Use `jazari build new <name> <idea> --autonomous`, `jazari build mode <product> 
 It works in any mode. Without a product, it uses the current product. For example, `/job red-team` starts a
 red-team attack on the current product. jazari then counts the job as run, so the schedule does not queue it
 again before its next interval. `/job` alone lists the jobs: `bugs`, `dependencies`, `red-team`, `ux`,
-`performance`, `docs` and `next`. It works in the build shell, in the Build view's command line and in
+`performance`, `docs` and `next`. It works in the build shell, on the jazari build row of the dashboard and in
 Telegram. In the shell and the Build view, it asks for Touch ID or the Mac password, like `/task`. On the
 command line, use `jazari build job <job> [product]`.
 
@@ -339,8 +340,8 @@ command line, use `jazari build job <job> [product]`.
 5. how to reply.
 
 The Build view shows a question and an approval the same way, in the task's details. The full question, the
-worker's summary and the brief stay hidden until you press `i` or `→`. The full log is always in the task's brief.
-In the Build view, `1`–`4` pick a choice and `a` types your own answer. To close the task, type `/cancel <task>`.
+worker's summary and the brief stay hidden until you open the task's details with `enter` on an empty field. The full log is always in the task's brief.
+In the Build view, type `/answer <task> <text>` to answer, `/approve <task>` to approve and `/deny <task>` to deny. To close the task, type `/cancel <task>`.
 A task that waits for you stays paused until you answer.
 
 When a task keeps failing and the egress proxy refused a host that is not in `team/EGRESS` yet, the first
@@ -984,8 +985,8 @@ jazari understands it like this:
    the command itself. Requests that only read, such as `/status` and `/tasks`, run at once. A
    command that you typed exactly, such as `/pause 2h` or `cancel task 12`, runs at once too,
    unless the command asks for Touch ID. At your computer, a second y/n would add no safety,
-   because a program that can type into the dashboard can also type the y. A single key, such as
-   `ctrl+x` or `S`, still asks y/n first, because one key is easy to press by mistake. In
+   because a program that can type into the dashboard can also type the y. A `/` command of the
+   dashboard that stops something, such as `/stop` or `/supervisor stop`, still asks y/n first. In
    Telegram, a stop or a cancel always asks first.
 
 Three requests ask for the strongest confirmation:
@@ -1053,8 +1054,8 @@ jazari build thread task:14 [--open]                 # whether a thread is halte
 
 **Your own step.** A high-risk instruction asks for Touch ID or the password at once, in the
 command's own process. jazari shows at most one such dialog per session every 2 minutes. A second
-request from the same session in that time waits for you in the Build view, where `y` confirms it
-with Touch ID. On a computer without that dialog, the request waits for you for 15 minutes:
+request from the same session in that time waits for you in the From sessions part of the Build
+view. On a computer without that dialog, the request waits for you for 15 minutes:
 
 - At the computer: `jazari build inbox` in your terminal lists the waiting requests.
   `jazari build confirm <id>` confirms one with the current code from your authenticator app.
@@ -1132,7 +1133,7 @@ jazari makes this text from the tables that its code runs on, so the names in it
 
 Two parts of jazari send the manifest to Claude:
 
-- The prompt and skill generator (`n` in the dashboard) gets the whole manifest in one case.
+- The prompt and skill generator (`/prompt` in the dashboard) gets the whole manifest in one case.
   Your idea, its name or your feedback must say "jazari", such as "a prompt about jazari's red-teaming".
   Then the draft uses the exact names, such as the `red-team` role and `/job red-team`.
   The generator does not ask you for them. Other ideas don't get the manifest.
@@ -1141,7 +1142,7 @@ Two parts of jazari send the manifest to Claude:
 
 ## Build view
 
-The request `build` in the dashboard's input field opens the Build view. It shows jazari's own work: products, tasks and the
+The jazari build row in the dashboard's sidebar is the Build view. The request `build` opens it too. It shows jazari's own work: products, tasks and the
 questions that workers ask you. Each product's team also shows in the session list. See
 "jazari's teams in the session list".
 
@@ -1173,44 +1174,44 @@ questions that workers ask you. Each product's team also shows in the session li
 - **Connections:** three rows under Now. They show what jazari is connected to. See "Connections".
 - **Status line:** whether the supervisor runs, and the 5-hour and 7-day usage.
 
-The input field at the bottom has the label "build ›". Type a request there, such as `pause task 4`
-or `approve 14`: the selected product and task come first. `↑↓` select while you type, and `enter`
-with an empty field opens the selected task's details. `esc` with an empty field gives the view its
-keys:
+The dashboard has no single-letter keys, so the Build view has none either. The input field at the
+bottom has the label "build ›". Type a request there, such as `pause task 4` or `approve 14`: the
+selected product and task come first. Type `/` to see the commands of the row. Plain text goes to
+jazari's chat. These keys work with an empty field:
 
-- `S` start the supervisor when it is stopped, or stop it when it runs. It goes through the same
-  confirmation as the request: starting asks for Touch ID. Stopping asks for Touch ID while tasks
-  wait in the queue, or for the code from your authenticator app on a computer without Touch ID.
-  With no task in the queue, stopping asks y/n.
-- `↑↓`/`jk` select.
-- `tab` switch between Needs you, Products and Tasks, and From sessions while a request waits there.
-- `enter` task details.
-- `a` type an answer.
-- `1`–`4` pick an offered option.
-- `y` approve. In From sessions, `y` confirms the selected request: with Touch ID, or with the code
-  from your authenticator app on a computer without Touch ID. Then its command runs.
-- `n` deny. `d` also denies in this release. In From sessions, `n` refuses the selected request.
-- `/` open the command line.
-- `c` discuss the selected task. `C` discuss the selected product.
-- `L` open the Connections box.
-- `esc` or `q` close the box or the details. In the lists, `esc` and `q` go back to the
-  session list.
-- `:` goes back to typing in the input field.
+- `↑↓` select a row in the lists.
+- `tab` switches between Needs you, Products and Tasks, and From sessions while a request waits there.
+- `enter` opens the selected task's details.
+- `alt+↑↓` move to the previous or the next row of the sidebar.
+- `esc` clears the field. With an empty field, it closes an open box or the details.
 
-The task details use the same keys as session details in the dashboard. `↑↓`/`jk` select the
-previous or next task, and the details follow it. `J`/`K` scroll the details, `g`/`G` jump to the top
-or the bottom, and `pgup`/`pgdn` scroll a page. While you type in the command line or the answer box, `shift+↑↓` scrolls the details. The bottom border shows which lines you see. `esc` or
-`q` goes back to the list. `enter` does nothing in the details. The details stay on their task when the lists reload, and so does the
+These commands run the actions of the Build view. Each one is a build command, so it also works in
+the build shell and in Telegram. The exception is `/supervisor`, which works only here:
+
+| Command | What it does |
+|---|---|
+| `/supervisor start` | starts the supervisor. It asks for Touch ID first |
+| `/supervisor stop` | stops the supervisor. While tasks wait in the queue, it asks for Touch ID. On a computer without Touch ID, it asks for the code from your authenticator app. With no task in the queue, it asks y/n |
+| `/answer <task> <text>` | answers the question of a task |
+| `/approve <task>` | approves a deploy, a spend or a contact |
+| `/deny <task>` | denies it |
+| `/discuss [product\|#task] [text]` | opens the discussion about a task or a product (see "Chat view") |
+| `/use <product>` | chooses the product that commands use when you name none |
+
+Every other build command works the same way, for example `/status`, `/tasks`, `/idea`, `/task`,
+`/new`, `/mode`, `/feedback`, `/messages` and `/help`. `/help` lists them all.
+
+In the task details, `↑↓` select the previous or the next task, and the details follow it. `enter`
+does nothing in the details. The details stay on their task when the lists reload, and so does the
 selection.
 
-`1`–`4` picks an option with one key, and then Touch ID confirms it. `y` and `n` ask first: `y`
-confirms, and any other key cancels. Every write that approves or speaks for you asks for Touch ID
-or your Mac password first. A deny needs no check. On Linux, the check is the desktop's password
+Every write that approves or speaks for you asks for Touch ID or your Mac password first. A deny
+needs no check. On Linux, the check is the desktop's password
 dialog (polkit, opened through `pkexec`). It asks for the password of an administrator, which is
 your own password when you are in the `sudo` group, or a fingerprint where the system offers one. A
 Claude Code session can type into the dashboard, but it can't answer this dialog. On a computer
-that can't ask (Windows, or Linux without a desktop, for example over SSH), the Build view refuses approvals. It still sends answers and picked options, and it
-records them in the actions log. Its command line refuses the other commands that need the check,
+that can't ask (Windows, or Linux without a desktop, for example over SSH), the Build view refuses approvals. It still sends answers, and it
+records them in the actions log. The Build view refuses the other commands that need the check,
 such as `/new`, `/idea` and `/task`. Use `jazari build ...` in a terminal for them.
 
 **Connections.** jazari works in the background, so the Build view shows what it is connected to.
@@ -1221,7 +1222,7 @@ Three rows under the Now line each have a mark, `required` or `optional`, and a 
 |---|---|---|---|
 | Claude Code | required | a saved token is not skipped and has its secret stored | `claude setup-token`, then `jazari build claude add <name>` |
 | Telegram | optional | the bot in use has its token stored and a paired chat | `jazari build telegram add <name>`, then `jazari build telegram pair` |
-| Background | required | the supervisor runs | `S`, or `jazari build service install supervisor` |
+| Background | required | the supervisor runs | `/supervisor start`, or `jazari build service install supervisor` |
 | Docker | required | `docker version` gets an answer from the Docker engine | install Docker, start it, or add yourself to the `docker` group |
 
 - **Claude Code.** A task runs on a saved Claude token. Without one, no task starts. The row
@@ -1239,34 +1240,34 @@ Three rows under the Now line each have a mark, `required` or `optional`, and a 
   task starts. The row says whether Docker is not installed, is not running, or does not let
   jazari use it. When Docker works, the row shows the version of the Docker engine.
 
-`L` opens the Connections box over Needs you and the panes. The box lists every saved token and
-bot with its state, and the fix for each problem. It also shows these facts:
+`jazari build connections` lists every saved token and bot with its state, and the fix for each
+problem. It also shows these facts:
 
 - where jazari keeps its data, and whether `JAZARI_HOME` sets that folder
 - where the secrets live
 - how many of Claude Code's hook events have a jazari hook in `~/.claude/settings.json`
 - the supervisor's log path
 
-The box changes no setting. `↑↓`/`jk` scroll one line, `J`/`K` 3 lines, `g`/`G` jump to the top or the bottom, and `pgup`/`pgdn` scroll a page. `r` reads again. `S` starts or stops
-the supervisor. `L`, `q` or `esc` close the box. A screen with fewer than 22 rows shows one row
+The command changes no setting. A screen with fewer than 22 rows shows one row
 with all the states instead of one row for each.
 
 jazari reads the secret store and the service manager on its own thread. It reads every 20
 seconds, and again each time the supervisor starts or stops. So the screen never waits for them.
 
-`jazari build connections` prints the same facts, and `--format json` prints them for tools. It
-changes nothing. Its `ready` field is true only when every required row is OK.
+`jazari build connections --format json` prints the facts for tools. Its `ready` field is true only
+when every required row is OK.
 
 **Starting the supervisor from the Build view.** When the supervisor is stopped, the Now line says
-`Press S to start it`, and `S` is the first key in the footer.
+that no task starts and how to start the supervisor. Type `/supervisor start`.
 
-- `S` asks for Touch ID or the Mac password first. If you cancel the check, nothing starts.
-- The supervisor also takes your messages from the paired Telegram chat. So `S` starts all of
-  jazari's work, the tasks and Telegram in both directions, and `S` again stops all of it.
-- On macOS and on Linux with systemd, `S` installs the supervisor's background service, the same as
-  `jazari build service install supervisor`: a LaunchAgent on macOS, a systemd user unit on Linux.
+- `/supervisor start` asks for Touch ID or the Mac password first. If you cancel the check, nothing starts.
+- The supervisor also takes your messages from the paired Telegram chat. So `/supervisor start`
+  starts all of jazari's work, the tasks and Telegram in both directions, and `/supervisor stop`
+  stops all of it.
+- On macOS and on Linux with systemd, `/supervisor start` installs the supervisor's background
+  service. This is the same as `jazari build service install supervisor`: a LaunchAgent on macOS, a systemd user unit on Linux.
   So the supervisor keeps running after the dashboard closes, and it starts again at login. On
-  other systems, `S` starts `jazari build supervisor` in the background. The output goes to
+  other systems, `/supervisor start` starts `jazari build supervisor` in the background. The output goes to
   `logs/supervisor.log` in jazari's data folder.
 - A computer that can't ask (Windows, or Linux without a desktop) starts nothing. The status line gives the
   command to run in a terminal instead: `jazari build supervisor`.
@@ -1276,52 +1277,45 @@ changes nothing. Its `ready` field is true only when every required row is OK.
   the last line of its log and the log's path. On macOS the background service is then removed, so
   launchd does not start it again every minute.
 
-When the supervisor runs, `S` stops it. It asks first, for example
-`Stop the supervisor? Task #42 finishes first, and no new task starts. y stops it, any other key keeps it`.
-A stop needs no Touch ID. The supervisor finishes the task that runs, and then it exits. Until then,
+When the supervisor runs, `/supervisor stop` stops it. It asks first, for example
+`Stop the supervisor? Task #42 finishes first, and no new task starts.` Type `1` or `y` to stop it,
+and `2`, `n` or `esc` to keep it running. A stop needs no Touch ID. The supervisor finishes the task that runs, and then it exits. Until then,
 the title says `supervisor stopping…`. When the supervisor runs as the macOS background service, the
 stop also removes the service, so it does not start again at login. A supervisor that you started in
 a terminal gets the same signal as Ctrl-C.
 
-**Command line.** `/` opens a command line at the bottom of the view. It runs the same commands as
-the build shell (`jazari build`) and Telegram. Examples are `/idea`, `/task`, `/new`, `/mode`,
-`/feedback`, `/messages`, `/status` and `/help`.
+**Commands.** Type `/` in the input field on the jazari build row. A menu lists every build command
+and `/supervisor`. The commands are the same as in the build shell (`jazari build`) and Telegram.
+Examples are `/idea`, `/task`, `/new`, `/mode`, `/feedback`, `/messages`, `/status` and `/help`.
 
-- The prompt shows the product that is selected when the line opens: the selected task's product,
-  or the selected product. For example `[shop] /`. A command on this line that names no product
-  uses this product. The view does not change the current product. Only `/use <product>` changes
-  it.
-- When the selected task has a question, the line starts with `/answer <task> `.
-- `enter` runs the line, `esc` closes it, and `↑`/`↓` bring back the lines that you ran before. The
-  view keeps these lines only until it closes.
-- A short reply shows in the status line. A long reply, such as the reply to `/help` or
-  `/messages`, opens a box over the panes. `↑↓`/`jk` scroll one line, `J`/`K` 3 lines, `g`/`G` jump to the top or the bottom, `pgup`/`pgdn` scroll a page, and `esc`
-  closes it. When a reply offers choices, such as "Queue it" for a normal message, `1`–`9` picks one.
-  While the box is open, `a`, `y`, `d` and the digits do not act on the task behind it.
+- A command that names no product uses the selected product: the selected task's product, or the
+  selected product. For example, `/task Add gift cards` queues the task for that product. The view
+  does not change the current product. Only `/use <product>` changes it.
+- `enter` runs the line, and `esc` clears it. `ctrl+p` and `ctrl+n` bring back the lines that you
+  ran before.
+- A reply shows in the strip over the field. When a reply offers choices, such as "Queue it" for a
+  normal message, type the number of a choice to pick it.
 - jazari sorts a normal message without `/` as in Telegram. The sorting can take up to 30 seconds,
-  and you can go on using the view in that time. `esc` still leaves the view while a
-  command runs. The command keeps running, and the reply shows when you open the Build view again.
+  and you can go on using the view in that time. A command keeps running if you leave the
+  view. Its reply shows when you open the Build view again.
 - Some commands ask for Touch ID or the Mac password in the shell, and they ask for it here too.
   These are answers, approvals, accepted proposals, new products, ideas, tasks, `/retry`, `/mode`,
   `/autoanswer` and `/ci`. Without
-  Touch ID, the view refuses them with the same message as the keys.
-- When a command fails, the line that you typed comes back in the command line.
-  You can then change it. When the failed command was a choice, the choices stay, so the same number picks it
-  again. The view uses the same code as the `jazari build` commands, and it sends
-nothing to Telegram. When build questions wait, the session list's footer shows their count next
-to `build`.
+  Touch ID, the view refuses them.
+- The view uses the same code as the `jazari build` commands, and it sends
+  nothing to Telegram. When build questions wait, the session list's footer shows their count next
+  to `build`.
 
 **Requests in plain English.** The input field at the bottom takes the same requests in your own
 words, and so does the input field of every other window. You do not need to know the command.
 See "Requests in plain English".
 
 **Chat view.** The chat view shows one discussion (see "Discussions") over the whole Build view.
-You can open it in three ways:
+You open it with `/discuss`:
 
-- `c` opens the discussion about the selected task, in Needs you, in Tasks or in the details.
-- `C` opens the discussion about the whole product, from anywhere in the Build view.
-- `/discuss` in the command line opens it too. `/discuss #24 why?` opens the discussion about task
-  24 and sends "why?" as the first message.
+- `/discuss #24 why?` opens the discussion about task 24 and sends "why?" as the first message.
+- `/discuss shop` opens the discussion about the whole product `shop`.
+- `/discuss` alone opens the discussion about the current product.
 
 The title says what the discussion is about. Two examples are `💬 #24 · Fix the login · blocked:
 waits for your answer` and `💬 shop · project`. Your turns are on the right, and jazari's replies are on
@@ -1333,13 +1327,13 @@ type your next message. You send the next message after the reply is in.
 
 When jazari offers ways to settle, they show as numbered buttons under its last reply.
 `alt+1`–`3` picks one. `ctrl+1`–`3` also picks one in a terminal that sends these keys. A button runs
-its command in the same way as the command line. So an answer, an idea or a task asks for Touch ID
+its command in the same way as a typed command. So an answer, an idea or a task asks for Touch ID
 or the Mac password first. After the command works, the view shows "Settled: …", and jazari marks
 the discussion as settled.
 
 Letters, digits and `?` always go into the input box, also when the box is empty. So a message can
 start with any character, and a digit alone never settles anything. A line in the box that starts
-with `/` runs as a command, in the same way as the command line.
+with `/` runs as a command, in the same way as a command on the jazari build row.
 
 Keys of the chat view (the footer shows all of them):
 
@@ -1358,7 +1352,7 @@ The session list has two groups. The sessions that you started come first, under
 `Your sessions`. jazari's work comes after them, under `jazari`, with one row for each product
 in jazari's build store. Each group's header shows how many rows it has and how many of them are
 active, for example `Your sessions · 5 · 1 active`. Inside each group, the list uses the sort
-column that you chose with `s`. A group with no rows has no header.
+column that you chose with `/sort`. A group with no rows has no header.
 
 A product's row is its team, for example `shop team`. The project is the product. The row stays
 in the list while the product is in the store. The row also stays when no worker ran for days. So the row
@@ -1378,7 +1372,7 @@ After the name, the row shows in grey how many tasks are queued and blocked. CON
 and TOKENS come from the run that the row shows. This run is the newest run that works now. If no
 run works, it is the newest run that waits for you. When the team has no such run, these columns are empty.
 
-`enter` opens the team's details. A separate Roles box shows:
+`/details` opens the team's details. A separate Roles box shows:
 
 - each role that ran or runs now, with `ACTIVE` or `IDLE`
 - its current task or its last task, with that task's status
@@ -1390,28 +1384,26 @@ the details of the selected event.
 
 The Build view (the request `build`) shows every task.
 
-`w` hides the team rows, and `w` again shows them. While they are hidden, the `jazari` header
-stays in the list with its counts. `↑↓` then moves only through your own sessions.
+The request `hide jazari` on jazari watch hides the team rows, and `show jazari` shows them again.
+While they are hidden, the `jazari` header stays in the list with its counts. `↑↓` then moves only through your own sessions.
 
 A worker runs `claude -p` in the product's container, so its transcript stays in the container.
 For this reason, `jazari build supervisor` saves the output of each run on your computer, in
 `~/.jazari/build/sessions/<product>/task-<id>-<session>.jsonl`. The dashboard reads this file
 as the run's transcript. So the team's details show the history and the tokens of its run, and
-`o` shows the run's last reply. When a new run of the product starts, jazari removes the files
+`/reply` shows the run's last reply. When a new run of the product starts, jazari removes the files
 that are older than 30 days.
 
-A worker can't take a message while it runs, so the keys do different things on a team row:
+A worker can't take a message while it runs, so the commands do different things on a team row:
 
-- `r` opens the Build view on the team's oldest question or approval. You answer it there, with
-  the same Touch ID or password check as everywhere else.
-- `x` (and `X`) stops the run that works now. jazari restarts the product's container, which
+- `/answer` opens the Build view on the team's oldest question or approval. You answer it there,
+  with the same Touch ID or password check as everywhere else.
+- `/stop` stops the run that works now. jazari restarts the product's container, which
   ends the run at once. The task then waits for your reply, so jazari does not run it again until
-  you answer. `x` works only while Claude works on the task. After the run's result, jazari checks
-  the work, and that step can't be stopped. While one stop is in progress, `x` waits for it. When
-  no worker of the team runs, `x` says so.
-- `o` and `y` act on the run that the row shows. `o` shows its last reply, and `y` copies its name
-  and id.
-- `t` says that a worker takes no messages.
+  you answer. `/stop` works only while Claude works on the task. After the run's result, jazari checks
+  the work, and that step can't be stopped. While one stop is in progress, `/stop` waits. When
+  no worker of the team runs, `/stop` says so.
+- `/reply` shows the last reply of the run that the row shows.
 
 A worker's question does not play the dashboard's alert sound. It reaches you through the count
 next to `build` in the session list's footer and through Telegram, while the supervisor runs.
