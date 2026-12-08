@@ -3,6 +3,10 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- A worker's option keeps up to 400 characters, so jazari can answer a routine question that has a long option
+
 ## 1.2.5 - 2026-12-08
 
 - `tab` on an empty field goes to the next question or approval that waits for you, oldest first
