@@ -16,6 +16,7 @@ mod card;
 mod cards;
 mod carry;
 mod channel;
+mod chats;
 mod clean;
 mod clean_judge;
 mod clean_view;

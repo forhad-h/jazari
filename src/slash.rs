@@ -40,8 +40,10 @@ pub enum Run {
     Connections,
     /// The `attention` setting: `tint`, `frame` or `off`.
     Attention,
-    /// Clear the row's conversation.
+    /// Start a new conversation. The old one is saved, and `/resume` loads it back.
     Clear,
+    /// List the earlier conversations, or load one back: the argument is its number in the list.
+    Resume,
     Quit,
 }
 
@@ -101,7 +103,10 @@ const TEAM: &[Cmd] = &[
 const SUPERVISOR: Cmd = c("supervisor", "start|stop", "start or stop the supervisor", Run::Supervisor);
 const CONNECTIONS: Cmd = c("connections", "", "what jazari is connected to: Telegram, the supervisor, the services", Run::Connections);
 const HELP: Cmd = c("help", "", "how jazari works, or ask a question", Run::Action("help"));
-const CLEAR: Cmd = c("clear", "", "clear this conversation", Run::Clear);
+const CLEAR: Cmd = c("clear", "", "start a new conversation; the old one is kept", Run::Clear);
+const RESUME: Cmd = c("resume", "[number]", "list earlier conversations, or load one back", Run::Resume);
+/// `/resume` on jazari build, where `/resume` starts tasks again after `/pause`.
+const CHATS: Cmd = c("chats", "[number]", "list earlier conversations, or load one back", Run::Resume);
 const QUIT: Cmd = c("quit", "", "quit the dashboard", Run::Quit);
 
 /// The build commands, as the build shell knows them, without `help` and `quit`.
@@ -136,6 +141,7 @@ pub fn commands(kind: Kind) -> Vec<Cmd> {
     all.push(HELP);
     if matches!(kind, Kind::Watch | Kind::Build) {
         all.push(CLEAR);
+        all.push(if kind == Kind::Watch { RESUME } else { CHATS });
     }
     all.push(QUIT);
     all.into_iter().map(filled).collect()
@@ -199,8 +205,8 @@ mod tests {
 
     #[test]
     fn matches_put_prefixes_first_then_contains_then_letters_in_order() {
-        assert_eq!(names(&matches(Kind::Watch, "/se")), ["sessions", "settings", "system", "usage", "share"]);
-        assert_eq!(names(&matches(Kind::Watch, "ue")), ["usage"], "letters in order, without the slash");
+        assert_eq!(names(&matches(Kind::Watch, "/se")), ["sessions", "settings", "system", "usage", "share", "resume"]);
+        assert_eq!(names(&matches(Kind::Watch, "ue")), ["usage", "resume"], "letters in order, without the slash");
         assert_eq!(names(&matches(Kind::Session, "/re")), ["reply", "cancel-resume"]);
         // Only the first word counts, and case does not.
         assert_eq!(names(&matches(Kind::Watch, "/SORT tokens")), ["sort"]);

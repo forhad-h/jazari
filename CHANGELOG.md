@@ -3,6 +3,13 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- The product rows under jazari build line up with your own session rows in the sidebar
+- The newest `/system` card updates live while it is the last message of the chat
+- `/clear` keeps the old conversation, and `/resume` lists earlier ones and loads one back (`/chats` on jazari build)
+- A task for a plain `engineer` gets a speciality from its words, or from the role that built the work
+
 ## 1.2.5 - 2026-12-08
 
 - `tab` on an empty field goes to the next question or approval that waits for you, oldest first
