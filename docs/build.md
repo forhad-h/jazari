@@ -1372,15 +1372,30 @@ read the same stored question. So they always show the same question and options
 
 **A task that waits for other work** needs nothing from you. It is not counted in "wait for you", and
 it gets no question box and no Telegram message. `/tasks` lists it under "Waiting for other
-work". After the next merge to main, jazari queues the task again, because that work might be on
-main now. If the work is still missing, the task says so again and waits for the next merge. To run
-it at once, answer it with `Try again` in the Build view or with `/answer <id> Try again`.
+work". jazari queues the task again when that work might be ready:
+- The report can name jazari tasks, such as `#12` or "task 4". Then the task runs again when
+  each of those tasks has the status done or cancelled.
+- The report can name other work, such as "M1 tasks 3, 5 and 7" of the plan. Then the task runs
+  again after the next merge to main of its product.
+
+jazari queues a task again in this way at most 3 times. The store keeps the count, so a restart
+does not reset it. If the task still waits after that, it asks you: "Task #N still waits for … after
+3 tries". The options are **Explain the blocker** (recommended), **Try again** and **Cancel the
+task**. To run a waiting task at once, answer it with `Try again` in the Build view or with
+`/answer <id> Try again`.
+
+jazari reads a report as a wait for other work only when it is sure. Otherwise the report is a
+question for you. The report must meet all of these rules:
+- A sentence says that the work is not on main, is not merged, or that the task waits for it.
+- That sentence names the work by its number: `#12`, "task 4" or "M1 tasks 3, 5 and 7".
+- The report asks for nothing. It has no "?". Outside that sentence, it has no word such as
+  "need", "please", "key", "access", "decide", "choose" or "approve".
 
 **A report with no question.** Sometimes a worker stops as blocked, but it writes only a report
 and asks nothing. jazari then reads the report:
 - If the report names a questions file, the task asks you to answer the questions in that file.
   jazari reads the questions from the task's branch, or else from the base branch.
-- If the report says that other work is not on main yet, the task waits for that work.
+- If the report only says that other work is not on main yet (see the rules in the section before), the task waits for that work.
 - In every other case, the task asks how the team should go on. The report is the reason, and
   **Explain the blocker** is the recommended option.
 

@@ -22,7 +22,7 @@ GitHub release. Keep each bullet to one short line.
 - The dashboard no longer captures the mouse: a drag selects text, and the keyboard does the moving; `/mouse` is gone
 - A waiting build task shows one clear question: why it asks, the options with what each does, the recommended one first
 - The team row shows the question itself, never the first words of a worker's report
-- A task that waits for other work shows "waiting for #N", is not counted as waiting for you, and runs again after the next merge
+- A task that waits for other work shows "waiting for #N", is not counted, and runs again when that work is ready (3 times at most)
 - Questions in a repo file (Q1, Q2 …) get one tab each in the question box; the answers go as one
 - When jazari finds why a task is stuck, its proposed answer becomes the recommended option, in the dashboard and in Telegram
 - Telegram question cards mark the recommended option and say that a plain reply is your own answer

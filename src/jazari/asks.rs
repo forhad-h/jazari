@@ -504,7 +504,7 @@ impl Wait {
 
     fn dependency(id: i64, q: Question) -> Wait {
         let what = q.waits_for.clone().unwrap_or_default();
-        let refs: Vec<String> = task_refs(&format!("{what} {}", q.why)).into_iter().filter(|n| *n != id).map(|n| format!("#{n}")).collect();
+        let refs: Vec<String> = work_refs(&what).into_iter().filter(|n| *n != id).map(|n| format!("#{n}")).collect();
         let line = if refs.is_empty() { format!("waiting for other work: {what}") } else { format!("waiting for {}", refs.join(", ")) };
         Wait { kind: Kind::Dependency, q, line }
     }
@@ -561,20 +561,6 @@ fn capital(s: &str) -> String {
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
-/// The task numbers that a text names as `#12`.
-fn task_refs(text: &str) -> Vec<i64> {
-    let mut out = Vec::new();
-    for part in text.split('#').skip(1) {
-        let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
-        if let Ok(n) = digits.parse::<i64>()
-            && !out.contains(&n)
-        {
-            out.push(n);
-        }
-    }
-    out
-}
-
 /// The highest `Qn` that a text names, such as 5 in "answers to Q1-Q5".
 fn highest_q(text: &str) -> Option<usize> {
     text.split(|c: char| !c.is_ascii_alphanumeric())
@@ -610,23 +596,80 @@ const WAITS_FOR_WORK: &[&str] = &[
     "until task",
 ];
 
-/// What a report says the task waits for, when it waits for other work that is not on main yet:
-/// "I made no changes, because M1 tasks 3, 5 and 7 are not on main yet." gives "M1 tasks 3, 5 and
-/// 7 are not on main yet". A question is never a dependency.
+/// The words that say that a report still asks the founder for something, outside the sentence
+/// about the other work. A word counts when a word of the report starts with it.
+const ASKS_FOR: &[&str] = &["need", "please", "key", "token", "access", "decid", "decision", "choos", "choice", "approv", "password", "secret", "credential", "permission", "login", "account", "pay", "which", "should", "could", "would", "want", "help", "confirm"];
+
+/// Whether a sentence names other work by its number: `#12`, "task 4", "tasks 3, 5 and 7" or
+/// "M1 tasks 3".
+fn names_work(sentence: &str) -> bool {
+    let words: Vec<String> = sentence.split(|c: char| c.is_whitespace() || ",;:()".contains(c)).filter(|w| !w.is_empty()).map(str::to_ascii_lowercase).collect();
+    words.iter().enumerate().any(|(i, w)| {
+        w.strip_prefix('#').is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()))
+            || ((w == "task" || w == "tasks") && words.get(i + 1).is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit())))
+    })
+}
+
+/// What a report says the task waits for, when it only waits for other work that is not on main
+/// yet: "I made no changes, because M1 tasks 3, 5 and 7 are not on main yet." gives "M1 tasks 3,
+/// 5 and 7 are not on main yet". The rule is strict, because such a task is not shown as waiting
+/// for the founder. It is a dependency only when:
+/// - a sentence says that work is not on main (or not merged, or that the task waits for it);
+/// - that sentence names the work by its number (`#12`, "task 4", "M1 tasks 3, 5 and 7");
+/// - the report asks nothing: no '?' anywhere, and no word such as "need", "key", "access",
+///   "decide" or "approve" outside that sentence.
+///
+/// When it is not sure, it is None, and the report is a question for the founder.
 pub fn dependency(report: &str) -> Option<String> {
     let text = flat(report);
-    if text.ends_with('?') {
+    if text.contains('?') {
         return None;
     }
     let lower = text.to_ascii_lowercase();
     let at = WAITS_FOR_WORK.iter().filter_map(|w| lower.find(w)).min()?;
-    let start = text[..at].rfind(['.', '!', '?', ';']).map_or(0, |i| i + 1);
-    let end = text[at..].find(['.', '!', '?', ';']).map_or(text.len(), |i| at + i);
+    let start = text[..at].rfind(['.', '!', ';']).map_or(0, |i| i + 1);
+    let end = text[at..].find(['.', '!', ';']).map_or(text.len(), |i| at + i);
+    if !names_work(&text[start..end]) {
+        return None;
+    }
+    let rest = format!("{} {}", &lower[..start], &lower[end..]);
+    if rest.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| ASKS_FOR.iter().any(|a| w.starts_with(a))) {
+        return None;
+    }
     let mut sentence = text[start..end].trim();
     if let Some(i) = sentence.to_ascii_lowercase().find("because ") {
         sentence = &sentence[i + "because ".len()..];
     }
     Some(cut(sentence.trim().trim_end_matches(','), 120)).filter(|s| !s.is_empty())
+}
+
+/// The jazari tasks that the text of a dependency names: `#12`, and "task 4" or "tasks 3, 5 and
+/// 7" when no milestone such as "M1" comes before "tasks". A milestone's tasks are the plan's
+/// numbers, not jazari's.
+pub fn work_refs(what: &str) -> Vec<i64> {
+    let words: Vec<String> = what.split(|c: char| c.is_whitespace() || ",;:()".contains(c)).filter(|w| !w.is_empty()).map(|w| w.trim_end_matches('.').to_ascii_lowercase()).collect();
+    let mut out = Vec::new();
+    let mut add = |n: i64| {
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    };
+    for (i, w) in words.iter().enumerate() {
+        if let Some(n) = w.strip_prefix('#').and_then(|n| n.parse().ok()) {
+            add(n);
+        }
+        let milestone = i > 0 && words[i - 1].strip_prefix('m').is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        if (w == "task" || w == "tasks") && !milestone {
+            for next in &words[i + 1..] {
+                match next.parse::<i64>() {
+                    Ok(n) => add(n),
+                    Err(_) if next == "and" || next == "or" => {}
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The questions file that a text names, such as `team/FOUNDER-QUESTIONS.md`: a Markdown file
@@ -1111,6 +1154,21 @@ pub(crate) mod tests {
         assert_eq!(dependency("Should I wait until #9 is merged?"), None);
         assert_eq!(Wait::of(3, Some("Wait for #9?\n1. Wait: later\n2. Stub it: now"), None, "").unwrap().kind, Kind::Question);
         assert_eq!(dependency("The login test fails."), None);
+    }
+
+    #[test]
+    fn a_report_is_a_dependency_only_when_it_names_the_work_and_asks_for_nothing() {
+        let silenced = "CI fails, so the branch is not merged. I need the Stripe API key.";
+        assert_eq!(dependency(silenced), None);
+        assert_eq!(Wait::of(4, Some(silenced), None, "").map(|w| (w.kind, w.needs_founder())), Some((Kind::Question, true)));
+        let both = "I made no changes, because #12 is not merged yet. Please give me access to the staging database.";
+        assert_eq!(dependency(both), None, "a dependency and a need: the need goes to the founder");
+        assert_eq!(dependency("#12 is not merged yet. Which API should I use"), None, "\"which\" asks too");
+        assert_eq!(dependency("The login branch is not merged yet."), None, "no number names the work");
+        let real = "I made no changes, because M1 tasks 3, 5 and 7 are not on main yet.";
+        assert_eq!(dependency(real).as_deref(), Some("M1 tasks 3, 5 and 7 are not on main yet"));
+        assert_eq!(work_refs("M1 tasks 3, 5 and 7 are not on main yet"), Vec::<i64>::new(), "a milestone's numbers are the plan's");
+        assert_eq!(work_refs("tasks 3, 5 and 7 and #12 are not merged"), [3, 5, 7, 12]);
     }
 
     #[test]

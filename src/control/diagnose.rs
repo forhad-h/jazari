@@ -237,8 +237,7 @@ pub fn fold(store: &Store, t: &Task, state: &str) -> anyhow::Result<Option<crate
         }
     }
     let new = q.stored();
-    let n = store.conn().execute("UPDATE tasks SET question = ?2 WHERE id = ?1 AND status = 'blocked' AND question IS ?3", rusqlite::params![t.id, new, stored])?;
-    Ok((n == 1).then_some(q))
+    Ok(store.replace_question(t.id, stored, &new)?.then_some(q))
 }
 
 /// Holds the action of a numbered ask that opened with no held action, at the founder's yes, and
