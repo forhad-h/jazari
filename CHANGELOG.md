@@ -3,10 +3,13 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## 1.2.4 - 2026-12-08
+## Unreleased
 
 - A session can send your short answer (yes, no, an option's number or label) with `--question <id>` of jazari's question
 - A short answer goes only to the task's current question, and only when that question offered it
+
+## 1.2.4 - 2026-12-08
+
 - The questions and approvals of jazari's workers dock over the input field: numbers pick, "Type something" answers
 - On a team row the box shows the team's task; on jazari build, the oldest waiting task
 - The header names a team's waiting task, such as `shop #9 (approval)`
