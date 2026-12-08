@@ -226,7 +226,11 @@ fn founder<'a>(p: &'a Proposal) -> crate::instruct::Founder<'a> {
 
 /// The path's rules and the model's rules, as a refusal.
 fn path_refusal(p: &Proposal) -> Option<String> {
-    allowed(p.action, p.from).err().map(|why| if why.is_empty() { format!("Not done: a change runs only when you type it. Run `{}` instead.", p.same_as) } else { why }).or_else(|| model_refusal(p))
+    allowed(p.action, p.from).err().map(|why| if !why.is_empty() { why } else if matches!(p.from, From::Session(_)) {
+        // A command run inside Claude Code, also with its `!` prefix, can't prove that the founder
+        // typed it, so the hint names the places where a change does run.
+        format!("Not done: a change runs only when you type it. Use the Settings row of the dashboard, or run `{}` in a terminal outside Claude Code.", p.same_as)
+    } else { format!("Not done: a change runs only when you type it. Run `{}` instead.", p.same_as) }).or_else(|| model_refusal(p))
 }
 
 /// Decides what a proposal needs. Never below its floor.
@@ -390,6 +394,18 @@ mod tests {
         assert_eq!(floor(registry::find("close").unwrap(), &args(&[("product", "shop")]), false), Tier::Two);
         let r = ruling("mode", &auto, &From::Dashboard, true, false);
         assert!(matches!(r, Ruling::Confirm { tier: Tier::Two, ask: Ask::Presence }), "{r:?}");
+    }
+
+    #[test]
+    fn a_change_from_a_session_names_where_it_does_run() {
+        let spec = registry::find("setting.max_5h").unwrap();
+        let a = args(&[("value", "90")]);
+        let line = "jazari ask \"/setting max_5h 90\"";
+        let refusal = |from: &From| path_refusal(&Proposal { action: spec, args: &a, what: "w", same_as: line, from, floor: Tier::One, sure: true, presence: true, factor: Factor::Presence, code: &no_code, by_model: false, auto: false }).unwrap();
+        let session = refusal(&From::Session(None));
+        assert!(session.contains("Settings row") && session.contains("outside Claude Code"), "{session}");
+        let pipe = refusal(&From::Cli { tty: false });
+        assert!(pipe.ends_with(&format!("Run `{line}` instead.")), "{pipe}");
     }
 
     #[test]

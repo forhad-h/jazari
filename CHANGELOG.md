@@ -3,6 +3,11 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- A suggested `/setting` line no longer says "until" twice, as in "until until friday"
+- A change refused inside Claude Code (also with its `!` prefix) now names where it runs: the Settings row, or a terminal outside Claude Code
+
 ## 1.2.2 - 2026-12-08
 
 - The dashboard has a sidebar: jazari watch, your sessions, jazari build and its products
