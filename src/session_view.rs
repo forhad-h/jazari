@@ -143,16 +143,14 @@ pub fn conversation(entries: &[TimelineEntry], cards: &[crate::cards::Card], las
     // The cards of `/` commands go between the events, by time.
     let mut cards = cards.iter().peekable();
     for (i, e) in entries.iter().enumerate() {
-        if let (Some(mark), true) = (last, Some(i) == last_reply) {
-            if let EventKind::Response(t) = &e.event.kind {
-                if let Some(at) = e.event.at.as_deref() {
-                    while let Some(c) = cards.next_if(|c| c.at.as_str() < at) {
-                        card_lines(c, &mut out);
-                    }
+        if let (Some(mark), true, EventKind::Response(t)) = (last, Some(i) == last_reply, &e.event.kind) {
+            if let Some(at) = e.event.at.as_deref() {
+                while let Some(c) = cards.next_if(|c| c.at.as_str() < at) {
+                    card_lines(c, &mut out);
                 }
-                marked_reply(e.event.at.as_deref(), t, mark, &mut out);
-                continue;
             }
+            marked_reply(e.event.at.as_deref(), t, mark, &mut out);
+            continue;
         }
         if let Some(at) = e.event.at.as_deref() {
             while let Some(c) = cards.next_if(|c| c.at.as_str() < at) {

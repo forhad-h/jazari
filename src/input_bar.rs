@@ -42,7 +42,6 @@ const MUTED: Color = Color::Indexed(247);
 pub const STRIP_MAX: u16 = 8;
 
 /// The most commands that the `/` menu shows at once.
-#[allow(dead_code)] // The dashboard draws the menu over the field in the next phase of the sidebar work.
 pub const MENU_MAX: usize = 8;
 
 /// The single keys that went away from the session list, and the request that does the same now.
@@ -594,7 +593,6 @@ pub fn draw_field(f: &mut Frame, area: Rect, bar: &InputBar, label: &str) {
 }
 
 /// The rows that the open `/` menu needs, with its border; 0 when it is closed.
-#[allow(dead_code)] // The dashboard draws the menu over the field in the next phase of the sidebar work.
 pub fn menu_height(bar: &InputBar) -> u16 {
     match bar.menu().len() {
         0 => 0,
@@ -604,7 +602,6 @@ pub fn menu_height(bar: &InputBar) -> u16 {
 
 /// The open `/` menu: one command a row, `/name args   summary`, the selected row on a
 /// background. It scrolls so that the selected row shows.
-#[allow(dead_code)] // The dashboard draws the menu over the field in the next phase of the sidebar work.
 pub fn draw_menu(f: &mut Frame, area: Rect, bar: &InputBar) {
     let menu = bar.menu();
     if menu.is_empty() {

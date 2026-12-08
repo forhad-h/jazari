@@ -277,8 +277,13 @@ pub fn draw(f: &mut Frame, app: &App) {
     let status = status_row(app);
     // The input field under every window, and the reply strip over it.
     let bar = app.bar_shown();
+    // The `/` menu opens over the field, in place of the reply strip.
+    let menu = if bar { crate::input_bar::menu_height(&app.bar) } else { 0 };
+    // A waiting question or prompt of the session docks over the field, as in Claude Code.
+    let docked = app.answer_view.as_ref().filter(|_| app.view == View::Session);
+    let dock = docked.map_or(0, |v| v.docked_height(main.width, main.height.saturating_sub(8).max(5)));
     let strip = match app.help.last() {
-        Some(t) if bar && app.bar.strip && !app.help.open => {
+        Some(t) if bar && menu == 0 && app.bar.strip && !app.help.open => {
             let lines = crate::input_bar::strip_lines(&t.question, t.answer.as_deref(), app.bar.step.as_deref(), &app.bar.choices);
             let h = crate::input_bar::strip_height(&lines, main.width);
             Some((lines, h))
@@ -286,9 +291,11 @@ pub fn draw(f: &mut Frame, app: &App) {
         _ => None,
     };
     // The usage line sits at the very bottom, under the field and over the key hints.
-    let [body, copy_note, strip_area, field, status_area, footer] = Layout::vertical([
+    let [body, copy_note, dock_area, menu_area, strip_area, field, status_area, footer] = Layout::vertical([
         Constraint::Min(4),
         Constraint::Length(note_height),
+        Constraint::Length(dock),
+        Constraint::Length(menu),
         Constraint::Length(strip.as_ref().map_or(0, |s| s.1)),
         Constraint::Length(u16::from(bar)),
         Constraint::Length(u16::from(status.is_some())),
@@ -300,6 +307,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
     if bar {
         crate::input_bar::draw_field(f, field, &app.bar, &app.bar_label());
+    }
+    if menu > 0 {
+        crate::input_bar::draw_menu(f, menu_area, &app.bar);
     }
     draw_header(f, header, app, &listed, &waiting);
     if let Some(build) = status {
@@ -338,7 +348,10 @@ pub fn draw(f: &mut Frame, app: &App) {
             let ended = s.status == Status::Ended;
             let waiting = crate::session_view::waiting_lines(app.waiting_prompt(), crate::answer::enabled(), ended);
             let why = why_of(app, s);
-            crate::session_view::draw(f, body, s, &entries, crate::session_view::Notes { why: why.as_ref(), cards: app.cards.get(&s.id).map_or(&[][..], Vec::as_slice), last: crate::session_view::last_mark(s, why.as_ref(), crate::now()), working: crate::session_view::working_line(s, crate::now(), app.tick), waiting }, app.session_scroll, &app.session_last);
+            let last = crate::session_view::last_mark(s, why.as_ref(), crate::now());
+            // A reply marked done says it already; the summary stays for a stop that needs a reason.
+            let summary = why.as_ref().filter(|w| !matches!(w.tone, crate::why::Tone::Done) || last.is_none());
+            crate::session_view::draw(f, body, s, &entries, crate::session_view::Notes { why: summary, cards: app.cards.get(&s.id).map_or(&[][..], Vec::as_slice), last, working: crate::session_view::working_line(s, crate::now(), app.tick), waiting }, app.session_scroll, &app.session_last);
             crate::keys::session()
         }
         (View::History, Some(s)) => {
@@ -395,7 +408,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     } else {
         keys
     };
-    if let Some(v) = &app.answer_view {
+    if let Some(v) = docked {
+        v.draw_docked(f, dock_area, crate::now());
+    } else if let Some(v) = &app.answer_view {
         v.draw(f, body, crate::now());
     } else if let Some(c) = &app.compose {
         draw_compose(f, body, c, app.tick);

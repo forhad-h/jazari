@@ -394,6 +394,9 @@ impl App {
         match k {
             Key::None => Action::None,
             Key::Send(text) => {
+                if let Some(action) = self.run_slash(&text) {
+                    return action;
+                }
                 let images = self.bar.take_images(&text);
                 match (self.view, images.is_empty()) {
                     (View::Session, true) => self.session_text(&text),

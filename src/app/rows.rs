@@ -73,6 +73,10 @@ impl App {
             }
         }
         self.reply = None;
+        // A docked question belongs to the row that was selected.
+        if self.view == View::Session {
+            self.answer_view = None;
+        }
         self.help.open = false;
         self.session_scroll = None;
         self.history_scroll = 0;
@@ -80,6 +84,7 @@ impl App {
         self.roles_scroll = 0;
         self.roles_focus = false;
         self.back_to_row();
+        self.dock_answer();
     }
 
     /// Selects the line `delta` lines away from the selected one.
@@ -134,6 +139,23 @@ impl App {
         if let Some(entry) = hit {
             self.select_entry(entry);
         }
+    }
+
+    /// Docks the selected session's waiting prompt over the input field, as Claude Code shows its
+    /// questions, while its conversation is on screen. A prompt that the user closed with esc stays
+    /// closed; `/answer` opens it again.
+    pub(crate) fn dock_answer(&mut self) {
+        if self.row != Row::Session || self.view != View::Session || self.answer_view.is_some() || self.reply.is_some() || !self.bar.is_empty() {
+            return;
+        }
+        let Some(req) = self.waiting_prompt() else { return };
+        if self.answer_dismissed.as_ref().is_some_and(|(s, at)| *s == req.session && *at == req.opened) {
+            return;
+        }
+        let Some(s) = self.selected_session() else { return };
+        let waiting = self.answers.as_ref().map_or(1, |a| a.waiting(&s.id).len());
+        let view = crate::answer_view::AnswerView::open(&s.id, s.project(), req.clone(), waiting, crate::presence::available());
+        self.answer_view = Some(view);
     }
 
     /// Writes the terminal codes for a change of what waits: the background tint and the window

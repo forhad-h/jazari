@@ -6,7 +6,6 @@ use crate::jazari::commands;
 use crate::request::registry;
 
 /// The kind of the selected sidebar row.
-#[allow(dead_code)] // The dashboard sets each row's kind in the next phase of the sidebar work.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Kind {
     #[default]
@@ -179,7 +178,6 @@ pub fn matches(kind: Kind, typed: &str) -> Vec<Cmd> {
 }
 
 /// `/name rest` -> the command with exactly that name for this kind, and the rest trimmed. None when no command has that name.
-#[allow(dead_code)] // The dashboard runs a sent `/` line in the next phase of the sidebar work.
 pub fn parse(kind: Kind, text: &str) -> Option<(Cmd, String)> {
     let line = text.trim().strip_prefix('/')?;
     let (name, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
