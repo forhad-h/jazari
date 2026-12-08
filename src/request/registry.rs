@@ -526,5 +526,9 @@ mod tests {
         assert_eq!(same_as(find("cancel").unwrap(), &args(&[("task", "12")])), "/cancel 12");
         assert_eq!(same_as(find("session.stop").unwrap(), &args(&[("session", "1fe6aa00-1111")])), "jazari watch tell 1fe6aa00 --stop");
         assert_eq!(same_as(find("status").unwrap(), &args(&[])), "/status");
+        // An end time that brings its own "until" or "for" is not given a second one.
+        assert_eq!(same_as(find("setting.max_5h").unwrap(), &args(&[("value", "90"), ("until", "until friday")])), "/setting max_5h 90 until friday");
+        assert_eq!(same_as(find("setting.max_5h").unwrap(), &args(&[("value", "90"), ("duration", "for 2h")])), "/setting max_5h 90 for 2h");
+        assert_eq!(same_as(find("setting.max_5h").unwrap(), &args(&[("value", "90"), ("until", "18:00")])), "/setting max_5h 90 until 18:00");
     }
 }

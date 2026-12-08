@@ -552,6 +552,8 @@ pub fn line(spec: &ActionSpec, args: &Args) -> String {
     let key = find(spec.name).map_or(spec.name, Setting::key);
     let value = args.get("value").map_or("", String::as_str);
     match args.get("until").or(args.get("duration")) {
+        // A value such as "until friday" keeps its own word, so the line never says it twice.
+        Some(u) if u.starts_with("until ") || u.starts_with("for ") => format!("/setting {key} {value} {u}"),
         Some(u) => format!("/setting {key} {value} until {u}"),
         None => format!("/setting {key} {value}"),
     }
