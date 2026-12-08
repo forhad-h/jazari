@@ -497,6 +497,9 @@ and jazari says so when it builds that image.
 - It also sleeps if a window refused the run.
 - It sleeps when it is ahead of an even pace through the week. This weekly pace applies only when the work
   can't move to another token. That is the case with one token, or with automatic switching off (see Claude tokens).
+  The pace holds work at about the 7-day cap times the share of the week that has passed, plus 10 points. You can turn
+  it off (see Weekly pace). Then only the hard limits stop work: the 7-day cap or the plan's reserve, a refusal from
+  Claude and the token caps.
 - A task refused for usage goes back in the queue without counting as a failure. The same is true for a run
   that the limit cuts off in the middle of its work. Claude Code can end such a run without the worker's
   report. Then the run ends with Claude Code's own notice, for example `You've hit your limit · resets 2:10pm`
@@ -538,6 +541,18 @@ jazari build limits --clear                    # remove all caps
 - You can also change a cap with a plain-English request in the dashboard, for example `set the weekly cap to 90%
   until Friday`, or with `/setting max_7d 90 until 13:00`. Both run the same code as the Settings row and ask for Touch ID
   in the same cases. `jazari build limits` stays the command line for the same change.
+- **Weekly pace.** The setting `weekly_pace` is `on` by default. While it is on, jazari holds its work at a level
+  that depends on the week. The level is the 7-day cap times the share of the week that has passed, plus 10 points.
+  For example, on Tuesday at 10:29 with a 95% cap, the level is 65%. So jazari can wait for hours with tasks in the queue.
+  `off` removes this hold, and jazari can use the 7-day window up to its cap. The 7-day cap or the plan's reserve,
+  a refusal from Claude and the token caps still stop work. The setting is a row in the Settings view, in the Build
+  area after the 7-day cap. Enter turns it on or off. You can also type `turn off the weekly pace until Friday`,
+  `/setting weekly_pace off for 8h` or `/setting weekly_pace off until reset`.
+  The change `off` asks for Touch ID or your password, also when it is temporary, because it lets jazari use more of
+  the week. The change `on` does not ask. A temporary `off` is put back like a temporary cap, and the row shows
+  `off until Fri 00:00, then on`. `jazari build limits` shows the line `weekly pace: off until Fri 00:00, then on`,
+  or `weekly pace: off`. Its JSON has `weekly_pace` (false when it is off) and `weekly_pace_returns_at`.
+  A change wakes the supervisor within 5 seconds, also from a pace sleep.
 - A temporary change ends at `for 2h`, `until 13:00`, `until 6pm`, `until tomorrow`, `until Friday` or
   `until reset`. A clock time that has passed means the next day. A day, such as `tomorrow` or a weekday, means
   the start of that day (00:00, local time), and a weekday is the next time it comes. A time that is not today

@@ -101,6 +101,7 @@ pub const SETTINGS: &[Setting] = &[
     s("setting.desk", "Desk hours", Desk, Looser::NotOn),
     s("setting.max_5h", "5-hour cap", Pct, Looser::Later),
     s("setting.max_7d", "7-day cap", Pct, Looser::Later),
+    s("setting.weekly_pace", "Weekly pace", Switch, Looser::Off),
     s("setting.max_tokens_5h", "5-hour token cap", Tokens, Looser::Later),
     s("setting.max_tokens_7d", "7-day token cap", Tokens, Looser::Later),
     s("setting.chat_budget_5h", "Chat budget per 5 hours", Tokens, Looser::Later),
@@ -135,6 +136,7 @@ pub const ACTIONS: &[ActionSpec] = &[
     a("setting.desk", "desk hours: off, on, today (an override until today's end) or always", &["desk hours", "desk", "office hours", "desk override"]),
     a("setting.max_5h", "cap jazari's share of the 5-hour window, a percent, or off", &["5-hour cap", "5h cap", "five hour cap", "cap 5h"]),
     a("setting.max_7d", "cap jazari's share of the 7-day window, a percent, or off", &["7-day cap", "7d cap", "seven day cap", "weekly cap", "cap 7d"]),
+    a("setting.weekly_pace", "turn the weekly pace on or off; off lets jazari use the 7-day window up to its cap", &["weekly pace", "7-day pace", "weekly rate"]),
     a("setting.max_tokens_5h", "cap jazari's tokens per 5 hours, such as 4M, or off", &["5-hour token cap", "tokens per 5 hours", "5h token cap"]),
     a("setting.max_tokens_7d", "cap jazari's tokens per 7 days, such as 15M, or off", &["7-day token cap", "tokens per 7 days", "tokens per week"]),
     a("setting.chat_budget_5h", "cap the chat's own tokens per 5 hours, such as 400k, or off", &["chat budget 5h", "chat 5-hour budget", "chat tokens per 5 hours"]),
@@ -620,6 +622,7 @@ impl Backend for Real {
             "desk" => Value::Desk(v.desk.step(crate::now())),
             "max_5h" => Value::Pct(caps.max_5h_pct),
             "max_7d" => Value::Pct(caps.max_7d_pct),
+            "weekly_pace" => Value::Switch(!caps.pace_off),
             "max_tokens_5h" => Value::Tokens(caps.max_tokens_5h),
             "max_tokens_7d" => Value::Tokens(caps.max_tokens_7d),
             "chat_budget_5h" => Value::Tokens(crate::control::chat_settings().budget_5h),
@@ -642,6 +645,9 @@ impl Backend for Real {
         };
         if let Some(chat) = chat {
             return crate::control::set_chat_settings(&chat);
+        }
+        if let ("weekly_pace", Value::Switch(on)) = (s.key(), *v) {
+            return crate::jazari::limits::set_weekly_pace(on);
         }
         let mut caps = crate::jazari::limits::caps();
         match (s.key(), *v) {
@@ -798,6 +804,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn turning_the_weekly_pace_off_asks_for_touch_id_and_turning_it_on_does_not() {
+        let b = Fake::with(&[("setting.weekly_pace", Value::Switch(true))]);
+        let asks = |pairs: &[(&str, &str)]| needs_presence(spec("setting.weekly_pace"), &args(pairs), NOW, Some(&b));
+        assert!(asks(&[("value", "off")]), "off lets jazari use more of the week");
+        assert!(asks(&[("value", "off"), ("until", "friday")]), "a temporary off is looser too");
+        assert!(!asks(&[("value", "on")]));
+        let off = Fake::with(&[("setting.weekly_pace", Value::Switch(false))]);
+        assert!(!needs_presence(spec("setting.weekly_pace"), &args(&[("value", "on")]), NOW, Some(&off)));
+        assert_eq!(what(spec("setting.weekly_pace"), &args(&[("value", "off"), ("until", "2h")]), NOW, Some(&b)), format!("change Weekly pace: on → off until {}", clock(NOW + 7200.0)));
+    }
+
+    #[test]
+    fn a_temporary_weekly_pace_off_ends_and_the_pace_returns() {
+        let b = Fake::with(&[("setting.weekly_pace", Value::Switch(true))]);
+        apply(&b, spec("setting.weekly_pace"), &args(&[("value", "off"), ("until", "8h")]), NOW).unwrap();
+        assert_eq!(b.values.borrow()["setting.weekly_pace"], Value::Switch(false));
+        assert_eq!(shown("setting.weekly_pace", "off", &b.temporary()), format!("off until {}, then on", clock(NOW + 8.0 * 3600.0)));
+        assert!(restore_due(&b, NOW + 3600.0).is_empty(), "not yet");
+        assert_eq!(b.values.borrow()["setting.weekly_pace"], Value::Switch(false));
+        let lines = restore_due(&b, NOW + 8.0 * 3600.0 + 1.0);
+        assert_eq!(lines, ["Weekly pace is back to on."]);
+        assert_eq!(b.values.borrow()["setting.weekly_pace"], Value::Switch(true));
+        assert!(b.temporary().is_empty());
+    }
+
+    #[test]
     fn off_for_a_percent_cap_is_the_plan_reserve_so_it_is_looser_only_below_the_reserve() {
         let mut b = Fake::with(&[("setting.max_5h", Value::Pct(Some(90))), ("setting.max_7d", Value::Pct(Some(60)))]);
         b.plan_stop = Some(70);
@@ -894,6 +926,25 @@ pub(crate) mod tests {
         assert_eq!(temps[0].until, parse_until("until friday", crate::request::Env::now(&f), None).unwrap(), "the day starts at 00:00 local time");
         let snap = crate::settings_view::Snapshot { caps: crate::jazari::limits::Caps { max_7d_pct: Some(90), ..Default::default() }, plan_stop_7d: 75, temporary: temps.clone(), ..Default::default() };
         assert_eq!(crate::settings_view::value(crate::settings_view::Id::Cap7d, &snap), format!("90% until {}, then 60%", clock(temps[0].until)));
+    }
+
+    #[test]
+    fn a_typed_request_turns_the_weekly_pace_off_until_friday_and_the_row_shows_it() {
+        use crate::request::tests::{Fake as Machine, req};
+        use crate::request::{From, View, confirm, gate, handle};
+        let mut f = Machine::new(&["shop"]);
+        f.settings = Fake::with(&[("setting.weekly_pace", Value::Switch(true))]);
+        let t = handle(&req("turn off the weekly pace until Friday", From::Dashboard, View::Settings), &f);
+        let crate::request::Turn::Confirm { key, .. } = t else { panic!("turning it off asks first: {t:?}") };
+        let done = confirm(&key, gate::Proof::Presence(true), &f);
+        assert!(matches!(done, crate::request::Turn::Done { .. }), "{done:?}");
+        assert_eq!(f.settings.values.borrow()["setting.weekly_pace"], Value::Switch(false));
+        let temps = f.settings.temps.borrow().clone();
+        assert_eq!((temps[0].action.as_str(), temps[0].restore.as_str()), ("setting.weekly_pace", "on"));
+        let snap = crate::settings_view::Snapshot { caps: crate::jazari::limits::Caps { pace_off: true, ..Default::default() }, temporary: temps.clone(), ..Default::default() };
+        assert_eq!(crate::settings_view::value(crate::settings_view::Id::WeeklyPace, &snap), format!("off until {}, then on", clock(temps[0].until)));
+        let plain = crate::settings_view::Snapshot { caps: crate::jazari::limits::Caps { pace_off: true, ..Default::default() }, ..Default::default() };
+        assert_eq!(crate::settings_view::value(crate::settings_view::Id::WeeklyPace, &plain), "off");
     }
 
     #[test]

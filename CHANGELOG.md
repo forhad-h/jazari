@@ -3,6 +3,11 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## 1.2.1 - 2026-12-08
+
+- New setting `weekly_pace`: turn it off and jazari can use the 7-day window up to the 7-day cap or the plan's reserve. It is a Settings row and a request, with temporary forms such as "until Friday"
+- Turning the weekly pace off asks for Touch ID. `jazari build limits` shows `weekly pace: off until …`
+
 ## 1.2.0 - 2026-12-08
 
 - The next run's prompt lists the commits that an unfinished run kept, and what that run had not done yet

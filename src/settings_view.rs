@@ -171,6 +171,7 @@ pub enum Id {
     Plan,
     Cap5h,
     Cap7d,
+    WeeklyPace,
     Tokens5h,
     Tokens7d,
     DeskHours,
@@ -221,6 +222,7 @@ pub const ROWS: &[Row] = &[
     Row { id: Id::Plan, area: "Build", name: "Claude plan", help: "Your Claude plan. jazari's workers keep part of the usage window free for you, based on it." },
     Row { id: Id::Cap5h, area: "Build", name: "5-hour cap (%)", help: "The most of the 5-hour usage window that the account may use, your own sessions included, before jazari's workers stop. Type 1 to 100, or off to go back to the plan's reserve. Add `until 13:00` or `for 2h` to make it temporary. A higher cap asks for Touch ID or your password." },
     Row { id: Id::Cap7d, area: "Build", name: "7-day cap (%)", help: "The most of the 7-day usage window that the account may use before jazari's workers stop. Type 1 to 100, or off to go back to the plan's reserve. Add `until 13:00` or `for 2h` to make it temporary. A higher cap asks for Touch ID or your password." },
+    Row { id: Id::WeeklyPace, area: "Build", name: "Weekly pace", help: "On: jazari slows down early in the week, to about the 7-day cap times the share of the week gone, plus 10 points. Off: it may use the 7-day window up to the cap. The caps and refusals still stop it. Turning it off asks for Touch ID. For a temporary off, ask the chat: until Friday." },
     Row { id: Id::Tokens5h, area: "Build", name: "Tokens per 5 hours", help: "The most tokens that jazari's own work may use in a 5-hour window, such as 500k or 2M. Type off for no cap. Add `until 13:00` or `for 2h` to make it temporary. A higher cap, or off, asks for Touch ID or your password." },
     Row { id: Id::Tokens7d, area: "Build", name: "Tokens per 7 days", help: "The most tokens that jazari's own work may use in a 7-day window, such as 4M or 15M. Type off for no cap. Add `until 13:00` or `for 2h` to make it temporary. A higher cap, or off, asks for Touch ID or your password." },
     Row { id: Id::DeskHours, area: "Build", name: "Desk hours", help: "On your own Claude account, jazari starts only urgent fixes in your desk hours, and at night it works up to 95% of each window. Enter steps through off, on, an override until today's desk hours end, and an override with no end. `jazari build desk` sets the hours." },
@@ -257,6 +259,7 @@ pub enum Write {
     AutoCleanFrom(crate::disk::Level),
     FocusAuto(bool),
     AutoSwitch(bool),
+    WeeklyPace(bool),
     DeskHours(crate::jazari::desk::Step),
     /// A usage cap: its new value (a percent or a token count; None removes it) and, for a
     /// temporary change, when it ends.
@@ -459,6 +462,7 @@ fn setting_of(id: Id) -> Option<&'static str> {
         Id::AutoCleanFrom => "setting.auto_clean_from",
         Id::FocusAuto => "setting.focus_auto",
         Id::AutoSwitch => "setting.auto_switch",
+        Id::WeeklyPace => "setting.weekly_pace",
         Id::DeskHours => "setting.desk",
         Id::Cap5h => "setting.max_5h",
         Id::Cap7d => "setting.max_7d",
@@ -514,6 +518,7 @@ fn plain_value(id: Id, s: &Snapshot) -> String {
         }
         Id::ClaudeTokens => s.claude_tokens.clone(),
         Id::AutoSwitch => on_off(s.auto_switch).into(),
+        Id::WeeklyPace => on_off(!s.caps.pace_off).into(),
         Id::TelegramBot => s.telegram_bot.clone(),
         Id::AutoAnswer => "per product".into(),
         Id::Telegram => String::new(),
@@ -545,6 +550,7 @@ pub fn next(id: Id, s: &Snapshot) -> Option<Write> {
         Id::AutoCleanFrom => Write::AutoCleanFrom(if s.auto_clean_from == crate::disk::Level::Notice { crate::disk::Level::Warning } else { crate::disk::Level::Notice }),
         Id::FocusAuto => Write::FocusAuto(!s.focus_auto),
         Id::AutoSwitch => Write::AutoSwitch(!s.auto_switch),
+        Id::WeeklyPace => Write::WeeklyPace(s.caps.pace_off),
         Id::DeskHours => Write::DeskHours(s.desk.step(crate::now()).next()),
         _ => return None,
     })
@@ -572,6 +578,8 @@ pub fn needs_presence(w: Write, s: &Snapshot) -> bool {
         Write::AutoCleanFrom(level) => level == crate::disk::Level::Notice,
         // It can move jazari's work to another account, so turning it on needs the check.
         Write::AutoSwitch(on) => on,
+        // Off lets jazari use more of the week, so it is the looser change.
+        Write::WeeklyPace(on) => !on,
         // Desk hours keep your usage windows free, so turning them off or overriding them is the
         // looser change.
         Write::DeskHours(step) => step != crate::jazari::desk::Step::On,
@@ -609,6 +617,7 @@ pub fn write_command(w: Write) -> String {
         Write::AutoCleanFrom(level) => format!("jazari watch clean --auto-from {}", level.key()),
         Write::FocusAuto(on) => format!("jazari watch focus --auto {}", on_off(on)),
         Write::AutoSwitch(on) => format!("jazari build claude auto-switch {}", on_off(on)),
+        Write::WeeklyPace(on) => format!("set \"weekly_pace\": {on} in the \"jazari\" object of {}", crate::settings::path().display()),
         Write::DeskHours(step) => match step {
             crate::jazari::desk::Step::Off => "jazari build desk off".into(),
             crate::jazari::desk::Step::On => "jazari build desk on --override off".into(),
@@ -733,6 +742,12 @@ pub(crate) fn apply(w: Write) -> anyhow::Result<()> {
             crate::jazari::accounts::save(j)
         }
         Write::DeskHours(step) => crate::jazari::desk::set_step(step, crate::now()),
+        // The request layer's own change, so that a change for good ends a temporary one.
+        Write::WeeklyPace(on) => {
+            use crate::request::settings::{Real, Value, change, find};
+            let s = find("weekly_pace").expect("the weekly pace is a setting");
+            change(&Real, s, Value::Switch(on), None).map(|_| ()).map_err(anyhow::Error::msg)
+        }
         // The request layer's own change, so a temporary value is recorded and put back as it is
         // for `/setting`.
         Write::Cap(cap, v, until) => {
@@ -1415,6 +1430,7 @@ fn after(id: Id, w: Write, s: &Snapshot) -> String {
         Write::AutoCleanFrom(v) => s.auto_clean_from = v,
         Write::FocusAuto(v) => s.focus_auto = v,
         Write::AutoSwitch(v) => s.auto_switch = v,
+        Write::WeeklyPace(v) => s.caps.pace_off = !v,
         Write::DeskHours(step) => s.desk = s.desk.with_step(step, crate::now()),
         Write::Cap(cap, v, _) => cap.put(&mut s.caps, v),
     }
@@ -1998,7 +2014,7 @@ mod tests {
         assert_eq!(value(Id::Cap7d, &none), "75% (plan reserve)");
         assert_eq!(value(Id::Tokens5h, &none), "no cap");
         assert_eq!(value(Id::Tokens7d, &none), "no cap");
-        let set = with_plan_caps(Caps { max_5h_pct: Some(90), max_7d_pct: Some(60), max_tokens_5h: Some(8_000_000), max_tokens_7d: Some(25_000_000) });
+        let set = with_plan_caps(Caps { max_5h_pct: Some(90), max_7d_pct: Some(60), max_tokens_5h: Some(8_000_000), max_tokens_7d: Some(25_000_000), pace_off: false });
         assert_eq!((value(Id::Cap5h, &set).as_str(), value(Id::Cap7d, &set).as_str()), ("90%", "60%"));
         assert_eq!((value(Id::Tokens5h, &set).as_str(), value(Id::Tokens7d, &set).as_str()), ("8M", "25M"));
     }
@@ -2111,6 +2127,19 @@ mod tests {
             assert!(!write_command(Write::Cap(cap, None, None)).contains("--clear"));
         }
         assert!(ROWS.iter().all(|r| !r.help.contains("--clear")));
+    }
+
+    #[test]
+    fn the_weekly_pace_row_turns_the_pace_off_with_touch_id_and_back_on_without() {
+        let on = safe();
+        assert_eq!(value(Id::WeeklyPace, &on), "on");
+        assert_eq!(next(Id::WeeklyPace, &on), Some(Write::WeeklyPace(false)));
+        assert!(needs_presence(Write::WeeklyPace(false), &on) && !needs_presence(Write::WeeklyPace(true), &on));
+        let off = Snapshot { caps: crate::jazari::limits::Caps { pace_off: true, ..Default::default() }, ..safe() };
+        assert_eq!(value(Id::WeeklyPace, &off), "off");
+        assert_eq!(next(Id::WeeklyPace, &off), Some(Write::WeeklyPace(true)));
+        assert!(write_command(Write::WeeklyPace(false)).contains("\"weekly_pace\": false"));
+        assert!(ROWS.iter().any(|r| r.id == Id::WeeklyPace && r.area == "Build"));
     }
 
     fn press(v: &mut SettingsView, keys: &str) {
