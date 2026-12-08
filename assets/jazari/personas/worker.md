@@ -99,6 +99,8 @@ Your final answer is the structured result:
   - `failed`: you tried, and the approach does not work.
 - `summary`: two or three plain sentences about what changed or what stopped you.
 - `verdict`: only for reviews: `approve` or `changes`.
-- `follow_ups`: concrete next tasks, each with a role.
+- `follow_ups`: concrete next tasks, each with a role. For engineering work, name the speciality,
+  such as `backend-engineer`, `frontend-engineer`, `platform-engineer` or `database-engineer`.
+  Use plain `engineer` only when no speciality fits.
 - `needs_founder`: a question for the founder, only when you can't go on without one (the shape is described in the founder's questions section).
 - `approval_needed`: only for deploy, spend or contact.

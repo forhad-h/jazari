@@ -3605,7 +3605,7 @@ fn follow_ups(d: &Deps, task: &Task, o: &Outcome) -> anyhow::Result<usize> {
         if s.has_similar(&task.product, &f.title, (d.now)())? || (!planner && s.queued(&task.product)? >= MAX_QUEUED) {
             continue;
         }
-        let role = personas::resolve(&f.role);
+        let role = personas::specialise(&f.role, &format!("{}\n{}", f.title, f.brief), Some(&owner(task)));
         let brief = format!("{}\n\nQueued by {} in task #{}: {}", f.brief, task.role, task.id, feature(&task.title));
         let new = NewTask { product: &task.product, role: &role, title: &f.title, brief: &brief, priority: task.priority - 1, parent: Some(task.id), after: Some(after), ..Default::default() };
         after = s.add_task(&new, (d.now)())?;
