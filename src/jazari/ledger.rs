@@ -591,6 +591,10 @@ pub fn session_message(store: &Store, m: &SessionIncoming, now: f64) -> anyhow::
 /// Writes the build event of a note, but only when `state` differs from the state last written for
 /// the same kind and subject, so a check that runs on every tick writes one event for one change.
 /// `state` goes into `data.state`. True when an event was written.
+///
+/// The event of a diagnosis also keeps the option labels of the task's question at that time
+/// in `data.options`. A short answer by number is checked against them later, because the
+/// options can be reordered after the question was asked.
 #[allow(clippy::too_many_arguments)]
 pub fn note_event(store: &Store, kind: &str, subject: &str, state: &str, product: Option<&str>, task: Option<i64>, detail: &str, mut data: serde_json::Value, now: f64) -> anyhow::Result<bool> {
     let key = format!("noted:{kind}:{subject}");
@@ -598,6 +602,12 @@ pub fn note_event(store: &Store, kind: &str, subject: &str, state: &str, product
         return Ok(false);
     }
     data["state"] = serde_json::json!(state);
+    if kind == crate::control::notes::DIAGNOSIS
+        && let Some(t) = task.map(|t| store.task(t)).transpose()?.flatten()
+        && let Some(q) = t.question.as_deref()
+    {
+        data["options"] = serde_json::json!(option_labels(q));
+    }
     crate::jazari::feed::add(store, kind, product, task, detail, &data, now)?;
     store.put(&key, state)?;
     Ok(true)
@@ -693,6 +703,33 @@ pub fn last_chat_question(store: &Store, task: i64) -> anyhow::Result<Option<(St
         .optional()?)
 }
 
+/// The option labels of a stored question, in their order: option 1 first.
+pub fn option_labels(question: &str) -> Vec<String> {
+    crate::jazari::asks::Question::parse(question).choices.into_iter().map(|c| c.label).collect()
+}
+
+/// Whether the chat's newest numbered ask to answer `task` with `text` is still open: None when
+/// no such ask was opened (a proposal that joined the task's question opens none).
+pub fn chat_ask_open(store: &Store, task: i64, text: &str, now: f64) -> anyhow::Result<Option<bool>> {
+    let flat = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut st = store.conn().prepare("SELECT status, until, args FROM control_asks WHERE action = 'answer' ORDER BY id DESC")?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, String>(2)?)))?;
+    for row in rows {
+        let (status, until, args) = row?;
+        let args: serde_json::Value = serde_json::from_str(&args).unwrap_or_default();
+        let of_task = args["task"].as_str().map(|t| t.trim().trim_start_matches('#').to_string()) == Some(task.to_string()) || args["task"].as_i64() == Some(task);
+        if of_task && flat(args["text"].as_str().unwrap_or("")) == flat(text) {
+            return Ok(Some(status == "open" && until > now));
+        }
+    }
+    Ok(None)
+}
+
+/// How many tasks wait for the founder's answer or approval now.
+pub fn waiting_tasks(store: &Store) -> anyhow::Result<i64> {
+    Ok(store.conn().query_row("SELECT COUNT(*) FROM tasks WHERE status = 'blocked' AND (question IS NOT NULL OR approval IS NOT NULL)", [], |r| r.get(0))?)
+}
+
 fn event_row(r: &rusqlite::Row) -> rusqlite::Result<crate::jazari::feed::Event> {
     let data: String = r.get(6)?;
     Ok(crate::jazari::feed::Event { id: r.get(0)?, at: r.get(1)?, kind: r.get(2)?, product: r.get(3)?, task: r.get(4)?, detail: r.get(5)?, data: serde_json::from_str(&data).unwrap_or(serde_json::Value::Null) })
@@ -716,6 +753,12 @@ pub fn sent_to(store: &Store, peer: &str, thread: &str, since: f64) -> anyhow::R
 /// How many instructions a proof authorized, such as one typed prompt (`quote:<uuid>`).
 pub fn uses_of(store: &Store, proof: &str) -> anyhow::Result<i64> {
     count(store, &format!("channel = '{SESSION}' AND direction = 'in' AND proof = ?1 AND status != 'ignored'"), [proof])
+}
+
+/// How many short answers (`--question`) a proof authorized. After one, the prompt authorizes
+/// nothing more.
+pub fn short_uses_of(store: &Store, proof: &str) -> anyhow::Result<i64> {
+    count(store, &format!("channel = '{SESSION}' AND direction = 'in' AND proof = ?1 AND status != 'ignored' AND text LIKE '% --question q%'"), [proof])
 }
 
 /// An earlier instruction with the same text on the same thread since `since`, other than the

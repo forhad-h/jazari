@@ -376,8 +376,8 @@ pub fn check(store: &Store, env: &Env, req: &Request) -> anyhow::Result<Outcome>
         (None, _) => None,
         (Some(q), Action::Answer { task, overrides: false }) => {
             let answer = answer_of(req.text, *task);
-            match short_answer(store, *task, q, answer)? {
-                Ok(s) => Some(ShortQuote { answer, question: q.trim(), asked: s.asked }),
+            match short_answer(store, *task, q, answer, now)? {
+                Ok(s) => Some(ShortQuote { answer, question: q.trim(), task: *task, asked: s.asked, offered: s.offered }),
                 Err(why) => return refuse(&why),
             }
         }
@@ -410,6 +410,12 @@ pub fn check(store: &Store, env: &Env, req: &Request) -> anyhow::Result<Outcome>
 
 // ---------- short answers to the chat's questions ----------
 
+/// The words that a founder's prompt may hold around a short answer, such as "yes please" or
+/// "go with 2". Any other word makes the prompt more than the answer.
+const FILLER: [&str; 17] = ["please", "go", "with", "option", "ok", "okay", "sure", "pick", "choose", "take", "for", "to", "the", "answer", "thanks", "jazari", "recommended"];
+/// The most filler words around a short answer.
+const MAX_FILLER: usize = 3;
+
 /// What a short answer to a question of jazari's chat means, once [`short_answer`] checked it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Short {
@@ -429,13 +435,18 @@ pub struct ShortAnswer {
     pub means: Short,
     /// When the chat asked the question. The founder's words must come after it.
     pub asked: f64,
+    /// Each short answer that the question could take, as words: yes and no, each number and
+    /// each label. A prompt that holds two of them answers nothing.
+    pub offered: Vec<Vec<String>>,
 }
 
 /// A short answer as the quote check needs it.
 struct ShortQuote<'a> {
     answer: &'a str,
     question: &'a str,
+    task: i64,
     asked: f64,
+    offered: Vec<Vec<String>>,
 }
 
 /// The answer in an answer's text `/answer <task> <answer>`.
@@ -448,18 +459,81 @@ fn words(text: &str) -> Vec<String> {
     text.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase()).filter(|w| !w.is_empty()).collect()
 }
 
+/// A prompt's words like [`words`], but a `#` stays, so "#2" names task 2 and is not option 2.
+fn prompt_words(text: &str) -> Vec<String> {
+    text.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '#').to_lowercase()).filter(|w| !w.is_empty()).collect()
+}
+
 /// Whether `hay` holds the words of `needle` in a row.
 fn holds(hay: &[String], needle: &[String]) -> bool {
     !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
 }
 
+/// Checks that a typed prompt is only the short answer: the answer once, no other answer that
+/// the question takes, a reference to the task (`#275`, `task 275`) or the question id, and at
+/// most [`MAX_FILLER`] filler words. "fix the 2 failing tests" is not the answer 2. Gives whether
+/// the prompt names the task or the question.
+fn bare_answer(prompt: &str, s: &ShortQuote) -> Result<bool, String> {
+    let toks = prompt_words(prompt);
+    let answer = words(s.answer);
+    let shown = crate::hook::truncate(&prompt.split_whitespace().collect::<Vec<_>>().join(" "), 80);
+    let more = format!("The founder's prompt \"{shown}\" is more than the answer. A short answer counts only from a prompt that is just the answer, such as \"yes\", \"2\" or \"go with 2\", and the task (\"yes for #{}\") when more than one task waits. Ask the founder again.", s.task);
+    let at: Vec<usize> = (0..toks.len()).filter(|&i| toks.get(i..i + answer.len()) == Some(&answer[..])).collect();
+    let [i] = at[..] else {
+        return Err(if at.is_empty() { "Those words are not in a prompt that you typed in this session.".into() } else { more });
+    };
+    // The task or the question named around the answer: "yes for #275", "2 for task 275".
+    let (number, reference, id) = (s.task.to_string(), format!("#{}", s.task), s.question.to_lowercase());
+    let mut named = false;
+    let mut unnamed = |part: &[String]| -> Vec<String> {
+        let mut out = Vec::new();
+        let mut k = 0;
+        while k < part.len() {
+            if part[k] == reference || part[k] == id {
+                named = true;
+            } else if part[k] == "task" && part.get(k + 1) == Some(&number) {
+                named = true;
+                k += 1;
+            } else {
+                out.push(part[k].clone());
+            }
+            k += 1;
+        }
+        out
+    };
+    let (left, right) = (unnamed(&toks[..i]), unnamed(&toks[i + answer.len()..]));
+    if s.offered.iter().any(|c| *c != answer && (holds(&left, c) || holds(&right, c))) {
+        return Err(format!("The founder's prompt \"{shown}\" holds more than one answer. Ask the founder again."));
+    }
+    if left.iter().chain(&right).any(|w| !FILLER.contains(&w.as_str())) {
+        return Err(more);
+    }
+    let filler = left.len() + right.len();
+    if filler > MAX_FILLER {
+        return Err(more);
+    }
+    Ok(named)
+}
+
+/// Whether a text that a short answer would send needs the founder's own step: an override of
+/// a hard line, or the words of [`risky_free_text`].
+fn needs_own_step(text: &str) -> bool {
+    text.trim().to_ascii_lowercase().starts_with("override:") || risky_free_text(text)
+}
+
 /// Checks a short answer (yes, no, an option's number or its label) to the chat question `id`
 /// about `task`, and says what it means. The question must exist, be about this task, and still
 /// be the task's question: the task still waits on it, and the chat asked nothing newer about
-/// the task. The answer must be one that the question offered: yes or no only to a proposed
-/// answer, and a number or a label only of an option of the task's question. The error says what
-/// to do. A task that waits for an approval takes no short answer: only the founder approves.
-pub fn short_answer(store: &Store, task: i64, id: &str, answer: &str) -> anyhow::Result<Result<ShortAnswer, String>> {
+/// the task. The answer must be one that the question offered:
+/// - yes or no only when the question proposed exactly one answer, and its ask, if one opened,
+///   is still open;
+/// - a number only when the options are in the order that they had when the chat asked;
+/// - a label only of an option of the task's question.
+///
+/// A short answer never sends an override or risky text ([`risky_free_text`]): that needs the
+/// founder's own step. A task that waits for an approval takes no short answer. The error says
+/// what to do.
+pub fn short_answer(store: &Store, task: i64, id: &str, answer: &str, now: f64) -> anyhow::Result<Result<ShortAnswer, String>> {
     const AGAIN: &str = "Ask the founder again.";
     let id = id.trim();
     if id.len() < 2 || !id.starts_with('q') || !id[1..].chars().all(|c| c.is_ascii_digit()) {
@@ -493,34 +567,47 @@ pub fn short_answer(store: &Store, task: i64, id: &str, answer: &str) -> anyhow:
         return Ok(Err(format!("{id} is no longer the question of task #{task} (jazari asked {last} at {}). {AGAIN}", clock(at))));
     }
     let q = crate::jazari::asks::Question::parse(stored);
-    let proposal = proposal_of(&mine, task);
+    let proposals = proposals_of(&mine, task);
     let plain = |label: &str| {
         let l = label.trim().to_lowercase();
         l.strip_suffix("(recommended)").unwrap_or(&l).trim().to_string()
     };
-    let offered = {
+    let listed = {
         let options: Vec<String> = q.choices.iter().enumerate().map(|(i, c)| format!("{}. {}", i + 1, c.label.trim())).collect();
         let options = if options.is_empty() { "It offers no options".to_string() } else { format!("Its options: {}", options.join(", ")) };
-        let yes = if proposal.is_some() { "; yes or no answers jazari's proposed answer" } else { "" };
+        let yes = if proposals.len() == 1 { "; yes or no answers jazari's proposed answer" } else { "" };
         format!("{options}{yes}. Anything else is the founder's own words: send it without --question, with --quote holding at least {QUOTE_WORDS} of them.")
     };
+    let mut offered: Vec<Vec<String>> = ["yes", "y", "no", "n"].iter().map(|w| vec![w.to_string()]).collect();
+    offered.extend((1..=q.choices.len()).map(|n| vec![n.to_string()]));
+    offered.extend(q.choices.iter().map(|c| words(&plain(&c.label))).filter(|w| !w.is_empty()));
     let given = answer.trim().trim_end_matches(['.', '!']).trim().to_lowercase();
+    let own_step = |what: &str| format!("{what} needs the founder's own step, because it overrides a hard line, or it would push or merge into main, delete data or a branch, or change the checks or the allowed hosts. The founder answers it in the dashboard or in their own terminal.");
     let means = match given.as_str() {
         "yes" | "y" | "no" | "n" => {
-            let Some(text) = proposal else { return Ok(Err(format!("{id} proposed no answer for task #{task}, so yes or no doesn't answer it. {offered}"))) };
+            let text = match &proposals[..] {
+                [] => return Ok(Err(format!("{id} proposed no answer for task #{task}, so yes or no doesn't answer it. {listed}"))),
+                [one] => one.clone(),
+                _ => return Ok(Err(format!("{id} proposed more than one answer for task #{task}, so yes or no doesn't say which one. Answer with an option's label, or with the founder's own words."))),
+            };
+            if ledger::chat_ask_open(store, task, &text, now)? == Some(false) {
+                return Ok(Err(format!("jazari's proposed answer in {id} was answered or ended in another place. {AGAIN}")));
+            }
             if given.starts_with('n') {
                 Short::Decline
             } else {
-                // The diagnosis put its proposal into the question as the recommended option
-                // (`control::diagnose::fold`): yes picks that option, as the dashboard's yes does.
+                // The diagnosis put its proposal into the question (`control::diagnose::fold`):
+                // as the recommended option "jazari's answer", or as the option that the
+                // proposal names exactly ("Smaller steps: …"). Yes picks that option.
                 let lower = text.to_lowercase();
-                let held = q.recommend.as_ref().and_then(|(rec, _)| {
-                    let i = q.choices.iter().position(|c| c.label == *rec)?;
-                    let r = rec.to_lowercase();
-                    (rec == crate::control::diagnose::PROPOSED || lower.starts_with(&r) || lower.contains(&format!("\"{r}\""))).then_some(i)
-                });
+                let held = q
+                    .choices
+                    .iter()
+                    .position(|c| q.recommend.as_ref().is_some_and(|(r, _)| *r == c.label) && c.label == crate::control::diagnose::PROPOSED && c.effect == crate::hook::truncate(&text, 600))
+                    .or_else(|| q.choices.iter().position(|c| lower.starts_with(&format!("{}:", c.label.to_lowercase()))));
                 match held {
                     Some(i) => Short::Pick { number: i + 1, label: q.choices[i].label.clone() },
+                    None if needs_own_step(&text) => return Ok(Err(own_step(&format!("jazari's proposed answer in {id}")))),
                     None => Short::Proposal(text),
                 }
             }
@@ -528,30 +615,55 @@ pub fn short_answer(store: &Store, task: i64, id: &str, answer: &str) -> anyhow:
         _ => {
             let number = given.strip_prefix("option ").unwrap_or(&given).trim().parse::<usize>().ok();
             let i = match number {
-                Some(n) if (1..=q.choices.len()).contains(&n) => n - 1,
-                Some(n) => return Ok(Err(format!("{id} offers no option {n}. {offered}"))),
+                Some(n) if (1..=q.choices.len()).contains(&n) => {
+                    // The options can be reordered after the chat asked (a diagnosis joins the
+                    // question), so a number counts only when they are still in that order.
+                    let then: Option<Vec<String>> = mine.iter().find_map(|e| serde_json::from_value(e.data["options"].clone()).ok());
+                    if then.as_deref() != Some(&ledger::option_labels(stored)[..]) {
+                        return Ok(Err(format!("the options of task #{task} may have changed order after jazari asked {id}, so the number {n} may name another option. Send the option's label instead, such as \"{}\".", q.choices[n - 1].label.trim())));
+                    }
+                    n - 1
+                }
+                Some(n) => return Ok(Err(format!("{id} offers no option {n}. {listed}"))),
                 None => match q.choices.iter().position(|c| plain(&c.label) == plain(&given)) {
                     Some(i) => i,
-                    None => return Ok(Err(format!("\"{}\" is not an option of {id}. {offered}", answer.trim()))),
+                    None => return Ok(Err(format!("\"{}\" is not an option of {id}. {listed}", answer.trim()))),
                 },
             };
             Short::Pick { number: i + 1, label: q.choices[i].label.clone() }
         }
     };
-    Ok(Ok(ShortAnswer { means, asked }))
+    if let Short::Pick { number, .. } = &means {
+        let c = &q.choices[number - 1];
+        let mut labels: Vec<String> = q.choices.iter().map(|c| plain(&c.label)).collect();
+        labels.sort();
+        if labels.windows(2).any(|w| w[0] == w[1]) {
+            return Ok(Err(format!("two options of task #{task} have the same label, so a short answer may pick the wrong one. The founder answers it in the dashboard.")));
+        }
+        if needs_own_step(&c.label) || needs_own_step(&c.effect) {
+            return Ok(Err(own_step(&format!("Option {number} of task #{task}"))));
+        }
+    }
+    Ok(Ok(ShortAnswer { means, asked, offered }))
 }
 
-/// The answer that a chat question proposed for `task`: a proposal of the `answer` action with
-/// this task, on its own or in the asks of a diagnosis.
-fn proposal_of(events: &[&crate::jazari::feed::Event], task: i64) -> Option<String> {
+/// The answers that a chat question proposed for `task`, each one once: proposals of the
+/// `answer` action with this task, on their own or in the asks of a diagnosis.
+fn proposals_of(events: &[&crate::jazari::feed::Event], task: i64) -> Vec<String> {
     let of_task = |v: &serde_json::Value| v.as_i64().or_else(|| v.as_str().and_then(|t| t.trim().trim_start_matches('#').parse().ok())) == Some(task);
     let text = |k: &serde_json::Value| (k["action"] == "answer" && of_task(&k["args"]["task"])).then(|| k["args"]["text"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" "));
-    events
+    let mut out: Vec<String> = Vec::new();
+    for t in events
         .iter()
-        .rev()
         .flat_map(|e| if e.kind == crate::control::notes::DIAGNOSIS { e.data["asks"].as_array().cloned().unwrap_or_default() } else { vec![e.data.clone()] })
         .filter_map(|k| text(&k))
-        .find(|t| !t.is_empty())
+        .filter(|t| !t.is_empty())
+    {
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
 }
 
 fn go(message: Option<i64>, proof: &str) -> Outcome {
@@ -687,8 +799,11 @@ pub fn to_sessions(store: &Store, thread: &str, kind: &str, task: Option<i64>, t
 /// Checks a quote against the session's typed prompts. Returns the proof `quote:<uuid>`, or why
 /// the quote does not count.
 ///
-/// The quote of a short answer may be one word, but it must hold the answer, and the prompt must
-/// hold the quote as whole words ("yes" is not in "yesterday") and be newer than the question.
+/// The quote of a short answer may be one word, but it must hold the answer. The prompt must
+/// hold the quote as whole words ("yes" is not in "yesterday"), be newer than the question, and
+/// be only the answer ([`bare_answer`]). A prompt that doesn't name the task counts only when
+/// one task waits for the founder, and this session was shown the task's question before it.
+/// A prompt gives one short answer, and nothing else after it.
 #[allow(clippy::too_many_arguments)]
 fn quote_check(store: &Store, env: &Env, session: &str, link: &ledger::Link, thread: &str, quote: &str, short: Option<&ShortQuote>, now: f64) -> anyhow::Result<Result<String, String>> {
     let norm = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
@@ -703,7 +818,7 @@ fn quote_check(store: &Store, env: &Env, session: &str, link: &ledger::Link, thr
     let prompts = (env.prompts)(session);
     let found = |p: &&TypedPrompt| match short {
         None => norm(&p.text).contains(&q),
-        Some(_) => holds(&words(&p.text), &words(quote)),
+        Some(_) => holds(&prompt_words(&p.text), &prompt_words(quote)),
     };
     let Some(p) = prompts.iter().rev().find(found) else {
         return Ok(Err("Those words are not in a prompt that you typed in this session.".into()));
@@ -721,6 +836,26 @@ fn quote_check(store: &Store, env: &Env, session: &str, link: &ledger::Link, thr
         return Ok(Err(format!("Those words are older than the builder's last message on {thread}. Read it, then type your answer again.")));
     }
     let proof = format!("quote:{}", p.uuid);
+    if let Some(s) = short {
+        let named = match bare_answer(&p.text, s) {
+            Ok(named) => named,
+            Err(why) => return Ok(Err(why)),
+        };
+        let task = s.task;
+        if !named && ledger::waiting_tasks(store)? > 1 {
+            return Ok(Err(format!("More than one task waits for the founder, and the founder's prompt doesn't say which one. The prompt must name the task, such as \"yes for #{task}\", or the question id. Ask the founder again.")));
+        }
+        if !named && ledger::last_delivered(store, session, thread)?.is_none() {
+            return Ok(Err(format!("This session was not shown the question of task #{task}, and the founder's prompt doesn't name the task. The prompt must name it, such as \"yes for #{task}\". Ask the founder again.")));
+        }
+        // The new message is not counted yet: its proof is set after this check.
+        if ledger::uses_of(store, &proof)? >= 1 {
+            return Ok(Err("That prompt was used already. One typed short answer authorizes one instruction. Ask the founder again.".into()));
+        }
+    }
+    if short.is_none() && ledger::short_uses_of(store, &proof)? > 0 {
+        return Ok(Err("That prompt gave a short answer already, so it authorizes nothing more. Type a new one.".into()));
+    }
     // The new message is not counted yet: its proof is set after this check.
     if ledger::uses_of(store, &proof)? >= PROMPT_USES {
         return Ok(Err(format!("That prompt authorized {PROMPT_USES} instructions already. Type a new one.")));
@@ -1582,7 +1717,15 @@ mod tests {
     fn chat_asks(s: &Store, task: i64, id: &str, proposal: Option<&str>, at: f64) {
         let asks: Vec<serde_json::Value> = proposal.map(|p| serde_json::json!({"question": "Answer it?", "action": "answer", "args": {"task": task.to_string(), "text": p}})).into_iter().collect();
         let data = serde_json::json!({"question": id, "cause": ["It ran out of turns."], "asks": asks});
-        crate::jazari::feed::add(s, crate::control::notes::DIAGNOSIS, Some("shop"), Some(task), "#1 blocked", &data, at).unwrap();
+        // As the diagnosis writes it, so the event keeps the options of the question then.
+        assert!(ledger::note_event(s, crate::control::notes::DIAGNOSIS, id, id, Some("shop"), Some(task), "#1 blocked", data, at).unwrap());
+    }
+
+    /// The builder's message about `task`'s question, handed to this session at `at`.
+    fn shown(s: &Store, task: i64, at: f64) {
+        let thread = format!("task:{task}");
+        let out = ledger::session_message(s, &SessionIncoming { direction: "out", peer: ME, thread: &thread, tier: 0, proof: "none", kind: "question", product: None, task: Some(task), text: "How should the team go on?", expires: None, reply_to: None }, at - 1.0).unwrap();
+        ledger::delivered(s, out, at).unwrap();
     }
 
     /// A linked store whose task #1 waits on [`QUESTION`] since 5 minutes, and the chat's
@@ -1594,6 +1737,7 @@ mod tests {
         assert_eq!(t, 1);
         s.wait_for_founder(t, Some(QUESTION), None, NOW - 300.0).unwrap();
         chat_asks(&s, t, QID, proposal, NOW - 120.0);
+        shown(&s, t, NOW - 110.0);
         s
     }
 
@@ -1602,7 +1746,7 @@ mod tests {
     }
 
     fn means(s: &Store, id: &str, answer: &str) -> Result<Short, String> {
-        short_answer(s, 1, id, answer).unwrap().map(|a| a.means)
+        short_answer(s, 1, id, answer, NOW).unwrap().map(|a| a.means)
     }
 
     #[test]
@@ -1631,9 +1775,9 @@ mod tests {
         assert_eq!(means(&s, QID, "2"), Ok(Short::Pick { number: 2, label: "Try again".into() }));
         assert_eq!(means(&s, QID, "option 1"), Ok(Short::Pick { number: 1, label: "Smaller steps".into() }));
         assert_eq!(means(&s, QID, "smaller STEPS (Recommended)"), Ok(Short::Pick { number: 1, label: "Smaller steps".into() }));
-        m.typed("u1", 30.0, "let's do 2");
+        m.typed("u1", 30.0, "go with 2");
         assert!(matches!(check(&s, &m.env(), &short("2", "2", QID)).unwrap(), Outcome::Go { .. }));
-        m.typed("u2", 20.0, "try again (Recommended) is fine");
+        m.typed("u2", 20.0, "Try again (Recommended), please");
         assert!(matches!(check(&s, &m.env(), &short("Try again", "try again", QID)).unwrap(), Outcome::Go { .. }));
         // A wrong number or another text is not an option.
         assert!(means(&s, QID, "3").unwrap_err().contains("offers no option 3"));
@@ -1710,6 +1854,133 @@ mod tests {
         let approve = Request { question: Some(QID), ..req(Action::Approve { task: 1 }, "/approve 1", Some("yes")) };
         assert!(reason(&check(&s, &m.env(), &approve).unwrap()).contains("--question goes only with"));
         assert_eq!(reason(&check(&s, &m.env(), &req(Action::Approve { task: 1 }, "/approve 1", None)).unwrap()), NO_SECOND_FACTOR);
+    }
+
+    #[test]
+    fn a_short_answer_never_sends_an_override_or_risky_text() {
+        let m = Machine::new();
+        let s = asking(&m, Some("Merge the branch and push it to main now."));
+        // An override is tier 2, and --question never goes with it.
+        m.typed("u1", 30.0, "override: ship it now please");
+        let r = Request { question: Some(QID), ..req(Action::Answer { task: 1, overrides: true }, "/answer 1 override: ship it now", Some("override: ship it now")) };
+        assert!(reason(&check(&s, &m.env(), &r).unwrap()).contains("--question goes only with"));
+        // Yes to a risky proposal needs the founder's own step.
+        let why = means(&s, QID, "yes").unwrap_err();
+        assert!(why.starts_with(&format!("jazari's proposed answer in {QID} needs the founder's own step")), "{why}");
+        let s = asking(&m, Some("override: the hard line is fine here"));
+        assert!(means(&s, QID, "yes").unwrap_err().contains("needs the founder's own step"));
+        // An option that would delete data needs it too.
+        let s = asking(&m, None);
+        let risky = "Which way?\n1. Clean up: delete the database and start over\n2. Keep it: change nothing";
+        s.replace_question(1, QUESTION, risky).unwrap();
+        assert!(means(&s, QID, "Clean up").unwrap_err().starts_with("Option 1 of task #1 needs the founder's own step"));
+        assert!(means(&s, QID, "Keep it").is_ok());
+    }
+
+    #[test]
+    fn the_prompt_must_be_only_the_answer() {
+        let m = Machine::new();
+        let s = asking(&m, Some("Use one small first step."));
+        // A number inside an ordinary sentence is not an answer.
+        m.typed("u1", 30.0, "fix the 2 failing tests");
+        assert!(reason(&check(&s, &m.env(), &short("2", "2", QID)).unwrap()).contains("is more than the answer"));
+        // Nor is a prompt with both yes and no, or with too many other words.
+        m.typed("u2", 29.0, "yes, no");
+        assert!(reason(&check(&s, &m.env(), &short("yes", "yes", QID)).unwrap()).contains("holds more than one answer"));
+        m.typed("u3", 28.0, "no, go with 1");
+        assert!(reason(&check(&s, &m.env(), &short("1", "1", QID)).unwrap()).contains("holds more than one answer"));
+        m.typed("u4", 27.0, "ok sure please go with the 1");
+        assert!(reason(&check(&s, &m.env(), &short("1", "1", QID)).unwrap()).contains("is more than the answer"), "more than 3 filler words");
+        // "#2" names task 2, never option 2.
+        m.prompts.borrow_mut().clear();
+        m.typed("u5", 26.0, "#2");
+        assert!(reason(&check(&s, &m.env(), &short("2", "2", QID)).unwrap()).contains("not in a prompt"));
+        m.typed("u6", 25.0, "option 2, for task 1");
+        assert!(matches!(check(&s, &m.env(), &short("2", "2", QID)).unwrap(), Outcome::Go { .. }));
+    }
+
+    #[test]
+    fn one_prompt_gives_one_short_answer_and_names_the_task_when_several_wait() {
+        let m = Machine::new();
+        let s = asking(&m, Some("Use one small first step."));
+        let other = s.add_task(&crate::jazari::store::NewTask { product: "shop", role: "engineer", title: "Other", ..Default::default() }, 0.0).unwrap();
+        s.wait_for_founder(other, Some(QUESTION), None, NOW - 300.0).unwrap();
+        chat_asks(&s, other, "q1796599890000", Some("Try again."), NOW - 100.0);
+        shown(&s, other, NOW - 90.0);
+        // Two tasks wait, so a bare "yes" doesn't say which one.
+        m.typed("u1", 30.0, "yes");
+        assert!(reason(&check(&s, &m.env(), &short("yes", "yes", QID)).unwrap()).contains("doesn't say which one"));
+        m.typed("u2", 20.0, "yes for #1");
+        assert!(matches!(check(&s, &m.env(), &short("yes", "yes", QID)).unwrap(), Outcome::Go { .. }));
+        // The same prompt can't answer the other task, or the same task again.
+        let r = Request { question: Some("q1796599890000"), ..req(Action::Answer { task: other, overrides: false }, &format!("/answer {other} yes"), Some("yes")) };
+        assert!(reason(&check(&s, &m.env(), &r).unwrap()).contains("is more than the answer"), "it names task 1");
+        crate::jazari::answer_task(&s, 1, "1", false).unwrap();
+        m.prompts.borrow_mut().clear();
+        m.typed("u3", 10.0, "yes please");
+        assert!(matches!(check(&s, &m.env(), &r).unwrap(), Outcome::Go { .. }), "one task waits now");
+        // Task #3 asks next; the prompt that answered #2 can't answer it.
+        crate::jazari::answer_task(&s, other, "1", false).unwrap();
+        let third = s.add_task(&crate::jazari::store::NewTask { product: "shop", role: "engineer", title: "Third", ..Default::default() }, 0.0).unwrap();
+        s.wait_for_founder(third, Some(QUESTION), None, NOW - 300.0).unwrap();
+        chat_asks(&s, third, "q1796599895000", Some("Try again."), NOW - 95.0);
+        shown(&s, third, NOW - 90.0);
+        let next = Request { question: Some("q1796599895000"), ..req(Action::Answer { task: third, overrides: false }, &format!("/answer {third} yes"), Some("yes please")) };
+        assert!(reason(&check(&s, &m.env(), &next).unwrap()).contains("used already"));
+        // A prompt that gave a short answer authorizes nothing else either.
+        m.prompts.borrow_mut().clear();
+        m.typed("u4", 5.0, "yes please go with");
+        let s2 = asking(&m, Some("Use one small first step."));
+        assert!(matches!(check(&s2, &m.env(), &short("yes", "yes", QID)).unwrap(), Outcome::Go { .. }));
+        assert!(reason(&check(&s2, &m.env(), &note("n1", "please go with")).unwrap()).contains("gave a short answer already"));
+    }
+
+    #[test]
+    fn a_number_counts_only_while_the_options_keep_their_order() {
+        let m = Machine::new();
+        let s = asking(&m, Some("Smaller steps: only the target check first."));
+        assert!(means(&s, QID, "2").is_ok());
+        // The diagnosis joins the question and puts its answer first: the numbers move.
+        let folded = "Task #1 failed 3 times. How should the team go on?\n1. jazari's answer: only the target check\n2. Smaller steps: split the brief\n3. Try again: run it as it is\nRecommended: jazari's answer";
+        assert!(s.replace_question(1, QUESTION, folded).unwrap());
+        let why = means(&s, QID, "2").unwrap_err();
+        assert!(why.contains("may have changed order") && why.contains("\"Smaller steps\""), "{why}");
+        assert_eq!(means(&s, QID, "Try again"), Ok(Short::Pick { number: 3, label: "Try again".into() }), "a label still picks");
+        // A chat question that keeps no options takes no number.
+        let s = asking(&m, None);
+        crate::jazari::feed::add(&s, "control.propose", None, Some(1), "", &serde_json::json!({"question": "q1796599950000", "action": "answer", "args": {"task": "1", "text": "Try again."}}), NOW - 50.0).unwrap();
+        assert!(means(&s, "q1796599950000", "1").unwrap_err().contains("may have changed order"));
+    }
+
+    #[test]
+    fn yes_needs_one_open_proposal_and_picks_only_an_option_that_it_names_exactly() {
+        let m = Machine::new();
+        // A proposal that only quotes a label sends the proposal, not that option.
+        let s = asking(&m, Some("Don't \"Try again\"; instead split the brief."));
+        assert_eq!(means(&s, QID, "yes"), Ok(Short::Proposal("Don't \"Try again\"; instead split the brief.".into())));
+        let s = asking(&m, Some("Try again because the run timed out."));
+        assert!(matches!(means(&s, QID, "yes"), Ok(Short::Proposal(_))), "a label at the start without its colon");
+        // Two proposals: yes doesn't say which one.
+        let s = asking(&m, Some("Use one small first step."));
+        crate::jazari::feed::add(&s, "control.propose", None, Some(1), "", &serde_json::json!({"question": QID, "action": "answer", "args": {"task": "1", "text": "Try again."}}), NOW - 119.0).unwrap();
+        assert!(means(&s, QID, "yes").unwrap_err().contains("more than one answer"));
+        // The founder answered the ask of the proposal in another place.
+        let s = asking(&m, Some("Use one small first step."));
+        let ask = crate::control::memory::NewAsk { question: "Answer #1?".into(), action: "answer".into(), args: crate::request::Args::from([("task".to_string(), "1".to_string()), ("text".to_string(), "Use one small first step.".to_string())]), held: None };
+        crate::control::memory::open(&s, &[ask], NOW - 119.0).unwrap();
+        assert!(means(&s, QID, "yes").is_ok(), "the ask is open");
+        s.conn().execute("UPDATE control_asks SET status = 'no'", []).unwrap();
+        assert!(means(&s, QID, "yes").unwrap_err().contains("answered or ended in another place"));
+        assert!(means(&s, QID, "no").unwrap_err().contains("answered or ended in another place"));
+    }
+
+    #[test]
+    fn options_with_the_same_label_take_no_short_pick() {
+        let m = Machine::new();
+        let s = asking(&m, None);
+        let twins = "Which way?\n1. Try again: now\n2. Try again: tomorrow";
+        s.replace_question(1, QUESTION, twins).unwrap();
+        assert!(means(&s, QID, "Try again").unwrap_err().contains("the same label"));
     }
 
     #[test]

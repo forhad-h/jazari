@@ -561,7 +561,7 @@ fn short_answer(store: &super::store::Store, env: &instruct::Env, task: i64, que
         Outcome::Waiting { message, .. } => anyhow::bail!("M{message} waits for the founder's confirmation."),
     };
     // The terminal passes the gate at once, so the question is checked here as well.
-    let means = match instruct::short_answer(store, task, question, answer)? {
+    let means = match instruct::short_answer(store, task, question, answer, now)? {
         Ok(s) => s.means,
         Err(why) => {
             if let Some(id) = message {
@@ -579,11 +579,17 @@ fn short_answer(store: &super::store::Store, env: &instruct::Env, task: i64, que
             return Ok(format!("Nothing was sent: no to jazari's proposed answer ({question}). Task #{task} keeps waiting for an answer: an option, or the founder's own words with --quote."));
         }
         instruct::Short::Pick { number, label } => super::answer_task(store, task, label, false).map(|()| format!("Task #{task} is back in the queue with option {number}, \"{label}\" ({question}).")),
-        instruct::Short::Proposal(text) => super::answer_task(store, task, text, false).map(|()| format!("Task #{task} is back in the queue with jazari's proposed answer ({question}): {}", crate::hook::truncate(text, 120))),
+        // jazari's words, marked as such: never the founder's own reply, and never an override.
+        instruct::Short::Proposal(text) => super::answer_task(store, task, &proposal_said_yes(text), false).map(|()| format!("Task #{task} is back in the queue with jazari's proposed answer ({question}): {}", crate::hook::truncate(text, 120))),
     };
     let result = result.map_err(|e| e.to_string());
     record(store, message, &result)?;
     result.map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// The answer that a yes to jazari's proposal sends: the proposal, marked as jazari's words.
+fn proposal_said_yes(text: &str) -> String {
+    format!("jazari proposed: \"{}\". The founder said yes to it.", text.trim())
 }
 
 /// Records on the ledger row of a gated command what came of it.
@@ -747,7 +753,11 @@ mod tests {
         let t = s.add_task(&super::super::store::NewTask { product: "shop", role: "engineer", title: "Add the logout", ..Default::default() }, 0.0).unwrap();
         s.wait_for_founder(t, Some("How should the team go on?\n1. Smaller steps: split the brief\n2. Try again: run it as it is\nRecommended: Smaller steps"), None, NOW - 300.0).unwrap();
         let asks = serde_json::json!([{"question": "Answer #1?", "action": "answer", "args": {"task": "1", "text": "Only the target check first, with tests."}}]);
-        crate::jazari::feed::add(&s, crate::control::notes::DIAGNOSIS, Some("shop"), Some(t), "#1 blocked", &serde_json::json!({"question": QID, "asks": asks}), NOW - 120.0).unwrap();
+        ledger::note_event(&s, crate::control::notes::DIAGNOSIS, "1", QID, Some("shop"), Some(t), "#1 blocked", serde_json::json!({"question": QID, "asks": asks}), NOW - 120.0).unwrap();
+        // The session was shown the task's question.
+        let m = ledger::SessionIncoming { direction: "out", peer: "s1", thread: "task:1", tier: 0, proof: "none", kind: "question", product: None, task: Some(t), text: "#1 asks", expires: None, reply_to: None };
+        let out = ledger::session_message(&s, &m, NOW - 100.0).unwrap();
+        ledger::delivered(&s, out, NOW - 90.0).unwrap();
         s
     }
 
@@ -777,9 +787,10 @@ mod tests {
 
         // Yes sends jazari's proposal, as jazari's words that the founder accepted.
         let s = asking();
-        let out = short_answer(&s, &session("Yes, do that"), 1, QID, &answer(&["yes", "--question", QID, "--quote", "Yes"]), NOW).unwrap();
+        let out = short_answer(&s, &session("Yes please"), 1, QID, &answer(&["yes", "--question", QID, "--quote", "Yes"]), NOW).unwrap();
         assert!(out.starts_with("Task #1 is back in the queue with jazari's proposed answer"), "{out}");
-        assert!(s.task(1).unwrap().unwrap().brief.contains("Only the target check first, with tests."));
+        let brief = s.task(1).unwrap().unwrap().brief;
+        assert!(brief.contains("jazari proposed: \"Only the target check first, with tests.\". The founder said yes to it."), "{brief}");
         assert!(s.pending_signals(10).unwrap().is_empty());
 
         // No sends nothing: the task keeps waiting, and the ledger records the no.

@@ -1063,20 +1063,32 @@ jazari accepts the short answer only when all of these are true:
 
 - The question is about that task, and it is still the task's current question. The task still
   waits, it did not ask again, and jazari asked nothing newer about it.
-- The question offered that answer. Yes and no answer only a question with an answer that jazari
-  proposed. A number must be one of the options (1 to N), and a label must match an option. The
-  case of the letters and "(Recommended)" do not matter.
-- Your typed prompt holds the answer as whole words ("yes" is not in "yesterday"), and you typed
-  it after jazari asked.
-- The session is linked, and the other checks for low-risk instructions pass: the age and the
-  uses of the prompt, the limits, and the log.
+- The question offered that answer. Yes and no answer only a question in which jazari proposed
+  exactly one answer, and you did not answer that proposal in another place. A number must be one
+  of the options (1 to N), and a label must match an option. The case of the letters and
+  "(Recommended)" do not matter.
+- The options are still in the order that they had when jazari asked. jazari's look at a stuck
+  task can put its own answer first, and then the numbers move. After that, only a label picks
+  an option.
+- Your prompt is just the answer, typed after jazari asked: "yes", "2", "go with 2" or "yes
+  please". A few words such as "please", "go with" and "option" are allowed. "fix the 2 failing
+  tests" does not answer 2, and a prompt with both yes and no answers nothing.
+- When more than one task waits for you, your prompt names the task, such as "yes for #275",
+  or the question id. When it names neither, the session must have shown you that task's
+  question first.
+- One prompt gives one short answer, and nothing else after it.
+- The answer sends no override and no risky text. If jazari's proposal or the option would
+  override a hard line, push or merge into main, delete data or a branch, or change the checks or
+  the allowed hosts, answer it in the dashboard or in your own terminal.
+- The session is linked, and the other checks for low-risk instructions pass: the age of the
+  prompt, the limits, and the log.
 
 What each short answer does:
 
 | Answer | What jazari does |
 |---|---|
 | a number or a label | picks that option, as a pick in the dashboard does. The worker reads "the founder chose option N", and the pick is not learned as your preference. |
-| yes | sends jazari's proposed answer. When that answer is an option of the question (often the recommended one), yes picks that option. |
+| yes | sends jazari's proposed answer, marked as jazari's words that you accepted. When the question holds that answer as an option ("jazari's answer", or an option that the answer names as "Label: …"), yes picks that option. |
 | no | sends nothing. The task keeps waiting for your answer, and the log records the no. |
 
 A short answer without `--question` is refused, because the quote has fewer than 3 words. Any
