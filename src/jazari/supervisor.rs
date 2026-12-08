@@ -3060,6 +3060,28 @@ fn named_option(q: &asks::Question, text: &str) -> Option<String> {
         .map(|c| c.label.clone())
 }
 
+/// When the engine can't decide (it is off, its budget or the usage limit refuses, the call
+/// failed or did not end), the fixed rule decides: the worker's own recommended option, when it
+/// passes the routine check and the task is not a hard line. Only a question that fails the check
+/// reaches the founder. An engine outage never adds a stop.
+fn fixed_rule_or_founder(d: &Deps, t: &Task, why: &str, now: f64) {
+    let q = asks::Question::parse(t.question.as_deref().unwrap_or(""));
+    let hard = d.store.is_hard_line(t.id).unwrap_or(true);
+    if let Some((label, because)) = q.recommend.clone().filter(|_| !hard) {
+        let asked = engine_ask(&q, &label, &because, hard);
+        if routine::check(routine::Input { enabled: true, ask: Some(&asked), approval: false, answered: t.auto_answers }) == routine::Verdict::Answer(label.clone()) {
+            match team_decision(d, t, &asked, &label, Some(why), now) {
+                Ok(()) => {
+                    (d.audit)("task.auto_answer", json!({ "task": t.id, "question": asked.question, "answer": label, "by": "fixed rule", "why": why }));
+                    return;
+                }
+                Err(e) => eprintln!("jazari: can't apply the fixed rule for #{}: {e:#}", t.id),
+            }
+        }
+    }
+    ask_founder_now(d, t, why);
+}
+
 /// Asks the founder a task's question that the engine did not decide: its card, and the short
 /// form for the linked sessions. `why` goes in the audit record.
 fn ask_founder_now(d: &Deps, t: &Task, why: &str) {
@@ -3112,14 +3134,14 @@ fn engine_decisions(d: &Deps, settings: &crate::control::ChatSettings) {
         }
         if s.get(&diagnose::failed_key(t.id)).ok().flatten().as_deref() == Some(state.as_str()) {
             done("the engine call failed");
-            ask_founder_now(d, t, "jazari's chat engine could not decide");
+            fixed_rule_or_founder(d, t, "the call failed", now);
             continue;
         }
         let started = (waited != ENGINE_DUE).then(|| waited.parse::<f64>().ok()).flatten();
         match started {
             Some(at) if now - at > ENGINE_WAIT_SECS => {
                 done("the engine call did not end");
-                ask_founder_now(d, t, "jazari's chat engine did not decide in time");
+                fixed_rule_or_founder(d, t, "the call did not end in time", now);
             }
             Some(_) => {}
             None => match diagnose::decide_due(s, settings, t.id, &state, now) {
@@ -3130,7 +3152,7 @@ fn engine_decisions(d: &Deps, settings: &crate::control::ChatSettings) {
                 }
                 _ => {
                     done("the chat may not run now");
-                    ask_founder_now(d, t, "jazari's chat engine may not run now: it is off, or its budget or the usage limit refuses");
+                    fixed_rule_or_founder(d, t, "the chat is off, or its budget or the usage limit refuses the call", now);
                 }
             },
         }
@@ -3160,7 +3182,7 @@ fn apply_engine(d: &Deps, t: &Task, e: &super::feed::Event, state: &str, now: f6
         let why = if why.is_empty() { "jazari's chat engine chose it for the team." } else { why.as_str() };
         let asked = engine_ask(&q, label, why, hard);
         if routine::check(routine::Input { enabled: true, ask: Some(&asked), approval: false, answered: t.auto_answers }) == routine::Verdict::Answer(label.clone()) {
-            match team_decision(d, t, &asked, label, now) {
+            match team_decision(d, t, &asked, label, None, now) {
                 Ok(()) => {
                     (d.audit)("task.auto_answer", json!({ "task": t.id, "question": asked.question, "answer": label, "by": "engine" }));
                     return;
@@ -3205,9 +3227,14 @@ fn slug(text: &str) -> String {
 /// decision is recorded as an ADR (architecture decision record). jazari can't write to the
 /// branch without a run, so the record goes into the brief, and the next run commits it as
 /// `team/decisions/NNNN-<slug>.md`. The audit keeps it too.
-fn team_decision(d: &Deps, task: &Task, asked: &worker::Ask, label: &str, now: f64) -> anyhow::Result<()> {
+/// `rule`: why the engine was not available, when the fixed rule decided instead of the engine.
+fn team_decision(d: &Deps, task: &Task, asked: &worker::Ask, label: &str, rule: Option<&str>, now: f64) -> anyhow::Result<()> {
     let role = decider(task, asked);
-    let title = personas::find(role).title;
+    let title = match rule {
+        Some(why) => format!("the fixed rule, the engine was not available: {why}"),
+        None => personas::find(role).title,
+    };
+    let how = if rule.is_some() { String::new() } else { ", through jazari's chat engine".to_string() };
     let chosen = asked.options.iter().find(|o| o.label == label).map(|o| o.effect.clone()).unwrap_or_default();
     let why = asked.recommend.as_ref().map(|r| r.1.trim().to_string()).filter(|w| !w.is_empty()).unwrap_or_else(|| "It is the worker's recommended option, and it only changes the task's branch.".into());
     let n: u32 = d.store.get(&adr_key(&task.product))?.and_then(|n| n.parse().ok()).unwrap_or(1);
@@ -3216,7 +3243,7 @@ fn team_decision(d: &Deps, task: &Task, asked: &worker::Ask, label: &str, now: f
     let others: Vec<String> = asked.options.iter().filter(|o| o.label != label).map(|o| format!("- {}: {}", o.label, o.effect)).collect();
     let date = chrono::DateTime::from_timestamp(now as i64, 0).map(|t| t.format("%Y-%m-%d").to_string()).unwrap_or_default();
     let record = format!(
-        "# {n:04}. {}\n\n- Decided by: {title}, through jazari's chat engine, {date}\n- Task: #{} {}\n\n## Question\n\n{}\n\n## Choice\n\n{label}: {chosen}\n\n## Why\n\n{why}\n\n## How to undo\n\nWhile task #{} is queued, the founder can answer it with another option (`/answer {} <option>`). Later, a new task can change this decision. The other options were:\n{}",
+        "# {n:04}. {}\n\n- Decided by: {title}{how}, {date}\n- Task: #{} {}\n\n## Question\n\n{}\n\n## Choice\n\n{label}: {chosen}\n\n## Why\n\n{why}\n\n## How to undo\n\nWhile task #{} is queued, the founder can answer it with another option (`/answer {} <option>`). Later, a new task can change this decision. The other options were:\n{}",
         asked.question.trim(),
         task.id,
         task.title,
@@ -3225,9 +3252,9 @@ fn team_decision(d: &Deps, task: &Task, asked: &worker::Ask, label: &str, now: f
         task.id,
         if others.is_empty() { "- none".to_string() } else { others.join("\n") }
     );
-    let note = format!("# Decision record\n\n{title} decided this question for the team. In your first commit on this branch, add this record as `{path}`, word for word. If that number is taken, use the next free number.\n\n````markdown\n{record}\n````");
+    let note = format!("# Decision record\n\n{} decided this question for the team. In your first commit on this branch, add this record as `{path}`, word for word. If that number is taken, use the next free number.\n\n````markdown\n{record}\n````", capital(&title));
     d.store.team_decides(task.id, label, &title, &why, &note, now)?;
-    (d.audit)("task.decided", json!({ "task": task.id, "role": role, "question": asked.question, "answer": label, "record": path }));
+    (d.audit)("task.decided", json!({ "task": task.id, "role": role, "question": asked.question, "answer": label, "record": path, "fixed_rule": rule }));
     Ok(())
 }
 
@@ -5039,8 +5066,16 @@ mod tests {
     }
 
     #[test]
-    fn the_engine_starts_once_and_its_failure_the_chat_being_off_or_no_end_asks_the_founder() {
-        let w = World::new(vec![vec![naming_question("a longer name")], vec![naming_question("a longer name")], vec![naming_question("a longer name")]]);
+    fn when_the_engine_can_t_decide_the_fixed_rule_does_and_only_a_risky_question_reaches_the_founder() {
+        let routine_q = || vec![naming_question("a longer name")];
+        let w = World::new(vec![routine_q(), routine_q(), routine_q(), vec![naming_question("also rotates the API key")]]);
+        let fixed = |id: i64, why: &str| {
+            let t = w.store.task(id).unwrap().unwrap();
+            assert_eq!((t.status.as_str(), t.answered_by.as_deref()), ("queued", Some("jazari")), "#{id}");
+            assert!(t.brief.contains(&format!("- Decided by: the fixed rule, the engine was not available: {why}, ")), "{}", t.brief);
+            // Out of the queue, so the next tick runs the next task.
+            w.store.set_status(id, "done", None, None, 1.0).unwrap();
+        };
         // The chat may run: the engine call starts on its thread, one time for the state.
         let a = w.add("Helpers");
         w.tick();
@@ -5048,25 +5083,30 @@ mod tests {
         assert!(diagnosed().contains(&a), "the engine call started");
         w.with_deps(&w.runner, |d| engine_decisions(d, &on()));
         assert_eq!(diagnosed().iter().filter(|id| **id == a).count(), 1, "one call per state");
-        assert!(w.sent.borrow().is_empty());
-        // It failed: the founder gets the question.
+        // It failed: the fixed rule decides the routine question.
         let t = w.store.task(a).unwrap().unwrap();
         w.store.put(&crate::control::diagnose::failed_key(a), &stuck_state(&t)).unwrap();
         w.with_deps(&w.runner, |d| engine_decisions(d, &on()));
-        assert!(w.last().starts_with("❓ Which name for the helper module?") && w.last().contains(&format!("Task #{a}")), "{}", w.last());
-        // The chat is off: the founder gets the question at once.
+        fixed(a, "the call failed");
+        // The chat is off.
         let b = w.add("More helpers");
         w.tick();
         w.with_deps(&w.runner, |d| engine_decisions(d, &off()));
-        assert!(w.last().contains(&format!("Task #{b}")), "{}", w.last());
-        // A call that never ends: after 15 minutes the founder gets it.
+        fixed(b, "the chat is off, or its budget or the usage limit refuses the call");
+        // A call that never ends.
         let c = w.add("Even more helpers");
         w.tick();
         w.with_deps(&w.runner, |d| engine_decisions(d, &on()));
         w.now.set(w.now.get() + ENGINE_WAIT_SECS + 1.0);
         w.with_deps(&w.runner, |d| engine_decisions(d, &on()));
-        assert!(w.last().contains(&format!("Task #{c}")), "{}", w.last());
-        assert_eq!(w.store.get(&engine_wait_key(c)).unwrap().as_deref(), Some(""));
+        fixed(c, "the call did not end in time");
+        assert!(w.sent.borrow().is_empty(), "an engine outage adds no stop");
+        // A question whose recommended option fails the check reaches the founder.
+        let risky = w.add("Keys");
+        w.tick();
+        w.with_deps(&w.runner, |d| engine_decisions(d, &off()));
+        assert_eq!(w.store.task(risky).unwrap().unwrap().status, "blocked");
+        assert!(w.last().contains(&format!("Task #{risky}")), "{}", w.last());
     }
 
     #[test]

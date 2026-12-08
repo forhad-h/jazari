@@ -397,11 +397,15 @@ it as `team/decisions/NNNN-<slug>.md` on the task branch. The audit record gets 
 `task.auto_answer` entry, and `jazari build tasks` shows the task as "answered by jazari". While the task is still
 queued, `/answer <task> <answer>` replaces the team's answer.
 
-Anything else reaches you as a question, with the engine's proposal as the recommended option, when it made one:
-- a proposal that fails the check, or no clear proposal;
-- an engine call that failed, or that did not end within 15 minutes;
-- a chat that may not run now. Then `chat_auto` is off, or the usage limit refuses the call, or the chat's
-  budget has no room for it. A call needs room for 60,000 tokens, and 100,000 tokens stay for your own questions.
+A proposal that fails the check, or no clear proposal, reaches you as a question. The engine's proposal is then
+the recommended option, when it made one.
+
+Sometimes the engine can't decide. The call failed, or it did not end within 15 minutes, or the chat may not run
+now. The chat may not run when `chat_auto` is off, when the usage limit refuses the call, or when the chat's budget
+has no room for it. A call needs room for 60,000 tokens, and 100,000 tokens stay for your own questions. Then the
+fixed rule decides: the same check, on the worker's own recommended option. The decision record says "decided by
+the fixed rule, the engine was not available" and why. Only a question that fails the check reaches you, so an
+engine outage never adds a stop.
 
 **A hard line stays the founder's.** No automatic path answers a task whose question is a hard line: not the
 engine, not "Smaller steps" by itself, and not the requeue of a wait for other work. A diagnosis adds only its
