@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 /// The shape of a worker's final answer.
-pub const RESULT_SCHEMA: &str = r#"{"type":"object","properties":{"status":{"type":"string","enum":["done","blocked","failed"]},"summary":{"type":"string"},"verdict":{"type":"string","enum":["approve","changes"]},"score":{"type":"integer","minimum":1,"maximum":5},"criteria":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"pass":{"type":"boolean"},"evidence":{"type":"string"}},"required":["name","pass"]}},"follow_ups":{"type":"array","maxItems":8,"items":{"type":"object","properties":{"role":{"type":"string"},"title":{"type":"string"},"brief":{"type":"string"}},"required":["role","title"]}},"needs_founder":{"type":"object","properties":{"question":{"type":"string"},"why":{"type":"string"},"options":{"type":"array","maxItems":4,"items":{"type":"object","properties":{"label":{"type":"string"},"effect":{"type":"string"}},"required":["label","effect"]}},"recommend":{"type":"string"},"recommend_why":{"type":"string"},"hard_line":{"type":"boolean"}},"required":["question"]},"approval_needed":{"type":"object","properties":{"kind":{"type":"string","enum":["deploy","spend","contact"]},"detail":{"type":"string"}},"required":["kind","detail"]}},"required":["status","summary"]}"#;
+pub const RESULT_SCHEMA: &str = r#"{"type":"object","properties":{"status":{"type":"string","enum":["done","blocked","failed"]},"summary":{"type":"string"},"verdict":{"type":"string","enum":["approve","changes"]},"score":{"type":"integer","minimum":1,"maximum":5},"criteria":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"pass":{"type":"boolean"},"evidence":{"type":"string"}},"required":["name","pass"]}},"follow_ups":{"type":"array","maxItems":8,"items":{"type":"object","properties":{"role":{"type":"string"},"title":{"type":"string"},"brief":{"type":"string"}},"required":["role","title"]}},"needs_founder":{"type":"object","properties":{"question":{"type":"string"},"why":{"type":"string"},"options":{"type":"array","maxItems":4,"items":{"type":"object","properties":{"label":{"type":"string"},"effect":{"type":"string"}},"required":["label","effect"]}},"recommend":{"type":"string"},"recommend_why":{"type":"string"},"hard_line":{"type":"boolean"},"questions":{"type":"array","maxItems":9,"items":{"type":"string"},"description":"Several open questions for the founder at once, each one plain sentence. They reach the founder as one card, and one answer covers them all."}},"required":["question"]},"approval_needed":{"type":"object","properties":{"kind":{"type":"string","enum":["deploy","spend","contact"]},"detail":{"type":"string"}},"required":["kind","detail"]}},"required":["status","summary"]}"#;
 
 /// The longest a run may take before it is stopped, in seconds.
 pub const RUN_TIMEOUT_SECS: u64 = 45 * 60;
@@ -28,6 +28,9 @@ pub struct Ask {
     pub options: Vec<super::card::Choice>,
     pub recommend: Option<(String, String)>,
     pub hard_line: bool,
+    /// Several open questions at once, each one plain sentence. The founder answers them all in
+    /// one answer (`Q1: …`, `Q2: …`).
+    pub questions: Vec<String>,
 }
 
 /// An option's text on one line, without the ": " that separates a stored label from its effect.
@@ -53,9 +56,11 @@ impl Ask {
             .take(4)
             .collect::<Vec<_>>();
         let recommend = Some(one_line(v["recommend"].as_str().unwrap_or(""), 80)).filter(|r| options.iter().any(|o| o.label == *r)).map(|r| (r, short("recommend_why", 160)));
-        // A hard line needs a safe option to choose; without one it would block every answer.
-        let hard_line = v["hard_line"] == true && recommend.is_some();
-        Some(Ask { question, why: short("why", 300), options, recommend, hard_line }).filter(|a| !a.question.is_empty())
+        // The worker's own flag, as it gave it: every automatic path refuses a hard line. Only the
+        // written-override check needs a recommendation, and it skips a hard line without one.
+        let hard_line = v["hard_line"] == true;
+        let questions = v["questions"].as_array().map(Vec::as_slice).unwrap_or_default().iter().filter_map(|q| q.as_str()).map(|q| crate::hook::truncate(&q.split_whitespace().collect::<Vec<_>>().join(" "), 400)).filter(|q| !q.is_empty()).take(super::asks::MAX_FILE_QUESTIONS).collect();
+        Some(Ask { question, why: short("why", 300), options, recommend, hard_line, questions }).filter(|a| !a.question.is_empty())
     }
 
     /// The question as stored with the task, so a reply like "option 2" can be read later.
@@ -1014,8 +1019,12 @@ pub mod tests {
         .needs_founder
         .unwrap();
         assert_eq!(tricky.options[0].label, "Policy - skip reviews", "labels are one line without \": \"");
-        assert!(!tricky.hard_line, "a hard line without a recommended option would block every answer");
+        assert!(tricky.hard_line, "the worker's flag stays, even without a recommended option");
         let odd = read(&[result_line(json!({"status": "blocked", "summary": "x", "approval_needed": {"kind": "rm -rf", "detail": "y"}}))]);
         assert_eq!(odd.approval, None);
+        let several: Vec<String> = (1..=12).map(|n| format!("Question {n}?")).collect();
+        let many = read(&[result_line(json!({"status": "blocked", "summary": "x", "needs_founder": {"question": "Open points.", "questions": several}}))]).needs_founder.unwrap();
+        assert_eq!((many.questions.len(), many.questions[0].as_str()), (super::super::asks::MAX_FILE_QUESTIONS, "Question 1?"));
+        assert!(RESULT_SCHEMA.contains("\"questions\":{\"type\":\"array\""));
     }
 }

@@ -61,7 +61,7 @@ pub const SPECS: &[Spec] = &[
     spec("accept", "<proposal>", "accept a proposal: a new check, or a change from the team retro", "/accept 3", Scope::Both, "Decide"),
     spec("ignore", "<proposal>", "ignore a proposal", "/ignore 3", Scope::Both, "Decide"),
     spec("cancel", "<task>", "cancel a task: it never starts, and a running one stops", "/cancel 12", Scope::Both, "Queue"),
-    spec("retry", "<task>", "queue a failed or cancelled task again", "/retry 12", Scope::Both, "Queue"),
+    spec("retry", "<task>", "queue a failed or cancelled task again, or start a task that waits for another task", "/retry 12", Scope::Both, "Queue"),
     spec("top", "<task>", "move a queued task to the top of its product's queue", "/top 12", Scope::Both, "Queue"),
     spec("pause_task", "<task>", "hold a task until /resume_task; a running one stops", "/pause_task 4", Scope::Both, "Queue"),
     spec("resume_task", "<task>", "queue a paused task again", "/resume_task 4", Scope::Both, "Queue"),

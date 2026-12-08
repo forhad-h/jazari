@@ -57,13 +57,13 @@ pub fn claim(store: &Store, task: i64, state: &str) -> anyhow::Result<()> {
 }
 
 /// The budget that a diagnosis sees: at most [`TOKENS`], and never the last [`KEEP_FOR_FOUNDER`].
-fn allowance(b: Budget) -> Budget {
-    let room = (b.room() - KEEP_FOR_FOUNDER).clamp(0, TOKENS);
+fn allowance(b: Budget, tokens: i64) -> Budget {
+    let room = (b.room() - KEEP_FOR_FOUNDER).clamp(0, tokens);
     Budget { spent_5h: b.spent_5h, cap_5h: b.spent_5h.saturating_add(room), spent_7d: b.spent_7d, cap_7d: b.spent_7d.saturating_add(room) }
 }
 
 /// The engine of a diagnosis: the real one, with the budget of [`allowance`].
-struct Limited<'a>(&'a dyn Env);
+struct Limited<'a>(&'a dyn Env, i64);
 
 impl Env for Limited<'_> {
     fn now(&self) -> f64 {
@@ -76,7 +76,7 @@ impl Env for Limited<'_> {
         self.0.facts()
     }
     fn budget(&self) -> Budget {
-        allowance(self.0.budget())
+        allowance(self.0.budget(), self.1)
     }
     fn refused(&self) -> Option<String> {
         self.0.refused()
@@ -140,7 +140,8 @@ fn open_asks(store: &Store, t: &Task, a: &Answer, state: &str, now: f64) -> anyh
     let new: Vec<memory::NewAsk> = a
         .asks
         .iter()
-        .filter(|k| askable(&k.propose.action) && !answers_question(t, &k.propose.action, &k.propose.args))
+        // A hard-line question keeps its proposals as numbered asks: they never join it.
+        .filter(|k| askable(&k.propose.action) && !(answers_question(t, &k.propose.action, &k.propose.args) && !store.is_hard_line(t.id).unwrap_or(true)))
         .map(|k| memory::NewAsk { question: k.question.clone(), action: k.propose.action.clone(), args: k.propose.args.clone(), held: None })
         .collect();
     if new.is_empty() || !memory::open_asks(store, now)?.is_empty() {
@@ -159,7 +160,7 @@ fn open_asks(store: &Store, t: &Task, a: &Answer, state: &str, now: f64) -> anyh
 /// gives no note.
 pub fn run(env: &dyn Env, store: &Store, t: &Task, state: &str) -> anyhow::Result<Answer> {
     let place = Place { product: Some(t.product.clone()), task: Some(t.id), ..Default::default() };
-    let read = super::read(&question(t), &From::Dashboard, &place, &Limited(env));
+    let read = super::read(&question(t), &From::Dashboard, &place, &Limited(env, TOKENS));
     let a = read.answer;
     if a.model.is_none() {
         return Ok(a);
@@ -190,6 +191,8 @@ pub const PROPOSED: &str = "jazari's answer";
 ///   what it will do in the answer's words, and keeps its label, so jazari still acts on it. Any
 ///   other answer is a new first option, [`PROPOSED`].
 ///
+/// A hard-line question never changes its options or its recommendation: only the cause joins it.
+///
 /// `state` is the task's state as the diagnosis saw it: only a diagnosis of the state the task is
 /// in now is used, and only once. The task's `updated` time stays, so the task is not diagnosed
 /// again. Returns the new question, for a new card. A card of the old question then answers
@@ -210,6 +213,9 @@ pub fn fold(store: &Store, t: &Task, state: &str) -> anyhow::Result<Option<crate
     let answer = proposal.map(|k| text(&k["args"]["text"])).filter(|a| !a.is_empty());
     let causes: Vec<String> = e.data["cause"].as_array().into_iter().flatten().map(text).filter(|c| !c.is_empty()).take(2).collect();
     let mut q = Question::parse(stored);
+    // A hard-line question keeps the worker's options and recommendation: only the cause joins it.
+    let hard = store.is_hard_line(t.id)?;
+    let answer = answer.filter(|_| !hard);
     if q.waits_for.is_some() || q.file.is_some() || (answer.is_none() && causes.is_empty()) {
         return Ok(None);
     }
@@ -260,7 +266,126 @@ pub fn hold_at_yes(ask: &memory::Ask, from: &From, env: &dyn request::Env) -> Re
     Ok(key)
 }
 
-/// One diagnosis runs at a time, on its own thread.
+// ---------- the engine decides a worker's question ----------
+
+/// The most tokens of one decision of a worker's question.
+pub const DECIDE_TOKENS: i64 = 60_000;
+
+/// The store key of a task whose worker's question waits for the engine's decision. Its value is
+/// the persona that decides: its key, its title and its mandate, one on each line.
+pub fn deciding_key(task: i64) -> String {
+    format!("deciding:{task}")
+}
+
+/// The store key of the state of a task whose engine call failed or gave no model answer.
+pub fn failed_key(task: i64) -> String {
+    format!("engine_failed:{task}")
+}
+
+/// The persona that decides the question of a task that waits for a decision, or None when the
+/// task waits for a diagnosis. Read from the store, which the supervisor wrote before the start.
+#[cfg(not(test))]
+fn decider_of(t: &Task) -> Option<String> {
+    let store = crate::jazari::open().ok()?;
+    store.get(&deciding_key(t.id)).ok().flatten().filter(|p| !p.is_empty())
+}
+
+/// A persona as the supervisor hands it to the engine: its key, its title and its mandate.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Decider {
+    pub key: String,
+    pub title: String,
+    pub mandate: String,
+}
+
+impl Decider {
+    fn stored(&self) -> String {
+        format!("{}\n{}\n{}", self.key, self.title, self.mandate.lines().next().unwrap_or("").trim())
+    }
+
+    fn read(text: &str) -> Decider {
+        let mut l = text.lines();
+        let mut next = || l.next().unwrap_or("").to_string();
+        Decider { key: next(), title: next(), mandate: next() }
+    }
+}
+
+/// Whether the engine can decide a worker's question of this task in this state now: `chat_auto`
+/// is on, the task got no engine call in this state yet, and the chat's budget has room for
+/// [`DECIDE_TOKENS`] and [`KEEP_FOR_FOUNDER`].
+pub fn decide_due(store: &Store, settings: &ChatSettings, task: i64, state: &str, now: f64) -> anyhow::Result<bool> {
+    if !settings.auto || store.get(&key(task))?.as_deref() == Some(state) {
+        return Ok(false);
+    }
+    Ok(Budget::of(store, settings, now)?.room() >= DECIDE_TOKENS + KEEP_FOR_FOUNDER)
+}
+
+/// What the engine is asked: the worker's question with its options, as the role that decides.
+fn decide_prompt(t: &Task, q: &crate::jazari::asks::Question, p: &Decider) -> String {
+    let mut out = format!(
+        "You are the {} of the product {}. {}\nTask #{} ({}) is blocked, and its worker asks the team this question. Decide it for the team.\n\nQuestion: {}",
+        p.title,
+        t.product,
+        p.mandate.lines().next().unwrap_or("").trim(),
+        t.id,
+        t.title,
+        q.decision
+    );
+    if !q.why.trim().is_empty() {
+        out += &format!("\nWhy it asks: {}", q.why);
+    }
+    out += "\nOptions:";
+    for (i, c) in q.choices.iter().enumerate() {
+        out += &format!("\n{}. {}: {}", i + 1, c.label, c.effect);
+    }
+    if let Some((r, _)) = &q.recommend {
+        out += &format!("\nThe worker recommends: {r}");
+    }
+    out += &format!(
+        "\n\nRead what you need with your tools: the task, its events, the diagnoses and the product's files. Then propose exactly one answer: the action \"answer\" with the args task={} and text=<the label of one option>, and say why in the proposal. Propose nothing when only the founder should decide.",
+        t.id
+    );
+    out
+}
+
+/// The engine decides a worker's question, as `role`. It writes its answer as a diagnosis event
+/// of the task's state (with `decide: true`), so the supervisor applies it, or puts its proposal
+/// first in the founder's question ([`fold`]). The proposal is data: only the supervisor's code
+/// applies an answer, after its risk check. An answer that code wrote because no model could run
+/// (the usage limit, the budget, an error) marks the call as failed.
+pub fn decide(env: &dyn Env, store: &Store, t: &Task, state: &str, persona: &str) -> anyhow::Result<Option<Answer>> {
+    let p = Decider::read(persona);
+    let Some(stored) = t.question.as_deref() else { return Ok(None) };
+    let q = crate::jazari::asks::Question::parse(stored);
+    let place = Place { product: Some(t.product.clone()), task: Some(t.id), ..Default::default() };
+    let read = super::read(&decide_prompt(t, &q, &p), &From::Dashboard, &place, &Limited(env, DECIDE_TOKENS));
+    let a = read.answer;
+    if a.model.is_none() {
+        store.put(&failed_key(t.id), state)?;
+        return Ok(None);
+    }
+    let asks: Vec<_> = a.asks.iter().map(|k| json!({"question": k.question, "action": k.propose.action, "args": k.propose.args, "why": k.propose.why})).collect();
+    let data = json!({"question": read.question, "cause": a.cause, "asks": asks, "model": a.model, "tokens": a.tokens, "decide": true, "role": p.key});
+    crate::jazari::ledger::note_event(store, notes::DIAGNOSIS, &t.id.to_string(), state, Some(&t.product), Some(t.id), &line(t, &a), data, env.now())?;
+    Ok(Some(a))
+}
+
+/// Starts the engine's decision of these tasks' questions, each with its state, on the thread of
+/// the diagnoses. False when an engine call runs already.
+pub fn start_decisions(store: &Store, tasks: Vec<(Task, String, Decider)>) -> bool {
+    if tasks.is_empty() || !take_turn() {
+        return false;
+    }
+    for (t, state, p) in &tasks {
+        if let Err(e) = claim(store, t.id, state).and_then(|_| store.put(&deciding_key(t.id), &p.stored())) {
+            eprintln!("jazari: can't keep the decision state of #{}: {e:#}", t.id);
+        }
+    }
+    spawn(tasks.into_iter().map(|(t, state, _)| (t, state)).collect());
+    true
+}
+
+/// One engine call (a diagnosis or a decision) runs at a time, on its own thread.
 #[cfg(not(test))]
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
@@ -297,8 +422,14 @@ fn spawn(tasks: Vec<(Task, String)>) {
             let env = super::Live::open_here()?;
             let store = crate::jazari::open()?;
             for (t, state) in &tasks {
-                if let Err(e) = run(&env, &store, t, state) {
-                    eprintln!("jazari: the diagnosis of #{} failed: {e:#}", t.id);
+                // A task that waits with a worker's question gets a decision, any other a diagnosis.
+                let done = match decider_of(t) {
+                    Some(persona) => decide(&env, &store, t, state, &persona).map(|_| ()),
+                    None => run(&env, &store, t, state).map(|_| ()),
+                };
+                if let Err(e) = done {
+                    eprintln!("jazari: the engine's look at #{} failed: {e:#}", t.id);
+                    let _ = store.put(&failed_key(t.id), state);
                 }
             }
             Ok(())
@@ -422,6 +553,24 @@ mod tests {
     }
 
     #[test]
+    fn a_hard_line_question_keeps_the_worker_s_options_and_recommendation_and_only_gets_the_cause() {
+        let store = Store::memory();
+        store.add_product("shop", "/tmp/shop", 0.0).unwrap();
+        let id = store.add_task(&NewTask { product: "shop", role: "builder", title: "Add the cart", ..Default::default() }, 1.0).unwrap();
+        let hard = "Ship with the known critical CVE?\n1. Patch first: the team patches the dependency\n2. Ship now: the release goes out with the CVE\nRecommended: Patch first";
+        store.wait_for_founder_on(id, Some(hard), None, true, 2.0).unwrap();
+        let t = store.task(id).unwrap().unwrap();
+        run(&fake(&t, answer_reply("Ship now: the deadline matters more.")), &store, &t, "blocked:2").unwrap();
+        assert_eq!(memory::open_asks(&store, 1_000.0).unwrap().len(), 1, "the proposal stays a numbered ask of its own");
+        let q = fold(&store, &t, "blocked:2").unwrap().expect("the cause joins");
+        assert_eq!(q.why, "Each run reaches its turn limit. The task asks for the whole cart at once.");
+        assert_eq!(q.choices.iter().map(|c| (c.label.as_str(), c.effect.as_str())).collect::<Vec<_>>(), [("Patch first", "the team patches the dependency"), ("Ship now", "the release goes out with the CVE")]);
+        assert_eq!(q.recommend.map(|r| r.0).as_deref(), Some("Patch first"), "the worker's recommendation stays");
+        // And the override check still needs a reason for "Ship now".
+        assert!(store.reply(id, "Ship now", 3.0).unwrap_err().to_string().contains("override:"));
+    }
+
+    #[test]
     fn a_proposed_answer_that_matches_no_option_is_a_new_first_option() {
         let (store, t) = blocked();
         run(&fake(&t, answer_reply("Use the mock payment provider for now.")), &store, &t, "blocked:2").unwrap();
@@ -476,10 +625,10 @@ mod tests {
     #[test]
     fn a_diagnosis_uses_at_most_its_own_limit_and_leaves_room_for_the_founder() {
         let free = Budget::spent(0, 0);
-        assert_eq!(allowance(free).room(), TOKENS);
+        assert_eq!(allowance(free, TOKENS).room(), TOKENS);
         let tight = Budget::spent(Budget::CAP_5H - KEEP_FOR_FOUNDER - 30_000, 0);
-        assert_eq!(allowance(tight).room(), 30_000);
-        assert_eq!(allowance(Budget::spent(Budget::CAP_5H - KEEP_FOR_FOUNDER, 0)).room(), 0);
+        assert_eq!(allowance(tight, TOKENS).room(), 30_000);
+        assert_eq!(allowance(Budget::spent(Budget::CAP_5H - KEEP_FOR_FOUNDER, 0), TOKENS).room(), 0);
         // With no room after the founder's share, no model call runs and no note comes.
         let (store, t) = blocked();
         let mut env = fake(&t, reply());
@@ -487,6 +636,42 @@ mod tests {
         let a = run(&env, &store, &t, "blocked:2").unwrap();
         assert!(a.model.is_none() && env.brain.seen().is_empty(), "no model call");
         assert!(events(&store, notes::DIAGNOSIS).is_empty());
+    }
+
+    fn decider() -> String {
+        Decider { key: "chief-of-staff".into(), title: "Chief of Staff".into(), mandate: "Runs the team's plan.".into() }.stored()
+    }
+
+    #[test]
+    fn the_engine_decides_a_question_as_the_product_s_role_and_writes_its_answer_as_data() {
+        let (store, t) = blocked();
+        let env = fake(&t, answer_reply("Smaller steps"));
+        let a = decide(&env, &store, &t, "blocked:2", &decider()).unwrap().expect("a model answer");
+        assert_eq!(a.asks.len(), 1);
+        let seen = env.brain.seen();
+        assert!(seen[0].input.contains("You are the Chief of Staff of the product shop.") && seen[0].input.contains("1. Try again: The team runs the task again as it is."), "{}", seen[0].input);
+        let e = events(&store, notes::DIAGNOSIS);
+        assert_eq!(e.len(), 1);
+        let data = &e[0].1;
+        assert_eq!((data["decide"].as_bool(), data["role"].as_str(), data["state"].as_str()), (Some(true), Some("chief-of-staff"), Some("blocked:2")));
+        assert!(data["question"].as_str().is_some_and(|q| q.starts_with('q')), "the chat question's id");
+        assert_eq!((data["asks"][0]["action"].as_str(), data["asks"][0]["args"]["text"].as_str()), (Some("answer"), Some("Smaller steps")));
+        assert_eq!(store.task(t.id).unwrap().unwrap().status, "blocked", "the engine applies nothing itself");
+        // One call for each state.
+        claim(&store, t.id, "blocked:2").unwrap();
+        assert!(!decide_due(&store, &ChatSettings::default(), t.id, "blocked:2", 1_000.0).unwrap());
+        assert!(decide_due(&store, &ChatSettings::default(), t.id, "blocked:3", 1_000.0).unwrap());
+        assert!(!decide_due(&store, &ChatSettings { auto: false, ..ChatSettings::default() }, t.id, "blocked:3", 1_000.0).unwrap(), "chat_auto off");
+    }
+
+    #[test]
+    fn with_no_room_in_the_budget_the_engine_call_fails_and_writes_no_answer() {
+        let (store, t) = blocked();
+        let mut env = fake(&t, answer_reply("Smaller steps"));
+        env.budget = Budget::spent(Budget::CAP_5H - KEEP_FOR_FOUNDER, 0);
+        assert!(decide(&env, &store, &t, "blocked:2", &decider()).unwrap().is_none());
+        assert!(env.brain.seen().is_empty() && events(&store, notes::DIAGNOSIS).is_empty());
+        assert_eq!(store.get(&failed_key(t.id)).unwrap().as_deref(), Some("blocked:2"), "the supervisor asks the founder");
     }
 
     #[test]

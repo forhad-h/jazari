@@ -205,7 +205,7 @@ impl Question {
             let first = choices.remove(i);
             choices.insert(0, first);
         }
-        Question { decision: ask.question.clone(), why: flat(&ask.why), choices, recommend: ask.recommend.clone(), ..Default::default() }
+        Question { decision: ask.question.clone(), why: flat(&ask.why), choices, recommend: ask.recommend.clone(), questions: ask.questions.clone(), ..Default::default() }
     }
 
     /// A stored question read back. The reason of the recommendation is not stored, so it is
@@ -510,7 +510,12 @@ impl Wait {
     }
 
     fn founder_file(q: Question) -> Wait {
-        let file = q.file.clone().unwrap_or_else(|| "a file of the repo".into());
+        // Several questions in one worker's answer, with no file.
+        if q.file.is_none() {
+            let line = format!("asks you {} questions: {}", q.questions.len(), headline(&q.decision, 0));
+            return Wait { kind: Kind::FounderFile, q, line };
+        }
+        let file = q.file.clone().unwrap_or_default();
         let line = match (q.questions.len(), highest_q(&format!("{} {}", q.decision, q.why))) {
             (0, Some(n)) if n > 1 => format!("asks you to answer Q1–Q{n} in {file}"),
             (0, _) => format!("asks you to answer the questions in {file}"),
@@ -1079,6 +1084,7 @@ pub(crate) mod tests {
             options: vec![Choice { label: "Twilio".into(), effect: "costs more".into() }, Choice { label: "MessageBird".into(), effect: "costs less".into() }],
             recommend: Some(("MessageBird".into(), "most users are in Europe".into())),
             hard_line: false,
+            questions: Vec::new(),
         };
         let q = Question::from_worker(&ask);
         assert_eq!(q.stored(), "Which SMS provider?\nWhy: Users get a code. By SMS.\n1. MessageBird: costs less\n2. Twilio: costs more\nRecommended: MessageBird");
@@ -1233,6 +1239,7 @@ pub(crate) mod tests {
             options: vec![Choice { label: cut(&l1, 80), effect: cut(&e1, 160) }, Choice { label: cut(&l2, 80), effect: cut(&e2, 160) }],
             recommend: Some((cut(&l1, 80), "nobody outside the team must agree".into())),
             hard_line: false,
+            questions: Vec::new(),
         };
         Question::from_worker(&ask).stored()
     }
