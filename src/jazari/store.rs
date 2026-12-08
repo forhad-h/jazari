@@ -1238,7 +1238,7 @@ impl Store {
         )
     }
 
-    fn add_answer(&self, task: i64, what: &str, asked: Option<&str>, text: &str, source: &str, now: f64) -> anyhow::Result<()> {
+    pub(crate) fn add_answer(&self, task: i64, what: &str, asked: Option<&str>, text: &str, source: &str, now: f64) -> anyhow::Result<()> {
         let text = super::telegram::redact(text.trim());
         self.conn.execute("INSERT INTO answers (task, what, asked, text, source, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![task, what, asked, text, source, now])?;
         Ok(())
@@ -1263,11 +1263,17 @@ impl Store {
         let t = self.task(id)?.ok_or_else(|| anyhow::anyhow!("no task #{id}"))?;
         anyhow::ensure!(t.status == "blocked" && t.question.is_some(), "task #{id} has no question waiting");
         let brief = format!("{}\n\nYou asked: {}\njazari chose your recommended option: {label}", t.brief, t.question.as_deref().unwrap_or(""));
-        self.conn.execute(
-            "UPDATE tasks SET status = 'queued', brief = ?2, question = NULL, approval = NULL, attempts = 0, answered_by = 'jazari', auto_answers = auto_answers + 1, updated = ?3 WHERE id = ?1",
-            params![id, brief.trim(), now],
-        )?;
-        self.add_answer(id, "answer", t.question.as_deref(), label, "jazari", now)
+        // Only the question that the team looked at takes the decision: a founder's answer or a
+        // new question that came meanwhile wins.
+        self.atomically(|| {
+            let n = self.conn.execute(
+                "UPDATE tasks SET status = 'queued', brief = ?2, question = NULL, approval = NULL, attempts = 0, answered_by = 'jazari', auto_answers = auto_answers + 1, updated = ?3
+                 WHERE id = ?1 AND status = 'blocked' AND approval IS NULL AND hard_line = 0 AND question IS ?4",
+                params![id, brief.trim(), now, t.question],
+            )?;
+            anyhow::ensure!(n == 1, "task #{id} was answered or asked something new meanwhile");
+            self.add_answer(id, "answer", t.question.as_deref(), label, "jazari", now)
+        })
     }
 
     /// A routine decision that the team made by itself on a blocked task's question: like
@@ -1284,11 +1290,17 @@ impl Store {
         let n = picked_option(question, label).map_or_else(|| "?".to_string(), |(n, _)| n);
         let record = if record.trim().is_empty() { String::new() } else { format!("\n\n{}", record.trim()) };
         let brief = format!("{}\n\nYou asked: {question}\nThe team chose option {n}: \"{label}\" (decided by {by}). Why: {why}{record}", t.brief);
-        self.conn.execute(
-            "UPDATE tasks SET status = 'queued', brief = ?2, question = NULL, approval = NULL, attempts = 0, answered_by = 'jazari', auto_answers = auto_answers + 1, updated = ?3 WHERE id = ?1",
-            params![id, brief.trim(), now],
-        )?;
-        self.add_answer(id, "answer", t.question.as_deref(), label, "jazari", now)
+        // Only the question that the team looked at takes the decision: a founder's answer or a
+        // new question that came meanwhile wins.
+        self.atomically(|| {
+            let n = self.conn.execute(
+                "UPDATE tasks SET status = 'queued', brief = ?2, question = NULL, approval = NULL, attempts = 0, answered_by = 'jazari', auto_answers = auto_answers + 1, updated = ?3
+                 WHERE id = ?1 AND status = 'blocked' AND approval IS NULL AND hard_line = 0 AND question IS ?4",
+                params![id, brief.trim(), now, t.question],
+            )?;
+            anyhow::ensure!(n == 1, "task #{id} was answered or asked something new meanwhile");
+            self.add_answer(id, "answer", t.question.as_deref(), label, "jazari", now)
+        })
     }
 
     /// Whether jazari may answer routine worker questions for a product. On unless turned off.
@@ -2337,6 +2349,18 @@ mod tests {
         // The worker's option, by label or by its place in the question as it was made.
         s.reply(id, "Patch first", 4.0).unwrap();
         assert_eq!(s.task(id).unwrap().unwrap().status, "queued");
+    }
+
+    #[test]
+    fn a_team_decision_never_overwrites_a_newer_question_or_a_founder_s_answer() {
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        let id = s.add_task(&NewTask { product: "shop", role: "engineer", title: "T", ..Default::default() }, 0.0).unwrap();
+        let q = "Which name?\n1. utils: short\n2. helpers: long\nRecommended: utils";
+        s.wait_for_founder(id, Some(q), None, 1.0).unwrap();
+        s.reply(id, "helpers", 2.0).unwrap();
+        assert!(s.team_decides(id, "utils", "jazari", "x", "", 3.0).is_err(), "answered meanwhile");
+        assert!(s.task(id).unwrap().unwrap().brief.ends_with("The founder replied: helpers") || s.task(id).unwrap().unwrap().brief.contains("\"helpers\""));
     }
 
     #[test]

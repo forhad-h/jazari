@@ -385,7 +385,7 @@ pub fn start_decisions(store: &Store, tasks: Vec<(Task, String, Decider)>) -> bo
     true
 }
 
-/// One diagnosis runs at a time, on its own thread./// One diagnosis runs at a time, on its own thread.
+/// One engine call (a diagnosis or a decision) runs at a time, on its own thread.
 #[cfg(not(test))]
 static RUNNING: AtomicBool = AtomicBool::new(false);
 

@@ -447,6 +447,11 @@ pub fn note_turn_limit(store: &Store, task: i64) -> anyhow::Result<()> {
     store.put(&turn_limits_key(task), &(turn_limits(store, task) + 1).to_string())
 }
 
+/// A run of the task that succeeded ends its out-of-turns count.
+pub fn reset_turn_limits(store: &Store, task: i64) -> anyhow::Result<()> {
+    store.put(&turn_limits_key(task), "")
+}
+
 /// How many runs of the task stopped at their turn limit.
 pub fn turn_limits(store: &Store, task: i64) -> i64 {
     store.get(&turn_limits_key(task)).ok().flatten().and_then(|t| t.parse().ok()).unwrap_or(0)

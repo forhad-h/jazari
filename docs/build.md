@@ -379,10 +379,12 @@ true:
 
 - The question has at least two options, and the engine names exactly one of them.
 - It is one question, not several at once, and it is not a hard line or a deploy, spend or contact request.
-- The chosen option's label, what it does and the engine's reason have no hard-line word. The hard-line words
-  cover these things: a deploy or release, spending money, contact with real users, deleting data, secrets and
-  credentials, production config, the network outside the sandbox, and legal matters. The check matches whole
-  words, ignores case and also reads common spelling tricks, such as `d3ploy` or `de-ploy`.
+- The chosen option's label, what it does and the engine's reason have no hard-line word, and no price such as
+  `$49`. The hard-line words cover these things: a deploy, release, tag, merge or push; spending money; contact
+  with real users, testers or a waitlist; deleting, removing, resetting or migrating data; keys, secrets, `.env`
+  and credentials; servers, accounts and production config; the sandbox and the network outside it (`curl`,
+  URLs, uploads, webhooks); and legal matters. The check matches whole words, ignores case and also reads common
+  spelling tricks, such as `d3ploy` or `de-ploy`.
 - That text was not cut short, it says what the option does, and it has no unusual characters, such as look-alike
   letters.
 - The team answered this task fewer than 3 times before.
@@ -774,12 +776,15 @@ same brief again. Its prompt gets a section named "One step this run" with one s
 2. else the first step that the last run left open in its to-do list;
 3. else the first open item of the task.
 
-The run commits that step as done, and what is left becomes a follow-up. That run also uses one model step
-less. The section "A run out of turns moves a task down" explains this.
+The run commits that step as soon as it passes the checks, then goes on while it has turns left. It reports
+"done" only when the whole task is done. A diagnosis counts only when it is of the state that began when the run
+ran out of turns, when no answer rejected its proposal, and when its text has no hard-line word. Your own answer
+ends the section. That run also uses one model step less. The section "A run out of turns moves a task down"
+explains this.
 
 **A fix task's brief.** A fix task starts with "What to fix": the findings of the evaluator, the reviewer or
 the checks. The original spec follows under "Reference only, do not redo", because its work is already on the
-branch.
+branch. Its constraints still apply to the fix.
 
 **Smaller steps.** When you answer a blocked task with **Smaller steps**, the next run gets a short
 section named "Smaller steps" in its prompt. It tells the worker to:
@@ -1431,8 +1436,13 @@ read the same stored question. So they always show the same question and options
 it gets no question box and no Telegram message. `/tasks` lists it under "Waiting for other
 work". jazari queues the task again when that work might be ready:
 - The report can name jazari tasks, such as `#88, #90 and #94`. Then the task goes back in the
-  queue behind them: it starts after each of those tasks is merged or cancelled. jazari does not
-  ask you and does not run it after every merge.
+  queue behind them. It starts when each of those tasks is merged, cancelled, gone, or done with
+  nothing of its branch still open, so that it will never be merged. jazari does not ask you and
+  does not run it after every merge.
+- Two tasks can wait for each other, directly or through other tasks. Then neither could start, so
+  jazari asks you, with **Try again** and **Cancel the task**.
+- After a task has waited for other work for 24 hours, jazari tells you one time. The message says
+  what it waits for, and how to run it now (`/retry <id>`) or drop it (`/cancel <id>`).
 - The report can name other work, such as "M1 tasks 3, 5 and 7" of the plan. Then the task runs
   again after the next merge to main of its product.
 

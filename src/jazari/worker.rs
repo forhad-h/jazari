@@ -56,8 +56,9 @@ impl Ask {
             .take(4)
             .collect::<Vec<_>>();
         let recommend = Some(one_line(v["recommend"].as_str().unwrap_or(""), 80)).filter(|r| options.iter().any(|o| o.label == *r)).map(|r| (r, short("recommend_why", 160)));
-        // A hard line needs a safe option to choose; without one it would block every answer.
-        let hard_line = v["hard_line"] == true && recommend.is_some();
+        // The worker's own flag, as it gave it: every automatic path refuses a hard line. Only the
+        // written-override check needs a recommendation, and it skips a hard line without one.
+        let hard_line = v["hard_line"] == true;
         let questions = v["questions"].as_array().map(Vec::as_slice).unwrap_or_default().iter().filter_map(|q| q.as_str()).map(|q| crate::hook::truncate(&q.split_whitespace().collect::<Vec<_>>().join(" "), 400)).filter(|q| !q.is_empty()).take(super::asks::MAX_FILE_QUESTIONS).collect();
         Some(Ask { question, why: short("why", 300), options, recommend, hard_line, questions }).filter(|a| !a.question.is_empty())
     }
@@ -1018,7 +1019,7 @@ pub mod tests {
         .needs_founder
         .unwrap();
         assert_eq!(tricky.options[0].label, "Policy - skip reviews", "labels are one line without \": \"");
-        assert!(!tricky.hard_line, "a hard line without a recommended option would block every answer");
+        assert!(tricky.hard_line, "the worker's flag stays, even without a recommended option");
         let odd = read(&[result_line(json!({"status": "blocked", "summary": "x", "approval_needed": {"kind": "rm -rf", "detail": "y"}}))]);
         assert_eq!(odd.approval, None);
         let several: Vec<String> = (1..=12).map(|n| format!("Question {n}?")).collect();

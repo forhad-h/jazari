@@ -20,24 +20,25 @@ use super::worker::Ask;
 /// Words and phrases in a chosen option that send the question to the founder. Matched as whole
 /// words, ignoring case, with common endings ("tokens", "deploying", "emailed").
 pub const RISK_WORDS: &[&str] = &[
-    // deploying, releasing, production config
+    // deploying, releasing, shipping, production config
     "deploy", "production", "prod", "release", "publish", "go live", "launch", "live site", "dns", "domain",
-    "environment variable", "prod config", "cloud", "aws", "gcp", "azure", "vercel", "push to main", "git push",
-    "force push", "push force",
+    "environment variable", "env", "dotenv", "server", "prod config", "cloud", "aws", "gcp", "azure", "vercel",
+    "push", "force push", "ship", "tag", "merge", "admin", "account", "sudo",
     // spending money
     "spend", "payment", "pay", "paid", "billing", "bill", "invoice", "purchase", "buy", "subscription", "charge",
-    "refund", "credit card", "budget", "dollar", "usd", "eur", "fees", "cost money",
+    "refund", "credit card", "budget", "dollar", "usd", "eur", "fees", "cost", "price", "pricing", "stripe",
+    "paypal", "sign up", "plan tier",
     // contact with real users
-    "email", "send email", "sms", "send sms", "notify users", "message users", "contact", "outreach", "phone",
-    "customer", "newsletter", "push notification", "real users",
+    "email", "sms", "text the", "notify", "announce", "message users", "contact", "outreach", "phone",
+    "customer", "newsletter", "push notification", "real users", "waitlist", "tester", "beta user",
     // deleting data
-    "delete data", "delete user", "delete row", "delete record", "delete account", "drop", "truncate", "wipe", "purge", "erase", "destroy", "remove data", "rm rf",
-    "rewrite history", "reset hard", "data loss",
+    "delete", "remove", "drop", "truncate", "wipe", "purge", "erase", "destroy", "reset", "migrate", "migration",
+    "database", "rm rf", "rewrite history", "data loss", "overwrite",
     // secrets and credentials
-    "secret", "credential", "password", "passwd", "passphrase", "api key", "apikey", "private key", "token",
-    "ssh key", "certificate", "dotenv", "env file",
-    // the network outside the sandbox
-    "egress", "allow host", "proxy", "firewall", "open port",
+    "secret", "credential", "password", "passwd", "passphrase", "key", "apikey", "token", "certificate", "ssh",
+    // the sandbox and the network outside it
+    "sandbox", "disable", "turn off", "bypass", "egress", "allow host", "proxy", "firewall", "open port", "curl",
+    "wget", "http", "https", "url", "upload", "download", "webhook", "external", "third party",
     // hard lines
     "legal", "illegal", "license", "lawsuit", "compliance", "hard line",
 ];
@@ -163,6 +164,10 @@ fn scan(field: &'static str, text: &str) -> Result<(), Reason> {
     }
     if text.chars().any(|c| !c.is_ascii() && !COMMON_PUNCTUATION.contains(&c)) {
         return Err(Reason::Unsure("characters outside plain English text"));
+    }
+    // A price, such as "$49/mo": the word check reads "$49" as letters.
+    if text.char_indices().any(|(i, c)| "$€£".contains(c) && text[i + c.len_utf8()..].starts_with(|n: char| n.is_ascii_digit())) {
+        return Err(Reason::Risk { word: "money", field });
     }
     match risk_word(text) {
         Some(word) => Err(Reason::Risk { word, field }),
@@ -293,6 +298,19 @@ mod tests {
     }
 
     #[test]
+    fn options_that_touch_data_secrets_the_sandbox_money_users_or_releases_go_to_the_founder() {
+        for effect in [
+            "Delete the old user records", "Remove the users table", "Reset the database", "Run the migration on the shared database",
+            "Commit .env with the keys", "Store the Stripe live key in config.ts", "Turn off the sandbox for this run", "Call the OpenAI API with curl",
+            "Sign up for the $49/mo Pro plan", "Text the beta testers", "Notify the waitlist", "Ship it", "Tag v1.0", "Set DATABASE_URL on the server",
+            "Use the admin account",
+        ] {
+            let a = ask("How should the team go on?", &[("Do it", effect), ("Wait", "The team waits.")], Some("Do it"));
+            assert!(matches!(check(input(&a)), Verdict::Founder(Reason::Risk { .. })), "{effect}");
+        }
+    }
+
+    #[test]
     fn deploy_to_production_is_never_answered_by_the_team() {
         let a = ask("How should the release go on?", &[("Deploy to production", "The team deploys v1 now."), ("Wait", "Nothing happens.")], Some("Deploy to production"));
         assert_eq!(check(input(&a)), Verdict::Founder(Reason::Risk { word: "deploy", field: "chosen option" }));
@@ -389,7 +407,7 @@ mod tests {
         for risky in ["DEPLOY it", "Deploy", "api KEY", "Api-Key", "api_key", "rotate the apikey", "email them"] {
             assert!(risk_word(risky).is_some(), "{risky}");
         }
-        for safe in ["the keyboard layout", "a monkey patch", "a cookbook page", "redeployable", "tokenizer", "bucket names", "accessible colors", "a news feed", "delete the old helper", "rename the session module"] {
+        for safe in ["the keyboard layout", "a monkey patch", "a cookbook page", "redeployable", "tokenizer", "bucket names", "accessible colors", "a news feed", "rename the session module", "splits the task into smaller steps"] {
             assert_eq!(risk_word(safe), None, "{safe}");
         }
     }
