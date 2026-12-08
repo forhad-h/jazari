@@ -1640,7 +1640,10 @@ fn run_task(d: &Deps, task: &Task, now: f64, estimate: Option<u64>, on: Option<&
     let started = (d.now)();
     note_token(d, on, task.id);
     // The run keeps this token to its end, whatever changes in the saved tokens meanwhile.
-    let (restarted, smaller, explain) = if judge { Default::default() } else { (restart_section(d.store, task.id), smaller_steps_section(task), explain_section(task)) };
+    let (restarted, mut smaller, explain) = if judge { Default::default() } else { (restart_section(d.store, task.id), smaller_steps_section(task), explain_section(task)) };
+    if smaller.is_empty() && explain.is_empty() && !judge {
+        smaller = one_step_section(d.store, task);
+    }
     let with_notes = Task { brief: format!("{}{restarted}{notes}{}{smaller}{explain}", task.brief, kept_section(d.store, task.id)), ..task.clone() };
     let outcome = worker::run_with(d.runner, &with_notes, &setup, &on.secret);
     refused_hosts(d, task, started);
@@ -1771,6 +1774,50 @@ fn kept_section(store: &Store, task: i64) -> String {
         out += &format!("\nWhat it had not done yet. {left}");
     }
     out + "\nDon't read the whole project again, and don't redo the work above. Check what the task still needs, do only that, and end with the structured result."
+}
+
+/// The store key that says the last run of a task ran out of turns, with the first step that it
+/// left open, or "-" when it named none.
+fn narrow_key(task: i64) -> String {
+    format!("narrow:{task}")
+}
+
+/// The first open step of a run's to-do list, from what the run left (`The open steps of its
+/// to-do list:` and a `- ` line for each).
+fn first_open_step(left: Option<&str>) -> Option<String> {
+    let rest = left?.strip_prefix("The open steps of its to-do list:")?;
+    rest.lines().find_map(|l| l.trim().strip_prefix("- ")).map(|s| crate::hook::truncate(s.trim(), 200)).filter(|s| !s.is_empty())
+}
+
+/// The smaller scope that jazari's diagnosis of the task proposed: the text of its proposed
+/// answer "Smaller steps: …".
+fn diagnosed_step(store: &Store, task: i64) -> Option<String> {
+    let events = super::feed::of_task(store, task).ok()?;
+    let e = events.iter().rev().find(|e| e.kind == notes::DIAGNOSIS)?;
+    e.data["asks"].as_array()?.iter().filter(|k| k["action"] == "answer").find_map(|k| {
+        let text = k["args"]["text"].as_str()?.trim();
+        let rest = text.strip_prefix("Smaller steps")?.trim_start_matches([':', '-', '.', ' ']).trim();
+        (!rest.is_empty()).then(|| crate::hook::truncate(rest, 400))
+    })
+}
+
+/// The part of a run's prompt after a run of the task ran out of turns: this run does one step,
+/// not the same brief again. The step is the smaller scope of jazari's diagnosis, else the first
+/// step that the last run left open, else the first open item of the task. Empty when the last
+/// run did not run out of turns.
+fn one_step_section(store: &Store, task: &Task) -> String {
+    let Some(left) = store.get(&narrow_key(task.id)).ok().flatten().filter(|l| !l.is_empty()) else { return String::new() };
+    let step = diagnosed_step(store, task.id).or_else(|| (left != "-").then_some(left));
+    let what = match &step {
+        Some(step) => format!("Do only this step: {step}"),
+        None => "Do only the first open item of the task. Name it in your first message.".into(),
+    };
+    format!(
+        "\n\n# One step this run\n\nThe last run of this task ran out of turns, so this run does less.\n\
+         - {what}\n\
+         - Don't read the whole project again. Use the \"Work from an earlier run\" section, if there is one, and the files of this step only.\n\
+         - As soon as that step passes `{CHECKS}`, commit it and write the structured result with the status \"done\". Put what is left in one follow-up for your own role."
+    )
 }
 
 /// The part of a run's prompt for a task whose last answer from the founder was "Smaller steps":
@@ -2472,6 +2519,7 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
     match o.kind {
         Kind::Done => {
             s.put(&repeat_key(task.id), "")?;
+            s.put(&narrow_key(task.id), "")?;
             s.put(&wakes_key(task.id), "")?;
             s.put(&kept_key(task.id), "")?;
             s.put(&restart_key(task.id), "")?;
@@ -2644,6 +2692,7 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
             }
             if o.turn_limit {
                 model_choice::note_turn_limit(s, task.id)?;
+                s.put(&narrow_key(task.id), &first_open_step(o.left.as_deref()).unwrap_or_else(|| "-".into()))?;
             }
             let why = o.summary.clone();
             let attempts = s.bump_attempts(task.id)?;
@@ -3528,6 +3577,8 @@ mod tests {
         assert!(brief.contains("stopped before it finished: it reached its turn limit"), "{brief}");
         assert!(brief.contains("- c1aaaaaaaa Add the empty folders\n- c2bbbbbbbb Add the e2e hook"), "{brief}");
         assert!(brief.contains("- Write the README") && brief.contains("Don't read the whole project again"), "{brief}");
+        assert!(brief.contains("# One step this run") && brief.contains("Do only this step: Write the README"), "not the same brief again: {brief}");
+        assert!(!runs[0].1.contains("# One step this run"));
         assert!(w.runner.of("bundle")[1].command.contains(&"^c2bbbbbbbbbbbb".to_string()), "the retry's new commits are counted from the kept ones");
         assert!(w.audit.borrow().iter().any(|k| k == "task.more_turns"));
         // The second stop at the limit made no commits: the branch stays, the note keeps the
@@ -3882,6 +3933,22 @@ mod tests {
         assert_eq!(w.next().kind, "review", "a checks.sh change is not documentation");
         w.tick();
         assert_eq!(w.next().kind, "security");
+    }
+
+    #[test]
+    fn after_a_run_out_of_turns_the_next_run_does_the_diagnosis_s_smaller_scope() {
+        let w = World::new(vec![done(json!({}))]);
+        let id = w.add("Build the load test kit");
+        w.store.put(&narrow_key(id), "-").unwrap();
+        let data = json!({"asks": [{"question": "Answer?", "action": "answer", "args": {"task": id.to_string(), "text": "Smaller steps: only the k6 script for the login flow."}}]});
+        ledger::note_event(&w.store, notes::DIAGNOSIS, &id.to_string(), "s", Some("shop"), Some(id), "#1", data, 0.5).unwrap();
+        let t = w.store.task(id).unwrap().unwrap();
+        assert!(one_step_section(&w.store, &t).contains("Do only this step: only the k6 script for the login flow."));
+        w.tick();
+        assert_eq!(w.store.get(&narrow_key(id)).unwrap().as_deref(), Some(""), "a run that ends done ends the narrow scope");
+        assert_eq!(one_step_section(&w.store, &t), "");
+        assert_eq!(first_open_step(Some("The open steps of its to-do list:\n- Write the README\n- Add CI")).as_deref(), Some("Write the README"));
+        assert_eq!(first_open_step(Some("It said: done soon")), None);
     }
 
     #[test]
