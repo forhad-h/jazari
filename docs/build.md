@@ -1227,7 +1227,7 @@ selected product and task come first. Type `/` to see the commands of the row. P
 jazari's chat. These keys work with an empty field:
 
 - `↑↓` select a row in the lists.
-- `tab` switches between Needs you, Products and Tasks, and From sessions while a request waits there.
+- `shift+tab` switches between Needs you, Products and Tasks, and From sessions while a request waits there. `tab` goes to the next item that waits for you.
 - `enter` opens the selected task's details.
 - `pgup`/`pgdn` scroll the open details.
 - `alt+↑↓` move to the previous or the next row of the sidebar.
@@ -1397,7 +1397,7 @@ run works, it is the newest run that waits for you. When the team has no such ru
 - every queued task and every blocked task, with what a blocked task waits for
 
 `J`/`K` scroll the Roles box. The row can show a run. Then the details under the Roles box also
-show the context, tokens and history of that run, and `tab` moves `J`/`K` between the Roles box and
+show the context, tokens and history of that run, and `shift+tab` moves `J`/`K` between the Roles box and
 the details of the selected event.
 
 The Build view (the request `build`) shows every task.

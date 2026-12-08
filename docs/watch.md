@@ -44,14 +44,16 @@ In a text box, `J` and `K` are letters. There `shift+↑↓` scrolls by 3 lines,
 
 The dashboard has a sidebar on the left. Its rows, from top to bottom:
 
-1. **jazari watch**: the machine and the app itself. Its conversation is jazari's chat.
+1. **jazari watch**: the machine and the app itself. Its pane is the inbox of everything that
+   waits for you, with jazari's chat under it (see "The inbox on jazari watch").
 2. Your own Claude Code sessions. Each row shows the session's status mark and its name.
 3. **jazari build**: jazari's build work. It opens the Build view.
 4. One row for each product of jazari's, under jazari build.
 
 The two jazari rows have a `◆` mark, a grey band and their own colour (cyan and magenta). A
-count such as `1!` on a jazari row says how much waits for you there: on jazari watch your own
-sessions, and on jazari build the tasks of jazari's workers, the products' tasks included.
+count such as `1!` on a jazari row says how much waits for you there. On jazari watch it counts
+everything that waits, the same number as the header. On jazari build it counts the tasks of
+jazari's workers, the products' tasks included.
 
 The selected row starts with `›`. The status marks are: a turning `◐` works, `?` asks a question, `!` waits
 for an approval, `○` waits for your next message, `✗` stopped with an error, and `·` ended. So
@@ -62,8 +64,11 @@ or disk cleanup, open over it. `esc` goes back to the conversation.
 
 Keys:
 
-- `↑↓` on an empty field selects the previous or the next row.
+- `↑↓` on an empty field selects the previous or the next row. On jazari watch, while something
+  waits, `↑↓` select an item of the inbox instead.
 - `alt+↑↓` does the same in every window.
+- `tab` on an empty field goes to the next item that waits for you (see "The next item that
+  waits").
 - `pgup`/`pgdn` scroll the conversation.
 - `ctrl+b` hides or shows the sidebar. In a window narrower than 100 columns, the sidebar hides
   itself, and the title over the conversation names the selected session.
@@ -82,6 +87,51 @@ Linux terminals).
   its own context. Text that starts with `:` goes to jazari's chat about that session.
 - On jazari watch and jazari build, text goes to jazari's chat. The chat reads every session, so
   you can ask "which session uses the most tokens?" or "what waits for me?".
+
+### The inbox on jazari watch
+
+The pane of jazari watch lists everything that waits for you, oldest first:
+
+- Your sessions that wait at a permission prompt, a question or a plan.
+- The questions and approvals of jazari's workers, for every product.
+
+A worker's task that only waits for other work is not in the inbox, because it needs nothing
+from you. Each item has two lines:
+
+```
+› ! clean build  approval  waiting 15m
+    Bash: rm -rf target
+  ? shop #9      question  waiting 30s
+    Which SMS provider?
+```
+
+The first line shows the session's name or the task, such as `shop #9`. Then it shows the kind
+(`question`, `approval`, `plan` or `questions in a file`) and how long the item has waited. The second line shows
+the question. The selected item starts with `›`, and `!` marks an approval or a plan.
+
+- `↑↓` select an item.
+- `enter` or `tab` goes to the selected item: it selects the item's row and docks its question
+  over the input field.
+
+When nothing waits, the inbox says "Nothing waits for you." jazari's chat stays under the inbox.
+Text that you type on jazari watch goes to the chat, and the reply shows there. On any other row,
+text that starts with `:` goes to the chat too.
+
+### The next item that waits
+
+`tab` on an empty input field goes to the next item that waits for you. The order is the inbox's
+order, oldest first. `tab` selects the item's row and docks its question at once, also a question
+that you closed with `esc`. Press `tab` again for the next item. After the last item, `tab` goes
+back to the first. The status line says where you are, such as `2 of 3 waiting: shop #9
+(approval)`.
+
+- A worker's task opens on its product's team row. A task with no team row opens on jazari
+  build.
+- While a question is docked, `tab` also goes to the next item. `←→` move between the parts of
+  a question with several parts. While you type an answer in the box, `tab` does nothing.
+- When nothing waits, `tab` does nothing, and the status line says "nothing waits for you".
+
+While something waits, the footer starts with `tab` and the count, such as `tab 2 waiting`.
 
 ### `/` commands
 
@@ -156,7 +206,8 @@ moves to another row while the box is open. Answering needs `jazari watch answer
 The questions and approvals of jazari's workers dock in the same box:
 
 - On a product's team row, the box shows the team's waiting task, such as `shop #9 asks`.
-- On jazari build, it shows the oldest task that waits for you. The title says how many wait.
+- On jazari build, it shows the oldest task that waits for you, or the task that `tab` went to.
+  The title says how many wait.
 - A question has numbered options, `(Recommended)` in green, and "Type something" for your own
   answer. A number key picks an option.
 - An approval offers `1` Approve and `2` Deny. Approve asks for Touch ID or your password, and it
@@ -245,8 +296,10 @@ Keys in the input field:
   it works here too.
 - `↑↓` move between the lines of the text. On its first or last line, and with an empty field,
   they select the previous or the next row of the sidebar. `alt+↑↓` do the same in every window.
-- `tab` with an empty field goes to the open window. For example, it switches the pane in jazari
-  build.
+- `tab` with an empty field goes to the next item that waits for you (see "The next item that
+  waits").
+- `shift+tab` with an empty field goes to the open window. For example, it switches the pane in
+  jazari build.
 - `pgup`/`pgdn` scroll the conversation.
 - `ctrl+b` hides or shows the sidebar.
 - `ctrl+v` pastes an image from the clipboard.
@@ -317,7 +370,7 @@ Some terminals turn the mouse wheel into `↑↓` keys in a full-screen app. mac
 Over a text box the wheel arrives as an arrow key. Over a `y/n` confirmation it ends the question and keeps your data.
 Older versions saved `mouse_wheel` in `settings.json`. The dashboard now ignores this setting.
 In session details: `↑↓` scroll · `J`/`K` scroll by 3 lines · `g`/`G` top/bottom · `esc` back.
-In session details also: `f` filter by event kind · `J`/`K` scroll the selected event's details. For a jazari team, `J`/`K` scroll the Roles box when the team has no run. When it has a run, `tab` moves `J`/`K` between the Roles box and the event's details.
+In session details also: `f` filter by event kind · `J`/`K` scroll the selected event's details. For a jazari team, `J`/`K` scroll the Roles box when the team has no run. When it has a run, `shift+tab` moves `J`/`K` between the Roles box and the event's details.
 History lists the newest events first. By default, sessions that are working or waiting on you sit on top. The rest keep their place. So rows don't jump around as sessions run.
 
 ## Window on top

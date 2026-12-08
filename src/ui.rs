@@ -262,7 +262,8 @@ pub fn draw(f: &mut Frame, app: &App) {
             sessions: &visible,
             current: &current,
             build_waiting: waiting.build + waiting.teams,
-            watch_waiting: waiting.names.len() - waiting.teams,
+            // jazari watch is the inbox of everything that waits.
+            watch_waiting: waiting.count(),
             tick: app.tick,
         };
         crate::sidebar::draw(f, side, &view);
@@ -271,6 +272,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         rest
     };
     let listed = app.listed();
+    let inbox = if app.watch_chat() { app.inbox() } else { Vec::new() };
     let note_height = if app.copy_note.is_some() { 4 } else { 0 };
     let status = status_row(app);
     // The input field under every window, and the reply strip over it.
@@ -364,9 +366,9 @@ pub fn draw(f: &mut Frame, app: &App) {
             draw_board(f, body, app);
             crate::keys::board()
         }
-        // jazari watch: jazari's chat fills the right pane.
+        // jazari watch: the inbox of what waits, and jazari's chat under it.
         _ if app.watch_chat() => {
-            crate::help_ui::draw_conversation(f, body, &app.help, "jazari watch", app.bar.step.as_deref());
+            crate::help_ui::draw_watch(f, body, &app.help, &inbox, app.inbox_index(&inbox), app.bar.step.as_deref(), crate::now());
             Vec::new()
         }
         _ => {
@@ -426,19 +428,23 @@ pub fn draw(f: &mut Frame, app: &App) {
         ranked(app.help.keys().into_iter().chain(app.bar.keys(false)))
     } else if bar && app.view == View::Session {
         ranked([("enter", "send to the session"), ("/", "commands"), ("shift+enter", "new line"), ("↑↓", "session"), ("pgup/pgdn", "scroll"), ("ctrl+v", "image"), (":", "to jazari"), ("ctrl+b", "sidebar")])
+    } else if bar && app.watch_chat() && !inbox.is_empty() && app.bar.menu().is_empty() {
+        // The inbox has the arrows and enter; alt+↑↓ still move between rows.
+        let enter = if app.bar.is_empty() { "go to it" } else { "send" };
+        ranked([("↑↓", "select"), ("enter", enter), ("alt+↑↓", "session"), ("/", "commands"), ("pgup/pgdn", "scroll"), ("shift+enter", "new line"), ("ctrl+b", "sidebar")])
     } else if bar && app.view == View::List {
-        let mut keys = ranked(app.bar.keys(true));
-        // Build questions that wait: jazari build shows them.
-        let waiting = app.build_watch.as_ref().map_or(0, |w| w.waiting);
-        if waiting > 0 {
-            keys.insert(0, crate::keys::Key::new("jazari build", format!("{waiting} question{} wait", if waiting == 1 { "" } else { "s" }), 0));
-        }
-        keys
+        ranked(app.bar.keys(true))
     } else if bar {
         ranked(app.bar.keys(false))
     } else {
         // A window that has its own keys, such as disk cleanup.
         keys
+    };
+    // tab goes to the next item that waits, from the empty field or a docked box.
+    let tab_works = (bar && app.bar.is_empty() && app.bar.menu().is_empty()) || docked.is_some_and(|v| !v.typing());
+    let keys = match waiting.count() {
+        n if n > 0 && tab_works => std::iter::once(crate::keys::Key::new("tab", format!("{n} waiting"), 0)).chain(keys).collect(),
+        _ => keys,
     };
     let note = app.footer_note().map(|n| match n {
         FooterNote::Error(e) => (format!("{e} "), Color::Red),
@@ -2439,7 +2445,7 @@ fn draw_roles(f: &mut Frame, area: Rect, t: &Team, scroll: u16, focused: bool) {
     let lines = team_lines(t);
     let inner = area.height.saturating_sub(2);
     let scroll = scroll.min((lines.len() as u16).saturating_sub(inner));
-    let hint = if focused { vec![dim(" J/K "), Span::raw("scroll ")] } else { vec![dim(" tab "), Span::raw("scroll here ")] };
+    let hint = if focused { vec![dim(" J/K "), Span::raw("scroll ")] } else { vec![dim(" shift+tab "), Span::raw("scroll here ")] };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(if focused { Style::new().fg(ACCENT) } else { FRAME })
@@ -2829,7 +2835,7 @@ fn draw_history(f: &mut Frame, area: Rect, app: &App, s: &Session) {
     let lines = event_detail(e, s, app);
     // Rough bound: wrapped lines can only add to this, so it never hides the end.
     let scroll = app.detail_scroll.min(lines.len().saturating_sub(1) as u16);
-    let hint = if app.scrolls_roles() { vec![dim(" tab "), Span::raw("scroll here ")] } else { vec![dim(" J/K "), Span::raw("scroll ")] };
+    let hint = if app.scrolls_roles() { vec![dim(" shift+tab "), Span::raw("scroll here ")] } else { vec![dim(" J/K "), Span::raw("scroll ")] };
     let detail_block = detail_block.title_bottom(Line::from(hint).alignment(Alignment::Right));
     let para = Paragraph::new(lines).wrap(Wrap { trim: false });
     let total = para.line_count(detail.width.saturating_sub(2));
