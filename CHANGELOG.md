@@ -3,7 +3,7 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## Unreleased
+## 1.2.1 - 2026-12-08
 
 - The dashboard has a sidebar: jazari watch, your sessions, jazari build and its products
 - The right pane shows the selected row's conversation; other windows open over it, and esc goes back
