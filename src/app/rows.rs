@@ -2,7 +2,7 @@
 //! the keys that move between rows.
 //!
 //! Each row has one base view, its conversation:
-//! - jazari watch: jazari's chat;
+//! - jazari watch: the inbox of what waits for the user, and jazari's chat under it;
 //! - a session of the user's: the session screen;
 //! - a team row of jazari's: the team's details;
 //! - jazari build: the Build view.
@@ -46,7 +46,8 @@ impl App {
         self.view == self.base_view() && self.reply.is_none()
     }
 
-    /// Whether jazari's chat fills the right pane: jazari watch with no panel over it.
+    /// Whether jazari watch's own pane shows, with no panel over it: the inbox of what waits for
+    /// the user, and jazari's chat under it.
     pub(crate) fn watch_chat(&self) -> bool {
         self.row == Row::Watch && self.view == View::List && self.reply.is_none() && !self.help.open
     }
@@ -62,6 +63,13 @@ impl App {
 
     /// Selects a sidebar line and shows its view.
     pub(crate) fn select_entry(&mut self, entry: Entry) {
+        self.select_entry_at(entry, None);
+    }
+
+    /// Selects a sidebar line and shows its view, with the question of worker task `task` docked
+    /// when the line shows that task: jazari build, or its product's team row.
+    pub(crate) fn select_entry_at(&mut self, entry: Entry, task: Option<i64>) {
+        self.dock_task = task;
         match entry {
             Entry::Watch => self.row = Row::Watch,
             Entry::Build => self.row = Row::Build,
@@ -141,8 +149,9 @@ impl App {
         self.answer_view = Some(view);
     }
 
-    /// Docks the question or approval of a worker's task over the input field: on a team row its
-    /// waiting task, and on jazari build the oldest waiting task. The answer goes through the Build
+    /// Docks the question or approval of a worker's task over the input field: the task that `tab`
+    /// or the inbox went to, else on a team row its waiting task, and on jazari build the oldest
+    /// waiting task. The answer goes through the Build
     /// view's own write, so the presence check and "Already answered in Telegram" apply. The box
     /// closes when the task no longer waits, and esc closes it until the task asks again.
     pub(crate) fn dock_worker(&mut self) {
@@ -155,12 +164,13 @@ impl App {
         if self.answer_view.is_some() || !self.at_base() || self.help.open || !self.bar.is_empty() {
             return;
         }
-        let team_task = match self.row {
+        // A team row docks its waiting task, or the task of its product that `tab` went to.
+        let (team_task, product) = match self.row {
             Row::Watch => return,
-            Row::Build => None,
-            Row::Session => match self.selected_session().and_then(|s| s.team()).and_then(|t| t.waiting()) {
-                Some(t) => Some(t.id),
-                None => return,
+            Row::Build => (None, None),
+            Row::Session => match self.selected_session().and_then(|s| s.team()) {
+                Some(t) if t.waiting().is_some() || self.dock_task.is_some() => (t.waiting().map(|w| w.id), Some(t.product.clone())),
+                _ => return,
             },
         };
         // A team row reads the question through a Build view of its own. Tests never open one.
@@ -169,10 +179,12 @@ impl App {
         }
         let Some(build) = self.build.as_ref().filter(|b| !b.owns_keys()) else { return };
         let waiting = build.snap.needs_you();
-        let task = match team_task {
-            Some(id) => waiting.iter().find(|t| t.id == id),
-            None => waiting.first(),
-        };
+        let wanted = self.dock_task.and_then(|id| waiting.iter().find(|t| t.id == id && product.as_ref().is_none_or(|p| *p == t.product)));
+        let task = wanted.or_else(|| match (team_task, &product) {
+            (Some(id), _) => waiting.iter().find(|t| t.id == id),
+            (None, None) => waiting.first(),
+            (None, Some(_)) => None,
+        });
         let Some(t) = task else { return };
         if self.answer_dismissed.as_ref().is_some_and(|(s, at)| *s == format!("build-task-{}", t.id) && *at == t.updated) {
             return;
@@ -244,7 +256,12 @@ impl App {
             .filter_map(|s| s.team())
             .filter_map(|t| t.waiting().map(|w| format!("{} #{} ({})", t.product, w.id, if w.note.starts_with("waits for your approval") { "approval" } else { "question" })))
             .collect();
-        let build = self.build_watch.as_ref().map_or(0, |w| w.waiting).saturating_sub(teams.len());
+        // The Build view's reading, when it has one, is the one that the inbox lists.
+        let tasks = match self.build.as_ref().filter(|b| b.loaded) {
+            Some(b) => b.snap.needs_you().len(),
+            None => self.build_watch.as_ref().map_or(0, |w| w.waiting),
+        };
+        let build = tasks.saturating_sub(teams.len());
         let count = teams.len();
         let names = names.into_iter().chain(teams).collect();
         crate::attention::Waiting { names, build, teams: count }

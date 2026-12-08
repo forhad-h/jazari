@@ -511,7 +511,7 @@ impl BuildView {
     }
 
     /// Handles a key; false means the view should close. The dashboard's input field takes every
-    /// letter, so only esc, enter, ↑, ↓ and tab arrive here, and every key while the connections
+    /// letter, so only esc, enter, ↑, ↓ and shift+tab arrive here, and every key while the connections
     /// box is open.
     pub fn on_key(&mut self, key: KeyEvent) -> bool {
         if self.conn_open {
@@ -539,7 +539,8 @@ impl BuildView {
                     self.open_details();
                 }
             }
-            KeyCode::Tab => {
+            // tab goes to the next item that waits for the user, so shift+tab switches the pane.
+            KeyCode::BackTab => {
                 // "From sessions" takes the focus only while a request waits there.
                 self.focus = match self.focus {
                     Pane::Needs => Pane::Products,
@@ -579,7 +580,7 @@ impl BuildView {
         if self.conn_open {
             return vec![("↑↓ J/K", "scroll"), ("r", "read again"), ("q/esc", "close")];
         }
-        let mut keys = vec![("↑↓", "select"), ("tab", "pane")];
+        let mut keys = vec![("↑↓", "select"), ("shift+tab", "pane")];
         if !self.details && self.task().is_some() {
             keys.push(("enter", "details"));
         }
@@ -984,7 +985,7 @@ mod tests {
         let (mut v, rx, _) = BuildView::for_tests(snap_with_request(), true);
         assert_eq!(v.snap.sessions.halted.len(), 1);
         for _ in 0..3 {
-            v.on_key(code(KeyCode::Tab));
+            v.on_key(code(KeyCode::BackTab));
         }
         assert_eq!(v.focus, Pane::Sessions);
         assert_eq!(v.snap.sessions.waiting.len(), 1);
@@ -993,8 +994,8 @@ mod tests {
             assert!(v.on_key(key(k)));
         }
         assert!(sent(&rx).is_empty() && v.status().is_none());
-        assert_eq!(v.keys(), [("↑↓", "select"), ("tab", "pane"), ("esc", "back")]);
-        v.on_key(code(KeyCode::Tab));
+        assert_eq!(v.keys(), [("↑↓", "select"), ("shift+tab", "pane"), ("esc", "back")]);
+        v.on_key(code(KeyCode::BackTab));
         assert_eq!(v.focus, Pane::Needs);
     }
 
@@ -1003,7 +1004,7 @@ mod tests {
     fn tab_skips_from_sessions_when_no_request_waits() {
         let (mut v, _, _) = BuildView::for_tests(snap(), true);
         for _ in 0..3 {
-            v.on_key(code(KeyCode::Tab));
+            v.on_key(code(KeyCode::BackTab));
         }
         assert_eq!(v.focus, Pane::Needs);
     }
@@ -1024,13 +1025,13 @@ mod tests {
     #[test]
     fn the_footer_lists_only_the_keys_that_work() {
         let (mut v, _, _) = BuildView::for_tests(snap(), true);
-        assert_eq!(v.keys(), [("↑↓", "select"), ("tab", "pane"), ("enter", "details"), ("esc", "back")]);
+        assert_eq!(v.keys(), [("↑↓", "select"), ("shift+tab", "pane"), ("enter", "details"), ("esc", "back")]);
         v.on_key(code(KeyCode::Enter));
-        assert_eq!(v.keys(), [("↑↓", "select"), ("tab", "pane"), ("esc", "back to the list")]);
-        v.on_key(code(KeyCode::Tab));
+        assert_eq!(v.keys(), [("↑↓", "select"), ("shift+tab", "pane"), ("esc", "back to the list")]);
+        v.on_key(code(KeyCode::BackTab));
         assert!(!v.details);
         assert_eq!(v.focus, Pane::Products);
-        assert_eq!(v.keys(), [("↑↓", "select"), ("tab", "pane"), ("esc", "back")], "no task is selected in Products");
+        assert_eq!(v.keys(), [("↑↓", "select"), ("shift+tab", "pane"), ("esc", "back")], "no task is selected in Products");
         v.open_connections();
         assert_eq!(v.keys(), [("↑↓ J/K", "scroll"), ("r", "read again"), ("q/esc", "close")]);
     }
@@ -1120,8 +1121,8 @@ mod tests {
         t.answered_by = Some("jazari".into());
         sn.tasks.push(t);
         let (mut v, _, _) = BuildView::for_tests(sn, true);
-        v.on_key(code(KeyCode::Tab));
-        v.on_key(code(KeyCode::Tab));
+        v.on_key(code(KeyCode::BackTab));
+        v.on_key(code(KeyCode::BackTab));
         let text = |v: &BuildView| {
             let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 33)).unwrap();
             term.draw(|f| crate::build_ui::draw(f, f.area(), v)).unwrap();

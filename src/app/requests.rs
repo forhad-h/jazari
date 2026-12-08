@@ -409,6 +409,11 @@ impl App {
                 self.confirm_code(key, code);
                 Action::None
             }
+            // On jazari watch, the arrows select in the inbox while something waits.
+            Key::Up | Key::Down if self.watch_chat() && !self.inbox().is_empty() => {
+                self.inbox_move(if k == Key::Up { -1 } else { 1 });
+                Action::None
+            }
             // On a row's own view, the arrows move between the sidebar's rows.
             Key::Up if rows => {
                 self.move_row(-1);
@@ -420,8 +425,11 @@ impl App {
             }
             Key::Up => forward(self, KeyCode::Up),
             Key::Down => forward(self, KeyCode::Down),
-            // jazari watch's chat has no session to open.
-            Key::Open if list && self.row == crate::sidebar::Row::Watch => Action::None,
+            // jazari watch goes to the inbox's selected item.
+            Key::Open if list && self.row == crate::sidebar::Row::Watch => {
+                self.open_inbox_item();
+                Action::None
+            }
             Key::Open if list => {
                 self.open_session_screen();
                 Action::None
@@ -432,6 +440,10 @@ impl App {
             Key::Back if self.view == View::Build => forward(self, KeyCode::Esc),
             Key::Back => {
                 self.go_back();
+                Action::None
+            }
+            Key::Window(key) if key.code == KeyCode::Tab => {
+                self.next_waiting();
                 Action::None
             }
             Key::Window(key) => self.view_key(key),

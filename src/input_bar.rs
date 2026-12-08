@@ -430,7 +430,7 @@ impl InputBar {
             KeyCode::Up => Key::Up,
             KeyCode::Down => Key::Down,
             KeyCode::Left if empty => Key::Back,
-            KeyCode::Tab if empty => Key::Window(key),
+            KeyCode::Tab | KeyCode::BackTab if empty => Key::Window(key),
             KeyCode::Esc if !empty => {
                 self.take_text();
                 self.discard_images();
@@ -794,6 +794,7 @@ mod tests {
         assert_eq!(b.on_key(key(KeyCode::Enter)), Key::Open, "enter on an empty field opens what is selected");
         assert_eq!(b.on_key(key(KeyCode::Up)), Key::Up);
         assert_eq!(b.on_key(key(KeyCode::Tab)), Key::Window(key(KeyCode::Tab)), "tab on an empty field goes to the window");
+        assert_eq!(b.on_key(key(KeyCode::BackTab)), Key::Window(key(KeyCode::BackTab)), "and shift+tab too");
         typed(&mut b, "ab");
         assert_eq!(b.on_key(key(KeyCode::Right)), Key::None, "→ moves the cursor in text");
     }
