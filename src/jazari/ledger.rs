@@ -725,6 +725,12 @@ pub fn chat_ask_open(store: &Store, task: i64, text: &str, now: f64) -> anyhow::
     Ok(None)
 }
 
+/// Whether the question that `task` waits on crosses a hard line: any answer but the
+/// recommended one needs a written override.
+pub fn hard_line(store: &Store, task: i64) -> anyhow::Result<bool> {
+    Ok(store.conn().query_row("SELECT hard_line FROM tasks WHERE id = ?1", [task], |r| r.get(0)).optional()?.unwrap_or(false))
+}
+
 /// How many tasks wait for the founder's answer or approval now.
 pub fn waiting_tasks(store: &Store) -> anyhow::Result<i64> {
     Ok(store.conn().query_row("SELECT COUNT(*) FROM tasks WHERE status = 'blocked' AND (question IS NOT NULL OR approval IS NOT NULL)", [], |r| r.get(0))?)

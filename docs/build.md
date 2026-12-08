@@ -1080,6 +1080,8 @@ jazari accepts the short answer only when all of these are true:
 - The answer sends no override and no risky text. If jazari's proposal or the option would
   override a hard line, push or merge into main, delete data or a branch, or change the checks or
   the allowed hosts, answer it in the dashboard or in your own terminal.
+- The task's question does not cross a hard line. A question that crosses a hard line takes no
+  short answer: answer it in the dashboard or in your own terminal, with Touch ID.
 - The session is linked, and the other checks for low-risk instructions pass: the age of the
   prompt, the limits, and the log.
 

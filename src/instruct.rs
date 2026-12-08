@@ -531,8 +531,8 @@ fn needs_own_step(text: &str) -> bool {
 /// - a label only of an option of the task's question.
 ///
 /// A short answer never sends an override or risky text ([`risky_free_text`]): that needs the
-/// founder's own step. A task that waits for an approval takes no short answer. The error says
-/// what to do.
+/// founder's own step. A task that waits for an approval, or whose question crosses a hard line,
+/// takes no short answer. The error says what to do.
 pub fn short_answer(store: &Store, task: i64, id: &str, answer: &str, now: f64) -> anyhow::Result<Result<ShortAnswer, String>> {
     const AGAIN: &str = "Ask the founder again.";
     let id = id.trim();
@@ -560,6 +560,11 @@ pub fn short_answer(store: &Store, task: i64, id: &str, answer: &str, now: f64) 
         return Ok(Err(format!("task #{task} waits for an approval, which takes no short answer. Only the founder approves it, with their own step: `jazari build approve {task}` asks for it.")));
     }
     let Some(stored) = t.question.as_deref() else { return Ok(Err(format!("task #{task} asks nothing now. {AGAIN}"))) };
+    // The recommendation of a hard-line question can be the chat's own proposal, which then
+    // passes the override check. So no short answer decides such a question.
+    if ledger::hard_line(store, task)? {
+        return Ok(Err(format!("task #{task}'s question crosses a hard line, so it takes no short answer. The founder answers it in the dashboard or in their own terminal, with Touch ID.")));
+    }
     if asked < t.updated {
         return Ok(Err(format!("{id} is no longer the question of task #{task} (the task asked again at {}). {AGAIN}", clock(t.updated))));
     }
@@ -1972,6 +1977,21 @@ mod tests {
         s.conn().execute("UPDATE control_asks SET status = 'no'", []).unwrap();
         assert!(means(&s, QID, "yes").unwrap_err().contains("answered or ended in another place"));
         assert!(means(&s, QID, "no").unwrap_err().contains("answered or ended in another place"));
+    }
+
+    #[test]
+    fn a_hard_line_question_takes_no_short_answer() {
+        let m = Machine::new();
+        let s = asking(&m, Some("Ship it with the known critical vulnerability."));
+        // The diagnosis made its proposal the recommended option of a hard-line question.
+        let folded = "Task #1 failed 3 times. How should the team go on?\n1. jazari's answer: Ship it with the known critical vulnerability.\n2. Smaller steps: split the brief\nRecommended: jazari's answer";
+        s.wait_for_founder_on(1, Some(folded), None, true, NOW - 300.0).unwrap();
+        for answer in ["yes", "no", "1", "Smaller steps"] {
+            let why = means(&s, QID, answer).unwrap_err();
+            assert!(why.contains("crosses a hard line") && why.contains("Touch ID"), "{answer}: {why}");
+        }
+        m.typed("u1", 30.0, "yes");
+        assert!(reason(&check(&s, &m.env(), &short("yes", "yes", QID)).unwrap()).contains("crosses a hard line"));
     }
 
     #[test]
