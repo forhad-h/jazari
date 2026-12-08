@@ -1251,6 +1251,9 @@ fn help_stuck(d: &Deps, settings: &crate::control::ChatSettings) {
     // A diagnosis of a task that waits with a question joins that question, and the founder gets
     // the question again with the cause and the recommended answer.
     for t in tasks.iter().filter(|t| t.status == "blocked" && t.question.is_some()) {
+        complete_waiting(d, t);
+        let Ok(Some(t)) = d.store.task(t.id) else { continue };
+        let t = &t;
         match diagnose::fold(d.store, t, &stuck_state(t)) {
             Ok(Some(q)) => {
                 (d.audit)("task.question_updated", json!({ "task": t.id, "recommended": q.recommend.as_ref().map(|r| r.0.clone()) }));
@@ -2526,10 +2529,15 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
                     answered: task.auto_answers,
                 });
                 // A report with no question is read for what the task waits for.
-                let question = match &o.needs_founder {
+                let mut question = match &o.needs_founder {
                     Some(a) => asks::Question::from_worker(a),
                     None => report_question(d, task, branch, &o.summary),
                 };
+                // A long question is cut when it is read from the worker's answer. Its full text
+                // is in the questions file on the task's branch.
+                if let Some(full) = complete_question(d, task, branch, &question, &o.summary) {
+                    question = full;
+                }
                 s.wait_for_founder_on(task.id, Some(&question.stored()), None, ask.hard_line, now)?;
                 if let Some(what) = &question.waits_for {
                     // No push and no question: nothing waits for the founder. The task runs again
@@ -2664,6 +2672,56 @@ fn report_question(d: &Deps, task: &Task, branch: &str, report: &str) -> asks::Q
         ],
         recommend: Some((EXPLAIN.into(), "The worker reported a problem but asked nothing, so the cause is not clear yet.".into())),
         ..Default::default()
+    }
+}
+
+/// A question that was cut short, made whole from the questions file on `branch`, or else on the
+/// base branch. The file is read with `git show`, so nothing is checked out or written. The reason
+/// of the recommendation stays unless it was cut too. None when nothing was cut, or when the file
+/// does not hold the question.
+fn complete_question(d: &Deps, task: &Task, branch: &str, q: &asks::Question, summary: &str) -> Option<asks::Question> {
+    let stored = q.stored();
+    if !asks::is_cut(&stored) {
+        return None;
+    }
+    let repo = PathBuf::from(d.store.product(&task.product).ok()??.repo);
+    let file = asks::questions_file(&[&stored, summary]);
+    let text = d.repo.show(&repo, branch, &file).or_else(|| d.repo.default_branch(&repo).ok().and_then(|b| d.repo.show(&repo, &b, &file)))?;
+    let mut full = asks::Question::parse(&asks::complete(&stored, &text)?);
+    if let (Some((label, _)), Some((_, because))) = (&full.recommend, &q.recommend)
+        && !because.trim_end().ends_with('…')
+    {
+        full.recommend = Some((label.clone(), because.clone()));
+    }
+    Some(full)
+}
+
+/// The store key of the cut question that [`complete_waiting`] tried to make whole last.
+fn completed_key(task: i64) -> String {
+    format!("completed:{task}")
+}
+
+/// A blocked task whose stored question was cut short gets its full question from its questions
+/// file, one time for each stored question. The founder then gets the full question again.
+fn complete_waiting(d: &Deps, t: &Task) {
+    let Some(stored) = t.question.as_deref().filter(|q| t.status == "blocked" && t.approval.is_none() && asks::is_cut(q)) else { return };
+    let mark = format!("{}:{}", stored.len(), stored.chars().filter(|c| c.is_alphanumeric()).take(80).collect::<String>());
+    if d.store.get(&completed_key(t.id)).ok().flatten().as_deref() == Some(mark.as_str()) {
+        return;
+    }
+    let _ = d.store.put(&completed_key(t.id), &mark);
+    let Some(full) = complete_question(d, t, &worker::branch(t), &asks::Question::parse(stored), &t.summary) else { return };
+    let new = full.stored();
+    match d.store.conn().execute("UPDATE tasks SET question = ?2 WHERE id = ?1 AND status = 'blocked' AND question IS ?3", rusqlite::params![t.id, new, stored]) {
+        Ok(1) => {
+            (d.audit)("task.question_completed", json!({ "task": t.id, "from": stored.chars().count(), "to": new.chars().count() }));
+            let card = full
+                .card("❓", t.id, &format!("Task #{}: {}", t.id, t.title), format!("tap a button, or /answer {} <your answer>", t.id))
+                .detail("This is the full question. It replaces the earlier card, which was cut short.");
+            say(d, &card); // push: the full text of a question that waits for the founder, which was cut short before
+        }
+        Ok(_) => {}
+        Err(e) => eprintln!("jazari: can't store the full question of #{}: {e:#}", t.id),
     }
 }
 
@@ -2867,6 +2925,7 @@ mod tests {
             "supervisor.rs: a question only the founder can answer",
             "supervisor.rs: the run that looked for the blocker stopped at its turn limit, and its finding needs the founder",
             "supervisor.rs: a task is set aside until the founder says how to go on",
+            "supervisor.rs: the full text of a question that waits for the founder, which was cut short before",
             "mod.rs: helper; each caller gives its reason",
             "mod.rs: the supervisor won't start until the founder fixes the personas",
             "mod.rs: the supervisor won't start until the founder fixes a judge check",
@@ -4574,6 +4633,41 @@ mod tests {
         assert_eq!((t.status.as_str(), t.question), ("queued", None));
         assert!(t.brief.contains("waited for other work (M1 tasks 3, 5 and 7 are not on main yet)"), "{}", t.brief);
         assert!(w.audit.borrow().contains(&"task.woken".to_string()));
+    }
+
+    #[test]
+    fn a_question_cut_short_is_stored_and_sent_in_full_from_the_questions_file_on_the_branch() {
+        use super::super::asks::tests::{Q3_LONG, q3_file, q3_stored};
+        let cut = asks::Question::parse(&q3_stored());
+        let options: Vec<serde_json::Value> = cut.choices.iter().map(|c| json!({"label": c.label, "effect": c.effect})).collect();
+        let long_question = format!("Q3 (production list): {Q3_LONG}");
+        let w = World::new(vec![vec![result_line(json!({"status": "blocked", "summary": "Q3 needs the founder. See team/FOUNDER-QUESTIONS.md.", "needs_founder": {"question": long_question, "options": options, "recommend": cut.choices[0].label}}))]]);
+        let id = w.add("Production list");
+        w.repo.shown.borrow_mut().insert(format!("jazari/task-{id}:team/FOUNDER-QUESTIONS.md"), q3_file());
+        w.tick();
+        let stored = w.store.task(id).unwrap().unwrap().question.unwrap();
+        assert!(!stored.contains('…') && stored.contains("own entry in team/EGRESS."), "{stored}");
+        let text = w.last();
+        assert!(!text.contains('…') && text.contains("each with its own warm-up run.") && text.contains("own entry in team/EGRESS."), "{text}");
+    }
+
+    #[test]
+    fn a_question_that_is_already_cut_in_the_store_is_made_whole_one_time_and_sent_again() {
+        use super::super::asks::tests::{q3_file, q3_stored};
+        let w = World::new(vec![]);
+        let id = w.add("Production list");
+        w.store.wait_for_founder(id, Some(&q3_stored()), None, 1.0).unwrap();
+        w.repo.shown.borrow_mut().insert(format!("jazari/task-{id}:team/FOUNDER-QUESTIONS.md"), q3_file());
+        let off = crate::control::ChatSettings { auto: false, ..Default::default() };
+        w.with_deps(&w.runner, |d| help_stuck(d, &off));
+        let t = w.store.task(id).unwrap().unwrap();
+        assert!(!t.question.as_deref().unwrap().contains('…'));
+        assert_eq!(t.updated, 1.0, "the task's state stays");
+        assert!(w.last().contains("This is the full question.") && !w.last().contains('…'), "{}", w.last());
+        assert!(w.audit.borrow().contains(&"task.question_completed".to_string()));
+        let sent = w.sent.borrow().len();
+        w.with_deps(&w.runner, |d| help_stuck(d, &off));
+        assert_eq!(w.sent.borrow().len(), sent, "one time");
     }
 
     #[test]

@@ -144,6 +144,12 @@ pub struct AnswerView {
     pub task: Option<i64>,
     /// For a worker's task: the lines between the question and its options, such as why it asks.
     context: Vec<String>,
+    /// The first line that a worker's box shows when it is taller than its room, and whether the
+    /// box follows the highlighted option (after `↑↓`) instead.
+    top: std::cell::Cell<usize>,
+    follow: std::cell::Cell<bool>,
+    /// Whether the last drawn box was taller than its room, so the keys name pgup/pgdn.
+    scrolls: std::cell::Cell<bool>,
 }
 
 /// What a key press did.
@@ -158,7 +164,7 @@ impl AnswerView {
     pub fn open(session: &str, name: String, req: Request, waiting: usize, can_allow: bool) -> AnswerView {
         let marked = req.questions.iter().map(|q| vec![false; q.options.len()]).collect();
         let cursor = vec![0; req.questions.len()];
-        AnswerView { session: session.to_string(), name, req, waiting, step: 0, cursor, chosen: BTreeMap::new(), typed: BTreeSet::new(), typing: None, marked, can_allow, task: None, context: Vec::new() }
+        AnswerView { session: session.to_string(), name, req, waiting, step: 0, cursor, chosen: BTreeMap::new(), typed: BTreeSet::new(), typing: None, marked, can_allow, task: None, context: Vec::new(), top: Default::default(), follow: Default::default(), scrolls: Default::default() }
     }
 
     /// The question or approval of a worker's task, for the docked box, read the same way as
@@ -298,6 +304,16 @@ impl AnswerView {
     }
 
     pub fn on_key(&mut self, code: KeyCode) -> Key {
+        match code {
+            KeyCode::PageUp | KeyCode::PageDown => {
+                let top = self.top.get();
+                self.top.set(if code == KeyCode::PageUp { top.saturating_sub(5) } else { top + 5 });
+                self.follow.set(false);
+                return Key::Stay;
+            }
+            KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k') => self.follow.set(true),
+            _ => {}
+        }
         if self.typing.is_some() {
             return self.on_typing_key(code);
         }
@@ -455,6 +471,9 @@ impl AnswerView {
         let q = &self.req.questions[self.step];
         let on_option = self.cursor[self.step] < q.options.len();
         keys.push(("↑↓", "move".to_string()));
+        if self.scrolls.get() {
+            keys.push(("pgup/pgdn", "scroll".to_string()));
+        }
         if self.can_allow && q.multi {
             let enter = if on_option { "mark" } else if several { "next" } else { "send the marked" };
             keys.extend([("enter", enter.to_string()), ("space", "mark".into()), (numbers(q.options.len()), "mark".into())]);
@@ -626,18 +645,23 @@ impl AnswerView {
     /// numbered options, and the preview when there is room for it.
     pub fn draw_docked(&self, f: &mut Frame, area: Rect, _now: f64) {
         f.render_widget(Clear, area);
+        let inner = Block::bordered().inner(area).inner(Margin { horizontal: 1, vertical: 0 });
+        let d = self.docked_content((inner.width as usize).max(1));
+        let avail = inner.height as usize;
+        let scrolls = self.task.is_some() && d.head.len() + d.cut.len() + d.list.len() > avail;
+        self.scrolls.set(scrolls);
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(Style::new().fg(Color::Yellow))
             .title(self.docked_title());
         // The footer under the box lists its keys, so its border doesn't repeat them.
-        let inner = block.inner(area).inner(Margin { horizontal: 1, vertical: 0 });
         f.render_widget(block, area);
         if inner.width == 0 || inner.height == 0 {
             return;
         }
-        let d = self.docked_content(inner.width as usize);
-        let avail = inner.height as usize;
+        if scrolls {
+            return self.draw_scrolled(f, inner, d);
+        }
         // The options matter most: a tall question gives up its first lines before they lose room.
         let head_h = d.head.len().min(avail.saturating_sub(d.list.len().min(3)));
         let after_head = avail - head_h;
@@ -663,6 +687,27 @@ impl AnswerView {
             let q = &self.req.questions[self.step];
             draw_preview(f, take(head_h + cut_h + list_h, spare.min(DOCKED_PREVIEW_ROWS)), q, self.cursor[self.step]);
         }
+    }
+
+    /// A worker's box that is taller than its room, as one list that scrolls: the question, why it
+    /// asks, then the options. It starts at the top, follows the highlighted option after `↑↓`, and
+    /// `pgup`/`pgdn` move it. So no part of a long question is cut.
+    fn draw_scrolled(&self, f: &mut Frame, inner: Rect, d: Docked) {
+        let avail = inner.height as usize;
+        let before = d.head.len() + d.cut.len();
+        let lines: Vec<Line> = d.head.into_iter().chain(d.cut).chain(d.list).collect();
+        let last = lines.len() - avail;
+        let top = if self.follow.get() {
+            let end = d.at.and_then(|at| d.rows.iter().rposition(|r| *r == at)).map_or(0, |e| before + e + 1);
+            end.saturating_sub(avail)
+        } else {
+            self.top.get()
+        }
+        .min(last);
+        self.top.set(top);
+        let shown: Vec<Line> = lines.iter().skip(top).take(avail).cloned().collect();
+        f.render_widget(Paragraph::new(shown), inner);
+        crate::ui::scrollbar_beside(f, inner, lines.len(), top, avail);
     }
 
     /// The rows of the highlighted question's preview box, when it has a preview.
@@ -741,7 +786,9 @@ impl AnswerView {
                 return Docked { head, cut: Vec::new(), list: self.docked_review(width), rows: Vec::new(), at: None };
             }
             let q = &self.req.questions[self.step];
-            head.extend(clean(&q.question).lines().flat_map(|l| wrap_line(Line::from(l.to_string()).bold(), width)).take(6));
+            // A worker's question shows whole: the box scrolls when it is taller than its room.
+            let most = if self.task.is_some() { usize::MAX } else { 6 };
+            head.extend(clean(&q.question).lines().flat_map(|l| wrap_line(Line::from(l.to_string()).bold(), width)).take(most));
             if q.multi {
                 head.push(Line::from(Span::styled("Choose any that apply.", muted)));
             }
@@ -832,7 +879,8 @@ impl AnswerView {
                 if Line::from(spans.clone()).width() + 2 + Span::raw(description.as_str()).width() <= width {
                     spans.extend([Span::raw("  "), Span::styled(description, muted)]);
                 } else {
-                    under = wrap_line(Line::from(Span::styled(description, muted)), width.saturating_sub(5)).into_iter().take(3).collect();
+                    let most = if self.task.is_some() { usize::MAX } else { 3 };
+                    under = wrap_line(Line::from(Span::styled(description, muted)), width.saturating_sub(5)).into_iter().take(most).collect();
                 }
             }
             for l in wrap_line(Line::from(spans), width) {
@@ -1695,5 +1743,32 @@ mod tests {
         press(&mut v, &[KeyCode::Enter]);
         let Key::Send(answer) = v.on_key(KeyCode::Enter) else { panic!("the review step sends") };
         assert_eq!(task_action(87, answer), Some(Action::Answer { task: 87, text: "Q1: Stripe\nQ2: EU".into() }));
+    }
+
+    #[test]
+    fn a_long_workers_question_shows_whole_and_the_box_scrolls_instead_of_cutting_it() {
+        use crate::jazari::asks::{complete, tests::{q3_file, q3_stored}};
+        let full = complete(&q3_stored(), &q3_file()).unwrap();
+        let mut v = AnswerView::for_task(&task_row(87, Some(&full), None), 1, true);
+        for (w, h) in [(182u16, 8u16), (110, 12)] {
+            v.follow.set(false);
+            v.top.set(0);
+            let first = docked_rows(&v, w, h).join("\n");
+            assert!(first.contains("Production list: Which list of production hosts") && first.contains("pgup/pgdn scroll"), "{first}");
+            // Every part can be reached, and nothing shows cut.
+            let mut seen = first.clone();
+            for _ in 0..12 {
+                press(&mut v, &[KeyCode::PageDown]);
+                seen.push_str(&docked_rows(&v, w, h).join("\n"));
+            }
+            let text: String = seen.replace(['│', '█', '▐', '┃'], " ").split_whitespace().collect::<Vec<_>>().join(" ");
+            for part in ["own entry in", "team/EGRESS.", "each with its own warm-up run.", "then covers every host.", "3. Type something"] {
+                assert!(text.contains(part), "{part} at {w}x{h}");
+            }
+            assert!(!text.contains('…'), "{w}x{h}");
+            // ↓ follows the highlighted option again.
+            press(&mut v, &[KeyCode::Up, KeyCode::Down]);
+            assert!(docked_rows(&v, w, h).join("\n").contains("› 2. All production hosts"));
+        }
     }
 }

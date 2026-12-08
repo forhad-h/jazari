@@ -86,22 +86,6 @@ impl TaskRow {
     pub fn needs_founder(&self) -> bool {
         self.wait().is_some_and(|w| w.needs_founder())
     }
-
-    /// The labels of the options in the stored question (lines like `1. label: effect`), in order.
-    pub fn options(&self) -> Vec<String> {
-        let Some(q) = &self.question else { return Vec::new() };
-        q.lines()
-            .filter_map(|l| {
-                let (n, rest) = l.split_once(". ")?;
-                (!n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).then(|| rest.split(": ").next().unwrap_or(rest).trim().to_string())
-            })
-            .collect()
-    }
-
-    /// The recommended option, as the question's `Recommended:` line gives it.
-    pub fn recommended(&self) -> Option<String> {
-        self.question.as_deref()?.lines().find_map(|l| l.strip_prefix("Recommended: ")).map(str::to_string)
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -243,6 +227,9 @@ pub fn presence(reason: &str) -> Presence {
 /// jazari's store, as the Build view uses it.
 pub struct Db {
     store: store::Store,
+    /// The full text of each cut question, by task and stored text, so that the questions file
+    /// is read one time for each question.
+    full: std::sync::Mutex<std::collections::HashMap<(i64, String), Option<String>>>,
 }
 
 impl Db {
@@ -257,7 +244,7 @@ impl Db {
     }
 
     pub fn open() -> anyhow::Result<Self> {
-        Ok(Db { store: super::open()? })
+        Ok(Db { store: super::open()?, full: Default::default() })
     }
 
     /// How many tasks wait for the founder, for the count in the List view.
@@ -274,11 +261,60 @@ impl Db {
     /// The products' names and every task, without the usage reading that [`Db::snapshot`] adds.
     pub fn work(&self) -> anyhow::Result<(Vec<String>, Vec<TaskRow>)> {
         let products = self.store.products()?.into_iter().map(|p| p.name).collect();
-        Ok((products, self.store.tasks(None, 1000)?.into_iter().map(|t| TaskRow::read(&self.store, t)).collect::<anyhow::Result<_>>()?))
+        let mut rows: Vec<TaskRow> = self.store.tasks(None, 1000)?.into_iter().map(|t| TaskRow::read(&self.store, t)).collect::<anyhow::Result<_>>()?;
+        self.complete(&mut rows);
+        Ok((products, rows))
+    }
+
+    /// The full text of a blocked task's question that was cut short in the store, from the
+    /// questions file on the task's branch, or else on the base branch. The file is read with
+    /// `git show`: nothing is checked out or written. The supervisor stores the same full text
+    /// later, so the dashboard shows the full question even before that.
+    fn full_question(&self, t: &TaskRow) -> Option<String> {
+        let stored = t.question.as_deref().filter(|q| t.status == "blocked" && super::asks::is_cut(q))?;
+        let key = (t.id, stored.to_string());
+        if let Some(found) = self.full.lock().ok()?.get(&key) {
+            return found.clone();
+        }
+        let found = (|| {
+            let repo = std::path::PathBuf::from(self.store.product(&t.product).ok()??.repo);
+            let file = super::asks::questions_file(&[stored, &t.summary]);
+            let branch = t.branch.clone().unwrap_or_else(|| format!("jazari/task-{}", t.id));
+            let text = super::git::show(&repo, &branch, &file).or_else(|| super::git::default_branch(&repo).ok().and_then(|b| super::git::show(&repo, &b, &file)))?;
+            super::asks::complete(stored, &text)
+        })();
+        if let Ok(mut cache) = self.full.lock() {
+            cache.insert(key, found.clone());
+        }
+        found
+    }
+
+    /// Shows the full text of each question that was cut short in the store.
+    fn complete(&self, rows: &mut [TaskRow]) {
+        for t in rows.iter_mut() {
+            if let Some(full) = self.full_question(t) {
+                t.question = Some(full);
+            }
+        }
+    }
+
+    /// The label as the store has it, for an option picked from a question that the dashboard
+    /// shows in full ([`Db::full_question`]): the option at the same place, whose stored label
+    /// can be cut.
+    fn stored_label(&self, task: i64, label: &str) -> String {
+        let found = (|| {
+            let t = TaskRow::of(self.store.task(task).ok()??);
+            let full = super::asks::Question::parse(&self.full_question(&t)?);
+            let i = full.choices.iter().position(|c| c.label == label)?;
+            super::asks::Question::parse(t.question.as_deref()?).choices.get(i).map(|c| c.label.clone())
+        })();
+        found.unwrap_or_else(|| label.to_string())
     }
 
     pub fn snapshot(&self, now: f64) -> anyhow::Result<Snapshot> {
-        snapshot_with(&self.store, &super::schedule::saved(), now)
+        let mut snap = snapshot_with(&self.store, &super::schedule::saved(), now)?;
+        self.complete(&mut snap.tasks);
+        Ok(snap)
     }
 
     /// Runs a write after the presence check it needs. The error text is shown word for word.
@@ -329,7 +365,7 @@ impl Db {
                 Ok(format!("Task #{task} is back in the queue with your answer."))
             }
             Action::Pick { task, label } => {
-                super::answer_task(s, *task, label, false)?;
+                super::answer_task(s, *task, &self.stored_label(*task, label), false)?;
                 Ok(format!("Task #{task} is back in the queue with \"{label}\"."))
             }
             Action::Approve { task } => super::decide(s, *task, true),
@@ -448,7 +484,7 @@ mod tests {
     fn db() -> Db {
         let store = store::Store::memory();
         store.add_product("shop", "/repos/shop", 0.0).unwrap();
-        Db { store }
+        Db { store, full: Default::default() }
     }
 
     fn task(d: &Db, title: &str) -> i64 {
@@ -548,8 +584,40 @@ mod tests {
         let id = task(&d, "t");
         d.store.wait_for_founder(id, Some(QUESTION), None, 0.0).unwrap();
         let t = TaskRow::of(d.store.task(id).unwrap().unwrap());
-        assert_eq!(t.options(), vec!["Raise the limit to 10", "Remove it"]);
-        assert_eq!(t.recommended().as_deref(), Some("Raise the limit to 10"));
+        let w = t.wait().unwrap();
+        assert_eq!(w.q.choices.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["Raise the limit to 10", "Remove it"]);
+        assert_eq!(w.q.recommend.map(|r| r.0).as_deref(), Some("Raise the limit to 10"));
+    }
+
+    #[test]
+    fn a_question_cut_short_in_the_store_shows_in_full_from_the_task_s_branch_and_a_pick_still_matches() {
+        use super::super::asks::{self, tests::{q3_file, q3_stored}};
+        use super::super::git::tests::{commit, repo};
+        let dir = repo("cut-question");
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success(), "{args:?}");
+        // The questions file is only on the task's branch.
+        git(&["checkout", "-qb", "jazari/task-1"]);
+        commit(&dir, "team/FOUNDER-QUESTIONS.md", &q3_file());
+        git(&["checkout", "-q", "main"]);
+        let store = store::Store::memory();
+        store.add_product("shop", &dir.to_string_lossy(), 0.0).unwrap();
+        let d = Db { store, full: Default::default() };
+        let id = task(&d, "Production list");
+        assert_eq!(id, 1);
+        let stored = q3_stored();
+        d.store.wait_for_founder(id, Some(&stored), None, 0.0).unwrap();
+        let (_, rows) = d.work().unwrap();
+        let shown = rows[0].question.clone().unwrap();
+        assert!(!shown.contains('…') && shown.contains("own entry in team/EGRESS."), "{shown}");
+        assert_eq!(d.snapshot(0.0).unwrap().tasks[0].question.as_deref(), Some(shown.as_str()));
+        assert_eq!(d.store.task(id).unwrap().unwrap().question.as_deref(), Some(stored.as_str()), "the dashboard writes nothing");
+        assert!(!dir.join("team/FOUNDER-QUESTIONS.md").exists(), "nothing is checked out");
+        // The box sends the full label; the store gets option 1 as it stored it.
+        let full = asks::Question::parse(&shown).choices[0].label.clone();
+        d.run(&Action::Pick { task: id, label: full }, &yes).unwrap();
+        let brief = d.store.task(id).unwrap().unwrap().brief;
+        assert!(brief.contains("The founder chose option 1"), "{brief}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

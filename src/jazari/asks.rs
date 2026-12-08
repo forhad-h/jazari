@@ -292,7 +292,9 @@ impl Question {
         if !named && !context.is_empty() {
             lead.push(context.to_string());
         }
-        let card = Card::new(icon, cut(&decision, TITLE), lead.join("\n\n")).choices(self.choices.clone(), self.recommend.clone()).task(task).question(self.stored()).reply(reply);
+        // A long question shows whole in the text, under a short title, and is never cut.
+        let title = if decision.chars().count() > TITLE { format!("Task #{task} needs your decision") } else { decision.clone() };
+        let card = Card::new(icon, title, lead.join("\n\n")).choices(self.choices.clone(), self.recommend.clone()).task(task).question(self.stored()).reply(reply);
         if named { card.detail(context) } else { card }
     }
 }
@@ -677,8 +679,218 @@ pub fn file_questions(markdown: &str) -> Vec<String> {
     out.into_iter().map(|(_, q)| q).collect()
 }
 
+/// The questions file that a worker writes when its question names no file.
+pub const QUESTIONS_FILE: &str = "team/FOUNDER-QUESTIONS.md";
+
+/// Whether a stored question was cut short: one of its lines ends with "…". A worker's question
+/// and its options are cut when they are stored, so a long question can lose its end.
+pub fn is_cut(stored: &str) -> bool {
+    stored.lines().any(|l| l.trim_end().ends_with('…'))
+}
+
+/// The questions file to read for a cut question: the file that one of `texts` names, else
+/// [`QUESTIONS_FILE`].
+pub fn questions_file(texts: &[&str]) -> String {
+    texts.iter().find_map(|t| founder_file(t)).unwrap_or_else(|| QUESTIONS_FILE.to_string())
+}
+
+/// The words of a text in lower case, with no Markdown or punctuation, to compare a cut text with
+/// the file.
+fn words(s: &str) -> String {
+    s.chars().map(|c| if c.is_alphanumeric() { c.to_lowercase().next().unwrap_or(c) } else { ' ' }).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The start of a cut text, as words, to find it in the file: its last word can be cut, so it is
+/// left out. At most 60 characters, and empty when too little is left to be sure.
+fn cut_key(s: &str) -> String {
+    let w = words(s.trim_end().trim_end_matches('…'));
+    let mut all: Vec<&str> = w.split(' ').filter(|x| !x.is_empty()).collect();
+    if s.trim_end().ends_with('…') {
+        all.pop();
+    }
+    let mut key = String::new();
+    for x in all {
+        if key.len() + x.len() + 1 > 60 {
+            break;
+        }
+        if !key.is_empty() {
+            key.push(' ');
+        }
+        key.push_str(x);
+    }
+    if key.split(' ').count() < 2 { String::new() } else { key }
+}
+
+/// Whether a line of Markdown starts a list item: `- `, `* `, `+ `, `1. `, `1) `, `a) ` or `A. `.
+fn list_item(line: &str) -> bool {
+    let t = line.trim_start();
+    if ["- ", "* ", "+ "].iter().any(|m| t.starts_with(m)) {
+        return true;
+    }
+    let lead: String = t.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+    let short = !lead.is_empty() && (lead.chars().all(|c| c.is_ascii_digit()) || lead.len() == 1);
+    short && (t[lead.len()..].starts_with(". ") || t[lead.len()..].starts_with(") "))
+}
+
+/// A line of Markdown as plain text: no heading, quote or list marks, and no bold.
+fn plain_line(line: &str) -> String {
+    let mut t = line.trim().trim_start_matches(['#', '>']).trim().to_string();
+    if list_item(&t) {
+        let at = t.find(' ').unwrap_or(0);
+        t = t[at..].trim().to_string();
+    }
+    t.replace("**", "").replace("__", "").trim().to_string()
+}
+
+/// One question's part of a questions file: its heading's text after `Qn`, then its lines.
+struct Section {
+    n: usize,
+    lines: Vec<String>,
+}
+
+/// The `Qn` that starts a line of a questions file, and the rest of the line.
+fn q_heading(raw: &str) -> Option<(usize, String)> {
+    let line = raw.trim().trim_start_matches(['#', '-', '*', '>', ' ']).trim_start_matches("**").trim();
+    let rest = line.strip_prefix('Q')?;
+    let digits = rest.chars().take_while(char::is_ascii_digit).count();
+    let after = &rest[digits..];
+    if digits == 0 || after.starts_with(|c: char| c.is_alphanumeric()) {
+        return None;
+    }
+    let text = after.trim_start_matches(['*', '.', ':', ')', '-', '–', '—', ' ']).trim().trim_end_matches("**").trim();
+    Some((rest[..digits].parse().ok()?, text.to_string()))
+}
+
+/// The questions of a file with their lines. A heading that is not a question ends the question
+/// before it.
+fn sections(markdown: &str) -> Vec<Section> {
+    let mut out: Vec<Section> = Vec::new();
+    let mut open = false;
+    for raw in markdown.lines() {
+        if let Some((n, text)) = q_heading(raw) {
+            out.push(Section { n, lines: vec![text] });
+            open = true;
+        } else if raw.trim_start().starts_with('#') {
+            open = false;
+        } else if open && let Some(s) = out.last_mut() {
+            s.lines.push(raw.to_string());
+        }
+    }
+    out
+}
+
+/// The full text of the item that starts at line `at` of a section: that line and the lines that
+/// go on from it, up to a blank line, another list item or a line in `stop`.
+fn item_text(lines: &[String], at: usize, stop: &[usize]) -> String {
+    let mut parts = vec![plain_line(&lines[at])];
+    for (i, raw) in lines.iter().enumerate().skip(at + 1) {
+        if raw.trim().is_empty() || list_item(raw) || stop.contains(&i) {
+            break;
+        }
+        parts.push(plain_line(raw));
+    }
+    flat(&parts.join(" "))
+}
+
+/// Splits an option's full text into its label and what it does, at the first ": ", " — ",
+/// " – " or " - ". `label` is the stored label, which may be cut.
+fn split_option(text: &str, label: &str) -> (String, String) {
+    let sep = |s: &str| s.trim_start_matches([':', '—', '–', '-', ' ']).trim().to_string();
+    if !label.trim_end().ends_with('…') {
+        let full = label.trim();
+        if let Some(i) = text.to_lowercase().find(&full.to_lowercase())
+            && let Some(rest) = text.get(i + full.len()..)
+        {
+            return (full.to_string(), sep(rest));
+        }
+        return (full.to_string(), text.to_string());
+    }
+    let at = [": ", " — ", " – ", " - "].iter().filter_map(|s| text.find(s)).min();
+    match at {
+        Some(i) => (text[..i].trim().to_string(), sep(&text[i..])),
+        None => (text.to_string(), String::new()),
+    }
+}
+
+/// A stored question that was cut short, made whole from its questions file: the full question,
+/// the full option labels and what each one does, and the full reason when the file has it. The
+/// question is found in the file by the start of its cut text, or else by the `Qn` that it names.
+/// Each option keeps its place, so "option 2" means the same option. None when nothing was cut,
+/// or when the file does not hold the question.
+pub fn complete(stored: &str, file: &str) -> Option<String> {
+    if !is_cut(stored) {
+        return None;
+    }
+    let mut q = Question::parse(stored);
+    let all = sections(file);
+    let key = cut_key(&q.decision);
+    let named = q.decision.split(|c: char| !c.is_ascii_alphanumeric()).find_map(|w| w.strip_prefix('Q').and_then(|n| n.parse::<usize>().ok()));
+    let sec = all
+        .iter()
+        .find(|s| !key.is_empty() && words(&s.lines.join(" ")).contains(&key))
+        .or_else(|| named.and_then(|n| all.iter().find(|s| s.n == n)))?;
+    let lines = &sec.lines;
+    let opt_at: Vec<Option<usize>> = q
+        .choices
+        .iter()
+        .map(|c| {
+            let k = cut_key(&c.label);
+            let k = if k.is_empty() { words(&c.label) } else { k };
+            // An option is a list item; the question's own text can name an option too.
+            let at = |item: bool| lines.iter().position(|l| (!item || list_item(l)) && words(l).contains(&k));
+            (!k.is_empty()).then(|| at(true).or_else(|| at(false))).flatten()
+        })
+        .collect();
+    let starts: Vec<usize> = opt_at.iter().flatten().copied().collect();
+    let first_option = starts.iter().min().copied().unwrap_or(lines.len());
+    if q.decision.trim_end().ends_with('…') {
+        let head = |l: &String| {
+            let w = words(l);
+            !w.is_empty() && w != "options" && !w.starts_with("recommend") && !w.starts_with("why ")
+        };
+        let parts: Vec<String> = lines[..first_option].iter().filter(|l| head(l)).map(|l| plain_line(l)).collect();
+        // A heading that is only a title, such as "Production list", leads the question.
+        let text = match parts.split_first() {
+            Some((title, rest)) if !rest.is_empty() && !title.ends_with(['?', '.', ':', '!']) => format!("{title}: {}", rest.join(" ")),
+            _ => parts.join(" "),
+        };
+        let text = flat(&text);
+        if text.is_empty() {
+            return None;
+        }
+        q.decision = text;
+    }
+    let mut renamed: Vec<(String, String)> = Vec::new();
+    for (i, at) in opt_at.iter().enumerate() {
+        let Some(at) = *at else { continue };
+        let (label, effect) = split_option(&item_text(lines, at, &starts), &q.choices[i].label);
+        let c = &mut q.choices[i];
+        if c.label.trim_end().ends_with('…') && !label.is_empty() {
+            let label = label.replace(": ", " - ");
+            renamed.push((c.label.clone(), label.clone()));
+            c.label = label;
+        }
+        if (c.effect.trim_end().ends_with('…') || c.effect.trim().is_empty()) && !effect.is_empty() {
+            c.effect = effect;
+        }
+    }
+    if let Some((r, because)) = &q.recommend
+        && let Some((_, new)) = renamed.iter().find(|(old, _)| old == r)
+    {
+        q.recommend = Some((new.clone(), because.clone()));
+    }
+    if q.why.trim_end().ends_with('…') {
+        let k = cut_key(&q.why);
+        if let Some(at) = lines.iter().position(|l| !k.is_empty() && words(l).contains(&k)) {
+            q.why = item_text(lines, at, &starts);
+        }
+    }
+    let out = q.stored();
+    (out != stored).then_some(out)
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const TAP: &str = "TAP version 13\n# Subtest: the gate passes with bash -c from the repo root\nok 8 - the gate passes with bash -c from the repo root\n  ---\n  duration_ms: 82.462\n  ...\nnot ok 9 - the egress list has the k6 hosts\n  ---\n  duration_ms: 3.1\n  error: 'expected github.com in team/EGRESS'\n  stack: |-\n    at TestContext.<anonymous> (team/test.mjs:40:3)\n  ...\n# Subtest: the egress list has the k6 hosts\nnot ok 9 - the egress list has the k6 hosts\nok 10 - lint\n1..10\n# pass 8\n# fail 1\n";
@@ -851,6 +1063,7 @@ mod tests {
         let q = Question { decision: "Which of these very different ways should the team take to move the whole login flow to the new identity provider, and when?".repeat(2), ..Default::default() };
         let card = q.card("❓", 3, "", String::new());
         assert!(card.title.chars().count() <= TITLE && card.lead.starts_with("Which of these"));
+        assert_eq!(card.title, "Task #3 needs your decision", "a long question is never cut in the title");
         assert_eq!(Question { decision: "Short?".into(), ..Default::default() }.card("❓", 3, "Task: Login", String::new()).lead, "Task: Login");
     }
 
@@ -936,5 +1149,68 @@ mod tests {
         assert_eq!((a.kind, a.line.as_str()), (Kind::Approval, "waits for your approval: deploy: v1 to fly.io"));
         assert_eq!(a.q.choices.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["Approve", "Deny"]);
         assert!(Wait::of(1, None, None, "").is_none());
+    }
+
+    /// Question Q3 of a questions file, with the full text that a stored question loses.
+    pub(crate) const Q3_LONG: &str = "Which list of production hosts should the load test run against when it runs for real, given that the staging hosts mirror only part of production, the CDN edge nodes rate-limit any single source above 500 requests a second, and two of the payment hosts are run by a partner who must agree in writing before any load reaches them? The test can start with a short list and grow later, but each host that joins later needs its own warm-up run and its own entry in team/EGRESS.";
+
+    pub(crate) fn q3_file() -> String {
+        format!(
+            "# Founder questions\n\n## Q1. Which load tool?\nk6.\n\n## Q2. How long should a run take?\n\n## Q3. Production list\n\n{}\n\nOptions:\n\n1. **Only the web hosts on the short list, without the payment hosts and without the CDN edge nodes**: The load test runs against the 4 web hosts only. Nobody outside the team needs to agree, and the test can start this week.\n   The payment hosts and the CDN join later, each with its own warm-up run.\n2. **All production hosts, after the partner agrees in writing to the load on the payment hosts**: The test waits until the partner's written agreement is in the repo, then covers every host.\n\nRecommended: Only the web hosts on the short list, without the payment hosts and without the CDN edge nodes\n\n## Q4. Who watches the dashboards?\n",
+            Q3_LONG
+        )
+    }
+
+    /// The question as the worker's answer stores it: the question cut at 400 characters, each
+    /// label at 80 and each effect at 160.
+    pub(crate) fn q3_stored() -> String {
+        let file = q3_file();
+        let opts = sections(&file).into_iter().find(|s| s.n == 3).unwrap().lines;
+        let item = |i: usize| split_option(&item_text(&opts, opts.iter().position(|l| l.starts_with(&format!("{i}. "))).unwrap(), &[]), "x…");
+        let (l1, e1) = item(1);
+        let (l2, e2) = item(2);
+        let ask = Ask {
+            question: cut(&format!("Q3 (production list): {Q3_LONG}"), 400),
+            why: "The answer decides which hosts get load.".into(),
+            options: vec![Choice { label: cut(&l1, 80), effect: cut(&e1, 160) }, Choice { label: cut(&l2, 80), effect: cut(&e2, 160) }],
+            recommend: Some((cut(&l1, 80), "nobody outside the team must agree".into())),
+            hard_line: false,
+        };
+        Question::from_worker(&ask).stored()
+    }
+
+    #[test]
+    fn a_question_cut_short_in_the_store_is_made_whole_from_its_questions_file() {
+        let stored = q3_stored();
+        assert!(is_cut(&stored) && stored.len() > 700, "{stored}");
+        let full = complete(&stored, &q3_file()).expect("the file holds the question");
+        assert!(!full.contains('…'), "nothing cut is left:\n{full}");
+        let q = Question::parse(&full);
+        assert_eq!(q.decision, format!("Production list: {Q3_LONG}"));
+        assert_eq!(q.why, "The answer decides which hosts get load.", "a reason that was not cut stays");
+        assert_eq!(q.choices[0].label, "Only the web hosts on the short list, without the payment hosts and without the CDN edge nodes");
+        assert_eq!(q.choices[0].effect, "The load test runs against the 4 web hosts only. Nobody outside the team needs to agree, and the test can start this week. The payment hosts and the CDN join later, each with its own warm-up run.");
+        assert_eq!(q.choices[1].label, "All production hosts, after the partner agrees in writing to the load on the payment hosts");
+        assert!(q.choices[1].effect.starts_with("The test waits until the partner's written agreement"));
+        assert_eq!(q.recommend.map(|r| r.0), Some(q.choices[0].label.clone()), "the recommendation follows its option");
+        // The card and the box read the whole text.
+        let card = Question::parse(&full).card("❓", 87, "Task #87: Production list", String::new()).text();
+        assert!(card.contains("own entry in team/EGRESS.") && card.contains("each with its own warm-up run.") && !card.contains('…'), "{card}");
+        let w = Wait::of(87, Some(&full), None, "").unwrap();
+        assert_eq!(w.kind, Kind::Question);
+        assert!(!w.line.contains('…'));
+    }
+
+    #[test]
+    fn a_question_that_was_not_cut_or_is_not_in_the_file_stays_as_it_is() {
+        assert_eq!(complete("Which provider?\n1. Stripe: cheap\nRecommended: Stripe", &q3_file()), None);
+        assert_eq!(complete("Which colour should the logo have, given the brand guide and the…", &q3_file()), None, "no section starts like it");
+        // The Qn that the question names finds it when its start is worded differently.
+        let named = "About Q3: the production list for the real load test, which needs your choice before the team can…\n1. Only the web hosts on the short list, without the payment hosts and without…: The load test runs…";
+        let q = Question::parse(&complete(named, &q3_file()).unwrap());
+        assert_eq!(q.decision, format!("Production list: {Q3_LONG}"));
+        assert!(q.choices[0].effect.ends_with("each with its own warm-up run."));
+        assert_eq!(questions_file(&["no file here", "see team/FOUNDER-QUESTIONS.md"]), "team/FOUNDER-QUESTIONS.md");
+        assert_eq!(questions_file(&["nothing"]), QUESTIONS_FILE);
     }
 }
