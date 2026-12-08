@@ -364,34 +364,48 @@ alternative with the evidence. You decide, and a choice against the advice is re
 A few choices cross a hard line. They are shipping a known critical vulnerability, a secret in the code, harm to user
 data, or anything illegal. For those, a button isn't enough. You reply with `/answer <task> override: <your reason>`.
 
-**The team decides routine questions by itself.** You give the idea, and the team's roles solve the problem.
-Before a worker's question reaches you, a fixed check decides whether it is routine. No model takes part in this
-decision. The check judges what the chosen option does, not the words of the question. Routine means that the
-recommended option only changes code, tests or docs in the task's branch. The team answers only when all of these
-are true:
+**The team decides routine questions by itself.** You give the idea. The team's roles solve the problem.
 
-- The question has at least two options and a recommended option, and the recommendation matches exactly one option.
-- It is one question, not several at once.
-- It is not a hard line, and it is not a deploy, spend or contact request.
-- The recommended option's label, what it does and the reason for it have no hard-line word. The hard-line words
+When a worker asks a question, jazari's own chat engine looks at it first. It is the `claude -p` engine of
+jazari's chat, with read tools over jazari's store, the diagnoses and the product's files. It answers as the
+product's role: the chief of staff, or the security architect for a security task or a question about auth,
+secrets or permissions. The engine reads what it needs and proposes one option, with its reasons. You get no
+Telegram message while it looks.
+
+The engine's proposal is data. Only code applies an answer, after a fixed check. No model takes part in that
+check. The check judges what the chosen option does, not the words of the question. Routine means that the option
+only changes code, tests or docs in the task's branch. Code applies the engine's answer only when all of these are
+true:
+
+- The question has at least two options, and the engine names exactly one of them.
+- It is one question, not several at once, and it is not a hard line or a deploy, spend or contact request.
+- The chosen option's label, what it does and the engine's reason have no hard-line word. The hard-line words
   cover these things: a deploy or release, spending money, contact with real users, deleting data, secrets and
-  credentials, production config, the network outside the sandbox, and legal matters. The check matches whole words, ignores
-  case and also reads common spelling tricks, such as `d3ploy` or `de-ploy`.
+  credentials, production config, the network outside the sandbox, and legal matters. The check matches whole
+  words, ignores case and also reads common spelling tricks, such as `d3ploy` or `de-ploy`.
 - That text was not cut short, it says what the option does, and it has no unusual characters, such as look-alike
   letters.
 - The team answered this task fewer than 3 times before.
 
-So the team answers "Smaller steps" on a docs task of a security product. It never answers "Deploy to
-production". A report with no question gets jazari's own question about how to go on, and the team answers that one too,
-unless the report names a hard line itself, such as "Need the Stripe API key".
+So the team can answer "Smaller steps" on a docs task of a security product. It never answers "Deploy to
+production". A report with no question gets jazari's own question about how to go on. The engine looks at that
+question too. But a report that names a hard line itself, such as "Need the Stripe API key", comes to you.
 
-The chief of staff decides, or the security architect for a security task or a question about auth, secrets or
-permissions. The team always picks the worker's recommended option, never the first option. It sends no Telegram
-message for this decision. Each decision is a short decision record: the question, the choice, why, the other
-options and how to undo it. jazari can't write to the branch without a run. So the record goes into the task's
-brief, and the next run commits it as `team/decisions/NNNN-<slug>.md` on the task branch. The audit record gets a
-`task.decided` entry and a `task.auto_answer` entry, and `jazari build tasks` shows the task as "answered by jazari".
-While the task is still queued, `/answer <task> <answer>` replaces the team's answer.
+Each decision is a short decision record: the question, the choice, why, the other options and how to undo it.
+jazari can't write to the branch without a run. So the record goes into the task's brief, and the next run commits
+it as `team/decisions/NNNN-<slug>.md` on the task branch. The audit record gets a `task.decided` entry and a
+`task.auto_answer` entry, and `jazari build tasks` shows the task as "answered by jazari". While the task is still
+queued, `/answer <task> <answer>` replaces the team's answer.
+
+Anything else reaches you as a question, with the engine's proposal as the recommended option, when it made one:
+- a proposal that fails the check, or no clear proposal;
+- an engine call that failed, or that did not end within 15 minutes;
+- a chat that may not run now. Then `chat_auto` is off, or the usage limit refuses the call, or the chat's
+  budget has no room for it. A call needs room for 60,000 tokens, and 100,000 tokens stay for your own questions.
+
+Each engine call counts against the chat's budget. A task gets at most one engine call in each state. jazari
+never retries a call in a loop. A message to a linked session about the question names the chat question's id,
+such as `(question q1796717254607)`, so the session can pass on your short answer with `--question`.
 `jazari build auto-answer <product> off` sends every question of that product to you.
 
 **It tells you when your answer did not help.** Some answers need a change outside the task, for example in the
