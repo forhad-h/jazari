@@ -22,16 +22,16 @@ The new layout reuses these parts. It does not replace them.
 ```
 ┌ header: disk · memory · CPU · 5h and 7d usage ─────────────────────────────────┐
 ┌ Sessions ──────────┐┌ fix login · api · working · ctx 62% left ─────────────────┐
-│ ◆ jazari watch     ││                                                           │
-│ ────────────────── ││   right pane: the session's info, its conversation,       │
-│ ● fix login     ?  ││   or the view of the last command (/disk, /details …)     │
+│ ◆ jazari watch     ││   right pane: the conversation of the selected row,       │
+│ ────────────────── ││   with the cards of the commands that you ran in it       │
+│ ● fix login     ?  ││                                                           │
 │ ○ docs cleanup     ││                                                           │
 │ ────────────────── ││ ┌ Question from Claude ─────────────────────────────────┐ │
 │ ◆ jazari build  2! ││ │ › 1. SQLite (Recommended)  fast, no Docker            │ │
 │   shop · 2 running ││ └───────────────────────────────────────────────────────┘ │
 │   blog · idle      ││ > /de                                                     │
 │                    ││   /details   history, subagents and messages              │
-└ ctrl+b hide ───────┘└ esc back · ctrl+t info/chat · alt+↑↓ session ────────────┘
+└ ctrl+b hide ───────┘└ esc back · / commands · alt+↑↓ session ─────────────────┘
 ```
 
 ### The sidebar
@@ -59,24 +59,35 @@ it hides itself, and the right pane's title names the selected session.
 
 ### The right pane
 
-The right pane always shows one thing. There are three kinds of content:
+The right pane shows the conversation of the selected row, at all times. You never switch
+between views to read something:
 
-| Content | When it shows | Back |
-|---|---|---|
-| **Info** | a session is selected and has no conversation yet | |
-| **Conversation** | the session has a conversation. It fills the whole pane | `ctrl+t` or `/info` switches to Info and back |
-| **A command view** | after a command such as `/disk`, `/details` or `/settings` | `esc` returns to Info or Conversation |
+- **A Claude Code session:** its conversation, as on the session screen of today
+  (`session_view.rs`).
+- **jazari watch:** jazari's chat about the machine and the app.
+- **jazari build:** jazari's chat about the build work.
+- **A team row:** the run of the product's team, and its questions.
 
-- **Info for a session:** name, project, status, model, context left, tokens, subagents, the
-  last reply in short, and what waits for you.
-- **Info for jazari watch:** the System panel, usage limits, alerts, auto-clean and updates, and a
-  short table of all sessions (the old session list).
-- **Info for jazari build:** Now, Needs you, Products, Connections, and the selected product's
-  tasks (the old Build view).
-- **Info for a team row:** the product's run, its roles and its waiting questions.
+A command's result goes into the conversation as a card, the same way as Claude Code shows the
+result of `/cost` or `/context`. The card stays in the conversation, under the earlier text, so
+you read on and type the next line in the same place. Examples:
 
-The conversation of a Claude Code session is the session screen of today (`session_view.rs`).
-The conversation of jazari watch and jazari build is jazari's chat (`help_view.rs`).
+| Command | Its card |
+|---|---|
+| `/info` on a session | name, project, status, model, context left, tokens, subagents, the last reply in short, and what waits for you |
+| `/details` on a session | the history, the subagents and the messages |
+| `/system` in jazari watch | disk, memory, CPU, usage limits, alerts, auto-clean and updates |
+| `/sessions` in jazari watch | a short table of all sessions (the old session list) |
+| `/status` in jazari build | Now, Needs you, Products and Connections (the old Build view) |
+| `/tasks` in jazari build | the tasks of the current product |
+
+A card holds the state at the time of the command. A card that is still the last thing in the
+conversation updates itself, so `/system` at the end shows live figures.
+
+A few commands are lists that you act on: `/disk` (tick items and remove them), `/settings`,
+`/launch` (choose prompts and skills), `/prompt` and `/share`. These open as a panel over the
+conversation. `esc`, or the end of the action, closes the panel and shows the conversation
+again. The panel then leaves one card in the conversation, such as `Removed 3 items, 4.2 GB`.
 
 ### The input field and the `/` menu
 
@@ -110,6 +121,32 @@ A waiting question, permission prompt or plan shows in a box over the field:
 While the question box is open, `↑↓` belong to the box, not to the sidebar. The same box answers
 the questions of jazari's workers in jazari build. The answer logic stays in `answer.rs`. Only
 the drawing and the keys move from `answer_view.rs` into the box.
+
+### When something waits for you
+
+Something waits for you when a session has a permission prompt, a question or a plan, or when a
+jazari worker has a question or an approval. Then the whole dashboard changes, so that you see it
+from across the room:
+
+1. **The frame.** A border goes round the whole dashboard. Its colour is grey when nothing waits.
+   When something waits, it is amber (`Indexed(214)`), and it changes between amber and bright
+   amber once a second.
+2. **The header.** The header row gets an amber band with the count and the names, such as
+   `2 wait for you: fix login (question) · shop (approval)`.
+3. **The sidebar.** Each row that waits shows an amber `?` that blinks.
+4. **The terminal background.** jazari tints the terminal's background colour with the OSC 11
+   escape code, to a dark amber. When nothing waits any more, and when the dashboard quits, it
+   restores the colour with OSC 111. Terminals that do not know OSC 11 ignore it. These include
+   macOS Terminal. iTerm2, Ghostty, kitty, WezTerm and xterm support it. Inside tmux, jazari
+   wraps the code for tmux, as it does for OSC 52 (`clipboard.rs`).
+5. **The window title.** The title of the terminal window and tab becomes `⚠ 2 waiting · jazari`
+   (OSC 2). So you can see it in the tab bar and in the window list.
+
+The sound and the system notification of today (`alerts.rs`) stay as they are. The tint and the
+frame colour have a setting, `attention`, with three values: `tint` (the default: all five
+signals), `frame` (no change of the terminal background), and `off`. `/attention` changes it.
+The code lives in a new `attention.rs`. Its function that writes escape codes is injectable,
+so tests never write to the terminal.
 
 ## Command sets
 
@@ -148,7 +185,6 @@ Rules:
 | `alt+↑↓` | select the previous or the next sidebar row, always |
 | `↑↓` | the same, when the field is empty and no menu, question or list view is open |
 | `ctrl+b` | hide or show the sidebar |
-| `ctrl+t` | switch the right pane between Info and Conversation |
 | `esc` | close the menu, then clear the field, then close the command view |
 | `tab` | complete the selected `/` command |
 | `pgup`/`pgdn`, mouse wheel | scroll the right pane |
@@ -170,13 +206,14 @@ selection with a drag, as today. `/copy` copies the name and id, and `/reply` ha
 Each phase is one PR into `develop`. Each one keeps `cargo test` and
 `cargo clippy --all-targets` clean.
 
-1. **Layout.** The sidebar with the fixed rows, the right pane with Info and Conversation, the
-   navigation keys, mouse clicks, and the small-window rule. Every view draws into the right
-   pane. The old List view becomes the Info of jazari watch, and the Build view becomes the Info
-   of jazari build. Files: `ui.rs`, `app.rs`, a new `sidebar.rs`, `session_view.rs`,
-   `build_ui.rs`, `keys.rs`.
-2. **The `/` menu.** The `slash` and `kinds` fields in the action table, the menu with filtering
-   and completion, the command sets, and the routing of plain text per kind. Files:
+1. **Layout.** The sidebar with the fixed rows, the conversation in the right pane, the
+   navigation keys, mouse clicks, the small-window rule, and the signals when something waits
+   for you. Every view draws into the right pane as a panel over the conversation. Phase 2
+   turns the read-only views into cards. Files: `ui.rs`, `app.rs`, a new `sidebar.rs`, a new
+   `attention.rs`, `session_view.rs`, `keys.rs`, `settings.rs`.
+2. **The `/` menu and cards.** The `slash` and `kinds` fields in the action table, the menu
+   with filtering and completion, the command sets, the routing of plain text per kind, the
+   cards in the conversation, and a separate chat for jazari watch and for jazari build. Files:
    `request/registry.rs`, `input_bar.rs`, a new `slash_menu.rs`, `app/requests.rs`.
 3. **Questions in the box.** The question box over the field for sessions and for jazari's
    workers. Files: `answer_view.rs`, `session_view.rs`, `build_view.rs`.

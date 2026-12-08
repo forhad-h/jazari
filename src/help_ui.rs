@@ -55,6 +55,28 @@ pub fn draw(f: &mut Frame, area: Rect, v: &HelpView, keys: &[Key]) {
     draw_status(f, status, v);
 }
 
+/// jazari's chat as the conversation of a fixed sidebar row: the whole pane, with no key list.
+pub fn draw_conversation(f: &mut Frame, area: Rect, v: &HelpView, name: &str) {
+    let outer = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(FRAME)
+        .title(Line::from(vec![Span::styled(format!(" {name} "), Style::new().fg(ACCENT).bold()), dim("· conversation ")]));
+    let inner = outer.inner(area);
+    f.render_widget(outer, area);
+    let inner = Rect { x: inner.x + 1, width: inner.width.saturating_sub(2), ..inner };
+    let [transcript, status] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+    if v.exchanges().is_empty() {
+        let hint = vec![
+            Line::from(dim("Ask jazari about this machine and its sessions, in your own words.")),
+            Line::from(dim("For example: \"how full is the disk?\" or \"which session uses the most tokens?\"")),
+        ];
+        f.render_widget(Paragraph::new(hint).wrap(Wrap { trim: false }), transcript);
+    } else {
+        draw_transcript(f, transcript, v);
+    }
+    draw_status(f, status, v);
+}
+
 /// The window's own keys, for its bottom border, so they show where the user looks. When the
 /// width is too small for all of them, the first ones go, and `esc close` always stays.
 fn own_keys(v: &HelpView, width: usize) -> Line<'static> {
