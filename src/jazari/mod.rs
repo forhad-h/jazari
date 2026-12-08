@@ -1876,7 +1876,11 @@ pub(crate) fn limits_report(store: &store::Store, tokens: &schedule::Tokens, now
     for line in supervisor::hold_lines(store, now)? {
         out.push_str(&format!("{line}\n"));
     }
-    out.push_str(&temporary_caps(&crate::request::settings::temporary()));
+    let temps = crate::request::settings::temporary();
+    out.push_str(&temporary_caps(&temps));
+    if let Some(line) = weekly_pace_line(tokens.list.iter().any(|t| t.caps.pace_off), &temps) {
+        out.push_str(&format!("{line}\n"));
+    }
     Ok(out)
 }
 
@@ -1892,6 +1896,17 @@ fn temporary_caps(temps: &[crate::request::settings::Temp]) -> String {
             Some(format!("{}: {}\n", s.name, settings::shown(&t.action, &value, temps)))
         })
         .collect()
+}
+
+/// "weekly pace: off until Fri 00:00, then on" while the founder has turned the weekly pace off,
+/// and "weekly pace: off" when it stays off. None while it is on.
+fn weekly_pace_line(off: bool, temps: &[crate::request::settings::Temp]) -> Option<String> {
+    off.then(|| format!("weekly pace: {}", crate::request::settings::shown("setting.weekly_pace", "off", temps)))
+}
+
+/// When the weekly pace comes back, if its off is temporary.
+fn weekly_pace_returns(temps: &[crate::request::settings::Temp]) -> Option<f64> {
+    temps.iter().find(|t| t.action == "setting.weekly_pace").map(|t| t.until)
 }
 
 /// `jazari build limits --format json`: the same reading as [`limits_report`]. The top-level
@@ -1949,6 +1964,8 @@ fn limits_json(store: &store::Store, tokens: &schedule::Tokens, now: f64) -> any
         "wait_reason": reason,
         "token_in_use": o.in_use().map(|t| t.id.clone()),
         "auto_switch": tokens.auto_switch,
+        "weekly_pace": !tokens.list.iter().any(|t| t.caps.pace_off),
+        "weekly_pace_returns_at": weekly_pace_returns(&crate::request::settings::temporary()),
         "tokens": list,
     }))
 }
@@ -2569,6 +2586,34 @@ mod tests {
         store.put("limits", &serde_json::to_string(&early).unwrap()).unwrap();
         let text = super::limits_report(&store, &one(Caps { max_7d_pct: Some(30), ..Default::default() }), 1000.0).unwrap();
         assert!(text.contains("7-day : 5% used, stops at 30% (your cap), 14% for now (weekly pace)"), "{text}");
+    }
+
+    #[test]
+    fn the_limits_output_shows_when_the_weekly_pace_is_off() {
+        use super::limits::{Caps, Limits, Plan, Window};
+        use crate::request::settings::Temp;
+        let store = super::store::Store::memory();
+        let early = Limits { five_hour: None, seven_day: Some(Window { used_pct: 40.0, resets_at: 1000.0 + 6.0 * 86_400.0, allowed: true }) };
+        store.put("limits", &serde_json::to_string(&early).unwrap()).unwrap();
+        let tokens = |caps: Caps| super::schedule::Tokens::single(caps, Plan::Pro.profile());
+        let on = Caps { max_7d_pct: Some(95), ..Default::default() };
+        let text = super::limits_report(&store, &tokens(on), 1000.0).unwrap();
+        assert!(text.contains("(weekly pace)") && !text.contains("weekly pace: off"), "{text}");
+        assert!(text.contains("jazari would wait: ahead of the weekly pace"), "{text}");
+        assert_eq!(super::limits_json(&store, &tokens(on), 1000.0).unwrap()["weekly_pace"], true);
+        let off = Caps { pace_off: true, ..on };
+        let text = super::limits_report(&store, &tokens(off), 1000.0).unwrap();
+        assert!(text.contains("7-day : 40% used, stops at 95% (your cap) ·"), "{text}");
+        assert!(!text.contains("(weekly pace)") && text.ends_with("weekly pace: off\n"), "{text}");
+        assert!(text.contains("jazari would start a task now."), "{text}");
+        let json = super::limits_json(&store, &tokens(off), 1000.0).unwrap();
+        assert_eq!((&json["weekly_pace"], &json["would_start"]), (&serde_json::json!(false), &serde_json::json!(true)));
+        // A temporary off says when the pace returns.
+        let temps = [Temp { action: "setting.weekly_pace".into(), value: "off".into(), restore: "on".into(), until: 1_796_600_000.0 }];
+        let line = super::weekly_pace_line(true, &temps).unwrap();
+        assert_eq!(line, format!("weekly pace: off until {}, then on", crate::request::settings::clock(1_796_600_000.0)));
+        assert_eq!(super::weekly_pace_returns(&temps), Some(1_796_600_000.0));
+        assert_eq!(super::weekly_pace_line(false, &temps), None);
     }
 
     #[test]
