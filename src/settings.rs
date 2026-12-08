@@ -129,11 +129,12 @@ pub fn set_skill_check(on: bool) -> anyhow::Result<()> {
 }
 
 fn mouse_wheel_at(path: &Path) -> bool {
-    load_at(path).get("mouse_wheel").and_then(Value::as_bool).unwrap_or(false)
+    load_at(path).get("mouse_wheel").and_then(Value::as_bool).unwrap_or(true)
 }
 
-/// Whether the dashboard captures the mouse so the wheel scrolls it (off unless turned on). Off,
-/// the terminal selects text with a drag, and most terminals turn the wheel into ↑/↓ keys.
+/// Whether the dashboard captures the mouse, so that a click selects a sidebar row and the wheel
+/// scrolls (on unless turned off). Off, the terminal selects text with a drag, and most terminals
+/// turn the wheel into ↑/↓ keys.
 pub fn mouse_wheel() -> bool {
     mouse_wheel_at(&path())
 }
@@ -142,8 +143,22 @@ pub fn set_mouse_wheel(on: bool) -> anyhow::Result<()> {
     save("mouse_wheel", json!(on))
 }
 
+fn attention_at(path: &Path) -> crate::attention::Mode {
+    load_at(path).get("attention").and_then(Value::as_str).and_then(crate::attention::Mode::parse).unwrap_or_default()
+}
+
+/// How the dashboard shows that something waits for the user: `tint`, `frame` or `off`.
+pub fn attention() -> crate::attention::Mode {
+    attention_at(&path())
+}
+
+#[allow(dead_code)] // `/attention` sets it in the next phase of the sidebar work.
+pub fn set_attention(mode: crate::attention::Mode) -> anyhow::Result<()> {
+    save("attention", json!(mode.as_str()))
+}
+
 /// Preferences an export carries; anything else in the file stays on this machine.
-const PORTABLE: &[&str] = &["retention_days", "alerts", "context_warning_pct", "context_block_pct", "usage_warning_pct", "usage_block_pct", "usage_reserve_pts", "usage_handoff_left", "usage_resume", "rules", "launch_mode", "generator_model", "skill_check", "mouse_wheel"];
+const PORTABLE: &[&str] = &["retention_days", "alerts", "context_warning_pct", "context_block_pct", "usage_warning_pct", "usage_block_pct", "usage_reserve_pts", "usage_handoff_left", "usage_resume", "rules", "launch_mode", "generator_model", "skill_check", "mouse_wheel", "attention"];
 
 /// Where versions before 0.4 kept the retention.
 fn legacy_retention_path() -> PathBuf {
@@ -392,13 +407,24 @@ mod tests {
     }
 
     #[test]
-    fn the_mouse_defaults_to_selecting_text() {
+    fn the_mouse_defaults_to_clicks_and_the_wheel() {
         let (file, _) = temp("mouse-wheel");
-        assert!(!mouse_wheel_at(&file), "a missing file means: select text");
+        assert!(mouse_wheel_at(&file), "a missing file means: capture the mouse");
         set_at(&file, "mouse_wheel", json!(true)).unwrap();
         assert!(mouse_wheel_at(&file));
         set_at(&file, "mouse_wheel", json!(false)).unwrap();
         assert!(!mouse_wheel_at(&file));
+        std::fs::remove_dir_all(file.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn attention_defaults_to_the_tint_and_reads_each_mode() {
+        let (file, _) = temp("attention");
+        assert_eq!(attention_at(&file), crate::attention::Mode::Tint);
+        set_at(&file, "attention", json!("frame")).unwrap();
+        assert_eq!(attention_at(&file), crate::attention::Mode::Frame);
+        set_at(&file, "attention", json!("nonsense")).unwrap();
+        assert_eq!(attention_at(&file), crate::attention::Mode::Tint, "an unknown value keeps the default");
         std::fs::remove_dir_all(file.parent().unwrap()).ok();
     }
 

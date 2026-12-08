@@ -36,6 +36,62 @@ Every key works without `pgup`, `pgdn`, `home`, `end`, `insert`, forward `delete
 - `J`/`K` scroll a box or a long text by 3 lines, and `g`/`G` jump to the top or the bottom. `pgup`/`pgdn` and `home`/`end` still work as extra keys.
 - In a text box, `J` and `K` are letters. There `shift+↑↓` scrolls by 3 lines, `ctrl+a` moves the cursor to the start of the line, and `ctrl+e` moves it to the end. `ctrl+d` deletes the character after the cursor. `ctrl+e` keeps its other job in the prompt writer (it opens the editor) and in the chat (it scrolls to the newest turn). The chat also keeps `ctrl+d` for closing the thread.
 
+### The sidebar
+
+The dashboard has a sidebar on the left. Its rows, from top to bottom:
+
+1. **jazari watch**: the machine and the app itself. Its conversation is jazari's chat.
+2. Your own Claude Code sessions. Each row shows the session's status mark and its name.
+3. **jazari build**: jazari's build work. It opens the Build view.
+4. One row for each product of jazari's, under jazari build.
+
+The two jazari rows have a `◆` mark, a grey band and their own colour (cyan and magenta). A
+count such as `1!` on a jazari row says how much waits for you there.
+
+The right pane shows the selected row's conversation. Other windows, such as the usage history
+or disk cleanup, open over it. `esc` goes back to the conversation.
+
+Keys:
+
+- `↑↓` on an empty field selects the previous or the next row.
+- `alt+↑↓` does the same in every window.
+- A mouse click on a row selects it.
+- `pgup`/`pgdn` and the mouse wheel scroll the conversation.
+- `ctrl+b` hides or shows the sidebar. In a window narrower than 120 columns, the sidebar hides
+  itself, and the title over the conversation names the selected session.
+
+The line under the input field shows usage. With a session row selected, it starts with that
+session's context. Then come the account's 5-hour and 7-day usage, from the newest report of any
+session. So a session that stopped at 50% does not hide that the account is now at 80%.
+
+The mouse is captured by default, so that a click selects a row. To select text with a drag,
+type `mouse wheel` or set `mouse_wheel` to `false` in `settings.json`.
+
+### When something waits for you
+
+A session can wait for your answer to a permission prompt, a question or a plan. A jazari worker
+can wait for you too. Then the dashboard shows it in five ways:
+
+1. The frame round the dashboard turns amber, and it changes between amber and bright amber.
+2. The header shows an amber band, such as `⚠ 2 wait for you: fix login (question) · jazari build (1)`.
+3. The session's mark in the sidebar blinks.
+4. The terminal's background turns dark amber. When nothing waits any more, and when the
+   dashboard quits, the background goes back to its own colour. This works in iTerm2, Ghostty,
+   kitty, WezTerm and xterm, and in tmux inside them. macOS Terminal does not change its
+   background.
+5. The window title becomes `⚠ 2 waiting · jazari`. When the dashboard quits, the title from
+   before comes back.
+
+The setting `attention` in `settings.json` chooses how much shows:
+
+| Value | What shows |
+|---|---|
+| `tint` | all five signals (the default) |
+| `frame` | everything except the background colour |
+| `off` | none of them. The frame stays grey, and the title stays `jazari` |
+
+The sound and the notification of "Alerts" do not change.
+
 ### The input field
 
 Every window has one input field at the bottom. Type what you want in your own words and press

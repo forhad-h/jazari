@@ -387,6 +387,7 @@ impl App {
     /// A key that the field passed on.
     pub(super) fn on_bar_key(&mut self, k: Key) -> Action {
         let list = self.view == View::List;
+        let rows = list || (self.at_base() && self.view == View::Session);
         let forward = |app: &mut App, code: KeyCode| app.view_key(KeyEvent::new(code, KeyModifiers::NONE));
         match k {
             Key::None => Action::None,
@@ -407,31 +408,35 @@ impl App {
                 self.confirm_code(key, code);
                 Action::None
             }
-            Key::Up if list => {
-                self.move_selection(-1);
+            // On a row's own view, the arrows move between the sidebar's rows.
+            Key::Up if rows => {
+                self.move_row(-1);
                 Action::None
             }
-            Key::Down if list => {
-                self.move_selection(1);
+            Key::Down if rows => {
+                self.move_row(1);
                 Action::None
             }
-            Key::Top if list => {
-                self.move_selection(isize::MIN / 2);
+            Key::Top if rows => {
+                self.move_row(isize::MIN / 2);
                 Action::None
             }
-            Key::Bottom if list => {
-                self.move_selection(isize::MAX / 2);
+            Key::Bottom if rows => {
+                self.move_row(isize::MAX / 2);
                 Action::None
             }
             Key::Up => forward(self, KeyCode::Up),
             Key::Down => forward(self, KeyCode::Down),
             Key::Top => forward(self, KeyCode::Char('g')),
             Key::Bottom => forward(self, KeyCode::Char('G')),
+            // jazari watch's chat has no session to open.
+            Key::Open if list && self.row == crate::sidebar::Row::Watch => Action::None,
             Key::Open if list => {
                 self.open_session_screen();
                 Action::None
             }
             Key::Open => forward(self, KeyCode::Enter),
+            Key::Details if list && self.row == crate::sidebar::Row::Watch => Action::None,
             Key::Details if list || self.view == View::Session => {
                 self.open(View::History);
                 Action::None
@@ -481,7 +486,7 @@ impl App {
             View::Build => {}
             _ => {}
         }
-        self.view = View::List;
+        self.back_to_row();
     }
 
     /// `r`: answers the selected row's prompt, or opens the Build view at a worker's question.

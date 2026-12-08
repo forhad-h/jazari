@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 mod requests;
+mod rows;
 pub(crate) mod workers;
 
 /// Marks sessions whose Claude Code process is gone (crash, closed terminal) as ended. A jazari
@@ -97,7 +98,7 @@ const ENDED_GRACE_SECS: f64 = 10.0 * 60.0;
 /// Sessions with no known process and no events for this long are treated as gone.
 const STALE_SECS: f64 = 12.0 * 3600.0;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
     List,
     /// One session's screen: its conversation, what waits for the founder, and the input field.
@@ -281,6 +282,18 @@ pub struct App {
     pub session_scroll: Option<u16>,
     /// The last row that scrolling can bring to the top, set when the screen is drawn.
     pub session_last: std::cell::Cell<u16>,
+    /// The selected sidebar row: jazari watch, a session (`selected`) or jazari build.
+    pub row: crate::sidebar::Row,
+    /// Whether the sidebar shows; `ctrl+b` toggles it. A narrow window hides it anyway.
+    pub sidebar_open: bool,
+    /// Each sidebar line's screen row, set when the sidebar is drawn, for mouse clicks.
+    pub sidebar_hits: std::cell::RefCell<Vec<(u16, crate::sidebar::Entry)>>,
+    /// The sidebar's area on screen, set when it is drawn; empty while it is hidden.
+    pub sidebar_area: std::cell::Cell<ratatui::layout::Rect>,
+    /// How the dashboard shows that something waits for the user (the `attention` setting).
+    pub attention: crate::attention::Mode,
+    /// The terminal changes that show that something waits: the tint and the window title.
+    signals: crate::attention::Signals,
 }
 
 /// A message being typed to one session.
@@ -907,6 +920,12 @@ impl App {
             reply: None,
             session_scroll: None,
             session_last: std::cell::Cell::new(0),
+            row: crate::sidebar::Row::default(),
+            sidebar_open: true,
+            sidebar_hits: std::cell::RefCell::new(Vec::new()),
+            sidebar_area: std::cell::Cell::new(ratatui::layout::Rect::default()),
+            attention: crate::attention::Mode::default(),
+            signals: crate::attention::Signals::default(),
         }
     }
 
@@ -976,16 +995,11 @@ impl App {
         latest_rate_limits(&self.sessions)
     }
 
-    fn move_selection(&mut self, delta: isize) {
-        if let Some(id) = step_selection(&self.visible(), self.selected.as_deref(), delta) {
-            self.selected = Some(id);
-        }
-    }
-
     /// Opens a full-screen view of the highlighted session, scrolled to the top.
     fn open(&mut self, view: View) {
         if let Some(id) = self.selected_session().map(|s| s.id.clone()) {
             self.selected = Some(id);
+            self.row = crate::sidebar::Row::Session;
             self.view = view;
             self.history_scroll = 0;
             self.detail_scroll = 0;
@@ -1339,6 +1353,7 @@ impl App {
 
     fn open_build(&mut self) {
         self.build = Some(crate::build_view::BuildView::open());
+        self.row = crate::sidebar::Row::Build;
         self.view = View::Build;
     }
 
@@ -1856,6 +1871,9 @@ impl App {
         if self.view == View::Build && self.build.as_mut().is_some_and(|b| b.on_wheel(down)) {
             return;
         }
+        if self.wheel_conversation(down) {
+            return;
+        }
         let asking = self.compose.is_some()
             || self.control.is_some()
             || self.answer_view.is_some()
@@ -1945,6 +1963,9 @@ impl App {
             }
             return Action::None;
         }
+        if self.nav_key(key) {
+            return Action::None;
+        }
         if self.reply.is_some() {
             (self.error, self.info, self.note_shown) = (None, None, None);
             self.on_reply_key(key.code);
@@ -1991,8 +2012,10 @@ impl App {
             && let Some(build) = self.build.as_mut()
         {
             if !build.on_key(key) {
-                self.build = None;
-                self.view = View::List;
+                if self.row != crate::sidebar::Row::Build {
+                    self.build = None;
+                }
+                self.back_to_row();
             }
             return Action::None;
         }
@@ -2009,10 +2032,10 @@ impl App {
             (View::Usage, code) => {
                 let code = if code == KeyCode::Char('q') { KeyCode::Esc } else { code };
                 if !self.usage.on_key(code) {
-                    self.view = View::List;
+                    self.back_to_row();
                 }
             }
-            (View::Session, KeyCode::Esc | KeyCode::Char('q' | 'h') | KeyCode::Left) => self.view = View::List,
+            (View::Session, KeyCode::Esc | KeyCode::Char('q' | 'h') | KeyCode::Left) => self.back_to_row(),
             (View::Session, KeyCode::Right | KeyCode::Char('i')) => self.open_details(),
             (View::Session, KeyCode::Down | KeyCode::Char('j')) => self.scroll_session(1),
             (View::Session, KeyCode::Up | KeyCode::Char('k')) => self.scroll_session(-1),
@@ -2028,19 +2051,19 @@ impl App {
             (View::History, KeyCode::Char('o')) => self.open_reply(),
             (View::Clean, code) => {
                 if !self.clean.as_mut().is_some_and(|c| c.on_key(code)) {
-                    self.view = View::List;
+                    self.back_to_row();
                 }
             }
             (View::Settings, code) => {
                 if !self.settings.as_mut().is_some_and(|s| s.on_key(code)) {
                     self.settings = None;
-                    self.view = View::List;
+                    self.back_to_row();
                 }
             }
             (View::History, KeyCode::Char('y')) => self.copy_session_id(),
             (View::History, KeyCode::Char('b')) => self.open_board(),
             (View::Board, KeyCode::Char('c')) => self.open_rules_picker(),
-            (View::Board, KeyCode::Esc | KeyCode::Char('q' | 'b') | KeyCode::Left | KeyCode::Char('h')) => self.view = View::List,
+            (View::Board, KeyCode::Esc | KeyCode::Char('q' | 'b') | KeyCode::Left | KeyCode::Char('h')) => self.back_to_row(),
             (View::Board, KeyCode::Down | KeyCode::Char('j')) => self.board.scroll(1),
             (View::Board, KeyCode::Up | KeyCode::Char('k')) => self.board.scroll(-1),
             (View::Board, KeyCode::Char('J')) => self.board.scroll(crate::keys::SCROLL_STEP as isize),
@@ -2061,7 +2084,7 @@ impl App {
             (View::History, KeyCode::Tab) if self.selected_session().and_then(|s| s.team()).is_some_and(|t| t.lead.is_some()) => {
                 self.roles_focus = !self.roles_focus;
             }
-            (View::History, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Left | KeyCode::Char('h')) => self.view = View::List,
+            (View::History, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Left | KeyCode::Char('h')) => self.back_to_row(),
             (View::History, KeyCode::Down | KeyCode::Char('j')) => self.scroll(1),
             (View::History, KeyCode::Up | KeyCode::Char('k')) => self.scroll(-1),
             (View::History, KeyCode::PageDown | KeyCode::Char(' ')) => self.scroll(10),
@@ -2188,6 +2211,7 @@ fn restore_codes() -> String {
     let _ = DisableBracketedPaste.write_ansi(&mut codes);
     let _ = LeaveAlternateScreen.write_ansi(&mut codes);
     let _ = Show.write_ansi(&mut codes);
+    codes.push_str(&crate::attention::restore(crate::attention::in_tmux()));
     codes
 }
 
@@ -2223,6 +2247,15 @@ fn restore_terminal() {
     use ratatui::crossterm::{cursor::Show, terminal::LeaveAlternateScreen};
     let _ = ratatui::crossterm::terminal::disable_raw_mode();
     let _ = execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste, LeaveAlternateScreen, Show);
+    write_codes(&crate::attention::restore(crate::attention::in_tmux()));
+}
+
+/// Writes escape codes straight to the terminal, between two frames.
+fn write_codes(codes: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout();
+    let _ = out.write_all(codes.as_bytes());
+    let _ = out.flush();
 }
 
 /// Restores the terminal when the dashboard is stopped by SIGTERM, SIGHUP (its tab was closed),
@@ -2305,6 +2338,7 @@ pub fn run() -> anyhow::Result<()> {
     app.build_watch = Some(crate::build_view::Watch::start());
     app.notes = Some(crate::control::notes::Watch::start());
     app.workers = Some(workers::Watch::start());
+    app.attention = crate::settings::attention();
     app.refresh();
     on_signal::install();
     let mut terminal = init_terminal(app.mouse_wheel)?;
@@ -2313,11 +2347,14 @@ pub fn run() -> anyhow::Result<()> {
     app.cell_aspect = crate::ui::cell_aspect(terminal.backend_mut().window_size().ok());
     // Bracketed paste, so a pasted newline while editing the share line doesn't confirm it.
     let _ = execute!(std::io::stdout(), EnableBracketedPaste);
+    // The window title from before, so that quitting brings it back.
+    write_codes(crate::attention::save_title());
     let result = (|| -> anyhow::Result<()> {
         loop {
             sync_mouse(&mut mouse_on, app.mouse_wheel, set_mouse_capture);
             terminal.draw(|f| crate::ui::draw(f, &app))?;
             app.after_draw();
+            app.update_signals(&mut |codes| write_codes(codes));
             if event::poll(Duration::from_millis(250))? {
                 match event::read()? {
                     Event::Paste(text) => {
@@ -2345,6 +2382,7 @@ pub fn run() -> anyhow::Result<()> {
                             let edited;
                             (terminal, edited) = edit_suspended(&text, "post", ".txt", app.mouse_wheel)?;
                             mouse_on = app.mouse_wheel;
+                            app.signals.reset();
                             if let Some(share) = app.share.as_mut() {
                                 share.edited_post(edited);
                             }
@@ -2353,6 +2391,7 @@ pub fn run() -> anyhow::Result<()> {
                             let edited;
                             (terminal, edited) = edit_suspended(&text, "prompt", ".md", app.mouse_wheel)?;
                             mouse_on = app.mouse_wheel;
+                            app.signals.reset();
                             if let Some(view) = app.prompt_view.as_mut() {
                                 view.edited(edited);
                             }
@@ -2361,6 +2400,7 @@ pub fn run() -> anyhow::Result<()> {
                     Event::Mouse(mouse) => match mouse.kind {
                         MouseEventKind::ScrollDown => app.on_wheel(true),
                         MouseEventKind::ScrollUp => app.on_wheel(false),
+                        MouseEventKind::Down(event::MouseButton::Left) => app.on_click(mouse.column, mouse.row),
                         _ => {}
                     },
                     Event::Resize(..) => app.cell_aspect = crate::ui::cell_aspect(terminal.backend_mut().window_size().ok()),
@@ -2381,6 +2421,10 @@ pub fn run() -> anyhow::Result<()> {
     result
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
 /// The session `delta` rows away from `current` in `visible`, stopping at either end. Group headers
 /// are not in `visible`, so moving never lands on one. A `current` that is not shown counts as the
 /// first session, as [`App::selected_session`] does.
@@ -2389,10 +2433,6 @@ fn step_selection(visible: &[&Session], current: Option<&str>, delta: isize) -> 
     let cur = current.and_then(|id| visible.iter().position(|s| s.id == id)).unwrap_or(0) as isize;
     Some(visible[cur.saturating_add(delta).clamp(0, last) as usize].id.clone())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
 
     #[test]
     fn a_test_app_reads_nothing_from_the_data_folder() {
@@ -2674,6 +2714,7 @@ mod tests {
         }
         let at = |code: &str| text.find(code).unwrap();
         assert!(at("?1000l") < at("?1049l") && at("?2004l") < at("?1049l"), "the alternate screen is left last");
+        assert!(text.contains("]111") && text.contains("\x1b[23;0t"), "the background and the window title come back");
     }
 
     #[test]
