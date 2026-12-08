@@ -1220,7 +1220,7 @@ pub fn stop_prompt(tasks: &[i64]) -> String {
 /// whether `S` can start a stopped supervisor here.
 pub fn now_line(snap: &Snapshot, state: &SupervisorState, checks: bool, now: f64) -> String {
     match state {
-        SupervisorState::Stopped if checks => return "The supervisor is stopped, so no task starts. Press S to start it.".into(),
+        SupervisorState::Stopped if checks => return "The supervisor is stopped, so no task starts. Type /supervisor start to start it.".into(),
         SupervisorState::Stopped => return "The supervisor is stopped, so no task starts. Run `jazari build supervisor` to start it.".into(),
         SupervisorState::Starting => return "Starting the supervisor: it checks the roles and the judges first. This can take a few minutes.".into(),
         SupervisorState::Stopping { tasks } => {
@@ -2294,7 +2294,7 @@ mod tests {
         let (mut v, _, mtx) = BuildView::for_tests(stopped(), true);
         let f = fake_supervisor(&mut v, Presence::Confirmed);
         assert!(screen(&v, 110, 33).contains("supervisor stopped"));
-        assert!(screen(&v, 110, 33).contains("The supervisor is stopped, so no task starts. Press S to start it."));
+        assert!(screen(&v, 110, 33).contains("The supervisor is stopped, so no task starts. Type /supervisor start to start it."));
         v.on_key(key('S'));
         assert_eq!(v.status(), Some((PRESENCE.into(), false)));
         settle(&mut v, |v| v.supervisor() == SupervisorState::Starting);

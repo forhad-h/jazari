@@ -428,6 +428,8 @@ impl App {
             }
             Key::Open => forward(self, KeyCode::Enter),
             Key::Back if list => Action::None,
+            // In jazari build, esc first closes the Build view's own box or task details.
+            Key::Back if self.view == View::Build => forward(self, KeyCode::Esc),
             Key::Back => {
                 self.go_back();
                 Action::None
