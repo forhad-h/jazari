@@ -65,8 +65,10 @@ impl App {
             (View::Build, Some(b)) => (b.selected_product(), b.selected_task()),
             _ => (None, None),
         };
-        // "this" is a session only where a session is selected or open.
-        let session = matches!(self.view, View::List | View::Session | View::History).then(|| self.selected_session().map(|s| s.id.clone())).flatten();
+        // "this" is a session only on a session's own row. On jazari watch and jazari build the
+        // request names no session, so jazari's chat reads every session.
+        let on_session = self.row == crate::sidebar::Row::Session && matches!(self.view, View::List | View::Session | View::History);
+        let session = on_session.then(|| self.selected_session().map(|s| s.id.clone())).flatten();
         Place { view: Some(self.request_view()), session, product, task }
     }
 

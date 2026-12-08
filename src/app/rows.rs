@@ -223,6 +223,17 @@ mod tests {
     }
 
     #[test]
+    fn a_request_names_a_session_only_on_that_sessions_row() {
+        let mut app = app_with(&[session("a", Origin::You, Status::Idle)]);
+        app.move_row(1);
+        assert_eq!(app.request_place().session.as_deref(), Some("a"), "a session's own row: this is the session");
+        app.move_row(-1);
+        assert_eq!(app.row, Row::Watch);
+        assert_eq!(app.selected.as_deref(), Some("a"), "the last session stays selected");
+        assert_eq!(app.request_place().session, None, "jazari watch reads every session");
+    }
+
+    #[test]
     fn only_the_users_waiting_sessions_are_named() {
         let app = app_with(&[session("a", Origin::You, Status::Question), session("b", Origin::You, Status::Active), session("c", Origin::You, Status::Approve)]);
         let mut names = app.waiting().names;

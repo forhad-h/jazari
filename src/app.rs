@@ -294,6 +294,8 @@ pub struct App {
     pub attention: crate::attention::Mode,
     /// The terminal changes that show that something waits: the tint and the window title.
     signals: crate::attention::Signals,
+    /// The cards of `/` commands run on each session, by session id, oldest first.
+    pub cards: HashMap<String, Vec<crate::cards::Card>>,
 }
 
 /// A message being typed to one session.
@@ -926,6 +928,7 @@ impl App {
             sidebar_area: std::cell::Cell::new(ratatui::layout::Rect::default()),
             attention: crate::attention::Mode::default(),
             signals: crate::attention::Signals::default(),
+            cards: HashMap::new(),
         }
     }
 

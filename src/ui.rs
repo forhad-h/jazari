@@ -338,7 +338,7 @@ pub fn draw(f: &mut Frame, app: &App) {
             let ended = s.status == Status::Ended;
             let waiting = crate::session_view::waiting_lines(app.waiting_prompt(), crate::answer::enabled(), ended);
             let why = why_of(app, s);
-            crate::session_view::draw(f, body, s, &entries, crate::session_view::Notes { why: why.as_ref(), waiting }, app.session_scroll, &app.session_last);
+            crate::session_view::draw(f, body, s, &entries, crate::session_view::Notes { why: why.as_ref(), cards: app.cards.get(&s.id).map_or(&[][..], Vec::as_slice), last: crate::session_view::last_mark(s, why.as_ref(), crate::now()), working: crate::session_view::working_line(s, crate::now(), app.tick), waiting }, app.session_scroll, &app.session_last);
             crate::keys::session()
         }
         (View::History, Some(s)) => {

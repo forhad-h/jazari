@@ -13,6 +13,7 @@ mod board;
 mod build_ui;
 mod build_view;
 mod card;
+mod cards;
 mod carry;
 mod channel;
 mod chat_ui;
