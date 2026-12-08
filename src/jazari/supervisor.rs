@@ -2615,12 +2615,6 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
                 // The founder's answers that did not help: the task asks about the same thing
                 // again after them. jazari then does not answer by itself.
                 let answers = repeated_answers(s, task.id, &ask)?;
-                let routine = routine::check(routine::Input {
-                    enabled: s.auto_answers_on(&task.product)? && answers.is_empty(),
-                    ask: o.needs_founder.as_ref(),
-                    approval: false,
-                    answered: task.auto_answers,
-                });
                 // A report with no question is read for what the task waits for.
                 let mut question = match &o.needs_founder {
                     Some(a) => asks::Question::from_worker(a),
@@ -2632,9 +2626,24 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
                     question = full;
                 }
                 // After jazari ran it again by itself as often as it may, a wait asks the founder.
+                let mut still_waits = false;
                 if let Some(what) = question.waits_for.clone().filter(|_| wakes(s, task.id) >= MAX_WAKES) {
                     question = still_waits_question(task.id, &what, &o.summary);
+                    still_waits = true;
                 }
+                // A report with no question gets jazari's own question about how to go on. The
+                // team answers that one like a worker's question.
+                // A report that names a hard line itself ("Need the Stripe API key") goes to the
+                // founder as it is.
+                let report_ask = (o.needs_founder.is_none() && !still_waits && question.waits_for.is_none() && question.file.is_none() && question.choices.len() > 1 && routine::risk_word(&o.summary).is_none())
+                    .then(|| worker::Ask { question: question.decision.clone(), why: question.why.clone(), options: question.choices.clone(), recommend: question.recommend.clone(), hard_line: false });
+                let decided = o.needs_founder.as_ref().or(report_ask.as_ref());
+                let routine = routine::check(routine::Input {
+                    enabled: s.auto_answers_on(&task.product)? && answers.is_empty(),
+                    ask: decided,
+                    approval: false,
+                    answered: task.auto_answers,
+                });
                 s.wait_for_founder_on(task.id, Some(&question.stored()), None, ask.hard_line, now)?;
                 if let Some(what) = &question.waits_for {
                     // No push and no question: nothing waits for the founder. The task runs again
@@ -2642,10 +2651,11 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
                     (d.audit)("task.waits_for", json!({ "task": task.id, "what": what }));
                     return end(d, task, o, branch);
                 }
-                if let routine::Verdict::Answer(label) = &routine {
-                    // No push: the founder sees it on the dashboard and can change it with /answer.
-                    s.auto_answer(task.id, label, now)?;
-                    (d.audit)("task.auto_answer", json!({ "task": task.id, "question": ask.question, "answer": label }));
+                if let (routine::Verdict::Answer(label), Some(asked)) = (&routine, decided) {
+                    // No push: a team role decides and records it. The founder sees it on the
+                    // dashboard and can change it with /answer while the task is queued.
+                    team_decision(d, task, asked, label, now)?;
+                    (d.audit)("task.auto_answer", json!({ "task": task.id, "question": asked.question, "answer": label }));
                     return end(d, task, o, branch);
                 }
                 tell_sessions(d, task.id, "question", &session_line(task.id, &question));
@@ -2715,7 +2725,7 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
                 // The dashboard shows the decision; nothing is pushed.
                 let ask = failed_ask(task.id, attempts, &why);
                 s.wait_for_founder(task.id, Some(&ask.stored()), None, now)?;
-                s.team_decides(task.id, SMALLER, "jazari", &format!("the task failed {attempts} times in a row, and a smaller step is more likely to pass"), now)?;
+                s.team_decides(task.id, SMALLER, "jazari", &format!("the task failed {attempts} times in a row, and a smaller step is more likely to pass"), "", now)?;
                 s.put(&auto_smaller_key(task.id), AUTO_SMALLER_DUE)?;
                 (d.audit)("task.auto_smaller_steps", json!({ "task": task.id, "attempts": attempts, "why": crate::hook::truncate(&why, 300) }));
             } else if attempts >= MAX_ATTEMPTS || auto == AUTO_SMALLER_DUE {
@@ -2927,6 +2937,55 @@ fn cancel_chosen(d: &Deps, now: f64) {
             Err(e) => eprintln!("[jazari] couldn't cancel #{}: {e}", t.id),
         }
     }
+}
+
+/// The role that decides a routine question for the team: the security architect for a security
+/// task or a question about auth, secrets or permissions, else the chief of staff.
+fn decider(task: &Task, asked: &worker::Ask) -> &'static str {
+    let text = format!("{}\n{}\n{}", task.title, asked.question, asked.why);
+    let security = personas::find(&task.role).rubric == "security" || task.kind == "security" || model_choice::risk_of(&text, &[]) == Some(model_choice::Risk::Auth);
+    if security { "security-architect" } else { "chief-of-staff" }
+}
+
+/// The store key of the number of the next decision record of a product.
+fn adr_key(product: &str) -> String {
+    format!("adr:next:{product}")
+}
+
+/// A short name for a file: the first words of the question, in lower case, joined with `-`.
+fn slug(text: &str) -> String {
+    let words: Vec<String> = text.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).take(6).map(str::to_ascii_lowercase).collect();
+    if words.is_empty() { "decision".into() } else { words.join("-") }
+}
+
+/// A team role decides a routine question: the task goes on with the recommended option, and the
+/// decision is recorded as an ADR (architecture decision record). jazari can't write to the
+/// branch without a run, so the record goes into the brief, and the next run commits it as
+/// `team/decisions/NNNN-<slug>.md`. The audit keeps it too.
+fn team_decision(d: &Deps, task: &Task, asked: &worker::Ask, label: &str, now: f64) -> anyhow::Result<()> {
+    let role = decider(task, asked);
+    let title = personas::find(role).title;
+    let chosen = asked.options.iter().find(|o| o.label == label).map(|o| o.effect.clone()).unwrap_or_default();
+    let why = asked.recommend.as_ref().map(|r| r.1.trim().to_string()).filter(|w| !w.is_empty()).unwrap_or_else(|| "It is the worker's recommended option, and it only changes the task's branch.".into());
+    let n: u32 = d.store.get(&adr_key(&task.product))?.and_then(|n| n.parse().ok()).unwrap_or(1);
+    d.store.put(&adr_key(&task.product), &(n + 1).to_string())?;
+    let path = format!("team/decisions/{n:04}-{}.md", slug(&asked.question));
+    let others: Vec<String> = asked.options.iter().filter(|o| o.label != label).map(|o| format!("- {}: {}", o.label, o.effect)).collect();
+    let date = chrono::DateTime::from_timestamp(now as i64, 0).map(|t| t.format("%Y-%m-%d").to_string()).unwrap_or_default();
+    let record = format!(
+        "# {n:04}. {}\n\n- Decided by: {title} (jazari), {date}\n- Task: #{} {}\n\n## Question\n\n{}\n\n## Choice\n\n{label}: {chosen}\n\n## Why\n\n{why}\n\n## How to undo\n\nWhile task #{} is queued, the founder can answer it with another option (`/answer {} <option>`). Later, a new task can change this decision. The other options were:\n{}",
+        asked.question.trim(),
+        task.id,
+        task.title,
+        asked.question.trim(),
+        task.id,
+        task.id,
+        if others.is_empty() { "- none".to_string() } else { others.join("\n") }
+    );
+    let note = format!("# Decision record\n\n{title} decided this question for the team. In your first commit on this branch, add this record as `{path}`, word for word. If that number is taken, use the next free number.\n\n````markdown\n{record}\n````");
+    d.store.team_decides(task.id, label, &title, &why, &note, now)?;
+    (d.audit)("task.decided", json!({ "task": task.id, "role": role, "question": asked.question, "answer": label, "record": path }));
+    Ok(())
 }
 
 /// The question for a task that failed [`MAX_ATTEMPTS`] times: what happened, and three ways to
@@ -4646,10 +4705,41 @@ mod tests {
         assert_eq!(w.tick(), Tick::Ran { task: id, kind: Kind::Blocked });
         let t = w.store.task(id).unwrap().unwrap();
         assert_eq!((t.status.as_str(), t.answered_by.as_deref(), t.question), ("queued", Some("jazari"), None));
-        assert!(t.brief.ends_with("jazari chose your recommended option: utils"), "{}", t.brief);
+        assert!(t.brief.contains("The team chose option 1: \"utils\" (decided by Chief of Staff). Why: it matches the code"), "{}", t.brief);
         assert_eq!(w.sent.borrow().len(), pushed, "an auto-answer is not pushed");
         assert!(w.audit.borrow().iter().any(|k| k == "task.auto_answer"));
         assert!(w.audit.borrow().iter().any(|k| k == "task.end"));
+        // The decision record: the next run commits it on the task's branch.
+        assert!(t.brief.contains("# Decision record\n\nChief of Staff decided this question for the team. In your first commit on this branch, add this record as `team/decisions/0001-which-name-for-the-helper-module.md`"), "{}", t.brief);
+        for part in ["# 0001. Which name for the helper module?", "- Decided by: Chief of Staff (jazari)", "## Choice\n\nutils: a longer name", "## Why\n\nit matches the code", "## How to undo", "- helpers: a longer name"] {
+            assert!(t.brief.contains(part), "{part}: {}", t.brief);
+        }
+        let decided = w.records.borrow().iter().find(|(k, _)| k == "task.decided").map(|(_, v)| v.clone()).expect("audited");
+        assert_eq!((decided["role"].as_str(), decided["record"].as_str()), (Some("chief-of-staff"), Some("team/decisions/0001-which-name-for-the-helper-module.md")));
+        // The founder can still change it while the task is queued.
+        w.store.reply(id, "helpers", 9.0).unwrap();
+        assert!(w.store.task(id).unwrap().unwrap().brief.ends_with("The founder changed that answer to: helpers"));
+    }
+
+    #[test]
+    fn a_security_question_is_decided_by_the_security_architect_and_a_plain_report_by_the_team() {
+        let w = World::new(vec![
+            vec![result_line(json!({"status": "blocked", "summary": "Need a choice.", "needs_founder": {
+                "question": "Which hashing helper for the login module?", "why": "Two helpers exist.",
+                "options": [{"label": "argon2 helper", "effect": "uses the helper that the code already has"}, {"label": "new helper", "effect": "adds a second helper"}],
+                "recommend": "argon2 helper", "recommend_why": "one helper is easier to review"}}))],
+        ]);
+        let login = w.add("Login");
+        w.tick();
+        let t = w.store.task(login).unwrap().unwrap();
+        assert!(t.brief.contains("(decided by Security Architect)"), "{}", t.brief);
+        let w = World::new(vec![vec![result_line(json!({"status": "blocked", "summary": "I could not finish because the build script changed under me."}))]]);
+        let plain = w.add("Docs");
+        w.tick();
+        let t = w.store.task(plain).unwrap().unwrap();
+        assert_eq!(t.status, "queued", "the team chose how to go on");
+        assert!(t.brief.contains("\"Explain the blocker\" (decided by Chief of Staff)") && t.brief.contains("team/decisions/0001-"), "{}", t.brief);
+        assert!(w.sent.borrow().is_empty(), "nothing was pushed");
     }
 
     #[test]

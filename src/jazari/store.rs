@@ -1193,7 +1193,10 @@ impl Store {
     }
 
     /// jazari's own answer to a blocked task's question: the worker's recommended option. The
-    /// task goes back in the queue, marked as answered by jazari until the founder replies.
+    /// task goes back in the queue, marked as answered by jazari until the founder replies. The
+    /// supervisor records a team's decision with [`Store::team_decides`]; tests still build
+    /// older answers with this.
+    #[cfg(test)]
     pub fn auto_answer(&self, id: i64, label: &str, now: f64) -> anyhow::Result<()> {
         let t = self.task(id)?.ok_or_else(|| anyhow::anyhow!("no task #{id}"))?;
         anyhow::ensure!(t.status == "blocked" && t.question.is_some(), "task #{id} has no question waiting");
@@ -1209,12 +1212,15 @@ impl Store {
     /// [`Store::auto_answer`], but the brief names the option, who decided and why, so the next
     /// run acts on it as on a picked option. The founder can still change it with an answer while
     /// the task is queued.
-    pub fn team_decides(&self, id: i64, label: &str, by: &str, why: &str, now: f64) -> anyhow::Result<()> {
+    /// `record` is added to the brief after the decision, such as the decision record that the
+    /// next run commits.
+    pub fn team_decides(&self, id: i64, label: &str, by: &str, why: &str, record: &str, now: f64) -> anyhow::Result<()> {
         let t = self.task(id)?.ok_or_else(|| anyhow::anyhow!("no task #{id}"))?;
         anyhow::ensure!(t.status == "blocked" && t.question.is_some(), "task #{id} has no question waiting");
         let question = t.question.as_deref().unwrap_or("");
         let n = picked_option(question, label).map_or_else(|| "?".to_string(), |(n, _)| n);
-        let brief = format!("{}\n\nYou asked: {question}\nThe team chose option {n}: \"{label}\" (decided by {by}). Why: {why}", t.brief);
+        let record = if record.trim().is_empty() { String::new() } else { format!("\n\n{}", record.trim()) };
+        let brief = format!("{}\n\nYou asked: {question}\nThe team chose option {n}: \"{label}\" (decided by {by}). Why: {why}{record}", t.brief);
         self.conn.execute(
             "UPDATE tasks SET status = 'queued', brief = ?2, question = NULL, approval = NULL, attempts = 0, answered_by = 'jazari', auto_answers = auto_answers + 1, updated = ?3 WHERE id = ?1",
             params![id, brief.trim(), now],
