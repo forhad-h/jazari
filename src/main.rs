@@ -63,6 +63,7 @@ mod share;
 mod sidebar;
 mod skill_check;
 mod skills;
+mod slash;
 mod share_history;
 mod share_view;
 mod shot;
