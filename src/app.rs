@@ -4,7 +4,7 @@ use crate::model::{EventKind, Group, RateWindow, Session, SortKey, Status, Subag
 use crate::transcript::{self, TranscriptReader};
 use crate::badges::Badges;
 use crate::share_view::{Outcome, ShareView};
-use ratatui::crossterm::event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
 use ratatui::backend::Backend;
 use ratatui::crossterm::execute;
 use std::collections::HashMap;
@@ -2167,15 +2167,22 @@ fn init_terminal() -> std::io::Result<Tui> {
     RELEASE_MOUSE_ON_PANIC.call_once(|| {
         let hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            let _ = execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste);
+            let _ = execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste, PopKeyboardEnhancementFlags);
             hook(info);
         }));
     });
+    // Terminals that know the kitty keyboard protocol then report shift+enter apart from enter,
+    // so the input field can start a new line with it. The question is asked once.
+    static ENHANCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ENHANCED.get_or_init(|| ratatui::crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false)) {
+        let _ = execute!(std::io::stdout(), PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES));
+    }
     ratatui::Terminal::new(crate::term::Aligned::new(ratatui::backend::CrosstermBackend::new(std::io::stdout())))
 }
 
 /// The ANSI escape codes that undo `init_terminal` and the bracketed paste that `run` turns on:
-/// mouse capture off, bracketed paste off, back to the main screen, cursor shown. Raw mode is a
+/// mouse capture off, bracketed paste off, the keyboard's extra key reports off, back to the main
+/// screen, cursor shown. Raw mode is a
 /// terminal setting, not an escape code, so the caller turns it off. These are the plain codes on
 /// every platform; `restore_terminal` sends the same commands through crossterm, which uses the
 /// console API instead on a Windows console that doesn't take ANSI.
@@ -2185,6 +2192,7 @@ fn restore_codes() -> String {
     let mut codes = String::new();
     let _ = DisableMouseCapture.write_ansi(&mut codes);
     let _ = DisableBracketedPaste.write_ansi(&mut codes);
+    let _ = PopKeyboardEnhancementFlags.write_ansi(&mut codes);
     let _ = LeaveAlternateScreen.write_ansi(&mut codes);
     let _ = Show.write_ansi(&mut codes);
     codes.push_str(&crate::attention::restore(crate::attention::in_tmux()));
@@ -2195,6 +2203,7 @@ fn restore_codes() -> String {
 fn restore_terminal() {
     use ratatui::crossterm::{cursor::Show, terminal::LeaveAlternateScreen};
     let _ = ratatui::crossterm::terminal::disable_raw_mode();
+    let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
     let _ = execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste, LeaveAlternateScreen, Show);
     write_codes(&crate::attention::restore(crate::attention::in_tmux()));
 }
@@ -2644,7 +2653,7 @@ fn step_selection(visible: &[&Session], current: Option<&str>, delta: isize) -> 
     #[test]
     fn the_restore_codes_turn_off_mouse_paste_and_the_alternate_screen() {
         let text = restore_codes();
-        for code in ["?1000l", "?1002l", "?1003l", "?1006l", "?2004l", "?1049l", "?25h"] {
+        for code in ["?1000l", "?1002l", "?1003l", "?1006l", "?2004l", "[<1u", "?1049l", "?25h"] {
             assert!(text.contains(code), "{code} missing from {text:?}");
         }
         let at = |code: &str| text.find(code).unwrap();

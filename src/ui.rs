@@ -295,7 +295,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         Constraint::Length(dock),
         Constraint::Length(menu),
         Constraint::Length(strip.as_ref().map_or(0, |s| s.1)),
-        Constraint::Length(u16::from(bar)),
+        Constraint::Length(if bar { crate::input_bar::field_height(&app.bar, &app.bar_label(), main.width) } else { 0 }),
         Constraint::Length(u16::from(status.is_some())),
         Constraint::Length(1),
     ])
@@ -423,7 +423,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         crate::help_ui::draw(f, body, &app.help, &keys);
         ranked(app.help.keys().into_iter().chain(app.bar.keys(false)))
     } else if bar && app.view == View::Session {
-        ranked([("enter", "send to the session"), ("/", "commands"), ("↑↓", "session"), ("pgup/pgdn", "scroll"), ("ctrl+v", "image"), (":", "to jazari"), ("ctrl+b", "sidebar")])
+        ranked([("enter", "send to the session"), ("/", "commands"), ("shift+enter", "new line"), ("↑↓", "session"), ("pgup/pgdn", "scroll"), ("ctrl+v", "image"), (":", "to jazari"), ("ctrl+b", "sidebar")])
     } else if bar && app.view == View::List {
         let mut keys = ranked(app.bar.keys(true));
         // Build questions that wait: jazari build shows them.

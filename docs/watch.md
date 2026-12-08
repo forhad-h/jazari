@@ -222,21 +222,34 @@ y/n, and approving a build task asks for Touch ID or your password. Type `1` or 
 The strip over the field shows your last request and jazari's reply, with numbered choices. A
 number picks a choice. `esc` closes the strip.
 
+The input field is the box with the accent-coloured border at the bottom. It works like Claude
+Code's prompt. It takes several lines and grows with the text, up to 8 rows. A longer text
+scrolls with the cursor. A pasted text keeps its line breaks.
+
 Keys in the input field:
 
 - `enter` sends the text. With an empty field, it opens what is selected in the open window. For
   example, it opens a task's details in jazari build.
 - `/` opens the command menu (see "`/` commands"): `↑↓` choose, `tab` completes, `enter` runs and
   `esc` clears the field.
-- `↑↓` with an empty field select the previous or the next row of the sidebar. `alt+↑↓` do the
-  same in every window.
+- `shift+enter` starts a new line. A terminal that cannot tell `shift+enter` from `enter` sends
+  the text instead. These keys start a new line in every terminal: `\` right before `enter`,
+  `option+enter` (`alt+enter`), and `ctrl+j`. jazari asks the terminal for the kitty keyboard
+  protocol, so `shift+enter` works in terminals that support it, such as kitty and Ghostty. If
+  you ran Claude Code's `/terminal-setup`, your terminal sends `shift+enter` as `option+enter`, so
+  it works here too.
+- `↑↓` move between the lines of the text. On its first or last line, and with an empty field,
+  they select the previous or the next row of the sidebar. `alt+↑↓` do the same in every window.
 - `tab` with an empty field goes to the open window. For example, it switches the pane in jazari
   build.
 - `pgup`/`pgdn` scroll the conversation.
 - `ctrl+b` hides or shows the sidebar.
 - `ctrl+v` pastes an image from the clipboard.
 - `ctrl+p` and `ctrl+n` bring back your earlier and later requests.
-- `ctrl+u` clears the field, and `ctrl+w` deletes the word before the cursor.
+- `ctrl+a` and `ctrl+e` go to the start and the end of the line. `alt+b` and `alt+f` (or
+  `alt+←→`) move by a word.
+- `ctrl+u` deletes to the start of the line, `ctrl+k` deletes to its end, and `ctrl+w` deletes the
+  word before the cursor.
 - `esc` clears the text. With an empty field, `esc` closes the open window and goes back to the
   row's conversation. `←` with an empty field goes back too.
 - `/quit` quits the dashboard.

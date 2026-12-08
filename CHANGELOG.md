@@ -14,6 +14,8 @@ GitHub release. Keep each bullet to one short line.
 - The Build view's own command line, chat and letter keys are gone; the input field and `/discuss` do their work
 - A background shell leaves the working line when it ends, also without a notification
 - The working line no longer says "waiting for your prompt" while the session works
+- The input field is a box like Claude Code's prompt: several lines, `shift+enter` (or `\` + `enter`, `option+enter`, `ctrl+j`) for a new line
+- The input field takes Claude Code's line keys: `ctrl+a/e`, `ctrl+k`, `ctrl+u`, `alt+b/f`, and `↑↓` between lines
 - The dashboard no longer captures the mouse: a drag selects text, and the keyboard does the moving; `/mouse` is gone
 
 ## 1.2.3 - 2026-12-08
