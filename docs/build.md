@@ -1056,8 +1056,9 @@ jazari build thread task:14 [--open]                 # whether a thread is halte
 
 **Short answers.** jazari's chat can ask you about a blocked task. You can then answer in the
 session with a short answer: yes, no, an option's number or an option's label. The session then names the
-question with `--question` and its id, such as `q1796717254607`. `jazari build events --format
-json` shows that id as `question`. The quote can be just your answer, such as `--quote "yes"`.
+question with `--question` and its id, such as `q1796717254607`.
+`jazari build events --format json` shows that id as `question`. The quote can be just your
+answer, such as `--quote "yes"`.
 jazari accepts the short answer only when all of these are true:
 
 - The question is about that task, and it is still the task's current question. The task still
