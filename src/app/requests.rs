@@ -457,8 +457,25 @@ impl App {
 
     /// `r`: answers the selected row's prompt, or opens the Build view at a worker's question.
     pub(crate) fn answer_key(&mut self) {
+        // On jazari build: the oldest waiting task's box, again after esc closed it.
+        if self.row == crate::sidebar::Row::Build && self.view == View::Build {
+            self.answer_dismissed = None;
+            self.answer_view = None;
+            self.dock_worker();
+            if self.answer_view.is_none() {
+                self.info = Some("no question or approval of jazari's workers waits for you ".into());
+            }
+            return;
+        }
         match self.selected_session().and_then(|s| s.team()).map(|t| (t.product.clone(), t.waiting().map(|w| w.id))) {
-            Some((_, Some(task))) => self.open_build_at(task),
+            Some((_, Some(task))) => {
+                // The docked box again, when esc closed it; else the Build view at the task.
+                self.answer_dismissed = None;
+                self.dock_worker();
+                if self.answer_view.as_ref().and_then(|v| v.task) != Some(task) {
+                    self.open_build_at(task);
+                }
+            }
             Some((product, None)) => self.info = Some(format!("{product}'s team has no question or approval waiting for you ")),
             None => match self.selected_session().and_then(|s| Some((s.worker()?.task, s.status.needs_user()))) {
                 Some((task, true)) => self.open_build_at(task),
@@ -707,10 +724,6 @@ impl App {
                     Some(true) => Some("Stopping the supervisor after the running tasks.".into()),
                     _ => Some(format!("The supervisor is already {}, or busy.", if on { "running" } else { "stopped" })),
                 }
-            }
-            ("mouse.toggle", Some(_)) => {
-                self.switch_mouse(crate::settings::set_mouse_wheel);
-                None
             }
             ("pin.toggle", Some(_)) => {
                 self.toggle_pin();
@@ -1000,7 +1013,8 @@ mod tests {
         assert!(app.bar.strip && app.info.is_none(), "offline, the note has no ask");
         for (w, h) in [(182, 37), (110, 33)] {
             let s = screen(&app, w, h);
-            assert!(s.contains("│jazari 14:02 #104 may repeat #97: Add the cart"), "{w}x{h}:\n{s}");
+            // jazari watch shows the note in its conversation, not in a box under it.
+            assert!(s.contains("14:02 #104 may repeat #97: Add the cart"), "{w}x{h}:\n{s}");
         }
         // While a request waits for its reply, the note goes to the footer.
         app.help.asked("why is #119 blocked?");

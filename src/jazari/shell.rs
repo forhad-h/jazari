@@ -65,12 +65,6 @@ impl Editor {
         self.cursor = self.text.len();
     }
 
-    /// Starts a new line with `line` in it, after the last history line.
-    pub fn reset(&mut self, line: &str) {
-        self.back = None;
-        self.set(line);
-    }
-
     pub fn key(&mut self, k: KeyEvent) -> Key {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         match k.code {

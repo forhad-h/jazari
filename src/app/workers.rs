@@ -11,6 +11,7 @@
 //! product is in the store. The runs stay sessions of their own, so the row can show the run that
 //! works now and `x` can stop it.
 
+use crate::jazari::asks::Kind;
 use crate::jazari::dashboard::{Db, TaskRow};
 use crate::model::{Origin, Role, Session, Status, Team, TeamTask, Worker};
 use std::collections::HashMap;
@@ -169,17 +170,21 @@ pub fn apply(sessions: &mut HashMap<String, Session>, found: &Found, now: f64) {
         });
         s.last_event = s.last_event.max(r.modified);
         let newest = latest.get(&r.task) == Some(&r.modified);
-        let first_line = |text: &str| text.lines().next().unwrap_or_default().to_string();
-        let (status, detail) = match task {
-            Some(t) if newest && t.status == "running" && r.modified >= t.updated && now - r.modified < RUN_SECS => {
+        let wait = task.and_then(TaskRow::wait).filter(|_| newest);
+        let (status, detail) = match (task, &wait) {
+            (Some(t), _) if newest && t.status == "running" && r.modified >= t.updated && now - r.modified < RUN_SECS => {
                 // The run is over once its result is in; the supervisor then checks the work.
                 let detail = if s.stats.turn_ended_at.is_some() { "run finished; jazari checks the work" } else { "working on the task" };
                 (Status::Active, detail.to_string())
             }
-            Some(t) if newest && t.waits() && t.approval.is_some() => (Status::Approve, format!("waits for your approval: {}", first_line(t.approval.as_deref().unwrap_or_default()))),
-            Some(t) if newest && t.waits() => (Status::Question, format!("asks: {}", first_line(t.question.as_deref().unwrap_or_default()))),
-            Some(t) => (Status::Ended, format!("task {}", t.status)),
-            None => (Status::Ended, "task not in jazari's store".to_string()),
+            // A task that waits for other work needs nothing from the founder: its run is over.
+            (Some(_), Some(w)) => match w.kind {
+                Kind::Approval => (Status::Approve, w.line.clone()),
+                Kind::Dependency => (Status::Ended, w.line.clone()),
+                Kind::Question | Kind::FounderFile => (Status::Question, w.line.clone()),
+            },
+            (Some(t), None) => (Status::Ended, format!("task {}", t.status)),
+            (None, _) => (Status::Ended, "task not in jazari's store".to_string()),
         };
         // An old run counts as ended when its log last changed, so it hides like any ended session.
         s.set_status(status, if status == Status::Ended { r.modified.min(now) } else { now });
@@ -231,7 +236,7 @@ fn team(sessions: &HashMap<String, Session>, found: &Found, product: &str) -> Se
     let of = |status: &str| tasks.iter().filter(|t| t.status == status).map(|t| team_task(t)).collect::<Vec<_>>();
     let team = Team { product: product.to_string(), lead: lead.map(|s| s.id.clone()), roles, queued: of("queued"), blocked: of("blocked") };
 
-    let (status, detail) = if let Some(t) = tasks.iter().find(|t| t.waits()) {
+    let (status, detail) = if let Some(t) = tasks.iter().find(|t| t.needs_founder()) {
         let status = if t.approval.is_some() { Status::Approve } else { Status::Question };
         (status, format!("#{} {}", t.id, team_task(t).note))
     } else if let Some(r) = team.roles.iter().find(|r| r.active) {
@@ -239,6 +244,8 @@ fn team(sessions: &HashMap<String, Session>, found: &Found, product: &str) -> Se
         (Status::Active, format!("{} works{task}", crate::model::role_name(&r.name)))
     } else {
         let mut parts = vec!["no worker runs now".to_string()];
+        // A task that waits for other work says what it waits for, so it never looks stuck.
+        parts.extend(tasks.iter().filter_map(|t| t.wait().filter(|w| w.kind == Kind::Dependency).map(|w| format!("#{} {}", t.id, w.line))));
         match (team.queued.len(), team.blocked.len()) {
             (0, 0) => parts.push("nothing queued".into()),
             (q, b) => parts.extend([(q, "queued"), (b, "blocked")].into_iter().filter(|(n, _)| *n > 0).map(|(n, what)| format!("{n} {what}"))),
@@ -254,15 +261,15 @@ fn team(sessions: &HashMap<String, Session>, found: &Found, product: &str) -> Se
     s
 }
 
+/// A task as the team row lists it. The note of a blocked task is the line of what it waits for
+/// (the question it asks, the approval, or the other work), never the first words of a report.
 fn team_task(t: &TaskRow) -> TeamTask {
-    let first = |text: Option<&str>| text.unwrap_or_default().lines().next().unwrap_or_default().to_string();
-    let note = match (t.status.as_str(), &t.approval, &t.question) {
-        ("blocked", Some(a), _) => format!("waits for your approval: {}", first(Some(a))),
-        ("blocked", None, Some(q)) => format!("asks: {}", first(Some(q))),
-        ("blocked", None, None) => Some(first(Some(&t.summary))).filter(|s| !s.is_empty()).unwrap_or_else(|| "blocked".into()),
+    let note = match (t.status.as_str(), t.wait()) {
+        ("blocked", Some(w)) => w.line,
+        ("blocked", None) => Some(t.summary.lines().next().unwrap_or_default().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "blocked".into()),
         _ => String::new(),
     };
-    TeamTask { id: t.id, role: t.role.clone(), title: t.title.clone(), status: t.status.clone(), note, waits: t.waits() }
+    TeamTask { id: t.id, role: t.role.clone(), title: t.title.clone(), status: t.status.clone(), note, waits: t.needs_founder() }
 }
 
 /// Why `x` can't stop the worker `s` now, or None when it can. `stopping` says that a stop is
@@ -475,6 +482,28 @@ mod tests {
             ("team:blog", Status::Idle, "no worker runs now · nothing queued"),
         ]);
         assert!(super::teams(&HashMap::new(), &Found::default()).is_empty(), "no product, no row");
+    }
+
+    #[test]
+    fn a_team_row_shows_the_question_not_a_report_and_a_task_that_waits_for_other_work_is_not_counted() {
+        let now = 10_000.0;
+        let mut dep = task_of(259, "tester", "blocked", 30.0);
+        dep.question = Some("I made no changes, because M1 tasks 3, 5 and 7 are not on main yet.".into());
+        let found = Found { runs: vec![run("r", 259, now - 50.0)], tasks: [(259, dep.clone())].into_iter().collect(), products: vec!["shop".into()], work: vec![dep.clone()] };
+        let mut sessions = HashMap::new();
+        apply(&mut sessions, &found, now);
+        assert_eq!((sessions["r"].status, sessions["r"].detail.as_str()), (Status::Ended, "waiting for other work: M1 tasks 3, 5 and 7 are not on main yet"));
+        let row = &teams(&sessions, &found)[0];
+        assert_eq!(row.status, Status::Idle, "nothing waits for the founder");
+        assert_eq!(row.detail, "no worker runs now · #259 waiting for other work: M1 tasks 3, 5 and 7 are not on main yet · 1 blocked");
+        assert!(team_of(std::slice::from_ref(row)).waiting().is_none());
+
+        let mut asks = task_of(275, "tester", "blocked", 40.0);
+        asks.question = Some("Task #275 failed 3 times in a row, and jazari stopped retrying it. How should the team go on?\n1. Smaller steps: one step\nRecommended: Smaller steps".into());
+        let found = Found { work: vec![dep, asks], ..found };
+        let row = &teams(&sessions, &found)[0];
+        assert_eq!((row.status, row.detail.as_str()), (Status::Question, "#275 asks: How should the team go on? It failed 3 times in a row, and jazari stopped retrying it."));
+        assert_eq!(team_of(std::slice::from_ref(row)).waiting().map(|t| t.id), Some(275));
     }
 
     #[test]

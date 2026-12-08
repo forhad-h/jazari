@@ -261,15 +261,13 @@ pub fn draw(f: &mut Frame, app: &App) {
             entries: &entries,
             sessions: &visible,
             current: &current,
-            build_waiting: waiting.build,
-            watch_waiting: waiting.names.len(),
+            build_waiting: waiting.build + waiting.teams,
+            watch_waiting: waiting.names.len() - waiting.teams,
             tick: app.tick,
         };
-        *app.sidebar_hits.borrow_mut() = crate::sidebar::draw(f, side, &view);
-        app.sidebar_area.set(side);
+        crate::sidebar::draw(f, side, &view);
         main
     } else {
-        app.sidebar_area.set(Rect::default());
         rest
     };
     let listed = app.listed();
@@ -280,10 +278,10 @@ pub fn draw(f: &mut Frame, app: &App) {
     // The `/` menu opens over the field, in place of the reply strip.
     let menu = if bar { crate::input_bar::menu_height(&app.bar) } else { 0 };
     // A waiting question or prompt of the session docks over the field, as in Claude Code.
-    let docked = app.answer_view.as_ref().filter(|_| app.view == View::Session);
+    let docked = app.answer_view.as_ref().filter(|v| app.view == View::Session || v.task.is_some());
     let dock = docked.map_or(0, |v| v.docked_height(main.width, main.height.saturating_sub(8).max(5)));
     let strip = match app.help.last() {
-        Some(t) if bar && menu == 0 && app.bar.strip && !app.help.open => {
+        Some(t) if bar && menu == 0 && app.bar.strip && !app.help.open && !app.conversation_shows_chat() => {
             let lines = crate::input_bar::strip_lines(&t.question, t.answer.as_deref(), app.bar.step.as_deref(), &app.bar.choices);
             let h = crate::input_bar::strip_height(&lines, main.width);
             Some((lines, h))
@@ -297,7 +295,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         Constraint::Length(dock),
         Constraint::Length(menu),
         Constraint::Length(strip.as_ref().map_or(0, |s| s.1)),
-        Constraint::Length(u16::from(bar)),
+        Constraint::Length(if bar { crate::input_bar::field_height(&app.bar, &app.bar_label(), main.width) } else { 0 }),
         Constraint::Length(u16::from(status.is_some())),
         Constraint::Length(1),
     ])
@@ -346,12 +344,15 @@ pub fn draw(f: &mut Frame, app: &App) {
         (View::Session, Some(s)) => {
             let entries: Vec<_> = s.timeline().into_iter().filter(|e| e.agent == crate::model::MAIN_AGENT).collect();
             let ended = s.status == Status::Ended;
-            let waiting = crate::session_view::waiting_lines(app.waiting_prompt(), crate::answer::enabled(), ended);
+            // A docked question says what waits and how to answer: the summary would repeat it.
+            let docked = app.answer_view.is_some();
+            let waiting = if docked { None } else { crate::session_view::waiting_lines(app.waiting_prompt(), crate::answer::enabled(), ended) };
             let why = why_of(app, s);
+            let session_cards = app.session_cards(&s.id);
             let last = crate::session_view::last_mark(s, why.as_ref(), crate::now());
             // A reply marked done says it already; the summary stays for a stop that needs a reason.
-            let summary = why.as_ref().filter(|w| !matches!(w.tone, crate::why::Tone::Done) || last.is_none());
-            crate::session_view::draw(f, body, s, &entries, crate::session_view::Notes { why: summary, cards: app.cards.get(&s.id).map_or(&[][..], Vec::as_slice), last, working: crate::session_view::working_line(s, crate::now(), app.tick), waiting }, app.session_scroll, &app.session_last);
+            let summary = why.as_ref().filter(|w| !docked && (!matches!(w.tone, crate::why::Tone::Done) || last.is_none()));
+            crate::session_view::draw(f, body, s, &entries, crate::session_view::Notes { why: summary, cards: &session_cards, last, working: crate::session_view::working_line(s, crate::now(), app.tick), waiting }, app.session_scroll, &app.session_last);
             crate::keys::session()
         }
         (View::History, Some(s)) => {
@@ -365,7 +366,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         }
         // jazari watch: jazari's chat fills the right pane.
         _ if app.watch_chat() => {
-            crate::help_ui::draw_conversation(f, body, &app.help, "jazari watch");
+            crate::help_ui::draw_conversation(f, body, &app.help, "jazari watch", app.bar.step.as_deref());
             Vec::new()
         }
         _ => {
@@ -424,7 +425,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         crate::help_ui::draw(f, body, &app.help, &keys);
         ranked(app.help.keys().into_iter().chain(app.bar.keys(false)))
     } else if bar && app.view == View::Session {
-        ranked([("enter", "send to the session"), ("/", "commands"), ("↑↓", "session"), ("pgup/pgdn", "scroll"), ("ctrl+v", "image"), (":", "to jazari"), ("ctrl+b", "sidebar")])
+        ranked([("enter", "send to the session"), ("/", "commands"), ("shift+enter", "new line"), ("↑↓", "session"), ("pgup/pgdn", "scroll"), ("ctrl+v", "image"), (":", "to jazari"), ("ctrl+b", "sidebar")])
     } else if bar && app.view == View::List {
         let mut keys = ranked(app.bar.keys(true));
         // Build questions that wait: jazari build shows them.

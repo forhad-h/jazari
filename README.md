@@ -95,6 +95,7 @@ in every window, in Telegram and with `jazari ask`. See [docs/control.md](docs/c
 |---|---|
 | `/` | open the menu of the selected row's commands, such as `/info`, `/system` or `/tasks`; `tab` completes, `enter` runs |
 | `enter` | send the request, or the message to the selected session |
+| `shift+enter` | start a new line, as in Claude Code. `\` + `enter`, `option+enter` and `ctrl+j` do the same in every terminal |
 | `↑↓` on an empty field | select the previous or the next row in the sidebar, or move in the open window |
 | `alt+↑↓` | select the previous or the next row in the sidebar, in every window |
 | `ctrl+b` | hide or show the sidebar |
@@ -108,7 +109,11 @@ last reply, copy and stop are `/` commands: `/reply`, `/copy` and `/stop`.
 
 The sidebar on the left lists jazari watch, your sessions, then jazari build and its products.
 The right pane shows the conversation of the selected row. When something waits for your answer,
-the frame and the terminal turn amber. See [The sidebar](docs/watch.md#the-sidebar).
+the frame and the terminal turn amber. The question docks over the input field, and number keys
+pick an option. This works for your sessions and for the tasks of jazari's workers. See
+[The sidebar](docs/watch.md#the-sidebar).
+
+The mouse only selects and copies text. The keyboard does all the moving around.
 
 On a session's screen, text goes to that session: `yes`, `always` or `no` answers its waiting
 prompt, and other text is a message. Text that starts with `:` goes to jazari. The full key list

@@ -11,6 +11,7 @@
 //! recommended one marked, a last row to type an answer.
 
 use crate::answer::{Answer, MAX_TYPED, Question, Request, clean};
+use crate::jazari::dashboard::{Action, TaskRow};
 use crate::keys::ranked;
 use crate::ui::wrap_line;
 use ratatui::Frame;
@@ -46,6 +47,66 @@ pub fn mark_recommended(label: &str) -> (String, bool) {
     (label.to_string(), false)
 }
 
+/// The question of a worker's task as a question for the box: its options in the stored order
+/// (the recommended one first), the recommended one with Claude Code's `(Recommended)` ending,
+/// and what each one does as its description.
+fn task_question(q: &crate::jazari::asks::Question) -> Question {
+    let recommended = q.recommend.as_ref().map(|(r, _)| r.as_str());
+    let options = q.choices.iter().map(|c| if Some(c.label.as_str()) == recommended { format!("{} {RECOMMENDED}", c.label) } else { c.label.clone() }).collect();
+    let descriptions = q.choices.iter().map(|c| c.effect.clone()).collect();
+    Question { question: q.decision.trim().to_string(), options, multi: false, header: String::new(), descriptions, previews: Vec::new() }
+}
+
+/// The lines between a worker's question and its options: why it asks, and what failed.
+fn task_context(q: &crate::jazari::asks::Question) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !q.why.trim().is_empty() {
+        lines.push(format!("Why: {}", q.why.trim()));
+    }
+    if !q.failed.is_empty() {
+        lines.push("What failed:".into());
+        lines.extend(q.failed.iter().take(3).map(|l| format!("- {l}")));
+    }
+    lines
+}
+
+/// The number of a founder file's question as the box asks it: 2 for `Q2. Price?`.
+fn file_question_number(question: &str) -> Option<usize> {
+    let rest = question.strip_prefix('Q')?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    rest[digits.len()..].starts_with(". ").then(|| digits.parse().ok()).flatten()
+}
+
+/// The Build view's write for an answer in a worker's box: an option is a pick, typed text is an
+/// answer, allow approves and deny denies. The answers to a founder file's questions (`Q1. …`)
+/// go as one answer, a line for each: `Q1: Stripe`.
+pub fn task_action(task: i64, answer: Answer) -> Option<Action> {
+    match answer {
+        Answer::Allow | Answer::AlwaysAllow => Some(Action::Approve { task }),
+        Answer::Deny => Some(Action::Deny { task }),
+        Answer::Choose { answers, .. } if answers.keys().any(|q| file_question_number(q).is_some()) => {
+            let mut lines: Vec<(usize, String)> = answers.into_iter().map(|(q, a)| (file_question_number(&q).unwrap_or(usize::MAX), a)).map(|(n, a)| (n, format!("Q{n}: {}", a.trim()))).collect();
+            lines.sort();
+            Some(Action::Answer { task, text: lines.into_iter().map(|(_, l)| l).collect::<Vec<_>>().join("\n") })
+        }
+        Answer::Choose { answers, typed } => {
+            let (q, text) = answers.into_iter().next()?;
+            if typed.contains(&q) {
+                Some(Action::Answer { task, text })
+            } else {
+                Some(Action::Pick { task, label: mark_recommended(&text).0 })
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The number keys of `n` choices, as the footer names them: `1`, `1-2` … `1-9`.
+fn numbers(n: usize) -> &'static str {
+    const KEYS: [&str; 9] = ["1", "1-2", "1-3", "1-4", "1-5", "1-6", "1-7", "1-8", "1-9"];
+    KEYS[n.clamp(1, 9) - 1]
+}
+
 /// What the docked box shows, in the order it stacks: fixed lines, detail lines that give way to
 /// the rows below them, then the rows (the options).
 struct Docked {
@@ -78,6 +139,17 @@ pub struct AnswerView {
     marked: Vec<Vec<bool>>,
     /// Whether this machine can confirm that the user is present. Without it, only deny is offered.
     can_allow: bool,
+    /// The build task whose question or approval this is, when it comes from one of jazari's
+    /// workers and not from a session's hook.
+    pub task: Option<i64>,
+    /// For a worker's task: the lines between the question and its options, such as why it asks.
+    context: Vec<String>,
+    /// The first line that a worker's box shows when it is taller than its room, and whether the
+    /// box follows the highlighted option (after `↑↓`) instead.
+    top: std::cell::Cell<usize>,
+    follow: std::cell::Cell<bool>,
+    /// Whether the last drawn box was taller than its room, so the keys name pgup/pgdn.
+    scrolls: std::cell::Cell<bool>,
 }
 
 /// What a key press did.
@@ -92,7 +164,47 @@ impl AnswerView {
     pub fn open(session: &str, name: String, req: Request, waiting: usize, can_allow: bool) -> AnswerView {
         let marked = req.questions.iter().map(|q| vec![false; q.options.len()]).collect();
         let cursor = vec![0; req.questions.len()];
-        AnswerView { session: session.to_string(), name, req, waiting, step: 0, cursor, chosen: BTreeMap::new(), typed: BTreeSet::new(), typing: None, marked, can_allow }
+        AnswerView { session: session.to_string(), name, req, waiting, step: 0, cursor, chosen: BTreeMap::new(), typed: BTreeSet::new(), typing: None, marked, can_allow, task: None, context: Vec::new(), top: Default::default(), follow: Default::default(), scrolls: Default::default() }
+    }
+
+    /// The question or approval of a worker's task, for the docked box, read the same way as
+    /// Telegram reads it ([`crate::jazari::asks::Wait`]):
+    /// - a question: the question, then why it asks, then its options (the recommended one first
+    ///   and marked) with what each one does, then a row to type an answer;
+    /// - a founder file's questions: one tab for each `Q1`, `Q2` …, each answered with typed text;
+    /// - an approval: what the team wants to do and why, then Approve and Deny. `can_approve` says
+    ///   whether the presence check can run: without it, only Deny is offered, as in the Build view.
+    pub fn for_task(t: &TaskRow, waiting: usize, can_approve: bool) -> AnswerView {
+        use crate::jazari::asks::Kind;
+        let name = format!("{} #{}", t.product, t.id);
+        let mut req = Request { session: format!("build-task-{}", t.id), project: t.product.clone(), tool: String::new(), summary: String::new(), detail: String::new(), questions: Vec::new(), rule: None, opened: t.updated, until: f64::INFINITY };
+        let mut can_allow = true;
+        let mut context = Vec::new();
+        match t.wait() {
+            Some(w) if w.kind == Kind::Approval => {
+                req.tool = "Approval".into();
+                req.summary = w.q.decision.clone();
+                req.detail = t.approval.as_deref().unwrap_or_default().lines().skip(1).collect::<Vec<_>>().join("\n");
+                context = task_context(&w.q);
+                can_allow = can_approve;
+            }
+            Some(w) if w.kind == Kind::FounderFile && !w.q.questions.is_empty() => {
+                for (i, text) in w.q.questions.iter().enumerate() {
+                    req.questions.push(Question { question: format!("Q{}. {text}", i + 1), options: Vec::new(), multi: false, header: format!("Q{}", i + 1), descriptions: Vec::new(), previews: Vec::new() });
+                }
+                context.push(w.q.decision.clone());
+                context.extend(task_context(&w.q));
+            }
+            Some(w) => {
+                req.questions.push(task_question(&w.q));
+                context = task_context(&w.q);
+                if w.kind == Kind::FounderFile {
+                    context.push("Type your answers here, one for each question: Q1: …, Q2: …".into());
+                }
+            }
+            None => {}
+        }
+        AnswerView { task: Some(t.id), context, ..AnswerView::open(&req.session.clone(), name, req, waiting, can_allow) }
     }
 
     fn is_question(&self) -> bool {
@@ -192,6 +304,16 @@ impl AnswerView {
     }
 
     pub fn on_key(&mut self, code: KeyCode) -> Key {
+        match code {
+            KeyCode::PageUp | KeyCode::PageDown => {
+                let top = self.top.get();
+                self.top.set(if code == KeyCode::PageUp { top.saturating_sub(5) } else { top + 5 });
+                self.follow.set(false);
+                return Key::Stay;
+            }
+            KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k') => self.follow.set(true),
+            _ => {}
+        }
         if self.typing.is_some() {
             return self.on_typing_key(code);
         }
@@ -229,7 +351,7 @@ impl AnswerView {
     fn permission_choices(&self) -> Vec<(String, Answer)> {
         let mut choices = Vec::new();
         if self.can_allow {
-            choices.push(("Allow".to_string(), Answer::Allow));
+            choices.push((if self.task.is_some() { "Approve" } else { "Allow" }.to_string(), Answer::Allow));
             if self.req.rule.is_some() {
                 choices.push(("Always allow".to_string(), Answer::AlwaysAllow));
             }
@@ -305,7 +427,8 @@ impl AnswerView {
 
     /// The footer's key hints.
     pub fn keys(&self) -> Vec<(&'static str, String)> {
-        let leave = ("q/esc", "leave it to the terminal".to_string());
+        // A worker's task waits in jazari's store; a session's prompt also waits in its terminal.
+        let leave = ("q/esc", if self.task.is_some() { "answer later" } else { "answer in the terminal" }.to_string());
         if self.typing.is_some() {
             return if self.req.is_plan() {
                 vec![("enter", "send the note and keep planning".into()), ("esc", "back".into())]
@@ -324,14 +447,14 @@ impl AnswerView {
         if !self.is_question() {
             let mut keys = Vec::new();
             if self.can_allow {
-                keys.push(("y", "allow".to_string()));
+                keys.push(("y", if self.task.is_some() { "approve" } else { "allow" }.to_string()));
                 if self.req.rule.is_some() {
                     keys.push(("A", "always allow".into()));
                 }
             }
             keys.push(("n", "deny".into()));
             if self.can_allow {
-                keys.push(("1-3", "choose".into()));
+                keys.push((numbers(self.permission_choices().len()), "choose".into()));
             }
             keys.push(leave);
             return keys;
@@ -348,12 +471,15 @@ impl AnswerView {
         let q = &self.req.questions[self.step];
         let on_option = self.cursor[self.step] < q.options.len();
         keys.push(("↑↓", "move".to_string()));
+        if self.scrolls.get() {
+            keys.push(("pgup/pgdn", "scroll".to_string()));
+        }
         if self.can_allow && q.multi {
             let enter = if on_option { "mark" } else if several { "next" } else { "send the marked" };
-            keys.extend([("enter", enter.to_string()), ("space/1-9", "mark".into())]);
+            keys.extend([("enter", enter.to_string()), ("space", "mark".into()), (numbers(q.options.len()), "mark".into())]);
         } else if self.can_allow {
             keys.push(("enter", if on_option { "choose" } else { "type an answer" }.to_string()));
-            keys.push((if q.options.len() > 1 { "1-9" } else { "1" }, "choose".into()));
+            keys.push((numbers(q.options.len()), "choose".into()));
             keys.push(("e", "type an answer".into()));
         }
         if several {
@@ -479,6 +605,7 @@ impl AnswerView {
         if q.multi {
             head.push(Line::from(Span::styled("Choose any that apply.", muted)));
         }
+        head.extend(self.context_lines(width));
         let [head_rect, body] = Layout::vertical([Constraint::Length(head.len() as u16 + 1), Constraint::Fill(1)]).areas(body);
         f.render_widget(Paragraph::new(head), head_rect);
         let has_preview = q.previews.iter().any(|p| !p.trim().is_empty());
@@ -518,18 +645,23 @@ impl AnswerView {
     /// numbered options, and the preview when there is room for it.
     pub fn draw_docked(&self, f: &mut Frame, area: Rect, _now: f64) {
         f.render_widget(Clear, area);
+        let inner = Block::bordered().inner(area).inner(Margin { horizontal: 1, vertical: 0 });
+        let d = self.docked_content((inner.width as usize).max(1));
+        let avail = inner.height as usize;
+        let scrolls = self.task.is_some() && d.head.len() + d.cut.len() + d.list.len() > avail;
+        self.scrolls.set(scrolls);
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(Style::new().fg(Color::Yellow))
-            .title(self.docked_title())
-            .title_bottom(crate::ui::window_keys(&ranked(self.keys()), area.width));
-        let inner = block.inner(area).inner(Margin { horizontal: 1, vertical: 0 });
+            .title(self.docked_title());
+        // The footer under the box lists its keys, so its border doesn't repeat them.
         f.render_widget(block, area);
         if inner.width == 0 || inner.height == 0 {
             return;
         }
-        let d = self.docked_content(inner.width as usize);
-        let avail = inner.height as usize;
+        if scrolls {
+            return self.draw_scrolled(f, inner, d);
+        }
         // The options matter most: a tall question gives up its first lines before they lose room.
         let head_h = d.head.len().min(avail.saturating_sub(d.list.len().min(3)));
         let after_head = avail - head_h;
@@ -557,6 +689,27 @@ impl AnswerView {
         }
     }
 
+    /// A worker's box that is taller than its room, as one list that scrolls: the question, why it
+    /// asks, then the options. It starts at the top, follows the highlighted option after `↑↓`, and
+    /// `pgup`/`pgdn` move it. So no part of a long question is cut.
+    fn draw_scrolled(&self, f: &mut Frame, inner: Rect, d: Docked) {
+        let avail = inner.height as usize;
+        let before = d.head.len() + d.cut.len();
+        let lines: Vec<Line> = d.head.into_iter().chain(d.cut).chain(d.list).collect();
+        let last = lines.len() - avail;
+        let top = if self.follow.get() {
+            let end = d.at.and_then(|at| d.rows.iter().rposition(|r| *r == at)).map_or(0, |e| before + e + 1);
+            end.saturating_sub(avail)
+        } else {
+            self.top.get()
+        }
+        .min(last);
+        self.top.set(top);
+        let shown: Vec<Line> = lines.iter().skip(top).take(avail).cloned().collect();
+        f.render_widget(Paragraph::new(shown), inner);
+        crate::ui::scrollbar_beside(f, inner, lines.len(), top, avail);
+    }
+
     /// The rows of the highlighted question's preview box, when it has a preview.
     fn docked_preview_rows(&self) -> Option<usize> {
         if !self.is_question() || self.reviewing() {
@@ -572,6 +725,8 @@ impl AnswerView {
             " asks to approve a plan".to_string()
         } else if self.is_question() {
             " asks".to_string()
+        } else if self.task.is_some() {
+            " asks for your approval".to_string()
         } else {
             format!(" asks to use {}", clean(&self.req.tool))
         };
@@ -597,6 +752,28 @@ impl AnswerView {
         Line::from(spans)
     }
 
+    /// The context lines of a worker's question, wrapped: why it asks in plain text after a muted
+    /// label, and what failed in yellow.
+    fn context_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let muted = Style::new().fg(Color::DarkGray);
+        self.context
+            .iter()
+            .flat_map(|l| {
+                let l = clean(l);
+                let line = if let Some(rest) = l.strip_prefix("Why: ") {
+                    Line::from(vec![Span::styled("Why: ", muted), Span::raw(rest.to_string())])
+                } else if l.starts_with("- ") {
+                    Line::from(Span::styled(l.clone(), Style::new().fg(Color::Yellow)))
+                } else if l == "What failed:" {
+                    Line::from(Span::styled(l.clone(), muted))
+                } else {
+                    Line::from(Span::raw(l.clone()))
+                };
+                wrap_line(line, width).into_iter().take(4)
+            })
+            .collect()
+    }
+
     fn docked_content(&self, width: usize) -> Docked {
         let muted = Style::new().fg(Color::DarkGray);
         let accent = Style::new().fg(Color::Cyan);
@@ -609,16 +786,20 @@ impl AnswerView {
                 return Docked { head, cut: Vec::new(), list: self.docked_review(width), rows: Vec::new(), at: None };
             }
             let q = &self.req.questions[self.step];
-            head.extend(clean(&q.question).lines().flat_map(|l| wrap_line(Line::from(l.to_string()).bold(), width)).take(6));
+            // A worker's question shows whole: the box scrolls when it is taller than its room.
+            let most = if self.task.is_some() { usize::MAX } else { 6 };
+            head.extend(clean(&q.question).lines().flat_map(|l| wrap_line(Line::from(l.to_string()).bold(), width)).take(most));
             if q.multi {
                 head.push(Line::from(Span::styled("Choose any that apply.", muted)));
             }
             let (list, rows) = self.docked_list(q, width);
-            return Docked { head, cut: Vec::new(), list, rows, at: Some(self.cursor[self.step]) };
+            return Docked { head, cut: self.context_lines(width), list, rows, at: Some(self.cursor[self.step]) };
         }
         let plan = self.req.is_plan();
         let first = if plan {
             Line::from(vec![Span::raw("Approve the "), Span::raw(clean(&self.req.summary)).bold()])
+        } else if self.task.is_some() {
+            Line::from(Span::raw(clean(&self.req.summary)).bold())
         } else {
             Line::from(vec![Span::raw(format!("{}: ", clean(&self.req.tool))), Span::raw(clean(self.req.summary.trim().trim_matches('`'))).bold()])
         };
@@ -626,14 +807,12 @@ impl AnswerView {
         // A command that the summary already shows in full is not repeated.
         let repeated = self.req.detail.trim() == self.req.summary.trim().trim_matches('`');
         let detail = if repeated { "" } else { self.req.detail.as_str() };
-        let cut: Vec<Line> = detail
-            .lines()
-            .flat_map(|l| {
-                let color = if plan { None } else if l.starts_with("- ") { Some(Color::Red) } else if l.starts_with("+ ") { Some(Color::Green) } else { Some(Color::Yellow) };
-                let style = color.map_or(Style::new(), |c| Style::new().fg(c));
-                wrap_line(Line::from(Span::styled(clean(l), style)), width)
-            })
-            .collect();
+        let mut cut = self.context_lines(width);
+        cut.extend(detail.lines().flat_map(|l| {
+            let color = if plan { None } else if l.starts_with("- ") { Some(Color::Red) } else if l.starts_with("+ ") { Some(Color::Green) } else { Some(Color::Yellow) };
+            let style = color.map_or(Style::new(), |c| Style::new().fg(c));
+            wrap_line(Line::from(Span::styled(clean(l), style)), width)
+        }));
         let number = |i: usize, label: &str, rest: Option<&str>| {
             let mut spans = vec![Span::styled(format!("  {}. ", i + 1), muted), Span::raw(label.to_string())];
             if let Some(rest) = rest {
@@ -653,8 +832,14 @@ impl AnswerView {
             }
         } else {
             for (i, (label, answer)) in self.permission_choices().iter().enumerate() {
-                let rule = if *answer == Answer::AlwaysAllow { self.req.rule.as_deref() } else { None };
-                list.push(number(i, label, rule));
+                let rest = match answer {
+                    Answer::AlwaysAllow => self.req.rule.as_deref(),
+                    // What a worker's approval does when chosen.
+                    Answer::Allow if self.task.is_some() => Some(crate::jazari::asks::APPROVE_EFFECT),
+                    Answer::Deny if self.task.is_some() => Some(crate::jazari::asks::DENY_EFFECT),
+                    _ => None,
+                };
+                list.push(number(i, label, rest));
             }
         }
         let rows = (0..list.len()).collect();
@@ -694,7 +879,8 @@ impl AnswerView {
                 if Line::from(spans.clone()).width() + 2 + Span::raw(description.as_str()).width() <= width {
                     spans.extend([Span::raw("  "), Span::styled(description, muted)]);
                 } else {
-                    under = wrap_line(Line::from(Span::styled(description, muted)), width.saturating_sub(5)).into_iter().take(3).collect();
+                    let most = if self.task.is_some() { usize::MAX } else { 3 };
+                    under = wrap_line(Line::from(Span::styled(description, muted)), width.saturating_sub(5)).into_iter().take(most).collect();
                 }
             }
             for l in wrap_line(Line::from(spans), width) {
@@ -1201,9 +1387,9 @@ mod tests {
             assert_eq!(v.on_key(k), Key::Stay, "{k:?}");
         }
         assert!(v.reviewing() && v.chosen.is_empty() && !v.typing());
-        assert_eq!(v.keys(), vec![("←", "back to the questions".to_string()), ("q/esc", "leave it to the terminal".to_string())]);
+        assert_eq!(v.keys(), vec![("←", "back to the questions".to_string()), ("q/esc", "answer in the terminal".to_string())]);
         v.on_key(KeyCode::Left);
-        assert_eq!(v.keys(), vec![("↑↓", "move".to_string()), ("←→", "questions".to_string()), ("q/esc", "leave it to the terminal".to_string())]);
+        assert_eq!(v.keys(), vec![("↑↓", "move".to_string()), ("←→", "questions".to_string()), ("q/esc", "answer in the terminal".to_string())]);
         assert_eq!(v.on_key(KeyCode::Esc), Key::Close);
     }
 
@@ -1219,10 +1405,10 @@ mod tests {
         for (w, h) in [(182, 37), (110, 33)] {
             let prompt = AnswerView::open("s1", "app".into(), req(vec![], Some("Bash(mkdir:*)")), 1, true);
             let rows = draw_rows(&prompt, w, h);
-            assert!(border(&rows, "y allow") && border(&rows, "A always allow") && border(&rows, "q/esc leave it to the terminal"), "{w}x{h}\n{}", rows.join("\n"));
+            assert!(border(&rows, "y allow") && border(&rows, "A always allow") && border(&rows, "q/esc answer in the terminal"), "{w}x{h}\n{}", rows.join("\n"));
             let questions = open(vec![q("Which fruit?", &["Apple", "Pear"], false), q("Size?", &["Small", "Big"], false)]);
             let rows = draw_rows(&questions, w, h);
-            assert!(border(&rows, "↑↓ move") && border(&rows, "q/esc leave it to the terminal"), "{w}x{h}\n{}", rows.join("\n"));
+            assert!(border(&rows, "↑↓ move") && border(&rows, "q/esc answer in the terminal"), "{w}x{h}\n{}", rows.join("\n"));
         }
     }
 
@@ -1258,7 +1444,7 @@ mod tests {
         for (w, h) in [(140, 12), (90, 10)] {
             let rows = docked_rows(&v, w, h);
             let all = rows.join("\n");
-            for part in ["fix login asks · 1 of 2", "Fruit", "Size", "Submit", "Which fruit?", "› 1. Apple (Recommended)", "2. Pear", "3. Plum", "4. Type something.", "Crisp and sweet", "↑↓ move"] {
+            for part in ["fix login asks · 1 of 2", "Fruit", "Size", "Submit", "Which fruit?", "› 1. Apple (Recommended)", "2. Pear", "3. Plum", "4. Type something.", "Crisp and sweet"] {
                 assert!(all.contains(part), "{part} at {w}x{h}\n{all}");
             }
             let tabs = rows.iter().position(|r| r.contains("Fruit") && r.contains("Size")).expect("one tab line");
@@ -1358,7 +1544,7 @@ mod tests {
         let v = AnswerView::open("s1", "fix login".into(), r, 1, true);
         for (w, h) in [(140, 12), (90, 10)] {
             let all = docked_rows(&v, w, h).join("\n");
-            for part in ["fix login asks to use Bash", "Bash: cargo test --all", "1. Allow", "2. Always allow  Bash(cargo test:*)", "3. Deny", "y allow"] {
+            for part in ["fix login asks to use Bash", "Bash: cargo test --all", "1. Allow", "2. Always allow  Bash(cargo test:*)", "3. Deny"] {
                 assert!(all.contains(part), "{part} at {w}x{h}\n{all}");
             }
             assert!(all.contains("second line"), "the command shows when there is room");
@@ -1457,5 +1643,133 @@ mod tests {
         let y = rows.iter().position(|r| r.contains("1. Apple (Recommended)")).expect("the option is shown");
         let x = rows[y].find("(Recommended)").map(|byte| rows[y][..byte].chars().count()).unwrap() as u16;
         assert_eq!(b[(x, y as u16)].fg, Color::Green);
+    }
+
+    fn task_row(id: i64, question: Option<&str>, approval: Option<&str>) -> TaskRow {
+        TaskRow {
+            id,
+            product: "shop".into(),
+            role: "engineer".into(),
+            title: format!("task {id}"),
+            status: "blocked".into(),
+            summary: String::new(),
+            brief: String::new(),
+            branch: None,
+            question: question.map(str::to_string),
+            approval: approval.map(str::to_string),
+            answered_by: None,
+            answered: None,
+            updated: 5.0,
+            kind: "work".into(),
+            round: 0,
+            attempts: 0,
+            model_why: None,
+        }
+    }
+
+    const PROVIDER: &str = "Which SMS provider?\n1. Twilio: reliable\n2. MessageBird: cheap\nRecommended: Twilio";
+
+    #[test]
+    fn a_workers_question_docks_with_numbered_options_and_a_number_picks_one() {
+        let v = AnswerView::for_task(&task_row(7, Some(PROVIDER), None), 3, false);
+        assert_eq!(v.req.questions[0].question, "Which SMS provider?");
+        assert_eq!(v.req.questions[0].options, ["Twilio (Recommended)", "MessageBird"]);
+        assert_eq!(v.req.questions[0].descriptions, ["reliable", "cheap"]);
+        for (w, h) in [(182, 37), (110, 33)] {
+            let screen = docked_rows(&v, w, 10).join("\n");
+            assert!(screen.contains("shop #7 asks · 3 waiting"), "{w}x{h}:\n{screen}");
+            assert!(screen.contains("Which SMS provider?") && screen.contains("1. Twilio (Recommended)") && screen.contains("2. MessageBird"), "{screen}");
+            assert!(screen.contains("3. Type something"), "{screen}");
+        }
+        // A question needs no presence check to be answered, as in the Build view.
+        let mut v = v;
+        let Key::Send(answer) = v.on_key(KeyCode::Char('1')) else { panic!("1 picks") };
+        assert_eq!(task_action(7, answer), Some(Action::Pick { task: 7, label: "Twilio".into() }));
+    }
+
+    #[test]
+    fn a_typed_answer_to_a_workers_question_is_an_answer_not_a_pick() {
+        let mut v = AnswerView::for_task(&task_row(7, Some(PROVIDER), None), 1, true);
+        press(&mut v, &[KeyCode::Char('e')]);
+        type_text(&mut v, "Use both");
+        let Key::Send(answer) = v.on_key(KeyCode::Enter) else { panic!("enter sends") };
+        assert_eq!(task_action(7, answer), Some(Action::Answer { task: 7, text: "Use both".into() }));
+    }
+
+    #[test]
+    fn a_workers_approval_offers_approve_only_with_the_presence_check() {
+        let mut v = AnswerView::for_task(&task_row(9, None, Some("Deploy to production")), 1, true);
+        let screen = docked_rows(&v, 110, 8).join("\n");
+        assert!(screen.contains("shop #9 asks for your approval") && screen.contains("The team asks for your approval: Deploy to production. Approve it?"), "{screen}");
+        assert!(screen.contains("1. Approve  The team goes on and does it.") && screen.contains("2. Deny  The team does not do it."), "{screen}");
+        assert!(screen.contains("1. Approve") && screen.contains("2. Deny"), "{screen}");
+        let Key::Send(answer) = v.on_key(KeyCode::Char('1')) else { panic!("1 approves") };
+        assert_eq!(task_action(9, answer), Some(Action::Approve { task: 9 }));
+        let mut v = AnswerView::for_task(&task_row(9, None, Some("Deploy to production")), 1, false);
+        assert!(!docked_rows(&v, 110, 8).join("\n").contains("1. Approve"));
+        let Key::Send(answer) = v.on_key(KeyCode::Char('1')) else { panic!("1 is deny here") };
+        assert_eq!(task_action(9, answer), Some(Action::Deny { task: 9 }));
+    }
+
+    /// The question of a task that failed 3 times, as the supervisor stores it.
+    const STUCK: &str = "Task #275 failed 3 times in a row, and jazari stopped retrying it. How should the team go on?\nWhy: Each run ran out of turns before it finished.\n1. Smaller steps: The team does one small step now.\n2. Try again: The team runs the task again as it is.\n3. Explain the blocker: The team changes no code and asks you one exact question.\nRecommended: Smaller steps";
+
+    #[test]
+    fn a_workers_question_shows_why_it_asks_between_the_question_and_its_options() {
+        let v = AnswerView::for_task(&task_row(275, Some(STUCK), None), 1, true);
+        assert_eq!(v.req.questions[0].question, "Task #275 failed 3 times in a row, and jazari stopped retrying it. How should the team go on?");
+        assert_eq!(v.req.questions[0].options, ["Smaller steps (Recommended)", "Try again", "Explain the blocker"]);
+        for (w, h) in [(182, 12), (110, 12)] {
+            let rows = docked_rows(&v, w, h);
+            let at = |text: &str| rows.iter().position(|r| r.contains(text)).unwrap_or_else(|| panic!("{text} at {w}x{h}:\n{}", rows.join("\n")));
+            assert!(at("failed 3 times") < at("Why: Each run ran out of turns") && at("Why: Each run ran out of turns") < at("1. Smaller steps (Recommended)"), "{}", rows.join("\n"));
+            assert!(at("The team does one small step now") == at("1. Smaller steps") || at("The team does one small step now") == at("1. Smaller steps") + 1);
+            at("4. Type something");
+            assert!(v.keys().contains(&("q/esc", "answer later".to_string())));
+        }
+    }
+
+    #[test]
+    fn a_founder_file_asks_each_question_on_its_own_tab_and_sends_the_answers_as_one() {
+        let stored = "Task #87 needs your answers to 2 questions in team/FOUNDER-QUESTIONS.md.\nWhy: The plan has open points.\nFile: team/FOUNDER-QUESTIONS.md\nQ1. Which payment provider?\nQ2. Which countries first?";
+        let mut v = AnswerView::for_task(&task_row(87, Some(stored), None), 1, true);
+        assert_eq!(v.req.questions.iter().map(|q| q.header.as_str()).collect::<Vec<_>>(), ["Q1", "Q2"]);
+        let screen = docked_rows(&v, 110, 12).join("\n");
+        assert!(screen.contains("Q1. Which payment provider?") && screen.contains("needs your answers to 2 questions") && screen.contains("1. Type something"), "{screen}");
+        press(&mut v, &[KeyCode::Enter]);
+        type_text(&mut v, "Stripe");
+        press(&mut v, &[KeyCode::Enter, KeyCode::Enter]);
+        type_text(&mut v, "EU");
+        press(&mut v, &[KeyCode::Enter]);
+        let Key::Send(answer) = v.on_key(KeyCode::Enter) else { panic!("the review step sends") };
+        assert_eq!(task_action(87, answer), Some(Action::Answer { task: 87, text: "Q1: Stripe\nQ2: EU".into() }));
+    }
+
+    #[test]
+    fn a_long_workers_question_shows_whole_and_the_box_scrolls_instead_of_cutting_it() {
+        use crate::jazari::asks::{complete, tests::{q3_file, q3_stored}};
+        let full = complete(&q3_stored(), &q3_file()).unwrap();
+        let mut v = AnswerView::for_task(&task_row(87, Some(&full), None), 1, true);
+        for (w, h) in [(182u16, 8u16), (110, 12)] {
+            v.follow.set(false);
+            v.top.set(0);
+            let first = docked_rows(&v, w, h).join("\n");
+            assert!(first.contains("Production list: Which list of production hosts"), "{first}");
+            assert!(v.keys().iter().any(|(k, _)| *k == "pgup/pgdn"), "the footer names the scroll keys");
+            // Every part can be reached, and nothing shows cut.
+            let mut seen = first.clone();
+            for _ in 0..12 {
+                press(&mut v, &[KeyCode::PageDown]);
+                seen.push_str(&docked_rows(&v, w, h).join("\n"));
+            }
+            let text: String = seen.replace(['│', '█', '▐', '┃'], " ").split_whitespace().collect::<Vec<_>>().join(" ");
+            for part in ["own entry in", "team/EGRESS.", "each with its own warm-up run.", "then covers every host.", "3. Type something"] {
+                assert!(text.contains(part), "{part} at {w}x{h}");
+            }
+            assert!(!text.contains('…'), "{w}x{h}");
+            // ↓ follows the highlighted option again.
+            press(&mut v, &[KeyCode::Up, KeyCode::Down]);
+            assert!(docked_rows(&v, w, h).join("\n").contains("› 2. All production hosts"));
+        }
     }
 }

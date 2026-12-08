@@ -68,25 +68,23 @@ impl TaskRow {
         Ok(TaskRow { answered, ..TaskRow::of(t) })
     }
 
-    /// Whether the task waits for the founder: a question or an approval.
+    /// Whether the task is blocked with a question or an approval, so an answer can unblock it.
     pub fn waits(&self) -> bool {
         self.status == "blocked" && (self.question.is_some() || self.approval.is_some())
     }
 
-    /// The labels of the options in the stored question (lines like `1. label: effect`), in order.
-    pub fn options(&self) -> Vec<String> {
-        let Some(q) = &self.question else { return Vec::new() };
-        q.lines()
-            .filter_map(|l| {
-                let (n, rest) = l.split_once(". ")?;
-                (!n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).then(|| rest.split(": ").next().unwrap_or(rest).trim().to_string())
-            })
-            .collect()
+    /// What the blocked task waits for, as the dashboard and Telegram show it.
+    pub fn wait(&self) -> Option<super::asks::Wait> {
+        if !self.waits() {
+            return None;
+        }
+        super::asks::Wait::of(self.id, self.question.as_deref(), self.approval.as_deref(), &self.summary)
     }
 
-    /// The recommended option, as the question's `Recommended:` line gives it.
-    pub fn recommended(&self) -> Option<String> {
-        self.question.as_deref()?.lines().find_map(|l| l.strip_prefix("Recommended: ")).map(str::to_string)
+    /// Whether the task waits for the founder's answer or decision. A task that waits for other
+    /// work to reach main does not: it is not counted and gets no question box.
+    pub fn needs_founder(&self) -> bool {
+        self.wait().is_some_and(|w| w.needs_founder())
     }
 }
 
@@ -139,9 +137,10 @@ impl FromSessions {
 }
 
 impl Snapshot {
-    /// The tasks that wait for the founder, by task number (oldest first).
+    /// The tasks that wait for the founder, by task number (oldest first). A task that waits for
+    /// other work is not one of them.
     pub fn needs_you(&self) -> Vec<&TaskRow> {
-        let mut v: Vec<&TaskRow> = self.tasks.iter().filter(|t| t.waits()).collect();
+        let mut v: Vec<&TaskRow> = self.tasks.iter().filter(|t| t.needs_founder()).collect();
         v.sort_by_key(|t| t.id);
         v
     }
@@ -160,11 +159,6 @@ pub enum Action {
     Pick { task: i64, label: String },
     Approve { task: i64 },
     Deny { task: i64 },
-    /// Confirms a high-risk request from a session, and runs its command: with the code from the
-    /// authenticator app, or with Touch ID when `code` is None.
-    ConfirmRequest { id: i64, code: Option<String> },
-    /// Refuses a request from a session. It only stops something, so it needs no check.
-    RefuseRequest { id: i64 },
 }
 
 impl Action {
@@ -187,9 +181,6 @@ impl Action {
             Action::Answer { task, text } => (task, text.as_str()),
             Action::Pick { task, label } => (task, label.as_str()),
             Action::Approve { task } | Action::Deny { task } => (task, ""),
-            Action::ConfirmRequest { id, .. } | Action::RefuseRequest { id } => {
-                return crate::act::Action::new(crate::act::Kind::Answer, format!("session request M{id}"));
-            }
         };
         crate::act::Action::new(crate::act::Kind::Answer, format!("build task #{task}")).detail(said)
     }
@@ -201,8 +192,6 @@ impl Action {
             Action::Answer { task, .. } | Action::Pick { task, .. } => format!("answer build task #{task}"),
             Action::Approve { task } => format!("approve the request of build task #{task}"),
             Action::Deny { task } => format!("deny the request of build task #{task}"),
-            Action::ConfirmRequest { id, .. } => format!("confirm the request M{id} from a session"),
-            Action::RefuseRequest { id } => format!("refuse the request M{id} from a session"),
         }
     }
 }
@@ -238,6 +227,9 @@ pub fn presence(reason: &str) -> Presence {
 /// jazari's store, as the Build view uses it.
 pub struct Db {
     store: store::Store,
+    /// The full text of each cut question, by task and stored text, so that the questions file
+    /// is read one time for each question.
+    full: std::sync::Mutex<std::collections::HashMap<(i64, String), Option<String>>>,
 }
 
 impl Db {
@@ -252,12 +244,12 @@ impl Db {
     }
 
     pub fn open() -> anyhow::Result<Self> {
-        Ok(Db { store: super::open()? })
+        Ok(Db { store: super::open()?, full: Default::default() })
     }
 
     /// How many tasks wait for the founder, for the count in the List view.
     pub fn waiting(&self) -> anyhow::Result<usize> {
-        Ok(self.store.tasks(None, 1000)?.into_iter().map(TaskRow::of).filter(TaskRow::waits).count())
+        Ok(self.store.tasks(None, 1000)?.into_iter().map(TaskRow::of).filter(TaskRow::needs_founder).count())
     }
 
     /// Telegram control, and how many requests from sessions wait for the founder, for the
@@ -269,11 +261,60 @@ impl Db {
     /// The products' names and every task, without the usage reading that [`Db::snapshot`] adds.
     pub fn work(&self) -> anyhow::Result<(Vec<String>, Vec<TaskRow>)> {
         let products = self.store.products()?.into_iter().map(|p| p.name).collect();
-        Ok((products, self.store.tasks(None, 1000)?.into_iter().map(|t| TaskRow::read(&self.store, t)).collect::<anyhow::Result<_>>()?))
+        let mut rows: Vec<TaskRow> = self.store.tasks(None, 1000)?.into_iter().map(|t| TaskRow::read(&self.store, t)).collect::<anyhow::Result<_>>()?;
+        self.complete(&mut rows);
+        Ok((products, rows))
+    }
+
+    /// The full text of a blocked task's question that was cut short in the store, from the
+    /// questions file on the task's branch, or else on the base branch. The file is read with
+    /// `git show`: nothing is checked out or written. The supervisor stores the same full text
+    /// later, so the dashboard shows the full question even before that.
+    fn full_question(&self, t: &TaskRow) -> Option<String> {
+        let stored = t.question.as_deref().filter(|q| t.status == "blocked" && super::asks::is_cut(q))?;
+        let key = (t.id, stored.to_string());
+        if let Some(found) = self.full.lock().ok()?.get(&key) {
+            return found.clone();
+        }
+        let found = (|| {
+            let repo = std::path::PathBuf::from(self.store.product(&t.product).ok()??.repo);
+            let file = super::asks::questions_file(&[stored, &t.summary]);
+            let branch = t.branch.clone().unwrap_or_else(|| format!("jazari/task-{}", t.id));
+            let text = super::git::show(&repo, &branch, &file).or_else(|| super::git::default_branch(&repo).ok().and_then(|b| super::git::show(&repo, &b, &file)))?;
+            super::asks::complete(stored, &text)
+        })();
+        if let Ok(mut cache) = self.full.lock() {
+            cache.insert(key, found.clone());
+        }
+        found
+    }
+
+    /// Shows the full text of each question that was cut short in the store.
+    fn complete(&self, rows: &mut [TaskRow]) {
+        for t in rows.iter_mut() {
+            if let Some(full) = self.full_question(t) {
+                t.question = Some(full);
+            }
+        }
+    }
+
+    /// The label as the store has it, for an option picked from a question that the dashboard
+    /// shows in full ([`Db::full_question`]): the option at the same place, whose stored label
+    /// can be cut.
+    fn stored_label(&self, task: i64, label: &str) -> String {
+        let found = (|| {
+            let t = TaskRow::of(self.store.task(task).ok()??);
+            let full = super::asks::Question::parse(&self.full_question(&t)?);
+            let i = full.choices.iter().position(|c| c.label == label)?;
+            super::asks::Question::parse(t.question.as_deref()?).choices.get(i).map(|c| c.label.clone())
+        })();
+        found.unwrap_or_else(|| label.to_string())
     }
 
     pub fn snapshot(&self, now: f64) -> anyhow::Result<Snapshot> {
-        snapshot_with(&self.store, &super::schedule::saved(), now)
+        let mut snap = snapshot_with(&self.store, &super::schedule::saved(), now)?;
+        self.complete(&mut snap.tasks);
+        Ok(snap)
     }
 
     /// Runs a write after the presence check it needs. The error text is shown word for word.
@@ -313,19 +354,6 @@ impl Db {
         let s = &self.store;
         let task = match a {
             Action::Answer { task, .. } | Action::Pick { task, .. } | Action::Approve { task } | Action::Deny { task } => *task,
-            // The gate in `crate::instruct` checks Touch ID or the code for these itself.
-            Action::ConfirmRequest { id, code } => {
-                let env = crate::instruct::Env::real();
-                let step = match code {
-                    Some(c) => super::session_cli::Step::Code(c),
-                    None => super::session_cli::Step::Presence(&env),
-                };
-                return super::session_cli::confirm_and_run(s, *id, step, crate::now())?.map_err(|e| anyhow::anyhow!(e));
-            }
-            Action::RefuseRequest { id } => {
-                crate::instruct::refuse_request(s, *id, crate::now())?.map_err(|e| anyhow::anyhow!(e))?;
-                return Ok(format!("Refused M{id}. Nothing changed."));
-            }
         };
         // A task answered meanwhile in another place (Telegram, the shell) says so and changes
         // nothing.
@@ -337,12 +365,11 @@ impl Db {
                 Ok(format!("Task #{task} is back in the queue with your answer."))
             }
             Action::Pick { task, label } => {
-                super::answer_task(s, *task, label, false)?;
+                super::answer_task(s, *task, &self.stored_label(*task, label), false)?;
                 Ok(format!("Task #{task} is back in the queue with \"{label}\"."))
             }
             Action::Approve { task } => super::decide(s, *task, true),
             Action::Deny { task } => super::decide(s, *task, false),
-            Action::ConfirmRequest { .. } | Action::RefuseRequest { .. } => unreachable!("handled above"),
         }
     }
 }
@@ -457,7 +484,7 @@ mod tests {
     fn db() -> Db {
         let store = store::Store::memory();
         store.add_product("shop", "/repos/shop", 0.0).unwrap();
-        Db { store }
+        Db { store, full: Default::default() }
     }
 
     fn task(d: &Db, title: &str) -> i64 {
@@ -483,17 +510,23 @@ mod tests {
         let d = db();
         let a = task(&d, "a");
         let b = task(&d, "b");
-        let _c = task(&d, "c");
+        let c = task(&d, "c");
         d.store.wait_for_founder(b, Some("Which?"), None, 0.0).unwrap();
         d.store.wait_for_founder(a, None, Some("deploy: to production"), 0.0).unwrap();
         let s = snapshot_with(&d.store, &one(limits::Caps::default()), 1000.0).unwrap();
         assert_eq!(s.needs_you().iter().map(|t| t.id).collect::<Vec<_>>(), vec![a, b]);
         assert_eq!(s.products, vec![ProductRow { name: "shop".into(), mode: "normal".into(), running: 0, blocked: 2, queued: 1 }]);
         assert_eq!(s.current.as_deref(), Some("shop"), "the only product is the current one");
+        // A task that waits for other work is blocked but asks the founder nothing.
+        d.store.wait_for_founder(c, Some("Task #3 waits for other work: #1 is not merged yet.\nWaits for: #1 is not merged yet\n1. Try again: now"), None, 0.0).unwrap();
+        let s = snapshot_with(&d.store, &one(limits::Caps::default()), 1000.0).unwrap();
+        assert_eq!(s.needs_you().iter().map(|t| t.id).collect::<Vec<_>>(), vec![a, b]);
+        assert_eq!(d.waiting().unwrap(), 2);
+        assert!(s.tasks.iter().any(|t| t.id == c && t.waits() && !t.needs_founder()), "it can still be answered");
     }
 
     #[test]
-    fn the_snapshot_holds_the_requests_from_sessions_and_n_refuses_one() {
+    fn the_snapshot_holds_the_requests_from_sessions() {
         use super::super::ledger::{self, SessionIncoming};
         let d = db();
         let now = crate::now();
@@ -506,9 +539,6 @@ mod tests {
         assert_eq!(s.sessions.halted[0].0, "task:9");
         assert_eq!(s.sessions.phone.as_ref().map(|p| p.away_until), Some(None));
         assert_eq!(d.gate(now).unwrap().1, 1, "the header counts the waiting request");
-        assert!(d.run(&Action::RefuseRequest { id }, &yes).unwrap().contains(&format!("Refused M{id}")));
-        assert!(ledger::waiting_confirms(&d.store, None, now).unwrap().is_empty());
-        assert!(d.run(&Action::RefuseRequest { id }, &yes).is_err(), "it waits no more");
     }
 
     #[test]
@@ -554,8 +584,40 @@ mod tests {
         let id = task(&d, "t");
         d.store.wait_for_founder(id, Some(QUESTION), None, 0.0).unwrap();
         let t = TaskRow::of(d.store.task(id).unwrap().unwrap());
-        assert_eq!(t.options(), vec!["Raise the limit to 10", "Remove it"]);
-        assert_eq!(t.recommended().as_deref(), Some("Raise the limit to 10"));
+        let w = t.wait().unwrap();
+        assert_eq!(w.q.choices.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["Raise the limit to 10", "Remove it"]);
+        assert_eq!(w.q.recommend.map(|r| r.0).as_deref(), Some("Raise the limit to 10"));
+    }
+
+    #[test]
+    fn a_question_cut_short_in_the_store_shows_in_full_from_the_task_s_branch_and_a_pick_still_matches() {
+        use super::super::asks::{self, tests::{q3_file, q3_stored}};
+        use super::super::git::tests::{commit, repo};
+        let dir = repo("cut-question");
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success(), "{args:?}");
+        // The questions file is only on the task's branch.
+        git(&["checkout", "-qb", "jazari/task-1"]);
+        commit(&dir, "team/FOUNDER-QUESTIONS.md", &q3_file());
+        git(&["checkout", "-q", "main"]);
+        let store = store::Store::memory();
+        store.add_product("shop", &dir.to_string_lossy(), 0.0).unwrap();
+        let d = Db { store, full: Default::default() };
+        let id = task(&d, "Production list");
+        assert_eq!(id, 1);
+        let stored = q3_stored();
+        d.store.wait_for_founder(id, Some(&stored), None, 0.0).unwrap();
+        let (_, rows) = d.work().unwrap();
+        let shown = rows[0].question.clone().unwrap();
+        assert!(!shown.contains('…') && shown.contains("own entry in team/EGRESS."), "{shown}");
+        assert_eq!(d.snapshot(0.0).unwrap().tasks[0].question.as_deref(), Some(shown.as_str()));
+        assert_eq!(d.store.task(id).unwrap().unwrap().question.as_deref(), Some(stored.as_str()), "the dashboard writes nothing");
+        assert!(!dir.join("team/FOUNDER-QUESTIONS.md").exists(), "nothing is checked out");
+        // The box sends the full label; the store gets option 1 as it stored it.
+        let full = asks::Question::parse(&shown).choices[0].label.clone();
+        d.run(&Action::Pick { task: id, label: full }, &yes).unwrap();
+        let brief = d.store.task(id).unwrap().unwrap().brief;
+        assert!(brief.contains("The founder chose option 1"), "{brief}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

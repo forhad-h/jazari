@@ -279,7 +279,6 @@ const OWN: &[ActionSpec] = &[
     w("view.prompt", "write a new prompt", &["new prompt", "write prompt", "prompt writer"], &[View::List], &[], &[], Read, Reach::Window),
     w("alerts.on", "turn sound and notice alerts on", &["alerts on", "turn alerts on", "unmute", "sound on"], &[View::List, View::Settings], &[], &[], Change, Reach::Window),
     w("alerts.off", "turn sound and notice alerts off", &["alerts off", "turn alerts off", "mute", "sound off"], &[View::List, View::Settings], &[], &[], Change, Reach::Window),
-    w("mouse.toggle", "switch between mouse wheel scrolling and text selection", &["mouse wheel", "mouse", "toggle mouse"], &[View::List, View::Settings], &[], &[], Change, Reach::Window),
     w("pin.toggle", "pin or unpin the dashboard window on top", &["pin on top", "pin", "unpin"], &[View::List], &[], &[], Change, Reach::Window),
     w("list.ended", "show or hide ended sessions", &["show ended", "hide ended", "ended sessions"], &[View::List], &[], &[], Change, Reach::Window),
     w("list.jazari", "show or hide jazari's own rows", &["hide jazari", "show jazari", "jazari rows", "show workers", "hide workers"], &[View::List], &[], &[], Change, Reach::Window),

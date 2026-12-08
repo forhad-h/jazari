@@ -390,7 +390,8 @@ jazari stores and answers these messages, but it never runs them:
   newer card, and the reply names it.
 
 To answer a question card, tap a button, or use Telegram's reply on the card and type your answer.
-The card says "Or reply to this card with your answer". A reply to an open card answers that
+The card marks the recommended option with "(recommended)" and ends with "To answer in your own
+words, reply to this message with plain text". A reply to an open card answers that
 card's task. A command that you send as a reply still runs as a command. See "Replies and edited
 cards".
 

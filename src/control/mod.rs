@@ -236,13 +236,11 @@ pub struct Live {
     store: Store,
     settings: ChatSettings,
     progress: Option<Progress>,
-    /// What the model reads instead of the chat's thread: a Build chat's discussion and context.
-    memory: Option<String>,
 }
 
 impl Live {
     pub fn new(facts: Store, store: Store, settings: ChatSettings) -> Live {
-        Live { brain: brain::Claude, facts: tools::StoreFacts::new(facts, crate::now()), store, settings, progress: None, memory: None }
+        Live { brain: brain::Claude, facts: tools::StoreFacts::new(facts, crate::now()), store, settings, progress: None }
     }
 
     /// The engine on jazari's own store, settings and this computer, with the sessions of the
@@ -262,12 +260,6 @@ impl Live {
     /// Shows each step through `f`.
     pub fn reporting(mut self, f: Progress) -> Live {
         self.progress = Some(f);
-        self
-    }
-
-    /// The model reads `memory` instead of the chat's thread.
-    pub fn with_memory(mut self, memory: String) -> Live {
-        self.memory = Some(memory);
         self
     }
 
@@ -299,10 +291,7 @@ impl Env for Live {
         crate::usage_guard::run_refused()
     }
     fn memory(&self) -> String {
-        match &self.memory {
-            Some(m) => m.clone(),
-            None => memory::context(&self.store, self.now()).unwrap_or_default(),
-        }
+        memory::context(&self.store, self.now()).unwrap_or_default()
     }
     fn rules(&self) -> Vec<String> {
         memory::rules(&self.store).unwrap_or_default()
@@ -547,13 +536,6 @@ pub struct Read {
     pub sources: Vec<Source>,
     /// The question's id in the audit record.
     pub question: String,
-}
-
-impl Read {
-    /// An answer that code wrote, with no model and no tool output.
-    pub fn code(state: &str) -> Read {
-        Read { answer: Answer::code(state), sources: Vec::new(), question: String::new() }
-    }
 }
 
 /// A question's id in the audit record: the time in milliseconds.
@@ -1287,11 +1269,10 @@ mod tests {
         assert!(live.memory().contains("Founder: why is #119 blocked?"));
         assert!(live.rules().is_empty());
         assert_eq!(live.budget().spent_5h, 0);
-        // A Build chat reads its own discussion instead, and each step reaches the caller.
+        // Each step reaches the caller.
         let steps = std::sync::Arc::new(Mutex::new(Vec::new()));
         let seen = steps.clone();
-        let live = live.with_memory("The discussion so far: x".into()).reporting(Box::new(move |l: &str| seen.lock().unwrap().push(l.to_string())));
-        assert_eq!(live.memory(), "The discussion so far: x");
+        let live = live.reporting(Box::new(move |l: &str| seen.lock().unwrap().push(l.to_string())));
         live.progress("reading #5…");
         assert_eq!(*steps.lock().unwrap(), ["reading #5…"]);
         // A tool call goes into the audit queue that the supervisor copies into `audit.jsonl`.
