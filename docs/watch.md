@@ -65,7 +65,82 @@ session's context. Then come the account's 5-hour and 7-day usage, from the newe
 session. So a session that stopped at 50% does not hide that the account is now at 80%.
 
 The mouse is captured by default, so that a click selects a row. To select text with a drag,
-type `mouse wheel` or set `mouse_wheel` to `false` in `settings.json`.
+type `/mouse`, or set `mouse_wheel` to `false` in `settings.json`.
+
+### Where text goes
+
+- On a session's row, text goes to that session as a message. Only that session reads it, with
+  its own context. Text that starts with `:` goes to jazari's chat about that session.
+- On jazari watch and jazari build, text goes to jazari's chat. The chat reads every session, so
+  you can ask "which session uses the most tokens?" or "what waits for me?".
+
+### `/` commands
+
+Type `/` in the input field. A menu opens over the field with the commands of the selected row,
+as in Claude Code:
+
+- Each letter filters the list. Names that start with the text come first.
+- `↑↓` choose a command, `tab` completes it, and `enter` runs it.
+- A command with arguments, such as `/sort`, first completes to `/sort `. Type the argument, then
+  press `enter`.
+- `esc` clears the field.
+
+| Row | Commands |
+|---|---|
+| jazari watch | `/system`, `/sessions`, `/usage`, `/disk`, `/settings`, `/launch`, `/prompt`, `/share`, `/pin`, `/alerts on\|off`, `/mouse`, `/ended`, `/sort`, `/attention tint\|frame\|off`, `/handoff`, `/notes`, `/chat` |
+| A session | `/info`, `/details`, `/reply`, `/copy`, `/answer`, `/wake`, `/stop`, `/interrupt`, `/cancel-resume`, `/board` |
+| jazari build | every build command, such as `/status`, `/tasks`, `/new` and `/pause`, and `/supervisor start\|stop` |
+| A product's team | `/info`, `/details`, `/reply`, `/answer`, `/stop`, and the build commands |
+
+`/help`, `/quit` and, on jazari watch and jazari build, `/clear` work on every row. A command
+that changes something still asks first, the same as a request in your own words.
+
+Some commands put a card into the conversation, the same way as Claude Code shows `/cost`:
+
+- `/info`: the session's name, project, status, model, context, tokens, subagents, what waits
+  for you, and the start of its last reply.
+- `/system`: disk, memory, swap, CPU, the 5-hour and 7-day usage, and the dashboard's settings.
+- `/sessions`: one line for each session.
+
+A card holds the state at the time of the command. Other commands, such as `/disk` and
+`/settings`, open their window over the conversation. `esc` goes back.
+
+### A session's conversation
+
+The conversation shows your prompts, Claude's replies, the messages that jazari passed on, and the
+cards of your commands, in time order.
+
+While the session works, the last line has a spinner. It says what the session does now, for how
+long, and what runs in the background, such as `⠋ working · 3m · Bash: cargo test`.
+
+When the session stops, its last reply gets a coloured bar and a label:
+
+| Label | Colour | When |
+|---|---|---|
+| needs you | amber | it asks a question or waits for a permission |
+| waits for your word | amber | it finished its turn, but its reply asks you something, such as "Shall I merge it?" |
+| done | green | it finished its work |
+| done, work goes on | cyan | it finished its turn, and background shells or subagents still run |
+| stopped | red | it stopped with an error, or jazari stopped it |
+| paused | yellow | it waits for a usage reset |
+
+When something still runs in the background, a line under the reply names it, such as
+`⚙ still running: background shell: npm run dev`.
+
+### Questions and permission prompts
+
+When the selected session waits for an answer, the question docks over the input field, in the
+same way as Claude Code shows it:
+
+- The options are numbered. An option that ends with `(Recommended)` shows that part in green.
+- `↑↓` move, `enter` picks, and a number key picks that option at once.
+- The last option, "Type something", takes your own answer.
+- A question with several parts shows tabs, and `←→` move between them.
+- A permission prompt offers `1` Allow, `2` Always allow (when a rule applies) and `3` Deny. An
+  allow still asks for Touch ID or your password.
+
+`esc` closes the box until another prompt comes, and `/answer` opens it again. `alt+↑↓` still
+moves to another row while the box is open. Answering needs `jazari watch answering on`.
 
 ### When something waits for you
 
@@ -82,7 +157,7 @@ can wait for you too. Then the dashboard shows it in five ways:
 5. The window title becomes `⚠ 2 waiting · jazari`. When the dashboard quits, the title from
    before comes back.
 
-The setting `attention` in `settings.json` chooses how much shows:
+`/attention` on jazari watch, or the setting `attention` in `settings.json`, chooses how much shows:
 
 | Value | What shows |
 |---|---|

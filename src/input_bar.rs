@@ -13,6 +13,9 @@
 //! Every key exists on a laptop keyboard. The Ctrl keys need Ctrl without Alt, because Ctrl+Alt
 //! (AltGr) types characters such as `@` on many keyboards.
 //!
+//! A `/` at the start of the field opens a menu of the selected row's commands (`crate::slash`):
+//! it filters as you type, ↑↓ choose a line, tab completes, enter runs, esc clears the field.
+//!
 //! ctrl+v pastes an image from the clipboard, and a pasted or dragged image path attaches that
 //! file (`crate::attach`). Each image shows in the text as its chip, `[Image #1]`, and Backspace
 //! after a chip removes the chip and its image.
@@ -23,6 +26,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use crate::request::gate;
+use crate::slash::{self, Cmd};
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
@@ -36,6 +40,9 @@ const MUTED: Color = Color::Indexed(247);
 
 /// The most rows that the reply strip takes.
 pub const STRIP_MAX: u16 = 8;
+
+/// The most commands that the `/` menu shows at once.
+pub const MENU_MAX: usize = 8;
 
 /// The single keys that went away from the session list, and the request that does the same now.
 /// For one release, the key types its letter and the field shows this note.
@@ -152,6 +159,10 @@ pub struct InputBar {
     history: Vec<String>,
     recall: Option<usize>,
     pub images: Images,
+    /// The kind of the selected sidebar row: the `/` menu lists its commands.
+    pub kind: slash::Kind,
+    /// The selected line of the `/` menu.
+    selected: usize,
 }
 
 fn ctrl(key: &KeyEvent) -> bool {
@@ -166,6 +177,45 @@ impl InputBar {
     /// The field takes an authenticator code, so it hides the digits.
     pub fn code(&self) -> bool {
         self.waiting.as_ref().is_some_and(|w| w.ask == gate::Ask::Code)
+    }
+
+    /// The commands of the open `/` menu; empty when the menu is closed. It is open in typing focus
+    /// while the text is `/` and one word, and no confirmation waits.
+    pub fn menu(&self) -> Vec<Cmd> {
+        let text = self.text.text();
+        if self.focus != Focus::Typing || self.waiting.is_some() || !text.starts_with('/') || text.contains(char::is_whitespace) {
+            return Vec::new();
+        }
+        slash::matches(self.kind, &text)
+    }
+
+    /// The selected line of the open menu.
+    pub fn menu_selected(&self) -> usize {
+        self.selected.min(self.menu().len().saturating_sub(1))
+    }
+
+    /// A key while the `/` menu is open: ↑↓ choose, tab completes, enter runs or completes. None
+    /// for any other key.
+    fn menu_key(&mut self, key: &KeyEvent) -> Option<Key> {
+        let menu = self.menu();
+        if menu.is_empty() {
+            return None;
+        }
+        let at = self.menu_selected();
+        let cmd = menu[at];
+        match key.code {
+            KeyCode::Up => self.selected = at.checked_sub(1).unwrap_or(menu.len() - 1),
+            KeyCode::Down => self.selected = (at + 1) % menu.len(),
+            KeyCode::Tab => self.text = TextBox::of(&format!("/{} ", cmd.name)),
+            // A command that takes arguments completes first; the next enter sends it.
+            KeyCode::Enter if !cmd.args.is_empty() => self.text = TextBox::of(&format!("/{} ", cmd.name)),
+            KeyCode::Enter => {
+                self.text = TextBox::of(&format!("/{}", cmd.name));
+                return Some(self.submit());
+            }
+            _ => return None,
+        }
+        Some(Key::None)
     }
 
     /// Shows a reply: the strip opens, and its choices can be picked by number.
@@ -264,6 +314,7 @@ impl InputBar {
     /// Text pasted into the field, on one line. A pasted or dragged image path attaches the image.
     pub fn paste(&mut self, pasted: &str) {
         self.focus = Focus::Typing;
+        self.selected = 0;
         if !self.code()
             && let Some(path) = attach::pasted_path(pasted)
         {
@@ -367,7 +418,18 @@ impl InputBar {
     pub fn on_key(&mut self, key: KeyEvent, list: bool) -> Key {
         self.note = None;
         match self.focus {
-            Focus::Typing => self.typing_key(key),
+            Focus::Typing => {
+                if let Some(k) = self.menu_key(&key) {
+                    return k;
+                }
+                let before = self.text.chars.clone();
+                let k = self.typing_key(key);
+                // A typed or deleted letter filters the menu again from its first line.
+                if self.text.chars != before {
+                    self.selected = 0;
+                }
+                k
+            }
             Focus::Window => self.window_key(key, list),
         }
     }
@@ -489,11 +551,14 @@ impl InputBar {
 
     /// The footer keys for the field's focus.
     pub fn keys(&self, list: bool) -> Vec<(&'static str, &'static str)> {
+        if !self.menu().is_empty() {
+            return vec![("↑↓", "choose"), ("tab", "complete"), ("enter", "run"), ("esc", "clear")];
+        }
         match (self.focus, list) {
             (Focus::Typing, true) => {
-                vec![("enter", "send"), ("↑↓", "session"), ("pgup/pgdn", "scroll"), ("ctrl+b", "sidebar"), ("ctrl+v", "image"), ("esc", "keys")]
+                vec![("enter", "send"), ("/", "commands"), ("↑↓", "session"), ("pgup/pgdn", "scroll"), ("ctrl+b", "sidebar"), ("ctrl+v", "image"), ("esc", "keys")]
             }
-            (Focus::Typing, false) => vec![("enter", "send"), ("↑↓", "move"), ("ctrl+p/n", "earlier"), ("ctrl+v", "image"), ("esc", "keys"), ("← on empty", "back")],
+            (Focus::Typing, false) => vec![("enter", "send"), ("/", "commands"), ("↑↓", "move"), ("ctrl+p/n", "earlier"), ("ctrl+v", "image"), ("esc", "keys"), ("← on empty", "back")],
             (Focus::Window, true) => {
                 vec![("↑↓", "select"), ("enter", "open"), ("i", "details"), ("o", "reply"), ("y", "copy"), ("x", "stop"), ("r", "answer"), ("t", "message"), (":", "write"), ("q", "quit")]
             }
@@ -525,6 +590,50 @@ pub fn draw_field(f: &mut Frame, area: Rect, bar: &InputBar, label: &str) {
         spans.push(Span::styled(format!("   {note}"), Style::new().fg(Color::Yellow)));
     }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// The rows that the open `/` menu needs, with its border; 0 when it is closed.
+pub fn menu_height(bar: &InputBar) -> u16 {
+    match bar.menu().len() {
+        0 => 0,
+        n => n.min(MENU_MAX) as u16 + 2,
+    }
+}
+
+/// The open `/` menu: one command a row, `/name args   summary`, the selected row on a
+/// background. It scrolls so that the selected row shows.
+pub fn draw_menu(f: &mut Frame, area: Rect, bar: &InputBar) {
+    let menu = bar.menu();
+    if menu.is_empty() {
+        return;
+    }
+    let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(Color::Indexed(240)));
+    let inner = block.inner(area);
+    let rows = (inner.height as usize).clamp(1, MENU_MAX);
+    let selected = bar.menu_selected();
+    let first = (selected + 1).saturating_sub(rows);
+    // The summaries of the rows in view start in one column, after at most half of the width.
+    let head = |c: &Cmd| c.name.chars().count() + 1 + if c.args.is_empty() { 0 } else { c.args.chars().count() + 1 };
+    let column = menu.iter().skip(first).take(rows).map(head).max().unwrap_or(0).min(inner.width as usize / 2);
+    let lines: Vec<Line> = menu
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(rows)
+        .map(|(i, c)| {
+            let mut spans = vec![Span::raw(" "), Span::styled(format!("/{}", c.name), Style::new().add_modifier(Modifier::BOLD))];
+            if !c.args.is_empty() {
+                spans.push(Span::styled(format!(" {}", c.args), Style::new().fg(MUTED)));
+            }
+            let pad = column.saturating_sub(head(c)) + 3;
+            spans.push(Span::raw(" ".repeat(pad)));
+            spans.push(Span::styled(c.summary, Style::new().fg(MUTED)));
+            let line = Line::from(spans);
+            if i == selected { line.style(Style::new().bg(Color::Indexed(236))) } else { line }
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines).block(block), area);
+    crate::ui::scrollbar(f, area, menu.len(), first, rows);
 }
 
 /// The lines of the reply strip: the last request and jazari's reply, with numbered choices.
@@ -770,6 +879,73 @@ mod tests {
         typed(&mut b, "12a3456");
         assert_eq!(b.text.text(), "123456");
         assert_eq!(b.on_key(key(KeyCode::Enter), true), Key::Code("r1".into(), "123456".into()));
+    }
+
+    #[test]
+    fn slash_opens_the_menu_and_enter_sends_the_chosen_command() {
+        let mut b = InputBar::default();
+        assert!(b.menu().is_empty());
+        typed(&mut b, "/");
+        assert_eq!(b.menu(), slash::commands(slash::Kind::Watch), "a bare slash lists every command");
+        typed(&mut b, "se");
+        let names: Vec<&str> = b.menu().iter().map(|c| c.name).collect();
+        assert_eq!(&names[..2], ["sessions", "settings"], "{names:?}");
+        assert_eq!(b.on_key(key(KeyCode::Down), true), Key::None, "↓ moves in the menu, not the list");
+        assert_eq!(b.menu_selected(), 1);
+        assert_eq!(b.on_key(key(KeyCode::Enter), true), Key::Send("/settings".into()));
+        assert!(b.is_empty());
+        // ↑ on the first line wraps to the last, and a typed letter goes back to the first.
+        typed(&mut b, "/se");
+        b.on_key(key(KeyCode::Up), true);
+        assert_eq!(b.menu_selected(), b.menu().len() - 1);
+        typed(&mut b, "t");
+        assert_eq!(b.menu_selected(), 0);
+        // The selected name is sent whole, and the row kind picks the commands.
+        let mut b = InputBar { kind: slash::Kind::Session, ..Default::default() };
+        typed(&mut b, "/de");
+        assert_eq!(b.on_key(key(KeyCode::Enter), true), Key::Send("/details".into()));
+        typed(&mut b, "/sy");
+        assert!(b.menu().is_empty(), "a session has no /system");
+    }
+
+    #[test]
+    fn a_command_with_args_completes_first_and_tab_completes() {
+        let mut b = InputBar::default();
+        typed(&mut b, "/so");
+        assert_eq!(b.menu()[0].name, "sort");
+        assert_eq!(b.on_key(key(KeyCode::Enter), true), Key::None);
+        assert_eq!(b.text.text(), "/sort ");
+        assert!(b.menu().is_empty(), "the menu closes after the name");
+        typed(&mut b, "tokens");
+        assert_eq!(b.on_key(key(KeyCode::Enter), true), Key::Send("/sort tokens".into()));
+        typed(&mut b, "/sy");
+        assert_eq!(b.on_key(key(KeyCode::Tab), true), Key::None);
+        assert_eq!(b.text.text(), "/system ");
+        // Esc clears the field.
+        b.on_key(key(KeyCode::Esc), true);
+        assert!(b.is_empty() && b.focus == Focus::Typing);
+        typed(&mut b, "/zzz");
+        assert!(b.menu().is_empty() && menu_height(&b) == 0, "no match: no menu");
+    }
+
+    #[test]
+    fn the_menu_stays_closed_while_a_confirmation_waits_and_draws_its_rows() {
+        let mut b = InputBar::default();
+        b.confirm("r1".into(), gate::Ask::Button);
+        typed(&mut b, "/");
+        assert!(b.menu().is_empty());
+        let mut b = InputBar { kind: slash::Kind::Build, ..Default::default() };
+        typed(&mut b, "/");
+        assert_eq!(menu_height(&b), MENU_MAX as u16 + 2);
+        for _ in 0..10 {
+            b.on_key(key(KeyCode::Down), true);
+        }
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 12)).unwrap();
+        term.draw(|f| draw_menu(f, f.area(), &b)).unwrap();
+        let screen: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        let selected = b.menu()[10];
+        assert!(screen.contains(&format!("/{}", selected.name)), "the selected line shows after a scroll");
+        assert!(!screen.contains(&format!("/{} ", b.menu()[0].name)), "the first line scrolled away");
     }
 
     #[test]

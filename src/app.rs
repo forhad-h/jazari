@@ -14,6 +14,7 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 mod requests;
 mod rows;
+mod slash_run;
 pub(crate) mod workers;
 
 /// Marks sessions whose Claude Code process is gone (crash, closed terminal) as ended. A jazari
@@ -294,6 +295,11 @@ pub struct App {
     pub attention: crate::attention::Mode,
     /// The terminal changes that show that something waits: the tint and the window title.
     signals: crate::attention::Signals,
+    /// The cards of `/` commands run on each session, by session id, oldest first.
+    pub cards: HashMap<String, Vec<crate::cards::Card>>,
+    /// The waiting prompt that the user closed with esc, as (session, when it opened), so that it
+    /// does not dock again until another prompt comes.
+    answer_dismissed: Option<(String, f64)>,
 }
 
 /// A message being typed to one session.
@@ -926,6 +932,8 @@ impl App {
             sidebar_area: std::cell::Cell::new(ratatui::layout::Rect::default()),
             attention: crate::attention::Mode::default(),
             signals: crate::attention::Signals::default(),
+            cards: HashMap::new(),
+            answer_dismissed: None,
         }
     }
 
@@ -1728,7 +1736,9 @@ impl App {
         let Some(v) = self.answer_view.as_mut() else { return };
         match v.on_key(code) {
             crate::answer_view::Key::Stay => {}
-            crate::answer_view::Key::Close => self.answer_view = None,
+            crate::answer_view::Key::Close => {
+                self.answer_dismissed = self.answer_view.take().map(|v| (v.session, v.req.opened));
+            }
             crate::answer_view::Key::Send(answer) => {
                 let v = self.answer_view.take().unwrap();
                 let confirm = !matches!(answer, crate::answer::Answer::Deny);
@@ -1953,6 +1963,10 @@ impl App {
             self.on_compose_key(key);
             return Action::None;
         }
+        // alt+↑↓ and ctrl+b still move between rows while a question is docked.
+        if self.answer_view.is_some() && self.view == View::Session && self.nav_key(key) {
+            return Action::None;
+        }
         if self.answer_view.is_some() {
             self.on_answer_key(key.code);
             return Action::None;
@@ -1986,6 +2000,7 @@ impl App {
             return Action::None;
         }
         let list = self.view == View::List;
+        self.bar.kind = self.slash_kind();
         let k = self.bar.on_key(key, list);
         self.on_bar_key(k)
     }
@@ -2409,6 +2424,7 @@ pub fn run() -> anyhow::Result<()> {
             }
             app.tick = app.tick.wrapping_add(1);
             app.poll_answers();
+            app.dock_answer();
             app.poll_unconfirmed();
             if let Some(c) = app.compose.as_mut() {
                 c.poll();

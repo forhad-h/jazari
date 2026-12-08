@@ -3,6 +3,18 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- Type `/` for a menu of the selected row's commands, as in Claude Code: it filters as you type, tab completes, enter runs
+- `/info`, `/system` and `/sessions` put a card into the conversation
+- A session's last reply is marked when it stops: needs you (amber), done (green), stopped (red), work goes on (cyan)
+- The background work that still runs shows under the last reply
+- A working session's conversation ends with a spinner line: what it does now and for how long
+- A waiting question or permission prompt docks over the input field; number keys pick an option
+- `(Recommended)` options show in green
+- On jazari watch and jazari build, the chat reads every session; on a session's row, text goes to that session only
+- `/attention tint|frame|off` changes how a wait shows
+
 ## 1.2.2 - 2026-12-08
 
 - The dashboard has a sidebar: jazari watch, your sessions, jazari build and its products
