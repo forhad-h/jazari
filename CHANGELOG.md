@@ -3,7 +3,7 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## Unreleased
+## 1.2.3 - 2026-12-08
 
 - Type `/` for a menu of the selected row's commands, as in Claude Code: it filters as you type, tab completes, enter runs
 - `/info`, `/system` and `/sessions` put a card into the conversation
