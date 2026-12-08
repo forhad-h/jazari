@@ -669,6 +669,35 @@ pub fn last_delivered(store: &Store, peer: &str, thread: &str) -> anyhow::Result
     )?)
 }
 
+/// The kinds of build event that keep the id of a question of jazari's chat in `data.question`
+/// (`q` and the time in milliseconds) and what it proposed: the chat's own look at a stuck task,
+/// and each proposal that the chat made to the founder.
+pub const CHAT_QUESTION_KINDS: [&str; 2] = [crate::control::notes::DIAGNOSIS, "control.propose"];
+
+/// The build events of the chat question `id`, oldest first.
+pub fn chat_question(store: &Store, id: &str) -> anyhow::Result<Vec<crate::jazari::feed::Event>> {
+    let mut st = store.conn().prepare("SELECT id, at, kind, product, task, detail, data FROM build_events WHERE kind IN (?1, ?2) AND json_extract(data, '$.question') = ?3 ORDER BY id")?;
+    let rows = st.query_map(params![CHAT_QUESTION_KINDS[0], CHAT_QUESTION_KINDS[1], id], event_row)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The newest chat question about `task`: its id and the time of its newest event.
+pub fn last_chat_question(store: &Store, task: i64) -> anyhow::Result<Option<(String, f64)>> {
+    Ok(store
+        .conn()
+        .query_row(
+            "SELECT json_extract(data, '$.question'), at FROM build_events WHERE kind IN (?1, ?2) AND task = ?3 AND json_type(data, '$.question') = 'text' ORDER BY id DESC LIMIT 1",
+            params![CHAT_QUESTION_KINDS[0], CHAT_QUESTION_KINDS[1], task],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
+fn event_row(r: &rusqlite::Row) -> rusqlite::Result<crate::jazari::feed::Event> {
+    let data: String = r.get(6)?;
+    Ok(crate::jazari::feed::Event { id: r.get(0)?, at: r.get(1)?, kind: r.get(2)?, product: r.get(3)?, task: r.get(4)?, detail: r.get(5)?, data: serde_json::from_str(&data).unwrap_or(serde_json::Value::Null) })
+}
+
 /// How many instructions (tier 1 and 2) `peer` sent since `since`. A refused one is not counted.
 pub fn sent_by(store: &Store, peer: &str, since: f64) -> anyhow::Result<i64> {
     count(store, &format!("channel = '{SESSION}' AND direction = 'in' AND tier >= 1 AND peer = ?1 AND received >= ?2 AND status != 'ignored'"), params![peer, since])

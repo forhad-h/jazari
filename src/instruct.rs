@@ -268,6 +268,9 @@ pub struct Request<'a> {
     pub context: Option<&'a str>,
     /// What the task asks, for the dialog and the card, such as "deploy: staging".
     pub detail: Option<&'a str>,
+    /// The id of the chat question (`--question q…`) that a short answer answers. Only an answer
+    /// takes one; see [`short_answer`].
+    pub question: Option<&'a str>,
 }
 
 /// What came of an instruction.
@@ -325,6 +328,11 @@ pub fn check(store: &Store, env: &Env, req: &Request) -> anyhow::Result<Outcome>
         },
         _ => req.text.to_string(),
     };
+    // The question is part of the stored text, so "yes" to two questions is not a repeat.
+    let text = match req.question {
+        Some(q) => format!("{text} --question {}", q.trim()),
+        None => text,
+    };
     let message = ledger::session_message(
         store,
         &SessionIncoming { direction: "in", peer: &id, thread: &thread, tier, proof: "none", kind: req.action.kind(), product: req.product, task: req.action.task(), text: &text, expires: None, reply_to: None },
@@ -363,11 +371,27 @@ pub fn check(store: &Store, env: &Env, req: &Request) -> anyhow::Result<Outcome>
         halt(store, &id, &thread, &why, now)?;
         return refuse(&format!("Too many instructions: {why}. {thread} is halted for an hour."));
     }
+    // A short answer names the chat question that it answers, and that question offered it.
+    let short = match (req.question, &req.action) {
+        (None, _) => None,
+        (Some(q), Action::Answer { task, overrides: false }) => {
+            let answer = answer_of(req.text, *task);
+            match short_answer(store, *task, q, answer)? {
+                Ok(s) => Some(ShortQuote { answer, question: q.trim(), asked: s.asked }),
+                Err(why) => return refuse(&why),
+            }
+        }
+        (Some(_), _) => return refuse("--question goes only with `jazari build answer` and a short answer: yes, no, an option's number or its label."),
+    };
     let quote = match (req.quote, tier) {
-        (Some(q), _) => match quote_check(store, env, &id, &link, &thread, q, now)? {
+        (Some(q), _) => match quote_check(store, env, &id, &link, &thread, q, short.as_ref(), now)? {
             Ok(p) => Some((q.trim().to_string(), p)),
+            Err(why) if short.is_none() && matches!(req.action, Action::Answer { .. }) && why.starts_with("A quote needs") => {
+                return refuse(&format!("{why} A short answer (yes, no, an option's number or its label) also needs --question with the id of the question that it answers."));
+            }
             Err(why) => return refuse(&why),
         },
+        (None, 1) if short.is_some() => return refuse("A short answer needs your words too. Add --quote with the answer as you typed it, such as --quote \"yes\"."),
         (None, 1) => return refuse("An instruction needs your own words. Add --quote with at least 3 words from your last prompt."),
         (None, _) => None,
     };
@@ -382,6 +406,152 @@ pub fn check(store: &Store, env: &Env, req: &Request) -> anyhow::Result<Outcome>
         Outcome::Go { message, proof, .. } => Outcome::Go { message, proof, words: quote.map(|(w, _)| w), context: req.context.map(str::to_string) },
         other => other,
     })
+}
+
+// ---------- short answers to the chat's questions ----------
+
+/// What a short answer to a question of jazari's chat means, once [`short_answer`] checked it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Short {
+    /// The offered option with this number and stored label. It goes to the task as a pick in the
+    /// dashboard does: the worker reads "the founder chose option N", not the founder's words.
+    Pick { number: usize, label: String },
+    /// Yes to the answer that the chat proposed, when no option of the question holds it: the
+    /// proposal's text goes to the task, as jazari's words that the founder accepted.
+    Proposal(String),
+    /// No to the answer that the chat proposed: nothing goes to the task, which keeps waiting.
+    Decline,
+}
+
+/// A short answer that [`short_answer`] accepted.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShortAnswer {
+    pub means: Short,
+    /// When the chat asked the question. The founder's words must come after it.
+    pub asked: f64,
+}
+
+/// A short answer as the quote check needs it.
+struct ShortQuote<'a> {
+    answer: &'a str,
+    question: &'a str,
+    asked: f64,
+}
+
+/// The answer in an answer's text `/answer <task> <answer>`.
+fn answer_of(text: &str, task: i64) -> &str {
+    text.trim().strip_prefix(&format!("/answer {task}")).unwrap_or(text).trim()
+}
+
+/// A text's words, in lower case, without the punctuation around them.
+fn words(text: &str) -> Vec<String> {
+    text.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase()).filter(|w| !w.is_empty()).collect()
+}
+
+/// Whether `hay` holds the words of `needle` in a row.
+fn holds(hay: &[String], needle: &[String]) -> bool {
+    !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Checks a short answer (yes, no, an option's number or its label) to the chat question `id`
+/// about `task`, and says what it means. The question must exist, be about this task, and still
+/// be the task's question: the task still waits on it, and the chat asked nothing newer about
+/// the task. The answer must be one that the question offered: yes or no only to a proposed
+/// answer, and a number or a label only of an option of the task's question. The error says what
+/// to do. A task that waits for an approval takes no short answer: only the founder approves.
+pub fn short_answer(store: &Store, task: i64, id: &str, answer: &str) -> anyhow::Result<Result<ShortAnswer, String>> {
+    const AGAIN: &str = "Ask the founder again.";
+    let id = id.trim();
+    if id.len() < 2 || !id.starts_with('q') || !id[1..].chars().all(|c| c.is_ascii_digit()) {
+        return Ok(Err(format!("\"{id}\" is not a question id. A question id looks like q1796717254607.")));
+    }
+    let Some(t) = store.task(task)? else { return Ok(Err(format!("there is no task #{task}."))) };
+    let events = ledger::chat_question(store, id)?;
+    if events.is_empty() {
+        return Ok(Err(format!("jazari asked no question {id}. `jazari build events --format json` shows the id of each question as `question`.")));
+    }
+    let mine: Vec<&crate::jazari::feed::Event> = events.iter().filter(|e| e.task == Some(task)).collect();
+    let Some(asked) = mine.iter().map(|e| e.at).reduce(f64::max) else {
+        let about = events.iter().find_map(|e| e.task).map(|n| format!(" (it is about task #{n})")).unwrap_or_default();
+        return Ok(Err(format!("{id} is not a question about task #{task}{about}. {AGAIN}")));
+    };
+    if t.status != "blocked" {
+        let why = match store.last_answer(task)? {
+            Some(a) => format!("it was answered at {} {}", clock(a.at), a.place()),
+            None => format!("the task is {} now", t.status),
+        };
+        return Ok(Err(format!("{id} is no longer the question of task #{task} ({why}). {AGAIN}")));
+    }
+    if t.approval.is_some() {
+        return Ok(Err(format!("task #{task} waits for an approval, which takes no short answer. Only the founder approves it, with their own step: `jazari build approve {task}` asks for it.")));
+    }
+    let Some(stored) = t.question.as_deref() else { return Ok(Err(format!("task #{task} asks nothing now. {AGAIN}"))) };
+    if asked < t.updated {
+        return Ok(Err(format!("{id} is no longer the question of task #{task} (the task asked again at {}). {AGAIN}", clock(t.updated))));
+    }
+    if let Some((last, at)) = ledger::last_chat_question(store, task)?.filter(|(last, _)| last != id) {
+        return Ok(Err(format!("{id} is no longer the question of task #{task} (jazari asked {last} at {}). {AGAIN}", clock(at))));
+    }
+    let q = crate::jazari::asks::Question::parse(stored);
+    let proposal = proposal_of(&mine, task);
+    let plain = |label: &str| {
+        let l = label.trim().to_lowercase();
+        l.strip_suffix("(recommended)").unwrap_or(&l).trim().to_string()
+    };
+    let offered = {
+        let options: Vec<String> = q.choices.iter().enumerate().map(|(i, c)| format!("{}. {}", i + 1, c.label.trim())).collect();
+        let options = if options.is_empty() { "It offers no options".to_string() } else { format!("Its options: {}", options.join(", ")) };
+        let yes = if proposal.is_some() { "; yes or no answers jazari's proposed answer" } else { "" };
+        format!("{options}{yes}. Anything else is the founder's own words: send it without --question, with --quote holding at least {QUOTE_WORDS} of them.")
+    };
+    let given = answer.trim().trim_end_matches(['.', '!']).trim().to_lowercase();
+    let means = match given.as_str() {
+        "yes" | "y" | "no" | "n" => {
+            let Some(text) = proposal else { return Ok(Err(format!("{id} proposed no answer for task #{task}, so yes or no doesn't answer it. {offered}"))) };
+            if given.starts_with('n') {
+                Short::Decline
+            } else {
+                // The diagnosis put its proposal into the question as the recommended option
+                // (`control::diagnose::fold`): yes picks that option, as the dashboard's yes does.
+                let lower = text.to_lowercase();
+                let held = q.recommend.as_ref().and_then(|(rec, _)| {
+                    let i = q.choices.iter().position(|c| c.label == *rec)?;
+                    let r = rec.to_lowercase();
+                    (rec == crate::control::diagnose::PROPOSED || lower.starts_with(&r) || lower.contains(&format!("\"{r}\""))).then_some(i)
+                });
+                match held {
+                    Some(i) => Short::Pick { number: i + 1, label: q.choices[i].label.clone() },
+                    None => Short::Proposal(text),
+                }
+            }
+        }
+        _ => {
+            let number = given.strip_prefix("option ").unwrap_or(&given).trim().parse::<usize>().ok();
+            let i = match number {
+                Some(n) if (1..=q.choices.len()).contains(&n) => n - 1,
+                Some(n) => return Ok(Err(format!("{id} offers no option {n}. {offered}"))),
+                None => match q.choices.iter().position(|c| plain(&c.label) == plain(&given)) {
+                    Some(i) => i,
+                    None => return Ok(Err(format!("\"{}\" is not an option of {id}. {offered}", answer.trim()))),
+                },
+            };
+            Short::Pick { number: i + 1, label: q.choices[i].label.clone() }
+        }
+    };
+    Ok(Ok(ShortAnswer { means, asked }))
+}
+
+/// The answer that a chat question proposed for `task`: a proposal of the `answer` action with
+/// this task, on its own or in the asks of a diagnosis.
+fn proposal_of(events: &[&crate::jazari::feed::Event], task: i64) -> Option<String> {
+    let of_task = |v: &serde_json::Value| v.as_i64().or_else(|| v.as_str().and_then(|t| t.trim().trim_start_matches('#').parse().ok())) == Some(task);
+    let text = |k: &serde_json::Value| (k["action"] == "answer" && of_task(&k["args"]["task"])).then(|| k["args"]["text"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" "));
+    events
+        .iter()
+        .rev()
+        .flat_map(|e| if e.kind == crate::control::notes::DIAGNOSIS { e.data["asks"].as_array().cloned().unwrap_or_default() } else { vec![e.data.clone()] })
+        .filter_map(|k| text(&k))
+        .find(|t| !t.is_empty())
 }
 
 fn go(message: Option<i64>, proof: &str) -> Outcome {
@@ -516,16 +686,31 @@ pub fn to_sessions(store: &Store, thread: &str, kind: &str, task: Option<i64>, t
 
 /// Checks a quote against the session's typed prompts. Returns the proof `quote:<uuid>`, or why
 /// the quote does not count.
-fn quote_check(store: &Store, env: &Env, session: &str, link: &ledger::Link, thread: &str, quote: &str, now: f64) -> anyhow::Result<Result<String, String>> {
+///
+/// The quote of a short answer may be one word, but it must hold the answer, and the prompt must
+/// hold the quote as whole words ("yes" is not in "yesterday") and be newer than the question.
+#[allow(clippy::too_many_arguments)]
+fn quote_check(store: &Store, env: &Env, session: &str, link: &ledger::Link, thread: &str, quote: &str, short: Option<&ShortQuote>, now: f64) -> anyhow::Result<Result<String, String>> {
     let norm = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
     let q = norm(quote);
-    if q.split(' ').filter(|w| !w.is_empty()).count() < QUOTE_WORDS {
-        return Ok(Err(format!("A quote needs at least {QUOTE_WORDS} of your words.")));
+    match short {
+        None if q.split(' ').filter(|w| !w.is_empty()).count() < QUOTE_WORDS => return Ok(Err(format!("A quote needs at least {QUOTE_WORDS} of your words."))),
+        Some(s) if words(s.answer).is_empty() || !holds(&words(quote), &words(s.answer)) => {
+            return Ok(Err(format!("The quote must hold the short answer \"{}\" as you typed it.", s.answer.trim())));
+        }
+        _ => {}
     }
     let prompts = (env.prompts)(session);
-    let Some(p) = prompts.iter().rev().find(|p| norm(&p.text).contains(&q)) else {
+    let found = |p: &&TypedPrompt| match short {
+        None => norm(&p.text).contains(&q),
+        Some(_) => holds(&words(&p.text), &words(quote)),
+    };
+    let Some(p) = prompts.iter().rev().find(found) else {
         return Ok(Err("Those words are not in a prompt that you typed in this session.".into()));
     };
+    if let Some(s) = short.filter(|s| p.at <= s.asked) {
+        return Ok(Err(format!("Those words are from a prompt typed before jazari asked {}. Ask the founder again.", s.question)));
+    }
     if now - p.at > PROMPT_SECS {
         return Ok(Err("Those words are from a prompt older than 30 minutes. Type the instruction again.".into()));
     }
@@ -1288,7 +1473,7 @@ mod tests {
 
     fn req(action: Action, text: &str, quote: Option<&'static str>) -> Request<'static> {
         let text: &'static str = Box::leak(text.to_string().into_boxed_str());
-        Request { action, product: Some("shop"), text, quote, context: None, detail: None }
+        Request { action, product: Some("shop"), text, quote, context: None, detail: None, question: None }
     }
 
     fn note(text: &str, quote: &'static str) -> Request<'static> {
@@ -1387,6 +1572,144 @@ mod tests {
         assert!(reason(&check(&s, &m.env(), &r).unwrap()).contains("older than the builder's last message"));
         m.typed("u2", 5.0, "go with option one please");
         assert!(matches!(check(&s, &m.env(), &r).unwrap(), Outcome::Go { .. }), "a newer prompt answers");
+    }
+
+    /// The id of the chat question in the short-answer tests.
+    const QID: &str = "q1796599880000";
+    const QUESTION: &str = "Task #1 failed 3 times. How should the team go on?\n1. Smaller steps: split the brief\n2. Try again: run it as it is\nRecommended: Smaller steps";
+
+    /// The chat's question `id` about `task` at `at`, with its proposed answer.
+    fn chat_asks(s: &Store, task: i64, id: &str, proposal: Option<&str>, at: f64) {
+        let asks: Vec<serde_json::Value> = proposal.map(|p| serde_json::json!({"question": "Answer it?", "action": "answer", "args": {"task": task.to_string(), "text": p}})).into_iter().collect();
+        let data = serde_json::json!({"question": id, "cause": ["It ran out of turns."], "asks": asks});
+        crate::jazari::feed::add(s, crate::control::notes::DIAGNOSIS, Some("shop"), Some(task), "#1 blocked", &data, at).unwrap();
+    }
+
+    /// A linked store whose task #1 waits on [`QUESTION`] since 5 minutes, and the chat's
+    /// question [`QID`] about it from 2 minutes ago.
+    fn asking(m: &Machine, proposal: Option<&str>) -> Store {
+        let s = linked(m);
+        s.add_product("shop", "/r", 0.0).unwrap();
+        let t = s.add_task(&crate::jazari::store::NewTask { product: "shop", role: "engineer", title: "Add the logout", ..Default::default() }, 0.0).unwrap();
+        assert_eq!(t, 1);
+        s.wait_for_founder(t, Some(QUESTION), None, NOW - 300.0).unwrap();
+        chat_asks(&s, t, QID, proposal, NOW - 120.0);
+        s
+    }
+
+    fn short(answer: &str, quote: &'static str, question: &'static str) -> Request<'static> {
+        Request { question: Some(question), ..req(Action::Answer { task: 1, overrides: false }, &format!("/answer 1 {answer}"), Some(quote)) }
+    }
+
+    fn means(s: &Store, id: &str, answer: &str) -> Result<Short, String> {
+        short_answer(s, 1, id, answer).unwrap().map(|a| a.means)
+    }
+
+    #[test]
+    fn yes_or_no_answers_the_chat_s_proposal() {
+        let m = Machine::new();
+        let s = asking(&m, Some("Use one small first step: only the target check, with tests."));
+        m.typed("u1", 30.0, "Yes.");
+        let Outcome::Go { message: Some(id), proof, .. } = check(&s, &m.env(), &short("yes", "yes", QID)).unwrap() else { panic!() };
+        assert_eq!(proof, "quote:u1");
+        assert_eq!(ledger::message(&s, id).unwrap().unwrap().text, format!("/answer 1 yes --question {QID}"), "the ledger names the question");
+        assert_eq!(means(&s, QID, "yes"), Ok(Short::Proposal("Use one small first step: only the target check, with tests.".into())));
+        assert_eq!(means(&s, QID, "No"), Ok(Short::Decline));
+        // A proposal that the diagnosis folded into the recommended option picks that option.
+        let s = asking(&m, Some("Smaller steps: only the target check first."));
+        assert_eq!(means(&s, QID, "y"), Ok(Short::Pick { number: 1, label: "Smaller steps".into() }));
+        // A question that proposed nothing takes no yes or no.
+        let s = asking(&m, None);
+        let why = means(&s, QID, "yes").unwrap_err();
+        assert!(why.contains("proposed no answer") && why.contains("1. Smaller steps, 2. Try again"), "{why}");
+    }
+
+    #[test]
+    fn a_number_or_a_label_picks_an_offered_option() {
+        let m = Machine::new();
+        let s = asking(&m, None);
+        assert_eq!(means(&s, QID, "2"), Ok(Short::Pick { number: 2, label: "Try again".into() }));
+        assert_eq!(means(&s, QID, "option 1"), Ok(Short::Pick { number: 1, label: "Smaller steps".into() }));
+        assert_eq!(means(&s, QID, "smaller STEPS (Recommended)"), Ok(Short::Pick { number: 1, label: "Smaller steps".into() }));
+        m.typed("u1", 30.0, "let's do 2");
+        assert!(matches!(check(&s, &m.env(), &short("2", "2", QID)).unwrap(), Outcome::Go { .. }));
+        m.typed("u2", 20.0, "try again (Recommended) is fine");
+        assert!(matches!(check(&s, &m.env(), &short("Try again", "try again", QID)).unwrap(), Outcome::Go { .. }));
+        // A wrong number or another text is not an option.
+        assert!(means(&s, QID, "3").unwrap_err().contains("offers no option 3"));
+        assert!(means(&s, QID, "0").unwrap_err().contains("offers no option 0"));
+        let why = means(&s, QID, "Stripe").unwrap_err();
+        assert!(why.contains("\"Stripe\" is not an option") && why.contains("without --question"), "{why}");
+        m.typed("u3", 10.0, "go with 3");
+        assert!(reason(&check(&s, &m.env(), &short("3", "3", QID)).unwrap()).contains("offers no option 3"));
+    }
+
+    #[test]
+    fn a_stale_foreign_or_unknown_question_is_refused() {
+        let m = Machine::new();
+        let s = asking(&m, Some("Use one small first step."));
+        assert!(means(&s, "1796599880000", "yes").unwrap_err().contains("is not a question id"));
+        assert!(means(&s, "q42", "yes").unwrap_err().contains("jazari asked no question q42"));
+        // Another task's question.
+        s.add_task(&crate::jazari::store::NewTask { product: "shop", role: "engineer", title: "Other", ..Default::default() }, 0.0).unwrap();
+        s.wait_for_founder(2, Some(QUESTION), None, NOW - 300.0).unwrap();
+        chat_asks(&s, 2, "q1796599890000", Some("Try again."), NOW - 100.0);
+        let why = means(&s, "q1796599890000", "yes").unwrap_err();
+        assert!(why.contains("is not a question about task #1 (it is about task #2)") && why.ends_with("Ask the founder again."), "{why}");
+        // A newer question about the same task replaces it.
+        chat_asks(&s, 1, "q1796599940000", Some("Try again."), NOW - 60.0);
+        assert!(means(&s, QID, "yes").unwrap_err().contains(&format!("{QID} is no longer the question of task #1 (jazari asked q1796599940000 at")));
+        assert!(means(&s, "q1796599940000", "yes").is_ok());
+        // The task asked again after the chat's question.
+        s.wait_for_founder(1, Some(QUESTION), None, NOW - 30.0).unwrap();
+        assert!(means(&s, "q1796599940000", "yes").unwrap_err().contains("the task asked again at"));
+        // An answered task.
+        let s = asking(&m, Some("Use one small first step."));
+        crate::jazari::answer_task(&s, 1, "2", false).unwrap();
+        let why = means(&s, QID, "yes").unwrap_err();
+        assert!(why.starts_with(&format!("{QID} is no longer the question of task #1 (it was answered at")) && why.ends_with("Ask the founder again."), "{why}");
+        m.typed("u1", 10.0, "yes");
+        assert!(reason(&check(&s, &m.env(), &short("yes", "yes", QID)).unwrap()).contains("no longer the question"));
+    }
+
+    #[test]
+    fn a_short_answer_needs_the_question_and_the_founder_s_typed_answer() {
+        let m = Machine::new();
+        let s = asking(&m, Some("Use one small first step."));
+        m.typed("u1", 30.0, "yes");
+        // Without --question, a short answer is refused as before: a quote needs 3 words.
+        let why = reason(&check(&s, &m.env(), &req(Action::Answer { task: 1, overrides: false }, "/answer 1 yes", Some("yes"))).unwrap()).to_string();
+        assert!(why.contains("at least 3") && why.contains("--question"), "{why}");
+        // The quote must hold the answer, and a typed prompt must hold the quote as whole words.
+        assert!(reason(&check(&s, &m.env(), &short("2", "yes", QID)).unwrap()).contains("must hold the short answer \"2\""));
+        assert!(reason(&check(&s, &m.env(), &short("no", "no", QID)).unwrap()).contains("not in a prompt"));
+        m.prompts.borrow_mut().clear();
+        m.typed("u2", 30.0, "yesterday it failed");
+        assert!(reason(&check(&s, &m.env(), &short("yes", "yes", QID)).unwrap()).contains("not in a prompt"), "yes is not in yesterday");
+        let o = check(&s, &m.env(), &Request { quote: None, ..short("yes", "yes", QID) }).unwrap();
+        assert!(reason(&o).contains("needs your words too"), "{o:?}");
+        // A yes typed before jazari asked doesn't answer the question.
+        let s = asking(&m, Some("Use one small first step."));
+        chat_asks(&s, 1, "q1796599990000", Some("Try again."), NOW - 10.0);
+        m.typed("u3", 20.0, "yes");
+        assert!(reason(&check(&s, &m.env(), &short("yes", "yes", "q1796599990000")).unwrap()).contains("before jazari asked q1796599990000"));
+        // --question goes only with an answer, and never with an override.
+        m.typed("u4", 5.0, "stop task one now");
+        let stop = Request { question: Some(QID), ..req(Action::Stop { task: 1 }, "/cancel 1", Some("stop task one now")) };
+        assert!(reason(&check(&s, &m.env(), &stop).unwrap()).contains("--question goes only with"));
+    }
+
+    #[test]
+    fn an_approval_takes_no_short_answer_and_still_needs_the_founder_s_step() {
+        let m = Machine::new();
+        m.presence.set(false);
+        let s = asking(&m, Some("Use one small first step."));
+        s.wait_for_founder(1, None, Some("deploy: staging"), NOW - 60.0).unwrap();
+        m.typed("u1", 30.0, "yes");
+        assert!(reason(&check(&s, &m.env(), &short("yes", "yes", QID)).unwrap()).contains("waits for an approval"));
+        let approve = Request { question: Some(QID), ..req(Action::Approve { task: 1 }, "/approve 1", Some("yes")) };
+        assert!(reason(&check(&s, &m.env(), &approve).unwrap()).contains("--question goes only with"));
+        assert_eq!(reason(&check(&s, &m.env(), &req(Action::Approve { task: 1 }, "/approve 1", None)).unwrap()), NO_SECOND_FACTOR);
     }
 
     #[test]

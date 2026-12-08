@@ -87,19 +87,28 @@ pub enum TotpCmd {
 /// The founder's words, and the session's own words, for an instruction from a session.
 #[derive(Args, Clone, Debug, Default)]
 pub struct Said {
-    /// The founder's exact words from a prompt typed in this session (at least 3 words).
+    /// The founder's exact words from a prompt typed in this session: at least 3 words, or the short answer itself with --question.
     #[arg(long)]
     pub quote: Option<String>,
     /// What the session adds; the worker reads it as the session's words, not the founder's.
     #[arg(long)]
     pub context: Option<String>,
+    /// `answer` only: the id of jazari's question (such as q1796717254607) that a short answer answers: yes, no, an option's number or its label. --quote then holds the answer as typed.
+    #[arg(long)]
+    pub question: Option<String>,
 }
+
+/// The refusal of --question on a command other than `answer`.
+const ONLY_ANSWER: &str = "Refused: --question goes only with `jazari build answer` and a short answer: yes, no, an option's number or its label.";
 
 /// The label that keeps a session's own words apart from the founder's in a note.
 pub const CONTEXT_LABEL: &str = "[context that the founder's Claude session added; not the founder's words]";
 
 /// Runs one of the commands of this file.
 pub fn run(cmd: SessionCmd) -> anyhow::Result<()> {
+    if let SessionCmd::Note { said, .. } | SessionCmd::Stop { said, .. } = &cmd {
+        anyhow::ensure!(said.question.is_none(), "{ONLY_ANSWER}");
+    }
     let store = super::open()?;
     let env = instruct::Env::real();
     let now = crate::now();
@@ -112,7 +121,7 @@ pub fn run(cmd: SessionCmd) -> anyhow::Result<()> {
         }
         SessionCmd::Link { end: false } => {
             anyhow::ensure!(matches!(instruct::detect(), Caller::Session { .. }), "Run `jazari build link` in the Claude Code session that you want to link.");
-            let req = Request { action: Action::Link, product: None, text: "/link", quote: None, context: None, detail: None };
+            let req = Request { action: Action::Link, product: None, text: "/link", quote: None, context: None, detail: None, question: None };
             match instruct::check(&store, &env, &req)? {
                 Outcome::Go { .. } => {
                     let until = instruct::LINK_SECS / 3600.0;
@@ -125,7 +134,7 @@ pub fn run(cmd: SessionCmd) -> anyhow::Result<()> {
         SessionCmd::Note { task, words, said } => note(&store, &env, task, &words.join(" "), &said, now),
         SessionCmd::Stop { task, said } => {
             let text = format!("/cancel {task}");
-            let req = Request { action: Action::Stop { task }, product: None, text: &text, quote: said.quote.as_deref(), context: said.context.as_deref(), detail: None };
+            let req = Request { action: Action::Stop { task }, product: None, text: &text, quote: said.quote.as_deref(), context: said.context.as_deref(), detail: None, question: said.question.as_deref() };
             match instruct::check(&store, &env, &req)? {
                 Outcome::Go { message, .. } => finish(&store, message, commands::execute_cli(commands::Command::Manage { task, op: commands::TaskOp::Cancel }, &commands::Machine::default(), false)),
                 outcome => report(outcome),
@@ -150,7 +159,7 @@ pub fn run(cmd: SessionCmd) -> anyhow::Result<()> {
         }
         SessionCmd::Thread { thread, open: true } => {
             let text = format!("/thread {thread} --open");
-            let req = Request { action: Action::OpenThread { thread: thread.clone() }, product: None, text: &text, quote: None, context: None, detail: None };
+            let req = Request { action: Action::OpenThread { thread: thread.clone() }, product: None, text: &text, quote: None, context: None, detail: None, question: None };
             match instruct::check(&store, &env, &req)? {
                 Outcome::Go { message, .. } => {
                     let opened = instruct::open_thread(&store, &thread)?;
@@ -233,7 +242,7 @@ fn note(store: &super::store::Store, env: &instruct::Env, task: i64, words: &str
     if let (true, Some(c)) = (session, said.context.as_deref().filter(|c| !c.trim().is_empty())) {
         text = format!("{text}\n\n{CONTEXT_LABEL}\n{}", c.trim());
     }
-    let req = Request { action: Action::Note { task }, product: None, text: &text, quote: said.quote.as_deref(), context: said.context.as_deref(), detail: None };
+    let req = Request { action: Action::Note { task }, product: None, text: &text, quote: said.quote.as_deref(), context: said.context.as_deref(), detail: None, question: said.question.as_deref() };
     let id = match instruct::check(store, env, &req)? {
         Outcome::Go { message: Some(id), .. } => id,
         Outcome::Go { message: None, .. } => {
@@ -498,7 +507,7 @@ fn may_ask(g: &Gated, caller: &Caller) -> Result<(), String> {
 /// `instruct::check`, whoever runs it. From a session that needs a link and the founder's words
 /// (tier 1) or the founder's own step (tier 2); at a terminal, tier 2 asks for Touch ID where the
 /// computer can. Gives the command to run and its ledger row, or None when nothing more runs now
-/// (the request waits for the founder).
+/// (the request waits for the founder, or a short answer with --question ran here).
 pub fn gate(cmd: JazariCmd) -> anyhow::Result<Option<(JazariCmd, Option<i64>)>> {
     let Some(g) = gated(&cmd) else { return Ok(Some((cmd, None))) };
     if let Err(why) = may_ask(&g, &instruct::detect()) {
@@ -507,6 +516,14 @@ pub fn gate(cmd: JazariCmd) -> anyhow::Result<Option<(JazariCmd, Option<i64>)>> 
     let store = super::open()?;
     let env = instruct::Env::real();
     let now = crate::now();
+    match (&g.action, g.said.question.as_deref()) {
+        (Action::Answer { task, .. }, Some(question)) => {
+            println!("{}", short_answer(&store, &env, *task, question, &g, now)?);
+            return Ok(None);
+        }
+        (_, Some(_)) => anyhow::bail!("{ONLY_ANSWER}"),
+        _ => {}
+    }
     let task = match g.action {
         Action::Approve { task } | Action::Answer { task, .. } => Some(task),
         _ => None,
@@ -518,7 +535,7 @@ pub fn gate(cmd: JazariCmd) -> anyhow::Result<Option<(JazariCmd, Option<i64>)>> 
         let answer = g.text.splitn(3, ' ').nth(2).unwrap_or_default();
         anyhow::ensure!(norm(q).contains(&norm(answer)), "Refused: an answer from a session must be words from --quote, the founder's own words.");
     }
-    let req = Request { action: g.action.clone(), product: None, text: &g.text, quote: g.said.quote.as_deref(), context: g.said.context.as_deref(), detail: approval.as_deref() };
+    let req = Request { action: g.action.clone(), product: None, text: &g.text, quote: g.said.quote.as_deref(), context: g.said.context.as_deref(), detail: approval.as_deref(), question: g.said.question.as_deref() };
     match instruct::check(&store, &env, &req)? {
         Outcome::Go { message, .. } => {
             if let Some(id) = message {
@@ -528,6 +545,45 @@ pub fn gate(cmd: JazariCmd) -> anyhow::Result<Option<(JazariCmd, Option<i64>)>> 
         }
         outcome => report(outcome).map(|()| None),
     }
+}
+
+/// `answer <task> <short answer> --question <id>`: a short answer to a question of jazari's chat.
+/// The gate checks it: from a session, the link, the question, the founder's words and the
+/// limits. Then a picked option goes to the task as a pick in the dashboard does, and yes to
+/// jazari's proposal as that proposal; neither counts as the founder's own words. No to the
+/// proposal sends nothing, and the task keeps waiting. Gives what to print.
+fn short_answer(store: &super::store::Store, env: &instruct::Env, task: i64, question: &str, g: &Gated, now: f64) -> anyhow::Result<String> {
+    let answer = g.text.splitn(3, ' ').nth(2).unwrap_or_default();
+    let req = Request { action: g.action.clone(), product: None, text: &g.text, quote: g.said.quote.as_deref(), context: g.said.context.as_deref(), detail: None, question: Some(question) };
+    let message = match instruct::check(store, env, &req)? {
+        Outcome::Go { message, .. } => message,
+        Outcome::Refused { reason, .. } => anyhow::bail!("Refused: {reason}"),
+        Outcome::Waiting { message, .. } => anyhow::bail!("M{message} waits for the founder's confirmation."),
+    };
+    // The terminal passes the gate at once, so the question is checked here as well.
+    let means = match instruct::short_answer(store, task, question, answer)? {
+        Ok(s) => s.means,
+        Err(why) => {
+            if let Some(id) = message {
+                ledger::ignored(store, id, &why, now)?;
+            }
+            anyhow::bail!("Refused: {why}");
+        }
+    };
+    let question = question.trim();
+    let result = match &means {
+        instruct::Short::Decline => {
+            if let Some(id) = message {
+                ledger::result(store, id, "recorded", &format!("no to jazari's proposed answer ({question}); #{task} keeps waiting"), now)?;
+            }
+            return Ok(format!("Nothing was sent: no to jazari's proposed answer ({question}). Task #{task} keeps waiting for an answer: an option, or the founder's own words with --quote."));
+        }
+        instruct::Short::Pick { number, label } => super::answer_task(store, task, label, false).map(|()| format!("Task #{task} is back in the queue with option {number}, \"{label}\" ({question}).")),
+        instruct::Short::Proposal(text) => super::answer_task(store, task, text, false).map(|()| format!("Task #{task} is back in the queue with jazari's proposed answer ({question}): {}", crate::hook::truncate(text, 120))),
+    };
+    let result = result.map_err(|e| e.to_string());
+    record(store, message, &result)?;
+    result.map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 /// Records on the ledger row of a gated command what came of it.
@@ -660,5 +716,84 @@ mod tests {
         assert!(matches!(parse(&["lock", "--rotate"]), Ok(JazariCmd::Session(SessionCmd::Lock { rotate: true }))));
         assert!(matches!(parse(&["unlock"]), Ok(JazariCmd::Session(SessionCmd::Unlock))));
         assert!(matches!(parse(&["pin"]), Ok(JazariCmd::Session(SessionCmd::Pin))));
+        assert!(matches!(parse(&["answer", "14", "yes", "--question", "q1796717254607", "--quote", "yes"]), Ok(JazariCmd::Answer { task: 14, .. })));
+    }
+
+    const NOW: f64 = 1_796_600_000.0;
+    const QID: &str = "q1796599880000";
+
+    /// A linked session whose founder typed `typed` 30 seconds ago.
+    fn session(typed: &'static str) -> instruct::Env {
+        instruct::Env {
+            now: Box::new(|| NOW),
+            caller: Box::new(|| Caller::Session { id: "s1".into(), pid: 4242, started: 1000, project: "shop".into() }),
+            prompts: Box::new(move |_| vec![crate::transcript::TypedPrompt { uuid: "u1".into(), at: NOW - 30.0, text: typed.into() }]),
+            alive: Box::new(|_, _| true),
+            presence: Box::new(|| false),
+            confirm: Box::new(|_| false),
+            totp: Box::new(|| false),
+            telegram: Box::new(|| false),
+            secret: Box::new(|| None),
+            read_code: Box::new(|_| None),
+        }
+    }
+
+    /// Task #1 waits on a question with two options, and the chat asked QID about it with a
+    /// proposed answer.
+    fn asking() -> super::super::store::Store {
+        let s = super::super::store::Store::memory();
+        ledger::link(&s, "s1", 4242, 1000.0, "presence", NOW + instruct::LINK_SECS, NOW - 600.0).unwrap();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        let t = s.add_task(&super::super::store::NewTask { product: "shop", role: "engineer", title: "Add the logout", ..Default::default() }, 0.0).unwrap();
+        s.wait_for_founder(t, Some("How should the team go on?\n1. Smaller steps: split the brief\n2. Try again: run it as it is\nRecommended: Smaller steps"), None, NOW - 300.0).unwrap();
+        let asks = serde_json::json!([{"question": "Answer #1?", "action": "answer", "args": {"task": "1", "text": "Only the target check first, with tests."}}]);
+        crate::jazari::feed::add(&s, crate::control::notes::DIAGNOSIS, Some("shop"), Some(t), "#1 blocked", &serde_json::json!({"question": QID, "asks": asks}), NOW - 120.0).unwrap();
+        s
+    }
+
+    fn answer(args: &[&str]) -> Gated {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            cmd: JazariCmd,
+        }
+        gated(&Cli::try_parse_from(["build", "answer", "1"].into_iter().chain(args.iter().copied())).unwrap().cmd).unwrap()
+    }
+
+    #[test]
+    fn a_short_answer_from_a_session_sends_what_the_founder_means() {
+        // An option's number goes to the task as a pick, never as the founder's own words.
+        let s = asking();
+        let out = short_answer(&s, &session("2 please"), 1, QID, &answer(&["2", "--question", QID, "--quote", "2"]), NOW).unwrap();
+        assert_eq!(out, format!("Task #1 is back in the queue with option 2, \"Try again\" ({QID})."));
+        let t = s.task(1).unwrap().unwrap();
+        assert_eq!(t.status, "queued");
+        assert!(t.brief.contains("The founder chose option 2 of the options in the question: \"Try again\""), "{}", t.brief);
+        assert!(s.pending_signals(10).unwrap().is_empty(), "a pick is not a preference");
+        // A second answer to the same question finds it answered.
+        let e = short_answer(&s, &session("yes"), 1, QID, &answer(&["yes", "--question", QID, "--quote", "yes"]), NOW).unwrap_err().to_string();
+        assert!(e.starts_with(&format!("Refused: {QID} is no longer the question of task #1 (it was answered at")), "{e}");
+
+        // Yes sends jazari's proposal, as jazari's words that the founder accepted.
+        let s = asking();
+        let out = short_answer(&s, &session("Yes, do that"), 1, QID, &answer(&["yes", "--question", QID, "--quote", "Yes"]), NOW).unwrap();
+        assert!(out.starts_with("Task #1 is back in the queue with jazari's proposed answer"), "{out}");
+        assert!(s.task(1).unwrap().unwrap().brief.contains("Only the target check first, with tests."));
+        assert!(s.pending_signals(10).unwrap().is_empty());
+
+        // No sends nothing: the task keeps waiting, and the ledger records the no.
+        let s = asking();
+        let out = short_answer(&s, &session("no"), 1, QID, &answer(&["no", "--question", QID, "--quote", "no"]), NOW).unwrap();
+        assert!(out.starts_with("Nothing was sent") && out.contains("keeps waiting"), "{out}");
+        assert_eq!(s.task(1).unwrap().unwrap().status, "blocked");
+        let m = ledger::list(&s, None, Some(5)).unwrap().into_iter().find(|m| m.channel == "session").unwrap();
+        assert_eq!((m.status.as_str(), m.text.as_str()), ("result", format!("/answer 1 no --question {QID}").as_str()));
+
+        // A wrong number is refused, and the task still waits.
+        let s = asking();
+        let e = short_answer(&s, &session("3"), 1, QID, &answer(&["3", "--question", QID, "--quote", "3"]), NOW).unwrap_err().to_string();
+        assert!(e.starts_with(&format!("Refused: {QID} offers no option 3. Its options: 1. Smaller steps, 2. Try again")), "{e}");
+        assert_eq!(s.task(1).unwrap().unwrap().status, "blocked");
     }
 }
