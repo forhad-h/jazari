@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
+pub(crate) mod inbox;
 mod requests;
 mod rows;
 mod slash_run;
@@ -293,6 +294,11 @@ pub struct App {
     /// The waiting prompt that the user closed with esc, as (session, when it opened), so that it
     /// does not dock again until another prompt comes.
     answer_dismissed: Option<(String, f64)>,
+    /// The inbox's selected item on jazari watch, by its key ([`inbox::Item::key`]).
+    inbox_at: Option<String>,
+    /// The worker task that the selected row docks, in place of its usual one: the task that
+    /// `tab` or the inbox went to.
+    dock_task: Option<i64>,
     /// The exchanges with jazari typed on each session's row: (when, index into `help.turns`),
     /// so that the session's conversation shows them.
     pub session_turns: HashMap<String, Vec<(String, usize)>>,
@@ -924,6 +930,8 @@ impl App {
             signals: crate::attention::Signals::default(),
             cards: HashMap::new(),
             answer_dismissed: None,
+            inbox_at: None,
+            dock_task: None,
             session_turns: HashMap::new(),
         }
     }
@@ -1611,6 +1619,10 @@ impl App {
         }
         if let Some(watch) = self.build_watch.as_mut() {
             watch.poll();
+            // The inbox and `tab` read each waiting task's question from the Build view.
+            if watch.waiting > 0 && self.build.is_none() {
+                self.build = Some(crate::build_view::BuildView::open());
+            }
         }
         let waiting = crate::control::notes::waiting(self.sessions.values());
         if let Some(note) = self.notes.as_mut().and_then(|w| w.poll(&waiting, crate::now())) {
@@ -1946,6 +1958,11 @@ impl App {
         if self.answer_view.is_some() && docked && self.nav_key(key) {
             return Action::None;
         }
+        // tab goes to the next item that waits, unless an answer is being typed in the box.
+        if docked && key.code == KeyCode::Tab && self.answer_view.as_ref().is_some_and(|v| !v.typing()) {
+            self.next_waiting();
+            return Action::None;
+        }
         if self.answer_view.is_some() {
             self.on_answer_key(key.code);
             return Action::None;
@@ -2007,6 +2024,8 @@ impl App {
         if self.view == View::Build
             && let Some(build) = self.build.as_mut()
         {
+            // tab goes to the next item that waits, so shift+tab switches the pane.
+            let key = if key.code == KeyCode::BackTab { KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE) } else { key };
             if !build.on_key(key) {
                 if self.row != crate::sidebar::Row::Build {
                     self.build = None;
@@ -2060,7 +2079,7 @@ impl App {
             (View::History, KeyCode::Char('K')) if self.scrolls_roles() => self.scroll_roles(-3),
             (View::History, KeyCode::Char('J')) => self.scroll_detail(3),
             (View::History, KeyCode::Char('K')) => self.scroll_detail(-3),
-            (View::History, KeyCode::Tab) if self.selected_session().and_then(|s| s.team()).is_some_and(|t| t.lead.is_some()) => {
+            (View::History, KeyCode::BackTab) if self.selected_session().and_then(|s| s.team()).is_some_and(|t| t.lead.is_some()) => {
                 self.roles_focus = !self.roles_focus;
             }
             (View::History, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Left | KeyCode::Char('h')) => self.back_to_row(),

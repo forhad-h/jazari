@@ -96,7 +96,8 @@ in every window, in Telegram and with `jazari ask`. See [docs/control.md](docs/c
 | `/` | open the menu of the selected row's commands, such as `/info`, `/system` or `/tasks`; `tab` completes, `enter` runs |
 | `enter` | send the request, or the message to the selected session |
 | `shift+enter` | start a new line, as in Claude Code. `\` + `enter`, `option+enter` and `ctrl+j` do the same in every terminal |
-| `↑↓` on an empty field | select the previous or the next row in the sidebar, or move in the open window |
+| `tab` on an empty field | go to the next question or approval that waits for you, oldest first, and dock it over the field |
+| `↑↓` on an empty field | select the previous or the next row in the sidebar, or move in the open window. On jazari watch, select an item of its inbox |
 | `alt+↑↓` | select the previous or the next row in the sidebar, in every window |
 | `ctrl+b` | hide or show the sidebar |
 | `pgup` / `pgdn` | scroll the conversation |
@@ -108,7 +109,8 @@ The dashboard has no single-letter keys: every letter types into the field. Acti
 last reply, copy and stop are `/` commands: `/reply`, `/copy` and `/stop`.
 
 The sidebar on the left lists jazari watch, your sessions, then jazari build and its products.
-The right pane shows the conversation of the selected row. When something waits for your answer,
+The right pane shows the conversation of the selected row. On jazari watch it is the inbox of
+everything that waits for you, with jazari's chat under it. When something waits for your answer,
 the frame and the terminal turn amber. The question docks over the input field, and number keys
 pick an option. This works for your sessions and for the tasks of jazari's workers. See
 [The sidebar](docs/watch.md#the-sidebar).

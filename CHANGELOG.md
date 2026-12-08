@@ -5,6 +5,10 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- `tab` on an empty field goes to the next question or approval that waits for you, oldest first
+- jazari watch shows an inbox of everything that waits for you, with jazari's chat under it
+- On jazari watch, `↑↓` select an inbox item, and `enter` goes to it; the sidebar count is the total
+- `shift+tab` switches the Build view's pane and a team's Roles box, which `tab` did before
 - The questions and approvals of jazari's workers dock over the input field: numbers pick, "Type something" answers
 - On a team row the box shows the team's task; on jazari build, the oldest waiting task
 - The header names a team's waiting task, such as `shop #9 (approval)`
