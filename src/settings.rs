@@ -152,7 +152,6 @@ pub fn attention() -> crate::attention::Mode {
     attention_at(&path())
 }
 
-#[allow(dead_code)] // `/attention` sets it in the next phase of the sidebar work.
 pub fn set_attention(mode: crate::attention::Mode) -> anyhow::Result<()> {
     save("attention", json!(mode.as_str()))
 }

@@ -3,8 +3,6 @@
 //! its order, so the two never disagree. A table can depend on the selected row: a row that waits for an
 //! answer puts `r` first.
 
-use crate::app::App;
-use crate::model::{Group, Session, Status};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 /// The lines that `J`/`K` scroll in a view that is not typed into, and that Shift+↑/↓ scroll in a
@@ -70,87 +68,33 @@ pub fn footer(keys: &[Key]) -> (Vec<&Key>, bool) {
     (sorted, more)
 }
 
-/// What the session list's table depends on.
-#[derive(Default)]
-pub struct ListState {
-    /// Prompts that wait for an answer from the dashboard, in every session.
-    pub waiting: usize,
-    /// The selected row is jazari's: a team or a worker.
-    pub jazari: bool,
-    /// The selected row has not ended.
-    pub live: bool,
-    /// `r` on the selected row answers something now.
-    pub row_waits: bool,
+/// jazari watch's conversation and the list under it: the input field, the `/` menu and the
+/// moves between rows. Every action is a `/` command or a request typed into the field.
+pub fn list() -> Vec<Key> {
+    base_keys()
 }
 
-impl ListState {
-    pub fn of(app: &App) -> ListState {
-        let row = app.selected_session();
-        ListState {
-            waiting: app.answers.as_ref().map_or(0, |a| a.count()),
-            jazari: row.is_some_and(|s| Group::of(s) == Group::Jazari),
-            live: row.is_some_and(|s| s.status != Status::Ended),
-            row_waits: row.is_some_and(|s| row_waits(app, s)),
-        }
-    }
-}
-
-/// The session list: the input field's keys in typing focus, then the single keys of window
-/// focus (after esc on an empty field). Every other action is a request typed into the field,
-/// such as "usage" or "sort by tokens". A row that waits for an answer puts `r` first.
-pub fn list(st: &ListState) -> Vec<Key> {
-    let (r_label, r_rank) = match () {
-        _ if st.row_waits => ("answer".to_string(), 0),
-        _ if st.waiting > 0 => (format!("answer ({} waiting)", st.waiting), 2),
-        _ if st.jazari => ("answer".to_string(), 3),
-        _ => ("answer".to_string(), 40),
-    };
+/// The keys of a row's conversation: the input field, the `/` menu and the moves between rows.
+fn base_keys() -> Vec<Key> {
     vec![
-        Key::new("enter", "send the request", 1),
-        Key::new("↑↓", "select", 4),
-        Key::new("enter on empty", "open the session", 5),
-        Key::new("→ on empty", "details", 6),
-        Key::new("ctrl+o", "last reply", 7),
-        Key::new("ctrl+y", "copy name+id", 8),
-        Key::new("ctrl+x", "stop (asks first)", if st.live { 9 } else { 45 }),
+        Key::new("enter", "send", 1),
+        Key::new("/", "commands", 2),
+        Key::new("↑↓ on empty", "previous or next row", 3),
+        Key::new("alt+↑↓", "previous or next row, in every window", 4),
+        Key::new("pgup/pgdn", "scroll the conversation", 5),
+        Key::new("ctrl+b", "hide or show the sidebar", 6),
+        Key::new("ctrl+v", "paste an image", 7),
         Key::new("ctrl+p/n", "earlier requests", 30),
         Key::new("ctrl+u/w", "clear, delete a word", 31),
-        Key::new("esc on empty", "single keys", 32),
-        Key::new("j/k g/G", "move, top/bottom (single keys)", 33),
-        Key::new("l i", "open, details (single keys)", 34),
-        Key::new("o y x X", "reply, copy, stop, interrupt (single keys)", 35),
-        Key::new("r", r_label, r_rank),
-        Key::new("t", "message (single keys)", 36),
-        Key::new(":", "type again (single keys)", 37),
-        Key::new("q", "quit (single keys)", LEAVE),
+        Key::new("esc", "clear the field", 32),
     ]
-}
-
-/// Whether `r` on the row answers something now: a prompt waiting for jazari, or a team's or
-/// worker's question or approval.
-fn row_waits(app: &App, s: &Session) -> bool {
-    if let Some(t) = s.team() {
-        return t.waiting().is_some();
-    }
-    if s.worker().is_some() {
-        return s.status.needs_user();
-    }
-    app.answers.as_ref().is_some_and(|a| !a.waiting(&s.id).is_empty())
 }
 
 /// A session's screen in window focus (esc on an empty field).
 pub fn session() -> Vec<Key> {
-    ranked([
-        ("↑↓ j/k", "scroll"),
-        ("J/K g/G", "scroll faster, top/bottom"),
-        ("i →", "details"),
-        ("r", "answer"),
-        ("o", "last reply"),
-        ("y", "copy name+id"),
-        ("x X", "stop, interrupt"),
-        (":", "type"),
-        ("q/esc", "back to the list"),
-    ])
+    let mut keys = base_keys();
+    keys.push(Key::new(":", "start the text with : to ask jazari", 8));
+    keys
 }
 
 /// Session details (→ on a session). `roles` is what `J/K` scroll; `team_run` adds `tab`.
@@ -161,18 +105,15 @@ pub fn history(roles: bool, team_run: bool, roles_focus: bool, filter: &str) -> 
     }
     keys.extend([
         Key::new("f", format!("filter: {filter}"), 3),
-        Key::new("o", "last reply", 4),
         Key::new("g/G", "top/bottom", 5),
-        Key::new("y", "copy name+id", 6),
-        Key::new("b", "board", 7),
-        Key::new("q/esc", "back to the list", LEAVE),
+        Key::new("q/esc", "back to the conversation", LEAVE),
     ]);
     keys
 }
 
 /// The shared board (`b`).
 pub fn board() -> Vec<Key> {
-    ranked([("↑↓", "scroll"), ("J/K", "scroll faster"), ("g/G", "top/bottom"), ("c", "launch command"), ("q/esc", "back")])
+    ranked([("↑↓", "scroll"), ("J/K", "scroll faster"), ("g/G", "top/bottom"), ("q/esc", "back")])
 }
 
 /// The usage history (`u`), or one session's runs in it (`drill`).
@@ -219,15 +160,11 @@ mod tests {
     }
 
     #[test]
-    fn the_selected_row_puts_its_keys_first() {
-        let first = |st: &ListState| footer(&list(st)).0.iter().take(2).map(|k| k.keys.clone()).collect::<Vec<_>>();
-        assert_eq!(first(&ListState { row_waits: true, live: true, ..Default::default() }), ["r", "enter"]);
-        assert_eq!(first(&ListState { jazari: true, live: true, ..Default::default() }), ["enter", "r"]);
-        assert_eq!(first(&ListState { live: true, ..Default::default() }), ["enter", "↑↓"]);
-        let table = list(&ListState { live: true, ..Default::default() });
-        let (shown, more) = footer(&table);
-        assert_eq!(shown.len(), FOOTER_MAX);
-        assert!(more && shown.last().is_some_and(|k| k.keys == "q"));
+    fn a_conversation_shows_send_and_the_commands_first() {
+        let first: Vec<String> = footer(&list()).0.iter().take(2).map(|k| k.keys.clone()).collect();
+        assert_eq!(first, ["enter", "/"]);
+        assert!(session().iter().any(|k| k.keys == ":"), "a session names : for jazari");
+        assert!(!list().iter().any(|k| k.keys.len() == 1 && k.keys.chars().all(|c| c.is_ascii_alphabetic())), "no single-letter keys");
     }
 
     /// The chars a table names: `s/S` names `s` and `S`, `1-4` names 1 to 4, and `↑↓` names `j`
@@ -279,9 +216,8 @@ mod tests {
     fn every_key_the_main_views_handle_is_in_their_table() {
         // `h` and `l` move like the arrows, and space pages down: they stay out of the tables.
         // The list's single keys are the input field's; the Ctrl letters are named with ctrl+.
-        assert_named("list", &list(&ListState::default()), handled(include_str!("input_bar.rs"), "KeyCode::Char"), &['h', 'p', 'n', 'u', 'w', 'v', '@']);
+        assert_named("list", &list(), handled(include_str!("input_bar.rs"), "KeyCode::Char"), &['h', 'p', 'n', 'u', 'w', 'v', '@']);
         assert_named("details", &history(false, true, false, "all"), handled(APP, "View::History"), &['h', 'l', ' ']);
-        assert_named("session", &session(), handled(APP, "View::Session"), &['h']);
         assert_named("board", &board(), handled(APP, "View::Board"), &['h', 'b', ' ']);
         let both: Vec<Key> = usage(true, "").into_iter().chain(usage(false, "")).collect();
         assert_named("usage", &both, handled(include_str!("usage.rs"), "KeyCode::Char"), &['h', 'l', ' ', 'u']);
@@ -291,12 +227,12 @@ mod tests {
     }
 
     #[test]
-    fn q_leaves_every_sub_view_and_only_the_list_quits() {
-        // Only the run loop ends on a quit; the list's `q` in window focus asks for it.
+    fn only_slash_quit_quits_and_no_key_does() {
+        // Only the run loop ends on a quit; `/quit` asks for it.
         assert_eq!(APP.matches("Action::Quit").count(), 1);
         let bar = include_str!("input_bar.rs");
-        assert!(bar.contains("KeyCode::Char('q') => Key::Quit"));
-        assert!(!bar.contains("KeyCode::Esc => Key::Quit"));
+        assert!(!bar.contains("Key::Quit"), "the field has no quit key");
+        assert!(include_str!("app/slash_run.rs").contains("Run::Quit => return Some(self.quit_action())"));
     }
 
     #[test]

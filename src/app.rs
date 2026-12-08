@@ -14,6 +14,7 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 mod requests;
 mod rows;
+mod slash_run;
 pub(crate) mod workers;
 
 /// Marks sessions whose Claude Code process is gone (crash, closed terminal) as ended. A jazari
@@ -294,6 +295,11 @@ pub struct App {
     pub attention: crate::attention::Mode,
     /// The terminal changes that show that something waits: the tint and the window title.
     signals: crate::attention::Signals,
+    /// The cards of `/` commands run on each session, by session id, oldest first.
+    pub cards: HashMap<String, Vec<crate::cards::Card>>,
+    /// The waiting prompt that the user closed with esc, as (session, when it opened), so that it
+    /// does not dock again until another prompt comes.
+    answer_dismissed: Option<(String, f64)>,
 }
 
 /// A message being typed to one session.
@@ -926,6 +932,8 @@ impl App {
             sidebar_area: std::cell::Cell::new(ratatui::layout::Rect::default()),
             attention: crate::attention::Mode::default(),
             signals: crate::attention::Signals::default(),
+            cards: HashMap::new(),
+            answer_dismissed: None,
         }
     }
 
@@ -973,7 +981,7 @@ impl App {
     /// Says that the selected team row has no run for a key to act on.
     fn no_run(&mut self) {
         if let Some(t) = self.selected_session().and_then(|s| s.team()) {
-            self.info = Some(format!("no worker of {} runs now; B shows its tasks ", t.product));
+            self.info = Some(format!("no worker of {} runs now; /tasks shows its tasks ", t.product));
         }
     }
 
@@ -1392,7 +1400,7 @@ impl App {
             },
             Key::Message if view.ended => self.info = Some(format!("{} has ended, so it can't get a message ", view.name)),
             Key::Message if self.sessions.get(&view.session).is_some_and(|s| s.worker().is_some()) => {
-                self.info = Some("a jazari worker runs headless and takes no messages: answer its questions with r ".into());
+                self.info = Some("a jazari worker runs headless and takes no messages: answer its questions with /answer ".into());
             }
             Key::Message => self.compose = Some(Compose::open(view.session.clone(), view.name.clone())),
         }
@@ -1616,7 +1624,7 @@ impl App {
         if let Some(Ok(bytes)) = self.clean_hint_rx.as_ref().map(|rx| rx.try_recv()) {
             self.clean_hint_rx = None;
             if self.info.is_none() && self.error.is_none() {
-                self.info = Some(format!("{} can be freed · press D ", crate::clean::fmt_bytes(bytes)));
+                self.info = Some(format!("{} can be freed · type /disk ", crate::clean::fmt_bytes(bytes)));
             }
         }
         if let Ok(notice) = self.update_rx.try_recv() {
@@ -1728,7 +1736,9 @@ impl App {
         let Some(v) = self.answer_view.as_mut() else { return };
         match v.on_key(code) {
             crate::answer_view::Key::Stay => {}
-            crate::answer_view::Key::Close => self.answer_view = None,
+            crate::answer_view::Key::Close => {
+                self.answer_dismissed = self.answer_view.take().map(|v| (v.session, v.req.opened));
+            }
             crate::answer_view::Key::Send(answer) => {
                 let v = self.answer_view.take().unwrap();
                 let confirm = !matches!(answer, crate::answer::Answer::Deny);
@@ -1953,6 +1963,10 @@ impl App {
             self.on_compose_key(key);
             return Action::None;
         }
+        // alt+↑↓ and ctrl+b still move between rows while a question is docked.
+        if self.answer_view.is_some() && self.view == View::Session && self.nav_key(key) {
+            return Action::None;
+        }
         if self.answer_view.is_some() {
             self.on_answer_key(key.code);
             return Action::None;
@@ -1982,11 +1996,11 @@ impl App {
         }
         (self.error, self.info, self.note_shown, self.copy_note) = (None, None, None, None);
         // The open conversation scrolls with the arrows, and esc closes it, while the field is empty.
-        if self.help.open && self.bar.is_empty() && self.bar.focus == crate::input_bar::Focus::Typing && self.help.on_key(key) {
+        if self.help.open && self.bar.is_empty() && self.help.on_key(key) {
             return Action::None;
         }
-        let list = self.view == View::List;
-        let k = self.bar.on_key(key, list);
+        self.bar.kind = self.slash_kind();
+        let k = self.bar.on_key(key);
         self.on_bar_key(k)
     }
 
@@ -2035,20 +2049,6 @@ impl App {
                     self.back_to_row();
                 }
             }
-            (View::Session, KeyCode::Esc | KeyCode::Char('q' | 'h') | KeyCode::Left) => self.back_to_row(),
-            (View::Session, KeyCode::Right | KeyCode::Char('i')) => self.open_details(),
-            (View::Session, KeyCode::Down | KeyCode::Char('j')) => self.scroll_session(1),
-            (View::Session, KeyCode::Up | KeyCode::Char('k')) => self.scroll_session(-1),
-            (View::Session, KeyCode::Char('J')) => self.scroll_session(crate::keys::SCROLL_STEP),
-            (View::Session, KeyCode::Char('K')) => self.scroll_session(-crate::keys::SCROLL_STEP),
-            (View::Session, KeyCode::Char('g')) => self.session_scroll = Some(0),
-            (View::Session, KeyCode::Char('G')) => self.session_scroll = None,
-            (View::Session, KeyCode::Char('o')) => self.open_reply(),
-            (View::Session, KeyCode::Char('y')) => self.copy_session_id(),
-            (View::Session, KeyCode::Char('r')) => self.answer_key(),
-            (View::Session, KeyCode::Char('x')) => self.send_request("stop this"),
-            (View::Session, KeyCode::Char('X')) => self.send_request("interrupt this"),
-            (View::History, KeyCode::Char('o')) => self.open_reply(),
             (View::Clean, code) => {
                 if !self.clean.as_mut().is_some_and(|c| c.on_key(code)) {
                     self.back_to_row();
@@ -2060,9 +2060,6 @@ impl App {
                     self.back_to_row();
                 }
             }
-            (View::History, KeyCode::Char('y')) => self.copy_session_id(),
-            (View::History, KeyCode::Char('b')) => self.open_board(),
-            (View::Board, KeyCode::Char('c')) => self.open_rules_picker(),
             (View::Board, KeyCode::Esc | KeyCode::Char('q' | 'b') | KeyCode::Left | KeyCode::Char('h')) => self.back_to_row(),
             (View::Board, KeyCode::Down | KeyCode::Char('j')) => self.board.scroll(1),
             (View::Board, KeyCode::Up | KeyCode::Char('k')) => self.board.scroll(-1),
@@ -2409,6 +2406,7 @@ pub fn run() -> anyhow::Result<()> {
             }
             app.tick = app.tick.wrapping_add(1);
             app.poll_answers();
+            app.dock_answer();
             app.poll_unconfirmed();
             if let Some(c) = app.compose.as_mut() {
                 c.poll();

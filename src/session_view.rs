@@ -98,10 +98,65 @@ fn clock(at: Option<&str>) -> String {
 
 /// The conversation: the founder's prompts, Claude's replies, the questions and jazari's
 /// messages, oldest first.
-pub fn conversation(entries: &[TimelineEntry]) -> Vec<Line<'static>> {
+/// How the last reply of a session that stopped working is marked: a coloured bar and a word that
+/// say whether it needs the user, finished, or is stuck, and what still runs in the background.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Last {
+    pub color: Color,
+    pub label: &'static str,
+    /// What still runs, such as `background shell: npm run dev`.
+    pub background: Option<String>,
+}
+
+/// The colour of what waits for the user, the same amber as the sidebar's.
+const NEEDS_YOU: Color = Color::Indexed(214);
+
+/// The mark of the last reply, from why the session stopped. None while the session works, or
+/// when nothing about its stop stands out.
+pub fn last_mark(s: &Session, why: Option<&crate::why::Why>, now: f64) -> Option<Last> {
+    use crate::model::Status;
+    use crate::why::Tone;
+    if s.status == Status::Active || s.last_reply().is_none() {
+        return None;
+    }
+    let background = s.work(now);
+    let (color, label) = match (s.status, why.map(|w| (w.tone, !w.waiting.is_empty()))) {
+        (Status::Approve | Status::Question, _) => (NEEDS_YOU, "needs you"),
+        (_, Some((Tone::Waiting, _))) => (NEEDS_YOU, "needs you"),
+        // A finished turn whose reply asks the user something waits for the user's word.
+        (_, Some((Tone::Done | Tone::Idle, true))) => (NEEDS_YOU, "waits for your word"),
+        (_, Some((Tone::Stopped, _))) => (Color::Red, "stopped"),
+        (_, Some((Tone::Paused, _))) => (Color::Yellow, "paused"),
+        (_, Some((Tone::Done, false))) if background.is_some() => (Color::Cyan, "done, work goes on"),
+        (_, Some((Tone::Done, false))) => (Color::Green, "done"),
+        _ if background.is_some() => (Color::Cyan, "work goes on"),
+        _ => return None,
+    };
+    Some(Last { color, label, background })
+}
+
+pub fn conversation(entries: &[TimelineEntry], cards: &[crate::cards::Card], last: Option<&Last>) -> Vec<Line<'static>> {
     let who = |w: &str, c: Color| Span::styled(format!("{w:<7} "), Style::new().fg(c).add_modifier(Modifier::BOLD));
     let mut out = Vec::new();
-    for e in entries {
+    // The last reply gets the mark, when the session stopped working.
+    let last_reply = entries.iter().rposition(|e| matches!(e.event.kind, EventKind::Response(_)));
+    // The cards of `/` commands go between the events, by time.
+    let mut cards = cards.iter().peekable();
+    for (i, e) in entries.iter().enumerate() {
+        if let (Some(mark), true, EventKind::Response(t)) = (last, Some(i) == last_reply, &e.event.kind) {
+            if let Some(at) = e.event.at.as_deref() {
+                while let Some(c) = cards.next_if(|c| c.at.as_str() < at) {
+                    card_lines(c, &mut out);
+                }
+            }
+            marked_reply(e.event.at.as_deref(), t, mark, &mut out);
+            continue;
+        }
+        if let Some(at) = e.event.at.as_deref() {
+            while let Some(c) = cards.next_if(|c| c.at.as_str() < at) {
+                card_lines(c, &mut out);
+            }
+        }
         let at = Span::styled(format!("{} ", clock(e.event.at.as_deref())), Style::new().fg(MUTED));
         let (head, text, note) = match &e.event.kind {
             EventKind::Prompt(t) => (who("you", ACCENT), format!("› {t}"), None),
@@ -128,10 +183,64 @@ pub fn conversation(entries: &[TimelineEntry]) -> Vec<Line<'static>> {
             out.push(Line::from(vec![Span::raw(" ".repeat(14)), Span::raw(l.to_string())]));
         }
     }
+    for c in cards {
+        card_lines(c, &mut out);
+    }
     if out.is_empty() {
-        out.push(Line::from(Span::styled("Nothing said yet. Type a message for the session below.", Style::new().fg(MUTED))));
+        out.push(Line::from(Span::styled("Nothing said yet. Type a message for the session below, or / for commands.", Style::new().fg(MUTED))));
     }
     out
+}
+
+/// The last reply of a session that stopped: a coloured bar beside every line, the label on the
+/// first line, and what still runs in the background under it.
+fn marked_reply(at: Option<&str>, text: &str, mark: &Last, out: &mut Vec<Line<'static>>) {
+    let color = Style::new().fg(mark.color);
+    out.push(Line::from(vec![
+        Span::styled(format!("{} ", clock(at)), Style::new().fg(MUTED)),
+        Span::styled(format!("{:<7} ", "claude"), color.add_modifier(Modifier::BOLD)),
+        Span::styled(format!("▌ {} ", mark.label), color.add_modifier(Modifier::BOLD | Modifier::REVERSED)),
+    ]));
+    for l in text.lines() {
+        out.push(Line::from(vec![Span::raw(" ".repeat(14)), Span::styled("▌ ", color), Span::raw(l.to_string())]));
+    }
+    if let Some(bg) = &mark.background {
+        out.push(Line::from(vec![Span::raw(" ".repeat(14)), Span::styled("▌ ", color), Span::styled(format!("⚙ still running: {bg}"), Style::new().fg(Color::Cyan))]));
+    }
+}
+
+/// The spinner line at the end of the conversation while the session works: the spinner, what
+/// it does now, for how long, and what runs in the background. None when it does not work.
+pub fn working_line(s: &Session, now: f64, tick: u64) -> Option<Line<'static>> {
+    const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    if s.status != crate::model::Status::Active {
+        return None;
+    }
+    let mut spans = vec![
+        Span::styled(format!("{} ", SPINNER[(tick % 10) as usize]), Style::new().fg(Color::Green).add_modifier(Modifier::BOLD)),
+        Span::styled("working", Style::new().fg(Color::Green).add_modifier(Modifier::BOLD)),
+        Span::styled(format!(" · {}", crate::ui::fmt_duration(now - s.status_since)), Style::new().fg(MUTED)),
+    ];
+    let doing = s.detail.lines().next().unwrap_or("").trim();
+    if !doing.is_empty() {
+        spans.push(Span::styled(format!(" · {}", crate::hook::truncate(doing, 100)), Style::new().fg(MUTED)));
+    }
+    if let Some(bg) = s.work(now) {
+        spans.push(Span::styled(format!(" · ⚙ {bg}"), Style::new().fg(Color::Cyan)));
+    }
+    Some(Line::from(spans))
+}
+
+/// A card in the conversation: the command on the first line, then its lines behind a bar.
+fn card_lines(c: &crate::cards::Card, out: &mut Vec<Line<'static>>) {
+    out.push(Line::from(vec![
+        Span::styled(format!("{} ", clock(Some(&c.at))), Style::new().fg(MUTED)),
+        Span::styled(format!("{:<7} ", "jazari"), Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+        Span::styled(c.title.clone(), Style::new().fg(ACCENT)),
+    ]));
+    for l in &c.lines {
+        out.push(Line::from(vec![Span::raw(" ".repeat(14)), Span::styled("│ ", Style::new().fg(ACCENT)), Span::raw(l.clone())]));
+    }
 }
 
 /// The part that waits for the founder: the prompt and the answers to type, or why the
@@ -139,7 +248,7 @@ pub fn conversation(entries: &[TimelineEntry]) -> Vec<Line<'static>> {
 pub fn waiting_lines(req: Option<&Request>, answering_on: bool, ended: bool) -> Option<(String, Vec<Line<'static>>)> {
     let muted = |t: &str| Line::from(Span::styled(t.to_string(), Style::new().fg(MUTED)));
     if ended {
-        return Some(("Ended".into(), vec![muted("This session has ended. ctrl+y copies its name and id for claude --resume. Text goes to jazari.")]));
+        return Some(("Ended".into(), vec![muted("This session has ended. /copy copies its name and id for claude --resume. Text goes to jazari.")]));
     }
     let Some(req) = req else {
         return (!answering_on).then(|| ("Answering is off".into(), vec![muted("Answering from the dashboard is off. Turn it on with: jazari watch answering on")]));
@@ -168,12 +277,18 @@ pub fn waiting_lines(req: Option<&Request>, answering_on: bool, ended: bool) -> 
 /// prompt that waits.
 pub struct Notes<'a> {
     pub why: Option<&'a crate::why::Why>,
+    /// The cards of the `/` commands run on this session.
+    pub cards: &'a [crate::cards::Card],
+    /// The mark of the last reply, when the session stopped working.
+    pub last: Option<Last>,
+    /// The spinner line while the session works: what it does now and for how long.
+    pub working: Option<Line<'static>>,
     pub waiting: Option<(String, Vec<Line<'static>>)>,
 }
 
 /// The screen: a header line, the conversation and the notes under it.
 pub fn draw(f: &mut Frame, area: Rect, s: &Session, entries: &[TimelineEntry], notes: Notes, scroll: Option<u16>, last_row: &std::cell::Cell<u16>) {
-    let Notes { why, waiting } = notes;
+    let Notes { why, cards, last, working, waiting } = notes;
     let wait_h = waiting.as_ref().map_or(0, |(_, l)| l.len() as u16 + 2);
     // The box that waits for an answer already lists what waits, so the summary leaves that out.
     let why_text = why.map(|w| Paragraph::new(w.lines(crate::why::Parts { stands: true, waiting: waiting.is_none() })).wrap(Wrap { trim: false }));
@@ -189,7 +304,12 @@ pub fn draw(f: &mut Frame, area: Rect, s: &Session, entries: &[TimelineEntry], n
     let block = Block::bordered().border_type(BorderType::Rounded).border_style(FRAME).title(Span::styled(" Conversation ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)));
     let inner = block.inner(talk);
     f.render_widget(block, talk);
-    let text = Paragraph::new(conversation(entries)).wrap(Wrap { trim: false });
+    let mut lines = conversation(entries, cards, last.as_ref());
+    if let Some(w) = working {
+        lines.push(Line::default());
+        lines.push(w);
+    }
+    let text = Paragraph::new(lines).wrap(Wrap { trim: false });
     let rows = text.line_count(inner.width).min(u16::MAX.into()) as u16;
     let last = rows.saturating_sub(inner.height);
     last_row.set(last);
@@ -213,6 +333,68 @@ mod tests {
 
     fn permission() -> Request {
         Request { session: "s1".into(), project: "jazari".into(), tool: "Bash".into(), summary: "git push".into(), detail: String::new(), questions: Vec::new(), rule: None, opened: 0.0, until: 60.0 }
+    }
+
+    fn stopped(status: crate::model::Status, reply: &str) -> Session {
+        let mut s = Session::new("s1", 1.0);
+        s.status = status;
+        s.stats.timeline.push(crate::model::Event { at: Some("2026-12-08T10:00:00.000Z".into()), kind: EventKind::Response(reply.into()), tokens: Default::default() });
+        s
+    }
+
+    fn why(tone: crate::why::Tone, waiting: Vec<String>) -> crate::why::Why {
+        crate::why::Why { tone, reason: String::new(), short: String::new(), stands: Vec::new(), waiting, go_on: None }
+    }
+
+    #[test]
+    fn the_last_reply_is_marked_by_what_it_needs() {
+        use crate::model::Status;
+        use crate::why::Tone;
+        let s = stopped(Status::Idle, "All tests pass.");
+        assert_eq!(last_mark(&s, Some(&why(Tone::Done, vec![])), 2.0).map(|m| m.label), Some("done"));
+        let asks = why(Tone::Done, vec!["Shall I merge it?".into()]);
+        assert_eq!(last_mark(&s, Some(&asks), 2.0).map(|m| (m.label, m.color)), Some(("waits for your word", NEEDS_YOU)));
+        assert_eq!(last_mark(&s, Some(&why(Tone::Stopped, vec![])), 2.0).map(|m| m.color), Some(Color::Red));
+        let q = stopped(Status::Question, "Which provider?");
+        assert_eq!(last_mark(&q, None, 2.0).map(|m| m.label), Some("needs you"));
+        let working = stopped(Status::Active, "Working on it.");
+        assert_eq!(last_mark(&working, Some(&why(Tone::Done, vec![])), 2.0), None, "nothing is marked while it works");
+    }
+
+    #[test]
+    fn work_that_goes_on_in_the_background_is_named_under_the_reply() {
+        use crate::model::Status;
+        let mut s = stopped(Status::Idle, "The server runs.");
+        s.stats.background.push((5.0, "npm run dev".into()));
+        let mark = last_mark(&s, Some(&why(crate::why::Tone::Done, vec![])), 6.0).unwrap();
+        assert_eq!(mark.label, "done, work goes on");
+        let entries: Vec<_> = s.timeline();
+        let text: Vec<String> = conversation(&entries, &[], Some(&mark)).iter().map(|l| l.to_string()).collect();
+        assert!(text.iter().any(|l| l.contains("▌ done, work goes on")), "{text:?}");
+        assert!(text.iter().any(|l| l.contains("The server runs.")));
+        assert!(text.iter().any(|l| l.contains("still running: background shell: npm run dev")), "{text:?}");
+    }
+
+    #[test]
+    fn a_working_session_shows_a_spinner_line_with_what_it_does() {
+        let mut s = stopped(crate::model::Status::Active, "x");
+        s.status_since = 100.0;
+        s.detail = "Bash: cargo test".into();
+        let line = working_line(&s, 160.0, 3).unwrap().to_string();
+        assert!(line.contains("working · 1m · Bash: cargo test"), "{line}");
+        s.status = crate::model::Status::Idle;
+        assert!(working_line(&s, 160.0, 3).is_none());
+    }
+
+    #[test]
+    fn cards_sit_between_the_events_by_time() {
+        let s = stopped(crate::model::Status::Active, "Later reply.");
+        let early = crate::cards::Card { at: "2026-12-08T09:00:00.000Z".into(), title: "/info".into(), lines: vec!["first".into()] };
+        let entries: Vec<_> = s.timeline();
+        let text: Vec<String> = conversation(&entries, &[early], None).iter().map(|l| l.to_string()).collect();
+        let card = text.iter().position(|l| l.contains("/info")).unwrap();
+        let reply = text.iter().position(|l| l.contains("Later reply.")).unwrap();
+        assert!(card < reply, "{text:?}");
     }
 
     fn question(multi: bool) -> Request {
@@ -285,7 +467,7 @@ mod tests {
         let why = crate::why::of_session(s, &ctx);
         let entries: Vec<_> = s.timeline().into_iter().filter(|e| e.agent == crate::model::MAIN_AGENT).collect();
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
-        term.draw(|f| draw(f, f.area(), s, &entries, Notes { why: why.as_ref(), waiting: None }, None, &std::cell::Cell::new(0))).unwrap();
+        term.draw(|f| draw(f, f.area(), s, &entries, Notes { why: why.as_ref(), cards: &[], last: None, working: None, waiting: None }, None, &std::cell::Cell::new(0))).unwrap();
         let b = term.backend().buffer().clone();
         (0..h).map(|y| (0..w).map(|x| b[(x, y)].symbol().to_string()).collect::<String>().trim_end().to_string()).collect()
     }

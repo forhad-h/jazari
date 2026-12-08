@@ -93,26 +93,26 @@ in every window, in Telegram and with `jazari ask`. See [docs/control.md](docs/c
 
 | Key | What it does |
 |---|---|
+| `/` | open the menu of the selected row's commands, such as `/info`, `/system` or `/tasks`; `tab` completes, `enter` runs |
 | `enter` | send the request, or the message to the selected session |
 | `↑↓` on an empty field | select the previous or the next row in the sidebar, or move in the open window |
 | `alt+↑↓` | select the previous or the next row in the sidebar, in every window |
 | `ctrl+b` | hide or show the sidebar |
 | `pgup` / `pgdn` | scroll the conversation |
-| `→` on an empty field | the session's details |
-| `ctrl+o` | read the session's last reply |
-| `ctrl+y` | copy the session's name and id |
-| `ctrl+x` | stop the session (it asks first) |
 | `ctrl+v` | paste an image; a dragged image file works too. On a session's screen it goes to the session, elsewhere to Claude |
 | `ctrl+p` / `ctrl+n` | earlier and later requests |
-| `esc` | clear the field. On an empty field: single keys `j k i o y x X r t q`, and `:` to type again |
+| `esc` | clear the field. On an empty field: close the open window and go back to the conversation |
+
+The dashboard has no single-letter keys: every letter types into the field. Actions such as the
+last reply, copy and stop are `/` commands: `/reply`, `/copy` and `/stop`.
 
 The sidebar on the left lists jazari watch, your sessions, then jazari build and its products.
 The right pane shows the conversation of the selected row. When something waits for your answer,
 the frame and the terminal turn amber. See [The sidebar](docs/watch.md#the-sidebar).
 
 On a session's screen, text goes to that session: `yes`, `always` or `no` answers its waiting
-prompt, and other text is a message. Text that starts with `:` goes to jazari. The old single keys,
-such as `u`, `B` and `D`, are now requests, such as `usage` or `build`. The full key list is in [Commands and keys](docs/watch.md#commands-and-keys).
+prompt, and other text is a message. Text that starts with `:` goes to jazari. The full key list
+is in [Commands and keys](docs/watch.md#commands-and-keys).
 
 ## Docs
 
