@@ -1358,6 +1358,63 @@ the details of the selected event.
 
 The Build view (the request `build`) shows every task.
 
+### What a blocked task waits for
+
+A blocked task waits for one of four things. The dashboard, Telegram and `jazari build tasks`
+read the same stored question. So they always show the same question and options.
+
+| Kind | What you see | What you do |
+|---|---|---|
+| Question | The question, why the team asks, and 2 to 4 options. The recommended option is first and marked. Each option says what the team does when you choose it. | Choose an option, or type your own answer. |
+| Approval | What the team wants to do (deploy, spend or contact), why, and Approve or Deny. | Approve or deny. Approve needs Touch ID or your password. |
+| Questions in a file | The numbered questions (`Q1`, `Q2` …) that the worker wrote in a file of the repo, such as `team/FOUNDER-QUESTIONS.md`. | Answer each question. jazari sends the answers to the task as one answer, one line for each: `Q1: Stripe`. |
+| Other work | `waiting for #12`, or `waiting for other work: M1 tasks 3, 5 and 7 are not on main yet`. | Nothing. |
+
+**A task that waits for other work** needs nothing from you. It is not counted in "wait for you", and
+it gets no question box and no Telegram message. `/tasks` lists it under "Waiting for other
+work". After the next merge to main, jazari queues the task again, because that work might be on
+main now. If the work is still missing, the task says so again and waits for the next merge. To run
+it at once, answer it with `Try again` in the Build view or with `/answer <id> Try again`.
+
+**A report with no question.** Sometimes a worker stops as blocked, but it writes only a report
+and asks nothing. jazari then reads the report:
+- If the report names a questions file, the task asks you to answer the questions in that file.
+  jazari reads the questions from the task's branch, or else from the base branch.
+- If the report says that other work is not on main yet, the task waits for that work.
+- In every other case, the task asks how the team should go on. The report is the reason, and
+  **Explain the blocker** is the recommended option.
+
+An older blocked task that stored only a report is read in the same way. So the team row never
+shows the first words of a report as a question.
+
+**The question box.** On a team row, and on jazari build, the question of a waiting task docks over
+the input field:
+1. The first line is the question.
+2. The next lines say why the team asks, and what failed, when something failed.
+3. Then come the options, with the recommended option first and marked `(Recommended)`. What
+   each option does shows next to it, or under it when the line is too short.
+4. The last row is "Type something", for your own answer.
+
+Questions in a file show one tab for each question. Each tab takes your typed answer, and a last
+step sends all the answers together. An approval shows Approve and Deny with what each one does.
+Without Touch ID, the box offers only Deny.
+
+**The team row** shows the question of its waiting task. The question comes first, for example
+`#275 asks: How should the team go on? It failed 3 times in a row, and jazari stopped retrying it.`
+The Roles box shows the same line for each blocked task.
+
+**When jazari finds the cause.** jazari can study a stuck task by itself (see the diagnosis in
+`docs/control.md`). When that diagnosis proposes an answer to the task's question, the answer
+joins the question:
+- The cause from the diagnosis becomes the question's reason.
+- The proposed answer can start with an option's name, such as "Smaller steps: …". Then that option
+  becomes the recommended option and moves first. Its text then says what the team will do. It
+  keeps its name, so jazari still acts on it in the same way.
+- Any other proposed answer becomes a new first option, **jazari's answer**.
+
+Telegram then gets the question again, with the cause and the recommended answer. The buttons of
+the older card for the same question then do nothing. The reply to a tap says that a newer card waits.
+
 The request `hide jazari` on jazari watch hides the team rows, and `show jazari` shows them again.
 While they are hidden, the `jazari` header stays in the list with its counts. `↑↓` then moves only through your own sessions.
 

@@ -20,6 +20,12 @@ GitHub release. Keep each bullet to one short line.
 - A docked question hides the summary box, and its keys show once, in the footer, with the real number range
 - jazari watch counts your waiting sessions; jazari build counts every worker task, the products' tasks included
 - The dashboard no longer captures the mouse: a drag selects text, and the keyboard does the moving; `/mouse` is gone
+- A waiting build task shows one clear question: why it asks, the options with what each does, the recommended one first
+- The team row shows the question itself, never the first words of a worker's report
+- A task that waits for other work shows "waiting for #N", is not counted as waiting for you, and runs again after the next merge
+- Questions in a repo file (Q1, Q2 …) get one tab each in the question box; the answers go as one
+- When jazari finds why a task is stuck, its proposed answer becomes the recommended option, in the dashboard and in Telegram
+- Telegram question cards mark the recommended option and say that a plain reply is your own answer
 
 ## 1.2.3 - 2026-12-08
 
