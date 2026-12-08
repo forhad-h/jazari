@@ -1,7 +1,9 @@
 //! Draws the conversation with jazari over the current window: the window's keys at the top, then
 //! every request and reply, and a status line. The input field under it takes the text. The
-//! footer keys come from `HelpView::keys()`.
+//! footer keys come from `HelpView::keys()`. Also jazari watch's pane: the inbox of what waits
+//! for the user, and the conversation under it.
 
+use crate::app::inbox::Item;
 use crate::help_view::HelpView;
 use crate::keys::Key;
 use ratatui::Frame;
@@ -14,6 +16,9 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 const ACCENT: Color = Color::Cyan;
 const MUTED: Color = Color::Indexed(247);
 const FRAME: Style = Style::new().fg(Color::Indexed(240));
+const ATTENTION: Color = crate::sidebar::ATTENTION;
+/// The selected inbox item's row.
+const HIGHLIGHT: Color = Color::Indexed(238);
 /// The widest the window gets, so the answers stay easy to read on a wide terminal.
 const MAX_WIDTH: u16 = 130;
 /// The fewest rows the transcript keeps; the key list gives up rows before it does.
@@ -55,16 +60,24 @@ pub fn draw(f: &mut Frame, area: Rect, v: &HelpView, keys: &[Key]) {
     draw_status(f, status, v);
 }
 
-/// jazari's chat as the conversation of a fixed sidebar row: the whole pane, with no key list.
-pub fn draw_conversation(f: &mut Frame, area: Rect, v: &HelpView, name: &str, step: Option<&str>) {
-    let outer = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(FRAME)
-        .title(Line::from(vec![Span::styled(format!(" {name} "), Style::new().fg(ACCENT).bold()), dim("· conversation ")]));
+/// jazari watch's pane: the inbox of what waits for the user at the top, oldest first, and
+/// jazari's chat under it, so a reply shows where the request was typed. `selected` is the
+/// inbox's selected item, and `now` the time the waits are counted to.
+pub fn draw_watch(f: &mut Frame, area: Rect, v: &HelpView, inbox: &[Item], selected: usize, step: Option<&str>, now: f64) {
+    let title = match inbox.len() {
+        0 => vec![Span::styled(" jazari watch ", Style::new().fg(ACCENT).bold())],
+        n => vec![Span::styled(" jazari watch ", Style::new().fg(ACCENT).bold()), Span::styled(format!("· {n} wait{} for you ", if n == 1 { "s" } else { "" }), Style::new().fg(ATTENTION).bold())],
+    };
+    let outer = Block::bordered().border_type(BorderType::Rounded).border_style(FRAME).title(Line::from(title));
     let inner = outer.inner(area);
     f.render_widget(outer, area);
     let inner = Rect { x: inner.x + 1, width: inner.width.saturating_sub(2), ..inner };
-    let [transcript, status] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+    let list = Paragraph::new(inbox_lines(inbox, selected, inner.width as usize, inner.height, now)).wrap(Wrap { trim: false });
+    let rows = list.line_count(inner.width).min(usize::from(inner.height / 2)) as u16;
+    let [list_area, rule, transcript, status] = Layout::vertical([Constraint::Length(rows), Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+    f.render_widget(list, list_area);
+    let rule_block = Block::new().borders(Borders::TOP).border_style(FRAME).title(Line::from(vec![Span::styled(" jazari ", Style::new().fg(ACCENT).bold()), dim("· type in the field below ")]));
+    f.render_widget(rule_block, rule);
     if v.turns.is_empty() {
         let hint = vec![
             Line::from(dim("Ask jazari about this machine and its sessions, in your own words.")),
@@ -74,11 +87,53 @@ pub fn draw_conversation(f: &mut Frame, area: Rect, v: &HelpView, name: &str, st
     } else {
         draw_transcript(f, transcript, v);
     }
-    // While jazari works on the newest request, the status line says what it does now.
     match step.filter(|_| v.last().is_some_and(|t| t.answer.is_none())) {
         Some(step) => f.render_widget(Paragraph::new(Line::from(vec![Span::styled("jazari  ", Style::new().fg(ACCENT).bold()), dim(step.to_string())])), status),
         None => draw_status(f, status, v),
     }
+}
+
+/// The inbox's lines: two for each item (what and where, its kind and how long it waits; then
+/// the question), with the selected one marked `›`. The inbox takes at most about half of
+/// `height`, and scrolls so that the selected item shows. With nothing waiting, it says so.
+fn inbox_lines(inbox: &[Item], selected: usize, width: usize, height: u16, now: f64) -> Vec<Line<'static>> {
+    if inbox.is_empty() {
+        return vec![
+            Line::from(Span::styled("Nothing waits for you.", Style::new().bold())),
+            Line::from(dim("No session or worker needs an answer now.")),
+            Line::from(dim("On any row, start the text with : to ask jazari.")),
+            Line::default(),
+        ];
+    }
+    let room = (usize::from(height) / 2).max(3);
+    let fit = ((room - 1) / 2).max(1);
+    let first = selected.saturating_sub(fit - 1).min(inbox.len().saturating_sub(fit));
+    let place_w = inbox.iter().map(|i| i.place.chars().count()).max().unwrap_or(0).min(width / 3);
+    let kind_w = inbox.iter().map(|i| i.kind.chars().count()).max().unwrap_or(0);
+    let mut out = Vec::new();
+    for (n, item) in inbox.iter().enumerate().skip(first).take(fit) {
+        let on = n == selected;
+        let base = if on { Style::new().bg(HIGHLIGHT).bold() } else { Style::new() };
+        let mark = if matches!(item.kind, "approval" | "plan") { "!" } else { "?" };
+        let place = crate::hook::truncate(&item.place, place_w);
+        let waited = format!("waiting {}", crate::ui::fmt_duration(now - item.since));
+        let head = format!("{} {mark} ", if on { "›" } else { " " });
+        let place = format!("{place:<place_w$}  ");
+        let kind = format!("{:<kind_w$}  ", item.kind);
+        let pad = width.saturating_sub([&head, &place, &kind, &waited].iter().map(|t| t.chars().count()).sum());
+        out.push(Line::from(vec![
+            Span::styled(head, base.fg(ATTENTION)),
+            Span::styled(place, base.bold()),
+            Span::styled(kind, base.fg(ATTENTION)),
+            Span::styled(waited, base.fg(MUTED)),
+            Span::styled(" ".repeat(pad), base),
+        ]));
+        out.push(Line::from(Span::raw(format!("    {}", crate::hook::truncate(&item.line, width.saturating_sub(4))))));
+    }
+    // The last line says how many more are out of view, else it leaves a space before the chat.
+    let hidden = inbox.len() - fit.min(inbox.len());
+    out.push(if hidden > 0 { Line::from(dim(format!("{hidden} more · ↑↓ to see them"))) } else { Line::default() });
+    out
 }
 
 /// The window's own keys, for its bottom border, so they show where the user looks. When the

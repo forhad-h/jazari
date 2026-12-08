@@ -6,7 +6,8 @@
 //! deletion, CI and release config). The score gives a start rung on the [`LADDER`]. Each quality
 //! failure of the task (a failing evaluation, review, check or test, which queues a fix round, or
 //! a run that reported that it failed) moves the next run one rung up. A rate limit, a timeout, a
-//! crash, a rejected model or a pause for the caps never moves a task up.
+//! crash, a rejected model or a pause for the caps never moves a task up. A run that stopped at its
+//! turn limit moves the next run one rung down: a stronger effort uses its turns faster.
 //!
 //! The evaluator's results teach jazari a step per (bucket, role): a bucket whose first-time pass
 //! rate falls under [`QUALITY_BAR`] moves up a rung. A plain bucket moves down a rung only after
@@ -170,7 +171,7 @@ pub struct Diff {
 }
 
 /// The file paths that a brief names: words with a `/`, or with a file extension.
-fn named_paths(text: &str) -> Vec<String> {
+pub(crate) fn named_paths(text: &str) -> Vec<String> {
     let mut out: Vec<String> = text
         .split_whitespace()
         .filter(|w| !w.contains("://"))
@@ -212,7 +213,13 @@ pub struct Signals {
     pub security_role: bool,
     pub risk: Option<Risk>,
     pub size: Size,
+    /// A fix that changes only docs or notes ([`DOCS_FIX`] in its brief): it starts on Sonnet and
+    /// its fix rounds don't move it up.
+    pub docs_fix: bool,
 }
+
+/// The line in a fix task's brief that says the fix changes only docs or notes.
+pub const DOCS_FIX: &str = "Scope: docs and notes only.";
 
 impl Signals {
     pub fn of(task: &Task, diff: Option<&Diff>) -> Signals {
@@ -220,7 +227,8 @@ impl Signals {
         let kind = if task.kind == "work" && task.round > 0 { "fix".to_string() } else { task.kind.clone() };
         let text = format!("{}\n{}\n{}", task.title, task.brief, task.spec);
         let paths = diff.map(|d| d.files.clone()).unwrap_or_default();
-        Signals { kind, tier: persona.tier, security_role: persona.rubric == "security", risk: risk_of(&text, &paths), size: size_of(diff, &text) }
+        let docs_fix = kind == "fix" && task.brief.lines().any(|l| l.trim() == DOCS_FIX);
+        Signals { kind, tier: persona.tier, security_role: persona.rubric == "security", risk: risk_of(&text, &paths), size: size_of(diff, &text), docs_fix }
     }
 
     pub fn risky(&self) -> bool {
@@ -239,6 +247,9 @@ impl Signals {
 
     /// The rung the score gives, before learning and failures.
     pub fn start(&self) -> usize {
+        if self.docs_fix {
+            return 1;
+        }
         let large = self.size == Size::Large;
         if self.judge() {
             let strong = self.kind == "security" || self.risky() || large;
@@ -260,6 +271,9 @@ impl Signals {
 
     /// Why the score gives its start rung, in a few words.
     fn reason(&self) -> String {
+        if self.docs_fix {
+            return "a fix of docs or notes only".into();
+        }
         if let Some(r) = self.risk {
             return r.reason().into();
         }
@@ -334,6 +348,8 @@ fn rung_of(model: &'static str, effort: &'static str) -> Rung {
 /// the effort flag.
 pub fn choose(s: &Signals, step: i64, failures: i64, allowed: &[&'static str], effort_ok: bool) -> Choice {
     let start = s.start();
+    // A docs fix needs no stronger model, however many rounds it takes.
+    let (step, failures) = if s.docs_fix { (0, 0) } else { (step, failures) };
     let planned = (start as i64 + step).clamp(s.floor() as i64, TOP_PLANNED as i64) as usize;
     let rung = (planned + failures.max(0) as usize).min(LADDER.len() - 1);
     let (r, missing) = fit(rung, allowed);
@@ -420,11 +436,34 @@ fn failed_runs(store: &Store, task: i64) -> i64 {
     store.get(&failures_key(task)).ok().flatten().and_then(|t| t.parse().ok()).unwrap_or(0)
 }
 
+fn turn_limits_key(task: i64) -> String {
+    format!("model:turn_limits:{task}")
+}
+
+/// A run of the task that stopped at its turn limit. A stronger effort uses its turns faster, so
+/// such a run moves the next run one rung down, never up. The next run gets a smaller scope
+/// instead (see the supervisor's "One step" section).
+pub fn note_turn_limit(store: &Store, task: i64) -> anyhow::Result<()> {
+    store.put(&turn_limits_key(task), &(turn_limits(store, task) + 1).to_string())
+}
+
+/// A run of the task that succeeded ends its out-of-turns count.
+pub fn reset_turn_limits(store: &Store, task: i64) -> anyhow::Result<()> {
+    store.put(&turn_limits_key(task), "")
+}
+
+/// How many runs of the task stopped at their turn limit.
+pub fn turn_limits(store: &Store, task: i64) -> i64 {
+    store.get(&turn_limits_key(task)).ok().flatten().and_then(|t| t.parse().ok()).unwrap_or(0)
+}
+
 /// The quality failures that move a task up: its fix round (each round follows a failing
-/// evaluation, review, check or test) and its runs that reported that they failed.
+/// evaluation, review, check or test) and its runs that reported that they failed. Each run that
+/// stopped at its turn limit takes one away again, so a task that runs out of turns never climbs
+/// to a stronger effort, and drops back toward its planned rung.
 pub fn failures(store: &Store, task: &Task) -> i64 {
     let round = if task.kind == "work" { task.round } else { 0 };
-    round + failed_runs(store, task.id)
+    (round + failed_runs(store, task.id) - turn_limits(store, task.id)).max(0)
 }
 
 // ---------- learning ----------
@@ -559,7 +598,7 @@ mod tests {
     use super::*;
 
     fn sig(kind: &str, risk: Option<Risk>, size: Size) -> Signals {
-        Signals { kind: kind.into(), tier: Tier::Build, security_role: false, risk, size }
+        Signals { kind: kind.into(), tier: Tier::Build, security_role: false, risk, size, docs_fix: false }
     }
 
     #[test]
@@ -650,6 +689,28 @@ mod tests {
         let no_fable: Vec<&'static str> = max.iter().copied().filter(|m| *m != FABLE).collect();
         let c = choose(&fix, 0, 5, &no_fable, true);
         assert_eq!((c.label().as_str(), c.reason.as_str()), ("Opus · max", "this token can't use Fable"));
+    }
+
+    #[test]
+    fn a_run_out_of_turns_never_raises_the_effort_and_moves_the_next_run_down() {
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        let id = s.add_task(&super::super::store::NewTask { product: "shop", role: "platform-engineer", title: "Fix: load test", kind: "work", round: 2, ..Default::default() }, 0.0).unwrap();
+        let t = s.task(id).unwrap().unwrap();
+        let max = plan_models(Plan::Max20);
+        let label = |t: &Task| choose(&Signals::of(t, None), 0, failures(&s, t), max, true).label();
+        // Fix round 2 of a plain task: two rungs up.
+        assert_eq!((failures(&s, &t), label(&t).as_str()), (2, "Opus · high"));
+        // Each run that ran out of turns takes one rung away, down to the planned rung.
+        note_turn_limit(&s, id).unwrap();
+        assert_eq!((failures(&s, &t), label(&t).as_str()), (1, "Sonnet · high"));
+        note_turn_limit(&s, id).unwrap();
+        note_turn_limit(&s, id).unwrap();
+        assert_eq!((failures(&s, &t), label(&t).as_str()), (0, "Sonnet · medium"), "never below the planned rung");
+        // A real quality failure still moves it up.
+        note_failure(&s, id).unwrap();
+        note_failure(&s, id).unwrap();
+        assert_eq!(failures(&s, &t), 1);
     }
 
     #[test]

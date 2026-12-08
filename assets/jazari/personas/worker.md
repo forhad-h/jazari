@@ -88,6 +88,9 @@ The founder's questions come to the founder as a short card, so write `needs_fou
 - `why`: the evidence, in one or two sentences;
 - `options`: at most 4, each with what really changes;
 - `recommend`: the label of one option, with `recommend_why`.
+- `questions`: only when you have several open questions at once. Put each one, as one plain
+  sentence, in this list, and say in `question` what they are about. The founder answers them all
+  in one answer.
 
 Your final answer is the structured result:
 - `status`:

@@ -27,7 +27,7 @@ jazari build events [--since <id>] [--follow]                        # what chan
 jazari build checks <task> [--merged]                                # run main's team/checks.sh on a task's branch in its container; changes nothing
 jazari build priority <task> <n>                                     # a higher number starts first; the audit record keeps the change
 jazari build cancel 12                                               # cancel a task; a running task's worker stops
-jazari build retry 12                                                # queue a failed or cancelled task again
+jazari build retry 12                                                # queue a failed or cancelled task again, or end a wait for another task
 jazari build top 12                                                  # move a queued task to the top of its product's queue
 jazari build ask "why did task 40 fail?"                             # ask about the work
 jazari build pause --for 2h                                          # start no new task for 2 hours (resume: start again)
@@ -266,6 +266,11 @@ The score picks a step on this ladder, from weak to strong:
 - **Failures move a task up.** Each fix round moves the next run up one step. A fix round follows a failing
   evaluation, review, check or test. A run that reports that it failed also moves the next try up one step.
   A usage limit, a timeout, a crash, a refused model or a pause for the caps does not move a task up.
+- **A run out of turns moves a task down.** A stronger effort uses its turns faster. So each run that
+  reaches its turn limit moves the next run one step down, but never below the planned step. The next
+  run also does less (see "One step after a run out of turns").
+- **A fix of docs only stays small.** A fix task whose findings name only Markdown files runs on Sonnet
+  medium, whatever its round, with half the usual turns.
 - **Learning.** After the first evaluation of a branch, jazari records the result for the bucket of the branch's
   first task. A bucket is the kind, plain or risky, and the size, for example `work:plain:small`. The record
   also keeps the role, the model, the effort, the tokens and the fix rounds. When fewer than 80% of at least 5
@@ -359,22 +364,65 @@ alternative with the evidence. You decide, and a choice against the advice is re
 A few choices cross a hard line. They are shipping a known critical vulnerability, a secret in the code, harm to user
 data, or anything illegal. For those, a button isn't enough. You reply with `/answer <task> override: <your reason>`.
 
-**It answers routine questions by itself.** Before a worker's question reaches you, a fixed check decides whether
-it is routine. No model takes part in this decision. jazari answers only when all of these are true:
+**The team decides routine questions by itself.** You give the idea. The team's roles solve the problem.
 
-- The question has at least two options and a recommended option, and the recommendation matches exactly one option.
-- It is not a hard line, and it is not a deploy, spend or contact request.
-- No risk word is in the question, its reason or any option's label or effect. None is in the reason for the
-  recommendation or the run's summary. The risk words cover deploys, spending, contacting people, secrets, user data, security,
-  payments, deleting data and network access. The check matches whole words, ignores case and also reads common
+When a worker asks a question, jazari's own chat engine looks at it first. It is the `claude -p` engine of
+jazari's chat, with read tools over jazari's store, the diagnoses and the product's files. It answers as the
+product's role: the chief of staff, or the security architect for a security task or a question about auth,
+secrets or permissions. The engine reads what it needs and proposes one option, with its reasons. You get no
+Telegram message while it looks.
+
+The engine's proposal is data. Only code applies an answer, after a fixed check. No model takes part in that
+check. The check judges what the chosen option does, not the words of the question. Routine means that the option
+only changes code, tests or docs in the task's branch. Code applies the engine's answer only when all of these are
+true:
+
+- The question has at least two options, and the engine names exactly one of them.
+- It is one question, not several at once, and it is not a hard line or a deploy, spend or contact request.
+- The chosen option's label, what it does and the engine's reason have no hard-line word, and no price such as
+  `$49`. The hard-line words cover these things: a deploy, release, tag, merge or push; spending money; contact
+  with real users, testers or a waitlist; deleting, removing, resetting or migrating data; keys, secrets, `.env`
+  and credentials; servers, accounts and production config; the sandbox and the network outside it (`curl`,
+  URLs, uploads, webhooks); reaching many people (public, all users, everyone, invites, posts); live
+  systems and infrastructure (flags, restarts, scaling, clusters, Kubernetes, nginx, `fly.toml`, tiers,
+  upgrades); tables, databases, vaults, tokens such as JWTs, and `git clean`; and legal matters. jazari's
+  own options ("Smaller steps", "Try again" and "Explain the blocker", with jazari's own text) skip this word
+  check, because what they do is known. The hard-line flag still applies to them. The check matches whole words, ignores case and also reads common
   spelling tricks, such as `d3ploy` or `de-ploy`.
-- The text was not cut short, and it has no unusual characters, such as look-alike letters.
-- jazari answered this task fewer than 3 times before.
+- That text was not cut short, it says what the option does, and it has no unusual characters, such as look-alike
+  letters.
+- The team answered this task fewer than 3 times before.
 
-When the check is not sure, you get the question. jazari always picks the worker's recommended option, never the
-first option. It sends no Telegram message for this answer. The audit record gets a `task.auto_answer` entry, and
-`jazari build tasks` shows the task as "answered by jazari". While the task is still queued, `/answer <task> <answer>`
-replaces jazari's answer. `jazari build auto-answer <product> off` sends every question of that product to you.
+So the team can answer "Smaller steps" on a docs task of a security product. It never answers "Deploy to
+production". A report with no question gets jazari's own question about how to go on. The engine looks at that
+question too. But a report that names a hard line itself, such as "Need the Stripe API key", comes to you.
+
+Each decision is a short decision record: the question, the choice, why, the other options and how to undo it.
+jazari can't write to the branch without a run. So the record goes into the task's brief, and the next run commits
+it as `team/decisions/NNNN-<slug>.md` on the task branch. The audit record gets a `task.decided` entry and a
+`task.auto_answer` entry, and `jazari build tasks` shows the task as "answered by jazari". While the task is still
+queued, `/answer <task> <answer>` replaces the team's answer.
+
+A proposal that fails the check, or no clear proposal, reaches you as a question. The engine's proposal is then
+the recommended option, when it made one.
+
+Sometimes the engine can't decide. The call failed, or it did not end within 15 minutes, or the chat may not run
+now. The chat may not run when `chat_auto` is off, when the usage limit refuses the call, or when the chat's budget
+has no room for it. A call needs room for 60,000 tokens, and 100,000 tokens stay for your own questions. Then the
+fixed rule decides: the same check, on the worker's own recommended option. The decision record says "decided by
+the fixed rule, the engine was not available" and why. Only a question that fails the check reaches you, so an
+engine outage never adds a stop.
+
+**A hard line stays the founder's.** No automatic path answers a task whose question is a hard line: not the
+engine, not "Smaller steps" by itself, and not the requeue of a wait for other work. A diagnosis adds only its
+cause to such a question. It never changes the options or the recommendation. The override check compares your
+answer with the worker's own recommendation, which jazari keeps when the question is made. So a recommendation
+that jazari or its model writes later never counts as the worker's.
+
+Each engine call counts against the chat's budget. A task gets at most one engine call in each state. jazari
+never retries a call in a loop. A message to a linked session about the question names the chat question's id,
+such as `(question q1796717254607)`, so the session can pass on your short answer with `--question`.
+`jazari build auto-answer <product> off` sends every question of that product to you.
 
 **It tells you when your answer did not help.** Some answers need a change outside the task, for example in the
 worker image or in the allowed hosts. The task can't make that change, so it asks about the same thing again.
@@ -697,10 +745,12 @@ working. The error is shown in these places, with the time of the next try:
 For example, if Docker is not installed, the line says so and names the fix.
 - an audit record that was changed.
 
-When a task fails 3 times in a row, jazari stops it and asks you how to go on. The question has three
-buttons: **Try again**, **Smaller steps** and **Explain the blocker**. jazari marks one of them as
-recommended. If the last run ended without a clear error, it recommends trying again. Otherwise, it
-recommends smaller steps. A worker's own background agents can wake it after its report. jazari then keeps
+The first time a task fails 3 times in a row, the team chooses **Smaller steps** by itself. It sends no
+Telegram message. The dashboard shows the answer, and the audit record gets a `task.auto_smaller_steps`
+entry. If the smaller step fails too, jazari stops the task and asks you how to go on. The question has
+three buttons: **Try again**, **Smaller steps** and **Explain the blocker**, and a line says that smaller
+steps were already tried. jazari marks one option as recommended. If the last run ended without a clear
+error, it recommends trying again. Otherwise, it recommends smaller steps. A worker's own background agents can wake it after its report. jazari then keeps
 that report, so the run does not count as failed.
 
 **A run that stops before it finishes keeps its commits.** A run can reach its turn limit, crash, time out
@@ -723,6 +773,22 @@ check the kept commits only after a later run of the task ends done.
 A run can reach its turn limit. Then the next run of the task gets half as many turns again, at most 75.
 For example, it gets 45 turns instead of 30 on Max 5x. A task gets these extra turns only once, and no other
 failure gives extra turns. The task report shows the kept commits and the extra turns.
+
+**One step after a run out of turns.** A run can reach its turn limit. Then the next run does not get the
+same brief again. Its prompt gets a section named "One step this run" with one step to do:
+1. the smaller scope that jazari's diagnosis proposed;
+2. else the first step that the last run left open in its to-do list;
+3. else the first open item of the task.
+
+The run commits that step as soon as it passes the checks, then goes on while it has turns left. It reports
+"done" only when the whole task is done. A diagnosis counts only when it is of the state that began when the run
+ran out of turns, when no answer rejected its proposal, and when its text has no hard-line word. Your own answer
+ends the section. That run also uses one model step less. The section "A run out of turns moves a task down"
+explains this.
+
+**A fix task's brief.** A fix task starts with "What to fix": the findings of the evaluator, the reviewer or
+the checks. The original spec follows under "Reference only, do not redo", because its work is already on the
+branch. Its constraints still apply to the fix.
 
 **Smaller steps.** When you answer a blocked task with **Smaller steps**, the next run gets a short
 section named "Smaller steps" in its prompt. It tells the worker to:
@@ -1048,10 +1114,54 @@ them as the session's words, not yours. An answer from a session must use words 
 jazari build link                                    # in the session: link it (Touch ID or your code)
 jazari build note 14 --quote "use Stripe, not PayPal" --context "the EU shop"   # the next run of #14 reads it
 jazari build answer 14 Stripe --quote "go with Stripe please"
+jazari build answer 275 yes --question q1796717254607 --quote "yes"   # a short answer to jazari's question
 jazari build stop 14 --quote "stop task 14 now"      # stop the worker and cancel the task
 jazari build inbox                                   # in a session: the builder's messages for it
 jazari build thread task:14 [--open]                 # whether a thread is halted; --open opens it (high risk)
 ```
+
+**Short answers.** jazari's chat can ask you about a blocked task. You can then answer in the
+session with a short answer: yes, no, an option's number or an option's label. The session then names the
+question with `--question` and its id, such as `q1796717254607`.
+`jazari build events --format json` shows that id as `question`. The quote can be just your
+answer, such as `--quote "yes"`.
+jazari accepts the short answer only when all of these are true:
+
+- The question is about that task, and it is still the task's current question. The task still
+  waits, it did not ask again, and jazari asked nothing newer about it.
+- The question offered that answer. Yes and no answer only a question in which jazari proposed
+  exactly one answer, and you did not answer that proposal in another place. A number must be one
+  of the options (1 to N), and a label must match an option. The case of the letters and
+  "(Recommended)" do not matter.
+- The options are still in the order that they had when jazari asked. jazari's look at a stuck
+  task can put its own answer first, and then the numbers move. After that, only a label picks
+  an option.
+- Your prompt is just the answer, typed after jazari asked: "yes", "2", "go with 2" or "yes
+  please". A few words such as "please", "go with" and "option" are allowed. "fix the 2 failing
+  tests" does not answer 2, and a prompt with both yes and no answers nothing.
+- When more than one task waits for you, your prompt names the task, such as "yes for #275",
+  or the question id. When it names neither, the session must have shown you that task's
+  question first.
+- One prompt gives one short answer, and nothing else after it.
+- The answer sends no override and no risky text. If jazari's proposal or the option would
+  override a hard line, push or merge into main, delete data or a branch, or change the checks or
+  the allowed hosts, answer it in the dashboard or in your own terminal.
+- The task's question does not cross a hard line. A question that crosses a hard line takes no
+  short answer: answer it in the dashboard or in your own terminal, with Touch ID.
+- The session is linked, and the other checks for low-risk instructions pass: the age of the
+  prompt, the limits, and the log.
+
+What each short answer does:
+
+| Answer | What jazari does |
+|---|---|
+| a number or a label | picks that option, as a pick in the dashboard does. The worker reads "the founder chose option N", and the pick is not learned as your preference. |
+| yes | sends jazari's proposed answer, marked as jazari's words that you accepted. When the question holds that answer as an option ("jazari's answer", or an option that the answer names as "Label: …"), yes picks that option. |
+| no | sends nothing. The task keeps waiting for your answer, and the log records the no. |
+
+A short answer without `--question` is refused, because the quote has fewer than 3 words. Any
+other answer still needs at least 3 of your words. An approval takes no short answer: `approve`
+still needs your own step, and `deny` still needs 3 of your words.
 
 **Your own step.** A high-risk instruction asks for Touch ID or the password at once, in the
 command's own process. jazari shows at most one such dialog per session every 2 minutes. A second
@@ -1183,7 +1293,7 @@ selected product and task come first. Type `/` to see the commands of the row. P
 jazari's chat. These keys work with an empty field:
 
 - `↑↓` select a row in the lists.
-- `tab` switches between Needs you, Products and Tasks, and From sessions while a request waits there.
+- `shift+tab` switches between Needs you, Products and Tasks, and From sessions while a request waits there. `tab` goes to the next item that waits for you.
 - `enter` opens the selected task's details.
 - `pgup`/`pgdn` scroll the open details.
 - `alt+↑↓` move to the previous or the next row of the sidebar.
@@ -1353,7 +1463,7 @@ run works, it is the newest run that waits for you. When the team has no such ru
 - every queued task and every blocked task, with what a blocked task waits for
 
 `J`/`K` scroll the Roles box. The row can show a run. Then the details under the Roles box also
-show the context, tokens and history of that run, and `tab` moves `J`/`K` between the Roles box and
+show the context, tokens and history of that run, and `shift+tab` moves `J`/`K` between the Roles box and
 the details of the selected event.
 
 The Build view (the request `build`) shows every task.
@@ -1367,14 +1477,22 @@ read the same stored question. So they always show the same question and options
 |---|---|---|
 | Question | The question, why the team asks, and 2 to 4 options. The recommended option is first and marked. Each option says what the team does when you choose it. | Choose an option, or type your own answer. |
 | Approval | What the team wants to do (deploy, spend or contact), why, and Approve or Deny. | Approve or deny. Approve needs Touch ID or your password. |
-| Questions in a file | The numbered questions (`Q1`, `Q2` …) that the worker wrote in a file of the repo, such as `team/FOUNDER-QUESTIONS.md`. | Answer each question. jazari sends the answers to the task as one answer, one line for each: `Q1: Stripe`. |
+| Several questions | The numbered questions (`Q1`, `Q2` …) that the worker wrote in a file of the repo, such as `team/FOUNDER-QUESTIONS.md`, or in its result (`questions` in `needs_founder`). | Answer each question. jazari sends the answers to the task as one answer, one line for each: `Q1: Stripe`. |
 | Other work | `waiting for #12`, or `waiting for other work: M1 tasks 3, 5 and 7 are not on main yet`. | Nothing. |
 
 **A task that waits for other work** needs nothing from you. It is not counted in "wait for you", and
 it gets no question box and no Telegram message. `/tasks` lists it under "Waiting for other
 work". jazari queues the task again when that work might be ready:
-- The report can name jazari tasks, such as `#12` or "task 4". Then the task runs again when
-  each of those tasks has the status done or cancelled.
+- The report can name jazari tasks, such as `#88, #90 and #94`. Then the task goes back in the
+  queue behind them. It starts when each of those tasks is merged (or had nothing to merge),
+  cancelled or gone. A task that is only done can still wait for CI, its evaluation or its merge,
+  so it still holds the wait up. jazari does not ask you and does not run it after every merge.
+- Two tasks can wait for each other, directly or through other tasks. Then neither could start, so
+  jazari asks you, with **Try again** and **Cancel the task**.
+- After a task has waited for other work for 24 hours, jazari tells you one time for that wait. The
+  message says what it waits for, and how to run it now or drop it (`/cancel <id>`). A task that
+  waits in the queue runs now with `/retry <id>`: it ends the wait. A task that waits blocked runs
+  now with `/answer <id> Try again`.
 - The report can name other work, such as "M1 tasks 3, 5 and 7" of the plan. Then the task runs
   again after the next merge to main of its product.
 

@@ -91,7 +91,7 @@ pub struct View<'a> {
     pub current: &'a Entry,
     /// Questions and approvals of jazari's workers that wait for the user.
     pub build_waiting: usize,
-    /// Sessions of the user's that wait for the user.
+    /// Everything that waits for the user: jazari watch is its inbox.
     pub watch_waiting: usize,
     pub tick: u64,
 }

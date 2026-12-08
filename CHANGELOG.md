@@ -3,6 +3,27 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## 1.2.5 - 2026-12-08
+
+- `tab` on an empty field goes to the next question or approval that waits for you, oldest first
+- jazari watch shows an inbox of everything that waits for you, with jazari's chat under it
+- On jazari watch, `↑↓` select an inbox item, and `enter` goes to it; the sidebar count is the total
+- `shift+tab` switches the Build view's pane and a team's Roles box, which `tab` did before
+- A session can send your short answer (yes, no, an option's number or label) with `--question <id>` of jazari's question
+- A short answer goes only to the task's current question, and only when that question offered it
+- jazari's chat engine decides routine build questions as the product's role and records an ADR; only hard lines reach you
+- A session message about a build question names the chat question's id, for `--question`
+- When the chat engine can't decide, the fixed rule decides routine questions, so an outage adds no stop
+- `/retry` on a task that waits in the queue for another task ends the wait and runs it
+- A hard-line question keeps the worker's options and recommendation, and no automatic path answers it
+- The routine check judges what the chosen option does, not the words of the question
+- The first time a task fails 3 times, the team takes smaller steps by itself; you are asked only if that fails too
+- A run that runs out of turns moves the next run down a model step and gives it one step to do
+- A fix task's brief starts with what to fix; the original spec is reference only
+- A fix of docs only runs on Sonnet with half the turns
+- A task that waits for jazari tasks waits in the queue behind them
+- A worker can ask several questions at once; one answer covers them all
+
 ## 1.2.4 - 2026-12-08
 
 - The questions and approvals of jazari's workers dock over the input field: numbers pick, "Type something" answers
