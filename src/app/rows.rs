@@ -74,7 +74,7 @@ impl App {
         }
         self.reply = None;
         // A docked question belongs to the row that was selected.
-        if self.view == View::Session {
+        if self.view == View::Session || self.answer_view.as_ref().is_some_and(|v| v.task.is_some()) {
             self.answer_view = None;
         }
         self.help.open = false;
@@ -145,6 +145,7 @@ impl App {
     /// questions, while its conversation is on screen. A prompt that the user closed with esc stays
     /// closed; `/answer` opens it again.
     pub(crate) fn dock_answer(&mut self) {
+        self.dock_worker();
         if self.row != Row::Session || self.view != View::Session || self.answer_view.is_some() || self.reply.is_some() || !self.bar.is_empty() {
             return;
         }
@@ -155,6 +156,46 @@ impl App {
         let Some(s) = self.selected_session() else { return };
         let waiting = self.answers.as_ref().map_or(1, |a| a.waiting(&s.id).len());
         let view = crate::answer_view::AnswerView::open(&s.id, s.project(), req.clone(), waiting, crate::presence::available());
+        self.answer_view = Some(view);
+    }
+
+    /// Docks the question or approval of a worker's task over the input field: on a team row its
+    /// waiting task, and on jazari build the oldest waiting task. The answer goes through the Build
+    /// view's own write, so the presence check and "Already answered in Telegram" apply. The box
+    /// closes when the task no longer waits, and esc closes it until the task asks again.
+    pub(crate) fn dock_worker(&mut self) {
+        if let Some(id) = self.answer_view.as_ref().and_then(|v| v.task) {
+            if self.build.as_ref().is_some_and(|b| b.loaded && !b.snap.needs_you().iter().any(|t| t.id == id)) {
+                self.answer_view = None;
+            }
+            return;
+        }
+        if self.answer_view.is_some() || !self.at_base() || self.help.open || !self.bar.is_empty() {
+            return;
+        }
+        let team_task = match self.row {
+            Row::Watch => return,
+            Row::Build => None,
+            Row::Session => match self.selected_session().and_then(|s| s.team()).and_then(|t| t.waiting()) {
+                Some(t) => Some(t.id),
+                None => return,
+            },
+        };
+        // A team row reads the question through a Build view of its own. Tests never open one.
+        if self.build.is_none() && !cfg!(test) {
+            self.build = Some(crate::build_view::BuildView::open());
+        }
+        let Some(build) = self.build.as_ref().filter(|b| !b.owns_keys()) else { return };
+        let waiting = build.snap.needs_you();
+        let task = match team_task {
+            Some(id) => waiting.iter().find(|t| t.id == id),
+            None => waiting.first(),
+        };
+        let Some(t) = task else { return };
+        if self.answer_dismissed.as_ref().is_some_and(|(s, at)| *s == format!("build-task-{}", t.id) && *at == t.updated) {
+            return;
+        }
+        let view = crate::answer_view::AnswerView::for_task(t, waiting.len(), build.checks);
         self.answer_view = Some(view);
     }
 
@@ -208,13 +249,21 @@ impl App {
     /// What waits for the user now: each of the user's sessions with a permission prompt, a
     /// question or a plan, and the questions and approvals of jazari's workers.
     pub(crate) fn waiting(&self) -> crate::attention::Waiting {
-        let names = self
+        let names: Vec<String> = self
             .visible()
             .into_iter()
             .filter(|s| Group::of(s) == Group::You && s.status.needs_user())
             .map(|s| format!("{} ({})", s.name(), if s.status == Status::Approve { "approval" } else { "question" }))
             .collect();
-        let build = self.build_watch.as_ref().map_or(0, |w| w.waiting);
+        // A team row whose task waits is named with that task; jazari build counts the rest.
+        let teams: Vec<String> = self
+            .visible()
+            .into_iter()
+            .filter_map(|s| s.team())
+            .filter_map(|t| t.waiting().map(|w| format!("{} #{} ({})", t.product, w.id, if w.note.starts_with("waits for your approval") { "approval" } else { "question" })))
+            .collect();
+        let build = self.build_watch.as_ref().map_or(0, |w| w.waiting).saturating_sub(teams.len());
+        let names = names.into_iter().chain(teams).collect();
         crate::attention::Waiting { names, build }
     }
 }
@@ -323,5 +372,103 @@ mod tests {
         names.sort();
         assert_eq!(names.len(), 2);
         assert!(names[0].ends_with("(question)") && names[1].ends_with("(approval)"), "{names:?}");
+    }
+
+    fn build_with(tasks: Vec<crate::jazari::dashboard::TaskRow>, checks: bool) -> (crate::build_view::BuildView, std::sync::mpsc::Receiver<crate::jazari::dashboard::Action>) {
+        let snap = crate::jazari::dashboard::Snapshot { tasks, exists: true, ..Default::default() };
+        let (mut b, rx, tx) = crate::build_view::BuildView::for_tests(snap.clone(), checks);
+        tx.send(crate::build_view::Msg::Snapshot(Ok(snap))).unwrap();
+        b.tick();
+        (b, rx)
+    }
+
+    fn task(id: i64, question: Option<&str>, approval: Option<&str>) -> crate::jazari::dashboard::TaskRow {
+        crate::jazari::dashboard::TaskRow {
+            id,
+            product: "shop".into(),
+            role: "engineer".into(),
+            title: format!("task {id}"),
+            status: "blocked".into(),
+            summary: String::new(),
+            brief: String::new(),
+            branch: None,
+            question: question.map(str::to_string),
+            approval: approval.map(str::to_string),
+            answered_by: None,
+            answered: None,
+            updated: 1.0,
+            kind: "work".into(),
+            round: 0,
+            attempts: 0,
+            model_why: None,
+        }
+    }
+
+    const PROVIDER: &str = "Which SMS provider?\n1. Twilio: reliable\n2. MessageBird: cheap\nRecommended: Twilio";
+
+    fn screen(app: &App, w: u16, h: u16) -> String {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        term.draw(|f| crate::ui::draw(f, app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n")
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn jazari_build_docks_the_oldest_waiting_question_and_a_number_answers_it_through_the_build_view() {
+        let mut app = app_with(&[]);
+        let (b, rx) = build_with(vec![task(9, None, Some("Deploy")), task(7, Some(PROVIDER), None)], true);
+        app.build = Some(b);
+        app.select_entry(Entry::Build);
+        assert_eq!(app.answer_view.as_ref().and_then(|v| v.task), Some(7), "the oldest task first");
+        for (w, h) in [(182, 37), (110, 33)] {
+            let s = screen(&app, w, h);
+            assert!(s.contains("shop #7 asks · 2 waiting") && s.contains("1. Twilio (Recommended)") && s.contains("3. Type something"), "{w}x{h}:\n{s}");
+        }
+        press(&mut app, KeyCode::Char('2'));
+        let sent: Vec<_> = rx.try_iter().collect();
+        assert_eq!(sent, vec![crate::jazari::dashboard::Action::Pick { task: 7, label: "MessageBird".into() }]);
+        assert!(app.answer_view.is_none());
+        app.dock_answer();
+        assert!(app.answer_view.is_none(), "the answered question does not dock again before the store reloads");
+    }
+
+    #[test]
+    fn esc_closes_a_workers_box_until_answer_opens_it_again() {
+        let mut app = app_with(&[]);
+        app.build = Some(build_with(vec![task(7, Some(PROVIDER), None)], true).0);
+        app.select_entry(Entry::Build);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.answer_view.is_none());
+        app.dock_answer();
+        assert!(app.answer_view.is_none(), "esc keeps it closed");
+        app.answer_key();
+        assert_eq!(app.answer_view.as_ref().and_then(|v| v.task), Some(7));
+    }
+
+    #[test]
+    fn a_team_row_docks_its_own_waiting_task_and_the_header_names_it() {
+        use crate::model::{Team, TeamTask};
+        let waiting = TeamTask { id: 9, role: "ops".into(), title: "deploy".into(), status: "blocked".into(), note: "waits for your approval: Deploy".into(), waits: true };
+        let team = Team { product: "shop".into(), blocked: vec![waiting], ..Default::default() };
+        let mut app = app_with(&[session("team-shop", Origin::Team(team), Status::Approve)]);
+        let (b, rx) = build_with(vec![task(7, Some(PROVIDER), None), task(9, None, Some("Deploy"))], false);
+        app.build = Some(b);
+        app.select_entry(Entry::Session("team-shop".into()));
+        assert_eq!(app.view, View::History);
+        assert_eq!(app.answer_view.as_ref().and_then(|v| v.task), Some(9), "the team's own task, not the oldest");
+        assert!(app.waiting().names.contains(&"shop #9 (approval)".to_string()), "{:?}", app.waiting().names);
+        let s = screen(&app, 110, 33);
+        assert!(s.contains("shop #9 asks for your approval") && !s.contains("Approve"), "no presence check here, so only deny:\n{s}");
+        press(&mut app, KeyCode::Char('1'));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![crate::jazari::dashboard::Action::Deny { task: 9 }]);
+        app.answer_dismissed = None;
+        app.dock_answer();
+        assert!(app.answer_view.is_some());
+        app.select_entry(Entry::Watch);
+        assert!(app.answer_view.is_none(), "the box belongs to its row");
     }
 }

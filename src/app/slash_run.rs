@@ -54,6 +54,12 @@ impl App {
                 "start" => self.send_request("start the supervisor"),
                 _ => self.info = Some("type /supervisor start or /supervisor stop ".into()),
             },
+            Run::Connections => {
+                self.back_to_row();
+                if let Some(build) = self.build.as_mut() {
+                    build.open_connections();
+                }
+            }
             Run::Attention => match crate::attention::Mode::parse(&rest) {
                 Some(mode) => {
                     self.attention = mode;

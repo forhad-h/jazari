@@ -457,8 +457,25 @@ impl App {
 
     /// `r`: answers the selected row's prompt, or opens the Build view at a worker's question.
     pub(crate) fn answer_key(&mut self) {
+        // On jazari build: the oldest waiting task's box, again after esc closed it.
+        if self.row == crate::sidebar::Row::Build && self.view == View::Build {
+            self.answer_dismissed = None;
+            self.answer_view = None;
+            self.dock_worker();
+            if self.answer_view.is_none() {
+                self.info = Some("no question or approval of jazari's workers waits for you ".into());
+            }
+            return;
+        }
         match self.selected_session().and_then(|s| s.team()).map(|t| (t.product.clone(), t.waiting().map(|w| w.id))) {
-            Some((_, Some(task))) => self.open_build_at(task),
+            Some((_, Some(task))) => {
+                // The docked box again, when esc closed it; else the Build view at the task.
+                self.answer_dismissed = None;
+                self.dock_worker();
+                if self.answer_view.as_ref().and_then(|v| v.task) != Some(task) {
+                    self.open_build_at(task);
+                }
+            }
             Some((product, None)) => self.info = Some(format!("{product}'s team has no question or approval waiting for you ")),
             None => match self.selected_session().and_then(|s| Some((s.worker()?.task, s.status.needs_user()))) {
                 Some((task, true)) => self.open_build_at(task),

@@ -221,8 +221,11 @@ pub fn working_line(s: &Session, now: f64, tick: u64) -> Option<Line<'static>> {
         Span::styled("working", Style::new().fg(Color::Green).add_modifier(Modifier::BOLD)),
         Span::styled(format!(" · {}", crate::ui::fmt_duration(now - s.status_since)), Style::new().fg(MUTED)),
     ];
+    // The detail names a tool call or a step. A detail left from waiting, or the background work
+    // that `work()` adds below, would contradict or repeat the line.
     let doing = s.detail.lines().next().unwrap_or("").trim();
-    if !doing.is_empty() {
+    let stale = doing.starts_with(crate::model::WAITING) || doing.starts_with("working · ");
+    if !doing.is_empty() && !stale {
         spans.push(Span::styled(format!(" · {}", crate::hook::truncate(doing, 100)), Style::new().fg(MUTED)));
     }
     if let Some(bg) = s.work(now) {
@@ -384,6 +387,17 @@ mod tests {
         assert!(line.contains("working · 1m · Bash: cargo test"), "{line}");
         s.status = crate::model::Status::Idle;
         assert!(working_line(&s, 160.0, 3).is_none());
+    }
+
+    #[test]
+    fn the_working_line_never_says_waiting_for_your_prompt() {
+        let mut s = stopped(crate::model::Status::Active, "x");
+        s.status_since = 100.0;
+        for detail in [crate::model::WAITING.to_string(), format!("{} · 2 subagents running", crate::model::WAITING), "working · 2 subagents running".into()] {
+            s.detail = detail;
+            let line = working_line(&s, 160.0, 3).unwrap().to_string();
+            assert!(!line.contains("waiting for your prompt") && !line.contains("working · working"), "{line}");
+        }
     }
 
     #[test]

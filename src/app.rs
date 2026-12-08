@@ -1596,6 +1596,11 @@ impl App {
         }
         if let Some(build) = self.build.as_mut() {
             build.tick();
+            match build.docked_result.take() {
+                Some(Ok(text)) => self.info = Some(format!("{text} ")),
+                Some(Err(e)) => self.error = Some(format!("{e} ")),
+                None => {}
+            }
             if build.loaded
                 && let Some(task) = self.build_select.take()
             {
@@ -1705,7 +1710,9 @@ impl App {
             self.answer_view = None;
             return;
         }
+        // A worker's question comes from jazari's store, not from a session's hook.
         if let Some(v) = &self.answer_view
+            && v.task.is_none()
             && !server.waiting(&v.session).contains(&&v.req)
         {
             self.info = Some(format!("{}'s prompt was answered at the terminal or has closed ", v.name));
@@ -1745,6 +1752,11 @@ impl App {
             }
             crate::answer_view::Key::Send(answer) => {
                 let v = self.answer_view.take().unwrap();
+                if let Some(task) = v.task {
+                    // The store still lists the task until its next reading: the box stays closed.
+                    self.answer_dismissed = Some((v.session, v.req.opened));
+                    return self.send_task_answer(task, answer);
+                }
                 let confirm = !matches!(answer, crate::answer::Answer::Deny);
                 match self.answers.as_mut().map(|a| a.answer(&v.req, answer)) {
                     Some(Ok(())) if confirm => self.info = Some(format!("sent to {}: confirm it with Touch ID or your password ", v.name)),
@@ -1753,6 +1765,20 @@ impl App {
                     None => {}
                 }
             }
+        }
+    }
+
+    /// Sends the answer of a worker's docked box through the Build view, which asks for the
+    /// presence check where it applies. Its result shows in the status line.
+    fn send_task_answer(&mut self, task: i64, answer: crate::answer::Answer) {
+        let Some(action) = crate::answer_view::task_action(task, answer) else { return };
+        let Some(build) = self.build.as_mut() else {
+            self.error = Some(format!("couldn't answer task #{task}: jazari's store isn't open "));
+            return;
+        };
+        let touch_id = action.needs_presence() && build.checks;
+        if build.answer_docked(action) {
+            self.info = Some(if touch_id { format!("task #{task}: confirm it with Touch ID or your password ") } else { format!("sending the answer to task #{task}… ") });
         }
     }
 
@@ -1836,7 +1862,8 @@ impl App {
             // totals too. Otherwise the header and the usage history (`u`) would disagree.
             let live = session.worker().is_none();
             let reader = self.readers.entry(path.clone()).or_insert_with(|| TranscriptReader::new(path.clone()));
-            if reader.poll() {
+            // A shell can end without a line in the transcript: its output file then says so.
+            if reader.poll() | reader.drop_ended_shells() {
                 if live {
                     self.counter.set_live(&stem, crate::model::MAIN_AGENT, reader);
                 }
@@ -1968,7 +1995,8 @@ impl App {
             return Action::None;
         }
         // alt+↑↓ and ctrl+b still move between rows while a question is docked.
-        if self.answer_view.is_some() && self.view == View::Session && self.nav_key(key) {
+        let docked = self.view == View::Session || self.answer_view.as_ref().is_some_and(|v| v.task.is_some());
+        if self.answer_view.is_some() && docked && self.nav_key(key) {
             return Action::None;
         }
         if self.answer_view.is_some() {

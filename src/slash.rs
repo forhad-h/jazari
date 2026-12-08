@@ -36,6 +36,8 @@ pub enum Run {
     Build,
     /// Start or stop the supervisor: the argument is `start` or `stop`.
     Supervisor,
+    /// The box that says what jazari is connected to: Telegram, the supervisor, the services.
+    Connections,
     /// The `attention` setting: `tint`, `frame` or `off`.
     Attention,
     /// Clear the row's conversation.
@@ -98,6 +100,7 @@ const TEAM: &[Cmd] = &[
 ];
 
 const SUPERVISOR: Cmd = c("supervisor", "start|stop", "start or stop the supervisor", Run::Supervisor);
+const CONNECTIONS: Cmd = c("connections", "", "what jazari is connected to: Telegram, the supervisor, the services", Run::Connections);
 const HELP: Cmd = c("help", "", "how jazari works, or ask a question", Run::Action("help"));
 const CLEAR: Cmd = c("clear", "", "clear this conversation", Run::Clear);
 const QUIT: Cmd = c("quit", "", "quit the dashboard", Run::Quit);
@@ -120,7 +123,7 @@ pub fn commands(kind: Kind) -> Vec<Cmd> {
     let mut all: Vec<Cmd> = match kind {
         Kind::Watch => WATCH.to_vec(),
         Kind::Session => SESSION.to_vec(),
-        Kind::Build => build_list().chain([SUPERVISOR]).collect(),
+        Kind::Build => build_list().chain([SUPERVISOR, CONNECTIONS]).collect(),
         Kind::Team => TEAM.to_vec(),
     };
     if kind == Kind::Team {
@@ -227,7 +230,7 @@ mod tests {
         let s = names(&commands(Kind::Session));
         assert!(!s.contains(&"clear") && s.contains(&"stop") && s.contains(&"cancel-resume"));
         let b = names(&commands(Kind::Build));
-        assert!(b.contains(&"tasks") && b.contains(&"supervisor") && b.contains(&"clear"));
+        assert!(b.contains(&"tasks") && b.contains(&"supervisor") && b.contains(&"connections") && b.contains(&"clear"));
         let t = commands(Kind::Team);
         assert!(!names(&t).contains(&"clear") && names(&t).contains(&"tasks"));
         assert_eq!(t.iter().find(|c| c.name == "answer").unwrap().run, Run::Action("session.answer"), "the team's own answer comes first");

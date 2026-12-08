@@ -255,6 +255,10 @@ pub struct BuildView {
     /// Where the reply of a command line from an earlier Build view arrives.
     late: Option<Receiver<Msg>>,
     parked: &'static Mutex<Option<Parked>>,
+    /// A write from the dashboard's docked question box waits for its result.
+    docked_sent: bool,
+    /// The result of that write, for the dashboard's status line.
+    pub docked_result: Option<Result<String, String>>,
 }
 
 impl BuildView {
@@ -326,6 +330,8 @@ impl BuildView {
             rx,
             late: None,
             parked: &PARKED,
+            docked_sent: false,
+            docked_result: None,
         }
     }
 
@@ -396,6 +402,9 @@ impl BuildView {
                 }
                 Msg::Done(result) => {
                     self.busy = None;
+                    if std::mem::take(&mut self.docked_sent) {
+                        self.docked_result = Some(result.clone());
+                    }
                     if result.is_ok() {
                         self.input = None;
                     }
@@ -542,6 +551,29 @@ impl BuildView {
         self.busy = Some(if touch_id && self.checks { PRESENCE.into() } else { "Sending…".into() });
         self.note = None;
         let _ = self.tx.send(a);
+    }
+
+    /// Opens the connections box over the panes (`/connections`).
+    pub fn open_connections(&mut self) {
+        (self.conn_open, self.conn_scroll) = (true, 0);
+        self.refresh_connections();
+    }
+
+    /// Sends the answer, pick, approval or deny of the dashboard's docked question box, the same
+    /// way as the view's own keys: the presence check, the actions log, and "Already answered in
+    /// Telegram" all apply. False when it can't be sent now; `docked_result` then says why.
+    pub fn answer_docked(&mut self, a: Action) -> bool {
+        if self.busy.is_some() {
+            self.docked_result = Some(Err("Another answer is still being sent.".into()));
+            return false;
+        }
+        if a.requires_presence() && !self.checks {
+            self.docked_result = Some(Err(NO_CHECK.into()));
+            return false;
+        }
+        self.send(a);
+        self.docked_sent = true;
+        true
     }
 
     /// Opens an input box.
@@ -1188,7 +1220,7 @@ impl BuildView {
     }
 
     #[cfg(test)]
-    fn for_tests(snap: Snapshot, checks: bool) -> (Self, Receiver<Action>, Sender<Msg>) {
+    pub(crate) fn for_tests(snap: Snapshot, checks: bool) -> (Self, Receiver<Action>, Sender<Msg>) {
         Self::for_tests_with(snap, checks, Arc::new(|_, _| panic!("no command line in this test")))
     }
 

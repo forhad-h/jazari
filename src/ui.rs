@@ -280,7 +280,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     // The `/` menu opens over the field, in place of the reply strip.
     let menu = if bar { crate::input_bar::menu_height(&app.bar) } else { 0 };
     // A waiting question or prompt of the session docks over the field, as in Claude Code.
-    let docked = app.answer_view.as_ref().filter(|_| app.view == View::Session);
+    let docked = app.answer_view.as_ref().filter(|v| app.view == View::Session || v.task.is_some());
     let dock = docked.map_or(0, |v| v.docked_height(main.width, main.height.saturating_sub(8).max(5)));
     let strip = match app.help.last() {
         Some(t) if bar && menu == 0 && app.bar.strip && !app.help.open && !app.conversation_shows_chat() => {

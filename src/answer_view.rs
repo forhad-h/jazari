@@ -11,6 +11,7 @@
 //! recommended one marked, a last row to type an answer.
 
 use crate::answer::{Answer, MAX_TYPED, Question, Request, clean};
+use crate::jazari::dashboard::{Action, TaskRow};
 use crate::keys::ranked;
 use crate::ui::wrap_line;
 use ratatui::Frame;
@@ -46,6 +47,41 @@ pub fn mark_recommended(label: &str) -> (String, bool) {
     (label.to_string(), false)
 }
 
+/// The stored question of a worker's task as a question for the box. `options` are the labels that
+/// [`TaskRow::options`] reads; the recommended one gets Claude Code's `(Recommended)` ending.
+fn task_question(text: &str, options: &[String], recommended: Option<&str>) -> Question {
+    let mut question = Vec::new();
+    let mut descriptions = Vec::new();
+    for l in text.lines() {
+        let numbered = l.split_once(". ").filter(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        match numbered {
+            Some((_, rest)) => descriptions.push(rest.split_once(": ").map(|(_, d)| d.trim().to_string()).unwrap_or_default()),
+            None if l.starts_with("Recommended: ") => {}
+            None => question.push(l),
+        }
+    }
+    let options = options.iter().map(|o| if Some(o.as_str()) == recommended { format!("{o} {RECOMMENDED}") } else { o.clone() }).collect();
+    Question { question: question.join("\n").trim().to_string(), options, multi: false, header: String::new(), descriptions, previews: Vec::new() }
+}
+
+/// The Build view's write for an answer in a worker's box: an option is a pick, typed text is an
+/// answer, allow approves and deny denies.
+pub fn task_action(task: i64, answer: Answer) -> Option<Action> {
+    match answer {
+        Answer::Allow | Answer::AlwaysAllow => Some(Action::Approve { task }),
+        Answer::Deny => Some(Action::Deny { task }),
+        Answer::Choose { answers, typed } => {
+            let (q, text) = answers.into_iter().next()?;
+            if typed.contains(&q) {
+                Some(Action::Answer { task, text })
+            } else {
+                Some(Action::Pick { task, label: mark_recommended(&text).0 })
+            }
+        }
+        _ => None,
+    }
+}
+
 /// What the docked box shows, in the order it stacks: fixed lines, detail lines that give way to
 /// the rows below them, then the rows (the options).
 struct Docked {
@@ -78,6 +114,9 @@ pub struct AnswerView {
     marked: Vec<Vec<bool>>,
     /// Whether this machine can confirm that the user is present. Without it, only deny is offered.
     can_allow: bool,
+    /// The build task whose question or approval this is, when it comes from one of jazari's
+    /// workers and not from a session's hook.
+    pub task: Option<i64>,
 }
 
 /// What a key press did.
@@ -92,7 +131,29 @@ impl AnswerView {
     pub fn open(session: &str, name: String, req: Request, waiting: usize, can_allow: bool) -> AnswerView {
         let marked = req.questions.iter().map(|q| vec![false; q.options.len()]).collect();
         let cursor = vec![0; req.questions.len()];
-        AnswerView { session: session.to_string(), name, req, waiting, step: 0, cursor, chosen: BTreeMap::new(), typed: BTreeSet::new(), typing: None, marked, can_allow }
+        AnswerView { session: session.to_string(), name, req, waiting, step: 0, cursor, chosen: BTreeMap::new(), typed: BTreeSet::new(), typing: None, marked, can_allow, task: None }
+    }
+
+    /// The question or approval of a worker's task, for the docked box. A question becomes one
+    /// single-select question: the stored option lines (`1. label: effect`) are its options, the
+    /// `Recommended:` line marks one of them, and the rest of the text is the question. An
+    /// approval offers Approve, and Deny. `can_approve` says whether the presence check can run:
+    /// without it, only Deny is offered, as in the Build view.
+    pub fn for_task(t: &TaskRow, waiting: usize, can_approve: bool) -> AnswerView {
+        let name = format!("{} #{}", t.product, t.id);
+        let mut req = Request { session: format!("build-task-{}", t.id), project: t.product.clone(), tool: String::new(), summary: String::new(), detail: String::new(), questions: Vec::new(), rule: None, opened: t.updated, until: f64::INFINITY };
+        let mut can_allow = true;
+        match (&t.approval, &t.question) {
+            (Some(what), _) => {
+                req.tool = "Approval".into();
+                req.summary = what.lines().next().unwrap_or_default().to_string();
+                req.detail = what.lines().skip(1).collect::<Vec<_>>().join("\n");
+                can_allow = can_approve;
+            }
+            (None, Some(q)) => req.questions.push(task_question(q, &t.options(), t.recommended().as_deref())),
+            (None, None) => {}
+        }
+        AnswerView { task: Some(t.id), ..AnswerView::open(&req.session.clone(), name, req, waiting, can_allow) }
     }
 
     fn is_question(&self) -> bool {
@@ -229,7 +290,7 @@ impl AnswerView {
     fn permission_choices(&self) -> Vec<(String, Answer)> {
         let mut choices = Vec::new();
         if self.can_allow {
-            choices.push(("Allow".to_string(), Answer::Allow));
+            choices.push((if self.task.is_some() { "Approve" } else { "Allow" }.to_string(), Answer::Allow));
             if self.req.rule.is_some() {
                 choices.push(("Always allow".to_string(), Answer::AlwaysAllow));
             }
@@ -572,6 +633,8 @@ impl AnswerView {
             " asks to approve a plan".to_string()
         } else if self.is_question() {
             " asks".to_string()
+        } else if self.task.is_some() {
+            " asks for your approval".to_string()
         } else {
             format!(" asks to use {}", clean(&self.req.tool))
         };
@@ -1457,5 +1520,70 @@ mod tests {
         let y = rows.iter().position(|r| r.contains("1. Apple (Recommended)")).expect("the option is shown");
         let x = rows[y].find("(Recommended)").map(|byte| rows[y][..byte].chars().count()).unwrap() as u16;
         assert_eq!(b[(x, y as u16)].fg, Color::Green);
+    }
+
+    fn task_row(id: i64, question: Option<&str>, approval: Option<&str>) -> TaskRow {
+        TaskRow {
+            id,
+            product: "shop".into(),
+            role: "engineer".into(),
+            title: format!("task {id}"),
+            status: "blocked".into(),
+            summary: String::new(),
+            brief: String::new(),
+            branch: None,
+            question: question.map(str::to_string),
+            approval: approval.map(str::to_string),
+            answered_by: None,
+            answered: None,
+            updated: 5.0,
+            kind: "work".into(),
+            round: 0,
+            attempts: 0,
+            model_why: None,
+        }
+    }
+
+    const PROVIDER: &str = "Which SMS provider?\n1. Twilio: reliable\n2. MessageBird: cheap\nRecommended: Twilio";
+
+    #[test]
+    fn a_workers_question_docks_with_numbered_options_and_a_number_picks_one() {
+        let v = AnswerView::for_task(&task_row(7, Some(PROVIDER), None), 3, false);
+        assert_eq!(v.req.questions[0].question, "Which SMS provider?");
+        assert_eq!(v.req.questions[0].options, ["Twilio (Recommended)", "MessageBird"]);
+        assert_eq!(v.req.questions[0].descriptions, ["reliable", "cheap"]);
+        for (w, h) in [(182, 37), (110, 33)] {
+            let screen = docked_rows(&v, w, 10).join("\n");
+            assert!(screen.contains("shop #7 asks · 3 waiting"), "{w}x{h}:\n{screen}");
+            assert!(screen.contains("Which SMS provider?") && screen.contains("1. Twilio (Recommended)") && screen.contains("2. MessageBird"), "{screen}");
+            assert!(screen.contains("3. Type something"), "{screen}");
+        }
+        // A question needs no presence check to be answered, as in the Build view.
+        let mut v = v;
+        let Key::Send(answer) = v.on_key(KeyCode::Char('1')) else { panic!("1 picks") };
+        assert_eq!(task_action(7, answer), Some(Action::Pick { task: 7, label: "Twilio".into() }));
+    }
+
+    #[test]
+    fn a_typed_answer_to_a_workers_question_is_an_answer_not_a_pick() {
+        let mut v = AnswerView::for_task(&task_row(7, Some(PROVIDER), None), 1, true);
+        press(&mut v, &[KeyCode::Char('e')]);
+        type_text(&mut v, "Use both");
+        let Key::Send(answer) = v.on_key(KeyCode::Enter) else { panic!("enter sends") };
+        assert_eq!(task_action(7, answer), Some(Action::Answer { task: 7, text: "Use both".into() }));
+    }
+
+    #[test]
+    fn a_workers_approval_offers_approve_only_with_the_presence_check() {
+        let mut v = AnswerView::for_task(&task_row(9, None, Some("Deploy to production")), 1, true);
+        let screen = docked_rows(&v, 110, 8).join("\n");
+        assert!(screen.contains("shop #9 asks for your approval") && screen.contains("Approval: Deploy to production"), "{screen}");
+        assert!(screen.contains("1. Approve") && screen.contains("2. Deny"), "{screen}");
+        let Key::Send(answer) = v.on_key(KeyCode::Char('1')) else { panic!("1 approves") };
+        assert_eq!(task_action(9, answer), Some(Action::Approve { task: 9 }));
+        let mut v = AnswerView::for_task(&task_row(9, None, Some("Deploy to production")), 1, false);
+        assert!(!docked_rows(&v, 110, 8).join("\n").contains("Approve"));
+        let Key::Send(answer) = v.on_key(KeyCode::Char('1')) else { panic!("1 is deny here") };
+        assert_eq!(task_action(9, answer), Some(Action::Deny { task: 9 }));
     }
 }
