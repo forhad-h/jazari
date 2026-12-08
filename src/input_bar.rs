@@ -13,6 +13,11 @@
 //! A `/` at the start of the field opens a menu of the selected row's commands (`crate::slash`):
 //! it filters as you type, ↑↓ choose a line, tab completes, enter runs, esc clears the field.
 //!
+//! The field takes several lines, as Claude Code's prompt does: shift+enter, alt+enter (option+enter
+//! on a Mac), ctrl+j, or `\` right before enter start a new line. Terminals that can't tell
+//! shift+enter from enter send it as enter, so the other ways work everywhere. ↑↓ move between the
+//! lines of the text, and on its first or last line they act on the window as before.
+//!
 //! ctrl+v pastes an image from the clipboard, and a pasted or dragged image path attaches that
 //! file (`crate::attach`). Each image shows in the text as its chip, `[Image #1]`, and Backspace
 //! after a chip removes the chip and its image.
@@ -37,6 +42,9 @@ const MUTED: Color = Color::Indexed(247);
 
 /// The most rows that the reply strip takes.
 pub const STRIP_MAX: u16 = 8;
+
+/// The most rows of text that the field shows at once; longer text scrolls with the cursor.
+pub const FIELD_MAX: usize = 8;
 
 /// The most commands that the `/` menu shows at once.
 pub const MENU_MAX: usize = 8;
@@ -152,6 +160,10 @@ impl InputBar {
         }
         let at = self.menu_selected();
         let cmd = menu[at];
+        // shift+enter and alt+enter start a new line, even with the menu open.
+        if key.code == KeyCode::Enter && key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) {
+            return None;
+        }
         match key.code {
             KeyCode::Up => self.selected = at.checked_sub(1).unwrap_or(menu.len() - 1),
             KeyCode::Down => self.selected = (at + 1) % menu.len(),
@@ -260,7 +272,8 @@ impl InputBar {
         self.text.cursor = at;
     }
 
-    /// Text pasted into the field, on one line. A pasted or dragged image path attaches the image.
+    /// Text pasted into the field, with its line breaks. A pasted or dragged image path attaches
+    /// the image.
     pub fn paste(&mut self, pasted: &str) {
         self.selected = 0;
         if !self.code()
@@ -273,9 +286,36 @@ impl InputBar {
     }
 
     fn type_text(&mut self, pasted: &str) {
-        for c in pasted.chars() {
-            self.text.on_key(KeyEvent::from(KeyCode::Char(if c == '\n' || c == '\r' { ' ' } else { c })));
+        for c in pasted.replace("\r\n", "\n").chars() {
+            match c {
+                // A code is one line of digits.
+                '\n' | '\r' if self.code() => {}
+                '\n' | '\r' => self.text.insert('\n'),
+                c => {
+                    self.text.on_key(KeyEvent::from(KeyCode::Char(c)));
+                }
+            }
         }
+    }
+
+    /// Whether the key starts a new line: shift+enter, alt+enter, ctrl+j, or enter right after a
+    /// `\`, which the new line replaces.
+    fn newline(&mut self, key: &KeyEvent) -> bool {
+        if self.code() {
+            return false;
+        }
+        let shifted = key.code == KeyCode::Enter && key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
+        let ctrl_j = key.code == KeyCode::Char('j') && ctrl(key);
+        let escaped = key.code == KeyCode::Enter && key.modifiers.is_empty() && self.text.cursor > 0 && self.text.chars[self.text.cursor - 1] == '\\';
+        if escaped {
+            self.text.cursor -= 1;
+            self.text.chars.remove(self.text.cursor);
+        }
+        if shifted || ctrl_j || escaped {
+            self.text.insert('\n');
+            return true;
+        }
+        false
     }
 
     /// Starts reading the clipboard on a thread; [`InputBar::poll`] takes the result.
@@ -378,9 +418,15 @@ impl InputBar {
 
     fn typing_key(&mut self, key: KeyEvent) -> Key {
         let empty = self.is_empty();
+        if self.newline(&key) {
+            return Key::None;
+        }
         match key.code {
             KeyCode::Enter if empty && self.waiting.is_none() => Key::Open,
             KeyCode::Enter => self.submit(),
+            // In text of several lines, ↑↓ move between its lines first.
+            KeyCode::Up if self.text.move_line(true) => Key::None,
+            KeyCode::Down if self.text.move_line(false) => Key::None,
             KeyCode::Up => Key::Up,
             KeyCode::Down => Key::Down,
             KeyCode::Left if empty => Key::Back,
@@ -413,9 +459,17 @@ impl InputBar {
                 self.recall_step(false);
                 Key::None
             }
+            // As in Claude Code: ctrl+u deletes to the start of the line, ctrl+k to its end.
             KeyCode::Char('u') if ctrl(&key) => {
-                self.take_text();
-                self.discard_images();
+                self.text.kill_to_start();
+                if self.is_empty() {
+                    self.recall = None;
+                    self.discard_images();
+                }
+                Key::None
+            }
+            KeyCode::Char('k') if ctrl(&key) => {
+                self.text.kill_to_end();
                 Key::None
             }
             KeyCode::Char('w') if ctrl(&key) => {
@@ -437,31 +491,114 @@ impl InputBar {
             return vec![("↑↓", "choose"), ("tab", "complete"), ("enter", "run"), ("esc", "clear")];
         }
         if rows {
-            vec![("enter", "send"), ("/", "commands"), ("↑↓", "session"), ("pgup/pgdn", "scroll"), ("ctrl+b", "sidebar"), ("ctrl+v", "image")]
+            vec![("enter", "send"), ("/", "commands"), ("↑↓", "session"), ("pgup/pgdn", "scroll"), ("shift+enter", "new line"), ("ctrl+b", "sidebar"), ("ctrl+v", "image")]
         } else {
-            vec![("enter", "send"), ("/", "commands"), ("↑↓", "move"), ("alt+↑↓", "session"), ("ctrl+p/n", "earlier"), ("ctrl+v", "image"), ("esc", "back")]
+            vec![("enter", "send"), ("/", "commands"), ("↑↓", "move"), ("alt+↑↓", "session"), ("shift+enter", "new line"), ("ctrl+p/n", "earlier"), ("ctrl+v", "image"), ("esc", "back")]
         }
     }
 }
 
-/// The field: its label and the text with a cursor.
+/// The label at the start of the field's first row: where the text goes.
+fn field_label(bar: &InputBar, label: &str) -> String {
+    format!(" {} › ", if bar.code() { "code" } else { label })
+}
+
+/// The field's rows of text at `width` columns inside its border: the label on the first row, the
+/// text wrapped after it, and each cell with whether the cursor is on it. The cursor at the end of
+/// a line is a cell of its own.
+fn field_rows(bar: &InputBar, label: &str, width: u16) -> Vec<Vec<(char, bool)>> {
+    use unicode_width::UnicodeWidthChar;
+    let room = (width as usize).saturating_sub(unicode_width::UnicodeWidthStr::width(field_label(bar, label).as_str())).max(1);
+    let chars: Vec<char> = if bar.code() { vec!['•'; bar.text.chars.len()] } else { bar.text.chars.clone() };
+    let cursor = bar.text.cursor.min(chars.len());
+    let mut rows: Vec<Vec<(char, bool)>> = vec![Vec::new()];
+    let mut used = 0;
+    let width_of = |cells: &[(char, bool)]| cells.iter().map(|(c, _)| c.width().unwrap_or(0)).sum::<usize>();
+    // A row that is full wraps at its last space, so a word moves to the next row whole.
+    let put = |rows: &mut Vec<Vec<(char, bool)>>, used: &mut usize, c: char, at: bool| {
+        let w = c.width().unwrap_or(0);
+        if *used + w > room && *used > 0 {
+            let row = rows.last_mut().unwrap();
+            let tail = match row.iter().rposition(|(c, _)| *c == ' ') {
+                Some(i) if i + 1 < row.len() && c != ' ' => row.split_off(i + 1),
+                _ => Vec::new(),
+            };
+            *used = width_of(&tail);
+            rows.push(tail);
+        }
+        rows.last_mut().unwrap().push((c, at));
+        *used += w;
+    };
+    for i in 0..=chars.len() {
+        let at = i == cursor;
+        match chars.get(i) {
+            Some('\n') => {
+                if at {
+                    put(&mut rows, &mut used, ' ', true);
+                }
+                rows.push(Vec::new());
+                used = 0;
+            }
+            Some(&c) => put(&mut rows, &mut used, c, at),
+            None if at => put(&mut rows, &mut used, ' ', true),
+            None => {}
+        }
+    }
+    rows
+}
+
+/// The rows that the field needs at `width`, its border included: 3 for one line of text, and
+/// up to [`FIELD_MAX`] rows of text.
+pub fn field_height(bar: &InputBar, label: &str, width: u16) -> u16 {
+    field_rows(bar, label, width.saturating_sub(2)).len().min(FIELD_MAX) as u16 + 2
+}
+
+/// The field, in a box as Claude Code's prompt: the label, then the text with its cursor. An
+/// empty field says how to use it. A note shows on the box's bottom border.
 pub fn draw_field(f: &mut Frame, area: Rect, bar: &InputBar, label: &str) {
-    let label_style = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
-    let label = if bar.code() { "code" } else { label };
-    let mut spans = vec![Span::raw(" "), Span::styled(format!("{label} › "), label_style)];
-    let text: String = if bar.code() { "•".repeat(bar.text.chars.len()) } else { bar.text.text() };
-    let cursor = bar.text.cursor.min(text.chars().count());
-    let (before, after): (String, String) = (text.chars().take(cursor).collect(), text.chars().skip(cursor).collect());
-    spans.push(Span::raw(before));
-    spans.push(Span::styled("█", Style::new().fg(ACCENT)));
-    spans.push(Span::raw(after));
-    if bar.thinking.is_some() && bar.is_empty() {
-        spans.push(Span::styled("reading your request…", Style::new().fg(MUTED)));
-    }
+    let muted = Style::new().fg(MUTED);
+    // The accent colour sets the field apart from the panels over it.
+    let mut block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(ACCENT));
     if let Some(note) = &bar.note {
-        spans.push(Span::styled(format!("   {note}"), Style::new().fg(Color::Yellow)));
+        block = block.title_bottom(Line::from(Span::styled(format!(" {note} "), Style::new().fg(Color::Yellow))));
     }
-    f.render_widget(Paragraph::new(Line::from(spans)), area);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let rows = field_rows(bar, label, inner.width);
+    let at = rows.iter().position(|r| r.iter().any(|(_, c)| *c)).unwrap_or(0);
+    let skip = (at + 1).saturating_sub(inner.height.max(1) as usize);
+    let head = field_label(bar, label);
+    let indent = " ".repeat(unicode_width::UnicodeWidthStr::width(head.as_str()));
+    let cursor = Style::new().fg(Color::Black).bg(ACCENT);
+    let lines: Vec<Line> = rows
+        .iter()
+        .enumerate()
+        .skip(skip)
+        .map(|(i, row)| {
+            let mut spans = vec![if i == 0 { Span::styled(head.clone(), Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)) } else { Span::raw(indent.clone()) }];
+            let mut plain = String::new();
+            for (c, on) in row {
+                if *on {
+                    spans.push(Span::raw(std::mem::take(&mut plain)));
+                    spans.push(Span::styled(c.to_string(), cursor));
+                } else {
+                    plain.push(*c);
+                }
+            }
+            spans.push(Span::raw(plain));
+            if i == 0 && bar.is_empty() {
+                let hint = match () {
+                    _ if bar.code() => "the code from your authenticator app",
+                    _ if bar.waiting.is_some() => "1 runs it · 2 drops it",
+                    _ if bar.thinking.is_some() => "reading your request…",
+                    _ => "type here · / for commands",
+                };
+                spans.push(Span::styled(format!(" {hint}"), muted));
+            }
+            Line::from(spans)
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
 /// The rows that the open `/` menu needs, with its border; 0 when it is closed.
@@ -798,5 +935,94 @@ mod tests {
         let selected = b.menu()[10];
         assert!(screen.contains(&format!("/{}", selected.name)), "the selected line shows after a scroll");
         assert!(!screen.contains(&format!("/{} ", b.menu()[0].name)), "the first line scrolled away");
+    }
+
+    fn with(c: KeyCode, m: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(c, m)
+    }
+
+    #[test]
+    fn shift_enter_alt_enter_ctrl_j_and_a_backslash_start_a_new_line() {
+        for (k, typed_first) in [
+            (with(KeyCode::Enter, KeyModifiers::SHIFT), "one"),
+            (with(KeyCode::Enter, KeyModifiers::ALT), "one"),
+            (with(KeyCode::Char('j'), KeyModifiers::CONTROL), "one"),
+            (key(KeyCode::Enter), "one\\"),
+        ] {
+            let mut b = InputBar::default();
+            typed(&mut b, typed_first);
+            assert_eq!(b.on_key(k), Key::None, "{k:?}");
+            typed(&mut b, "two");
+            assert_eq!(b.text.text(), "one\ntwo", "{k:?}");
+            assert_eq!(b.on_key(key(KeyCode::Enter)), Key::Send("one\ntwo".into()), "enter sends every line");
+        }
+    }
+
+    #[test]
+    fn arrows_move_between_the_lines_and_leave_the_text_at_its_ends() {
+        let mut b = InputBar::default();
+        b.paste("first line\nsecond\r\nthird");
+        assert_eq!(b.text.text(), "first line\nsecond\nthird", "a paste keeps its lines");
+        assert_eq!(b.on_key(key(KeyCode::Down)), Key::Down, "on the last line ↓ goes to the window");
+        assert_eq!(b.on_key(key(KeyCode::Up)), Key::None);
+        assert_eq!(b.on_key(key(KeyCode::Up)), Key::None);
+        assert_eq!(b.text.cursor, 5, "the same column, in the first line");
+        assert_eq!(b.on_key(key(KeyCode::Up)), Key::Up, "on the first line ↑ goes to the window");
+        // Claude Code's line keys: ctrl+e to the line's end, ctrl+k joins the next line, ctrl+u
+        // deletes to the line's start.
+        b.on_key(with(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert_eq!(b.text.cursor, 10);
+        b.on_key(with(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert_eq!(b.text.text(), "first linesecond\nthird");
+        b.on_key(with(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(b.text.text(), "second\nthird");
+        b.on_key(with(KeyCode::Char('f'), KeyModifiers::ALT));
+        assert_eq!(b.text.cursor, 6, "alt+f moves past the word");
+    }
+
+    #[test]
+    fn a_code_stays_one_line_of_digits() {
+        let mut b = InputBar::default();
+        b.confirm("k".into(), gate::Ask::Code);
+        typed(&mut b, "12");
+        b.paste("3\n4");
+        assert_eq!(b.text.text(), "1234");
+    }
+
+    fn field_screen(b: &InputBar, w: u16) -> (u16, String) {
+        let h = field_height(b, "watch", w);
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        t.draw(|f| draw_field(f, f.area(), b, "watch")).unwrap();
+        let buf = t.backend().buffer().clone();
+        (h, (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n"))
+    }
+
+    #[test]
+    fn the_field_is_a_box_that_grows_with_its_lines_and_scrolls_after_the_most() {
+        let b = InputBar::default();
+        for w in [182, 110] {
+            let (h, s) = field_screen(&b, w);
+            assert_eq!(h, 3, "one line of text in a border");
+            assert!(s.contains("╭") && s.contains("watch ›") && s.contains("/ for commands"), "{s}");
+        }
+        let mut b = InputBar::default();
+        b.paste("a\nb\nc");
+        let (h, s) = field_screen(&b, 110);
+        assert_eq!(h, 5);
+        assert!(!s.contains("for commands"), "the hint shows only while the field is empty");
+        let rows: Vec<&str> = s.lines().collect();
+        assert!(rows[1].contains("watch › a") && rows[2].trim_start_matches('│').trim_start().starts_with('b'), "{s}");
+        // A long line wraps under the text, not under the label.
+        let mut b = InputBar::default();
+        typed(&mut b, &"word ".repeat(40));
+        let (h, s) = field_screen(&b, 110);
+        assert_eq!(h, 5, "200 columns of text take 3 rows:\n{s}");
+        let words: Vec<&str> = s.lines().skip(1).take(3).flat_map(|r| r.trim_matches(|c| c == '│' || c == ' ').trim_start_matches("watch ›").split_whitespace()).collect();
+        assert!(words.iter().all(|w| *w == "word"), "a word never breaks: {words:?}");
+        let mut b = InputBar::default();
+        b.paste(&"x\n".repeat(20));
+        let (h, s) = field_screen(&b, 110);
+        assert_eq!(h, FIELD_MAX as u16 + 2, "at most {FIELD_MAX} rows of text");
+        assert!(!s.contains("watch ›"), "the first rows scrolled away so the cursor shows");
     }
 }

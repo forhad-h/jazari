@@ -122,13 +122,25 @@ fn turn(t: &Task, a: &Answer, opened: &[memory::Ask]) -> String {
     out.join("\n")
 }
 
+/// The task that an action's `task` argument names, such as "275" or "#275".
+fn task_arg(args: &crate::request::Args) -> Option<i64> {
+    args.get("task").and_then(|t| t.trim().trim_start_matches('#').parse().ok())
+}
+
+/// Whether a proposal answers the question that `t` asks now. It then joins that question as its
+/// recommended option ([`fold`]), and is not a numbered ask of its own.
+fn answers_question(t: &Task, action: &str, args: &crate::request::Args) -> bool {
+    action == "answer" && task_arg(args) == Some(t.id) && t.status == "blocked" && t.question.is_some() && t.approval.is_none()
+}
+
 /// Opens the answer's proposals as numbered asks when no ask is open, with a note that Telegram
-/// gets when it can answer one of them.
+/// gets when it can answer one of them. A proposed answer to the task's own question is not one
+/// of them: it joins the question.
 fn open_asks(store: &Store, t: &Task, a: &Answer, state: &str, now: f64) -> anyhow::Result<Vec<memory::Ask>> {
     let new: Vec<memory::NewAsk> = a
         .asks
         .iter()
-        .filter(|k| askable(&k.propose.action))
+        .filter(|k| askable(&k.propose.action) && !answers_question(t, &k.propose.action, &k.propose.args))
         .map(|k| memory::NewAsk { question: k.question.clone(), action: k.propose.action.clone(), args: k.propose.args.clone(), held: None })
         .collect();
     if new.is_empty() || !memory::open_asks(store, now)?.is_empty() {
@@ -159,6 +171,73 @@ pub fn run(env: &dyn Env, store: &Store, t: &Task, state: &str) -> anyhow::Resul
     let opened = open_asks(store, t, &a, state, now)?;
     memory::add_turn(store, memory::Who::Jazari, &turn(t, &a, &opened), now)?;
     Ok(a)
+}
+
+/// The store key of the diagnosis that [`fold`] put into a task's question.
+fn folded_key(task: i64) -> String {
+    format!("folded:{task}")
+}
+
+/// The label of the option that holds a proposed answer that matches none of the question's own
+/// options.
+pub const PROPOSED: &str = "jazari's answer";
+
+/// Puts the diagnosis of a blocked task into the question that the task asks now, so the
+/// dashboard and Telegram show one question with the cause and the recommended answer:
+/// - the diagnosis's causes become the question's "Why";
+/// - its proposed answer (an `answer` of this task) becomes the recommended option, first. When
+///   the answer starts with or quotes an option's label ("Smaller steps: …"), that option says
+///   what it will do in the answer's words, and keeps its label, so jazari still acts on it. Any
+///   other answer is a new first option, [`PROPOSED`].
+///
+/// `state` is the task's state as the diagnosis saw it: only a diagnosis of the state the task is
+/// in now is used, and only once. The task's `updated` time stays, so the task is not diagnosed
+/// again. Returns the new question, for a new card. A card of the old question then answers
+/// nothing ("This card shows an older question").
+pub fn fold(store: &Store, t: &Task, state: &str) -> anyhow::Result<Option<crate::jazari::asks::Question>> {
+    use crate::jazari::asks::Question;
+    let Some(stored) = t.question.as_deref().filter(|_| t.status == "blocked" && t.approval.is_none()) else { return Ok(None) };
+    if store.get(&folded_key(t.id))?.as_deref() == Some(state) {
+        return Ok(None);
+    }
+    let Some(e) = crate::jazari::feed::of_task(store, t.id)?.into_iter().rev().find(|e| e.kind == notes::DIAGNOSIS && e.data["state"].as_str() == Some(state)) else { return Ok(None) };
+    store.put(&folded_key(t.id), state)?;
+    let text = |v: &Value| v.as_str().map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
+    let proposal = e.data["asks"].as_array().into_iter().flatten().find(|k| {
+        let args: crate::request::Args = k["args"].as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect();
+        answers_question(t, k["action"].as_str().unwrap_or(""), &args)
+    });
+    let answer = proposal.map(|k| text(&k["args"]["text"])).filter(|a| !a.is_empty());
+    let causes: Vec<String> = e.data["cause"].as_array().into_iter().flatten().map(text).filter(|c| !c.is_empty()).take(2).collect();
+    let mut q = Question::parse(stored);
+    if q.waits_for.is_some() || q.file.is_some() || (answer.is_none() && causes.is_empty()) {
+        return Ok(None);
+    }
+    if !causes.is_empty() {
+        q.why = crate::hook::truncate(&causes.join(" "), 300);
+    }
+    if let Some(answer) = answer {
+        let lower = answer.to_lowercase();
+        let because = "jazari looked into why the task is stuck and proposes this answer.";
+        let matched = q.choices.iter().position(|c| {
+            let label = c.label.to_lowercase();
+            lower.starts_with(&label) || lower.contains(&format!("\"{label}\""))
+        });
+        match matched {
+            Some(i) => {
+                // "Smaller steps: do X first" says what the option does in its own words.
+                let own = if lower.starts_with(&q.choices[i].label.to_lowercase()) { answer.get(q.choices[i].label.len()..).unwrap_or("").trim_start_matches([':', '-', '.', ' ']) } else { answer.as_str() };
+                q.choices[i].effect = crate::hook::truncate(if own.is_empty() { &answer } else { own }, 400);
+                let label = q.choices[i].label.clone();
+                q.recommend_first(&label, because);
+            }
+            None => {
+                q.recommend_new(PROPOSED, &crate::hook::truncate(&answer, 600), because);
+            }
+        }
+    }
+    let new = q.stored();
+    Ok(store.replace_question(t.id, stored, &new)?.then_some(q))
 }
 
 /// Holds the action of a numbered ask that opened with no held action, at the founder's yes, and
@@ -314,6 +393,42 @@ mod tests {
     fn note(store: &Store, kind: &str) -> notes::Note {
         let e = crate::jazari::feed::after(store, 0, 100).unwrap().into_iter().find(|e| e.kind == kind).unwrap();
         notes::from_event(&e, false).unwrap()
+    }
+
+    fn answer_reply(text: &str) -> Value {
+        json!({"calls": [], "deeper": false, "answer": {
+            "state": "#1 runs out of turns.",
+            "cause": ["Each run reaches its turn limit.", "The task asks for the whole cart at once."],
+            "asks": [{"question": "Answer #1 with smaller steps?", "propose": {"action": "answer", "args": {"task": "1", "text": text}, "why": "one step fits in a run"}}],
+            "more": null
+        }})
+    }
+
+    #[test]
+    fn a_proposed_answer_joins_the_task_s_question_as_its_recommended_first_option() {
+        let (store, t) = blocked();
+        run(&fake(&t, answer_reply("Smaller steps: first the cart model and its test, then the page.")), &store, &t, "blocked:2").unwrap();
+        assert!(memory::open_asks(&store, 1_000.0).unwrap().is_empty(), "the answer is not a numbered ask of its own");
+        assert_eq!(fold(&store, &t, "blocked:1").unwrap(), None, "only a diagnosis of the task's state now");
+        let q = fold(&store, &t, "blocked:2").unwrap().expect("the question changed");
+        assert_eq!(q.why, "Each run reaches its turn limit. The task asks for the whole cart at once.");
+        assert_eq!((q.choices[0].label.as_str(), q.choices[0].effect.as_str()), ("Smaller steps", "first the cart model and its test, then the page."));
+        assert_eq!(q.choices[1].label, "Try again");
+        assert_eq!(q.recommend.as_ref().map(|r| r.0.as_str()), Some("Smaller steps"));
+        let now = store.task(1).unwrap().unwrap();
+        assert_eq!(now.question.as_deref(), Some(q.stored().as_str()));
+        assert_eq!((now.status.as_str(), now.updated), ("blocked", t.updated), "the state stays, so no new diagnosis runs");
+        assert_eq!(fold(&store, &now, "blocked:2").unwrap(), None, "one time per state");
+    }
+
+    #[test]
+    fn a_proposed_answer_that_matches_no_option_is_a_new_first_option() {
+        let (store, t) = blocked();
+        run(&fake(&t, answer_reply("Use the mock payment provider for now.")), &store, &t, "blocked:2").unwrap();
+        let q = fold(&store, &t, "blocked:2").unwrap().unwrap();
+        assert_eq!((q.choices[0].label.as_str(), q.choices[0].effect.as_str()), (PROPOSED, "Use the mock payment provider for now."));
+        assert_eq!(q.choices.len(), 3);
+        assert_eq!(q.recommend.map(|r| r.0), Some(PROPOSED.to_string()));
     }
 
     #[test]

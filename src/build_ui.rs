@@ -1,5 +1,5 @@
 //! Draws the Build view: Needs you, the products, the selected product's tasks or a task's
-//! details, the reply box, the input box or the command line, and the status lines. The footer keys come from `BuildView::keys()`.
+//! details, the connections box, and the status lines. The footer keys come from `BuildView::keys()`.
 
 use crate::build_view::{BuildView, Pane, SupervisorState};
 use crate::jazari::connections::{Connections, Health, Tone};
@@ -50,11 +50,6 @@ pub fn draw(f: &mut Frame, area: Rect, v: &BuildView) {
 /// [`draw`] with what jazari will do for each session that stopped at the usage limit, after the
 /// reset ([`resume_lines`]).
 pub fn draw_with(f: &mut Frame, area: Rect, v: &BuildView, resumes: &[String]) {
-    // chat view: it covers the whole view while it is open.
-    if let Some(chat) = &v.chat {
-        crate::chat_ui::draw(f, area, chat);
-        return;
-    }
     let state = match v.supervisor() {
         SupervisorState::Running => Span::styled(" supervisor running ", Style::new().fg(Color::Green)),
         SupervisorState::Stopped => dim(" supervisor stopped "),
@@ -84,20 +79,18 @@ pub fn draw_with(f: &mut Frame, area: Rect, v: &BuildView, resumes: &[String]) {
     let needs_h = if first.is_some() { 0 } else { needs.len().clamp(1, NEEDS_ROWS) as u16 + 1 };
     let sessions_h = if first.is_some() { 0 } else { session_rows(v).len().min(SESSION_ROWS) as u16 + u16::from(shows_sessions(v)) };
     let now_h = if first.is_some() { 0 } else { 1 };
-    let input_h = if v.input.is_some() || v.line_open { 3 } else { 0 };
     // One row per connection with its mark, or one row for all when the screen is short.
     let conn_h = match (&v.conn, inner.height) {
         (None, _) => 0,
         (Some(c), h) if h >= CONN_ROWS_MIN_HEIGHT => c.rows().len() as u16,
         _ => 1,
     };
-    let [now_area, conn_area, needs_area, sessions_area, panes, input_area, status_area] = Layout::vertical([
+    let [now_area, conn_area, needs_area, sessions_area, panes, status_area] = Layout::vertical([
         Constraint::Length(now_h),
         Constraint::Length(conn_h),
         Constraint::Length(needs_h),
         Constraint::Length(sessions_h),
         Constraint::Min(3),
-        Constraint::Length(input_h),
         // One line per Claude token when there are several (token wiring), then the plans for
         // after the usage reset.
         Constraint::Length(1 + limit_rows(&v.snap.limits, inner.width as usize).len() as u16 + resumes.len().min(MAX_RESUMES) as u16),
@@ -120,18 +113,10 @@ pub fn draw_with(f: &mut Frame, area: Rect, v: &BuildView, resumes: &[String]) {
             None => draw_tasks(f, right, v),
         }
     }
-    if let Some(r) = &v.reply {
-        draw_reply(f, panes, r, &crate::keys::ranked(v.keys()));
-    }
     if v.conn_open {
         // Over Needs you and the panes, so that the three rows above it stay in view.
         let over = Rect { y: needs_area.y, height: panes.bottom().saturating_sub(needs_area.y), ..panes };
         draw_connections_box(f, over, v);
-    }
-    if v.line_open {
-        draw_line(f, input_area, v);
-    } else if let Some(input) = &v.input {
-        draw_input(f, input_area, input);
     }
     draw_status(f, status_area, v, resumes);
 }
@@ -227,7 +212,7 @@ fn draw_connections(f: &mut Frame, area: Rect, c: &Connections) {
             spans.push(Span::raw(format!("{} ", r.name)));
             spans.push(Span::styled(format!("{}  ", r.health.word()), health_style(r.health)));
         }
-        spans.push(dim("L details"));
+        spans.push(dim("/connections details"));
         f.render_widget(Paragraph::new(Line::from(spans)), area);
         return;
     }
@@ -245,7 +230,7 @@ fn draw_connections(f: &mut Frame, area: Rect, c: &Connections) {
     f.render_widget(Paragraph::new(lines), area);
 }
 
-/// The connections box (`L`) over the panes: the same facts in full, with the exact fix.
+/// The connections box (`/connections`) over the panes: the same facts in full, with the exact fix.
 fn draw_connections_box(f: &mut Frame, area: Rect, v: &BuildView) {
     f.render_widget(Clear, area);
     let b = block("Connections · what jazari is connected to", true).padding(ratatui::widgets::Padding::horizontal(1));
@@ -337,8 +322,8 @@ fn clock(ts: f64) -> String {
     chrono::DateTime::from_timestamp(ts as i64, 0).map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string()).unwrap_or_default()
 }
 
-/// "From sessions": the high-risk requests from founder sessions that wait for the founder (`y`
-/// confirms, `n` refuses), the halted threads, what Telegram confirmed, and away mode or the lock.
+/// "From sessions": the high-risk requests from founder sessions that wait for the founder, the
+/// halted threads, what Telegram confirmed, and away mode or the lock.
 fn draw_sessions(f: &mut Frame, area: Rect, v: &BuildView) {
     if area.height == 0 {
         return;
@@ -353,6 +338,9 @@ fn draw_sessions(f: &mut Frame, area: Rect, v: &BuildView) {
         } else if let Some(until) = p.away_until {
             title.push(Span::styled(format!(" · away mode until {}", clock(until)), Style::new().fg(Color::Yellow)));
         }
+    }
+    if !s.waiting.is_empty() {
+        title.push(dim(" · confirm in Telegram, or with `jazari build confirm <id>` in a terminal".to_string()));
     }
     let mut lines = vec![Line::from(title)];
     let width = area.width as usize;
@@ -443,12 +431,8 @@ fn draw_tasks(f: &mut Frame, area: Rect, v: &BuildView) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
+/// The task's details: where it stands, its question or approval, and why it stopped.
 fn draw_details(f: &mut Frame, area: Rect, t: &TaskRow, v: &BuildView) {
-    draw_details_with(f, area, t, v, v.more);
-}
-
-/// The task's details. With `more`, they also show the full question, the summary and the brief.
-fn draw_details_with(f: &mut Frame, area: Rect, t: &TaskRow, v: &BuildView, more: bool) {
     let b = block(&format!("#{} · {}", t.id, t.product), true).padding(ratatui::widgets::Padding::horizontal(1));
     let inner = b.inner(area);
     f.render_widget(b, area);
@@ -483,8 +467,6 @@ fn draw_details_with(f: &mut Frame, area: Rect, t: &TaskRow, v: &BuildView, more
         lines.push(Line::from(vec![label("answered"), Span::raw(a.clone())]));
     }
     let ask = Style::new().fg(Color::Yellow).bold();
-    // What the short view leaves out: the full question text, the summary and the brief.
-    let (mut hidden, mut cut_question) = (false, false);
     if let Some(a) = &t.approval {
         let shown = crate::jazari::asks::approval(a, &t.summary);
         lines.push(Line::default());
@@ -493,15 +475,13 @@ fn draw_details_with(f: &mut Frame, area: Rect, t: &TaskRow, v: &BuildView, more
             lines.push(Line::from(vec![label("why"), Span::raw(shown.why)]));
         }
         lines.push(Line::from(shown.effect));
-        lines.push(Line::from(dim("y approves, n denies. Then y confirms it, and any other key cancels.")));
-        hidden |= !t.summary.is_empty();
+        lines.push(Line::from(dim("Approve or deny it in the question box.")));
     }
     if let Some(q) = &t.question {
         let shown = crate::jazari::asks::parse(q);
         lines.push(Line::default());
-        // An older question can hold a whole log in its first lines: the short view cuts it.
+        // An older question can hold a whole log in its first lines: the details cut it.
         let decision = crate::hook::truncate(&shown.decision, 240);
-        cut_question = decision != shown.decision;
         lines.push(Line::from(Span::styled(decision, ask)));
         if let Some(why) = &shown.why {
             lines.push(Line::from(vec![label("why"), Span::raw(why.clone())]));
@@ -520,111 +500,13 @@ fn draw_details_with(f: &mut Frame, area: Rect, t: &TaskRow, v: &BuildView, more
             }
             lines.push(Line::from(spans));
         }
-        let pick = match shown.options.len() {
-            0 => String::new(),
-            1 => "1 picks it · ".to_string(),
-            n => format!("1-{} pick an option · ", n.min(4)),
-        };
-        lines.push(Line::from(dim(format!("Keys: {pick}a types your own answer · /cancel {} closes the task", t.id))));
-        hidden |= cut_question;
-        if more && t.recommended().is_some() {
-            lines.push(Line::from(dim(
-                "If this question crosses a hard line, another option than the recommended one needs an answer that starts with \"override:\" and gives your reason.",
-            )));
-        }
+        lines.push(Line::from(dim(format!("Answer it in the question box · /cancel {} closes the task", t.id))));
     }
-    // A worker that stops without its own question asks with its summary: then it shows once.
-    let asked = t.question.as_deref().is_some_and(|q| q.trim().starts_with(t.summary.trim()));
-    hidden |= !t.brief.is_empty() || (!t.summary.is_empty() && !asked);
-    if more {
-        if let Some(q) = t.question.as_deref().filter(|_| cut_question) {
-            lines.push(Line::default());
-            lines.push(Line::from(label("question")));
-            lines.extend(q.lines().map(|l| Line::from(dim(format!("  {l}")))));
-        }
-        if !t.summary.is_empty() && !asked {
-            lines.push(Line::default());
-            lines.push(Line::from(vec![label("summary"), Span::raw(t.summary.clone())]));
-        }
-        if !t.brief.is_empty() {
-            lines.push(Line::default());
-            lines.extend(t.brief.lines().map(|l| Line::from(dim(l.to_string()))));
-        }
-        lines.push(Line::default());
-        lines.push(Line::from(dim("→ hides the full text")));
-    } else if hidden {
-        lines.push(Line::from(dim("→ shows the full log, summary and brief")));
-    }
-    let text = Paragraph::new(lines).wrap(Wrap { trim: false });
-    // Scrolling stops when the last row reaches the bottom of the box.
-    let rows = text.line_count(inner.width).min(u16::MAX.into()) as u16;
-    let max = rows.saturating_sub(inner.height);
-    v.scroll_max.set(max);
-    let scroll = v.scroll.min(max);
-    if max > 0 {
-        let last = (scroll + inner.height).min(rows);
-        let more = format!(" lines {}–{last} of {rows} · J/K scroll ", scroll + 1);
-        let at = Rect { x: area.x + area.width.saturating_sub(more.chars().count() as u16 + 2), y: area.y + area.height - 1, width: more.chars().count() as u16, height: 1 };
-        f.render_widget(Paragraph::new(Line::from(dim(more))), at);
-    }
-    f.render_widget(text.scroll((scroll, 0)), inner);
-}
-
-fn draw_input(f: &mut Frame, area: Rect, input: &crate::build_view::Input) {
-    let b = block(&input.kind.label(), true);
-    let inner = b.inner(area);
-    f.render_widget(b, area);
-    let chars = &input.text.chars;
-    let cursor = input.text.cursor;
-    // Scroll so that the cursor stays in view.
-    let w = inner.width.saturating_sub(2) as usize;
-    let start = (cursor + 1).saturating_sub(w);
-    let before: String = chars[start..cursor].iter().collect();
-    let at: String = chars.get(cursor).map(|c| c.to_string()).unwrap_or_else(|| " ".into());
-    let after: String = chars.iter().skip(cursor + 1).take(w.saturating_sub(cursor - start + 1)).collect();
-    let line = Line::from(vec![Span::raw(format!(" {before}")), Span::styled(at, Style::new().add_modifier(Modifier::REVERSED)), Span::raw(after)]);
-    f.render_widget(Paragraph::new(line), inner);
-}
-
-/// A command's reply over the panes, scrolled, with its buttons as numbered choices.
-fn draw_reply(f: &mut Frame, area: Rect, r: &crate::build_view::ReplyBox, keys: &[crate::keys::Key]) {
-    f.render_widget(Clear, area);
-    let b = block(&cut(&r.line, area.width.saturating_sub(6) as usize), true)
-        .padding(ratatui::widgets::Padding::horizontal(1))
-        .title_bottom(crate::ui::window_keys(keys, area.width));
-    let inner = b.inner(area);
-    f.render_widget(b, area);
-    let style = if r.failed { Style::new().fg(Color::Red) } else { Style::new() };
-    let choices: Vec<Line> = crate::jazari::shell::choices(&r.buttons).into_iter().enumerate().map(|(i, (label, _))| Line::from(vec![Span::styled(format!("{} ", i + 1), Style::new().fg(ACCENT).bold()), Span::raw(label.clone())])).collect();
-    let [text_area, choice_area] = Layout::vertical([Constraint::Min(1), Constraint::Length(choices.len() as u16)]).areas(inner);
-    r.width.set(text_area.width);
-    let top = r.scroll.min(r.last_row());
-    let total = r.paragraph().line_count(text_area.width);
-    f.render_widget(r.paragraph().style(style).scroll((top, 0)), text_area);
-    crate::ui::scrollbar_beside(f, text_area, total, top.into(), text_area.height.into());
-    f.render_widget(Paragraph::new(choices), choice_area);
-}
-
-/// The command line: the current product, then the text with the cursor. Opened with `:`, it
-/// asks for a request in plain English, with examples while it is empty.
-fn draw_line(f: &mut Frame, area: Rect, v: &BuildView) {
-    let title = if v.line_plain { "Ask jazari · say what you want done · enter sends · esc closes" } else { "Command · /help lists them" };
-    let b = block(title, true);
-    let inner = b.inner(area);
-    f.render_widget(b, area);
-    if v.line_plain && v.line.line().is_empty() {
-        let hint = "start a new product · add my project at ~/code/shop · free some disk space · retry task 12";
-        let line = Line::from(vec![Span::raw(format!(" {}", v.prompt())), Span::styled(" ", Style::new().add_modifier(Modifier::REVERSED)), dim(format!(" {hint}"))]);
-        f.render_widget(Paragraph::new(line), inner);
-        return;
-    }
-    let (shown, col) = v.line.view_with(&format!(" {}", v.prompt()), inner.width as usize);
-    let chars: Vec<char> = shown.chars().collect();
-    let before: String = chars[..col.min(chars.len())].iter().collect();
-    let at: String = chars.get(col).map(|c| c.to_string()).unwrap_or_else(|| " ".into());
-    let after: String = chars.iter().skip(col + 1).collect();
-    let line = Line::from(vec![Span::raw(before), Span::styled(at, Style::new().add_modifier(Modifier::REVERSED)), Span::raw(after)]);
-    f.render_widget(Paragraph::new(line), inner);
+    // pgup/pgdn scroll long details; the last row that can come to the top is kept for them.
+    let rows: usize = lines.iter().map(|l| l.width().max(1).div_ceil((inner.width as usize).max(1))).sum();
+    v.scroll_max.set((rows as u16).saturating_sub(inner.height));
+    let text = Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((v.scroll.min(v.scroll_max.get()), 0));
+    f.render_widget(text, inner);
 }
 
 fn draw_status(f: &mut Frame, area: Rect, v: &BuildView, resumes: &[String]) {
@@ -725,20 +607,20 @@ mod tests {
         }
     }
 
-    fn render_details(t: &TaskRow, more: bool, w: u16, h: u16) -> String {
+    fn render_details(t: &TaskRow, w: u16, h: u16) -> String {
         let mut v = BuildView::for_render();
         v.snap.tasks = vec![t.clone()];
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
-        term.draw(|f| draw_details_with(f, f.area(), t, &v, more)).unwrap();
+        term.draw(|f| draw_details(f, f.area(), t, &v)).unwrap();
         let b = term.backend().buffer().clone();
         (0..h).map(|y| (0..w).map(|x| b[(x, y)].symbol().to_string()).collect::<String>().trim_end().to_string()).collect::<Vec<_>>().join("\n")
     }
 
     #[test]
-    fn a_question_shows_the_decision_the_reason_what_failed_and_numbered_choices_and_hides_the_rest() {
+    fn a_question_shows_the_decision_the_reason_what_failed_and_the_options_and_hides_the_log() {
         let t = failing_task(30);
         for (w, h) in [(182, 37), (110, 33)] {
-            let screen = render_details(&t, false, w, h);
+            let screen = render_details(&t, w, h);
             for needle in [
                 "Task #119 keeps failing its checks (4 tries). How should the team go on?",
                 "why       The team cannot fix it alone: the proxy refused `dl.k6.io`",
@@ -747,8 +629,7 @@ mod tests {
                 "- `team/checks.sh` exited with code 1",
                 "1. Allow `dl.k6.io` (recommended)",
                 "2. Try again",
-                "Keys: 1-2 pick an option · a types your own answer · /cancel 119 closes the task",
-                "→ shows the full log, summary and brief",
+                "Answer it in the question box · /cancel 119 closes the task",
             ] {
                 assert!(screen.contains(needle), "{w}x{h}: {needle}\n{screen}");
             }
@@ -770,7 +651,7 @@ mod tests {
                 (&paused, vec!["The task is paused: Opus needed, 5h window resets in 1h 20m.", "jazari starts it by itself"]),
                 (&asked, vec!["Why it stopped  The task waits for your answer.", "To go on  jazari build answer 119", "1. Allow `dl.k6.io` (recommended)"]),
             ] {
-                let screen = render_details(t, false, w, h);
+                let screen = render_details(t, w, h);
                 for needle in needles {
                     assert!(screen.contains(needle), "{w}x{h}: {needle}\n{screen}");
                 }
@@ -779,30 +660,21 @@ mod tests {
     }
 
     #[test]
-    fn the_full_text_shows_when_asked() {
-        let t = failing_task(3);
-        let screen = render_details(&t, true, 110, 80);
-        assert!(screen.contains("duration_ms") && screen.contains("The original spec") && screen.contains("The worker changed team/EGRESS."), "{screen}");
-        assert!(screen.contains("→ hides the full text") && !screen.contains("shows the full"), "{screen}");
-    }
-
-    #[test]
-    fn an_approval_says_what_happens_and_why_before_the_keys() {
+    fn an_approval_says_what_happens_and_why_and_where_to_answer() {
         let mut t = failing_task(0);
         (t.question, t.approval, t.summary) = (None, Some("deploy: v1 to fly.io".into()), "The build passed and the release is tagged.".into());
-        let screen = render_details(&t, false, 110, 33);
-        for needle in ["The team wants to deploy: v1 to fly.io. Approve it?", "why       The build passed and the release is tagged.", "If you approve (y), the team goes on and does it.", "y approves, n denies."] {
+        let screen = render_details(&t, 110, 33);
+        for needle in ["The team wants to deploy: v1 to fly.io. Approve it?", "why       The build passed and the release is tagged.", "If you approve (y), the team goes on and does it.", "Approve or deny it in the question box."] {
             assert!(screen.contains(needle), "{needle}\n{screen}");
         }
     }
 
     #[test]
-    fn a_short_old_question_still_shows_and_a_task_with_nothing_more_has_no_hint() {
+    fn a_short_old_question_still_shows() {
         let mut t = failing_task(0);
         (t.question, t.summary, t.brief) = (Some("Which name?".into()), String::new(), String::new());
-        let screen = render_details(&t, false, 110, 33);
-        assert!(screen.contains("Which name?") && screen.contains("Keys: a types your own answer"), "{screen}");
-        assert!(!screen.contains("shows the full"), "{screen}");
+        let screen = render_details(&t, 110, 33);
+        assert!(screen.contains("Which name?") && screen.contains("Answer it in the question box"), "{screen}");
     }
 
     #[test]
@@ -814,33 +686,20 @@ mod tests {
     }
 
     #[test]
-    fn the_connections_box_and_the_reply_box_show_their_keys_on_their_bottom_border() {
+    fn the_connections_box_shows_its_keys_on_its_bottom_border() {
         for (w, h) in [(182, 37), (110, 33)] {
             let mut v = BuildView::for_render();
             v.conn = Some(crate::jazari::connections::sample(true));
             v.conn_open = true;
             let screen = render(&v, w, h);
             let border = |needle: &str| screen.lines().any(|r| r.contains('╰') && r.contains(needle));
-            for needle in ["↑↓ J/K scroll", "r read again", "S supervisor", "L/q/esc close"] {
+            for needle in ["↑↓ J/K scroll", "r read again", "q/esc close"] {
                 assert!(border(needle), "{w}x{h}: {needle}\n{screen}");
             }
             // The place in the text keeps its end of the border, and the close key still shows.
             v.conn_scroll = 1;
             let screen = render(&v, w, 24);
-            assert!(screen.lines().any(|r| r.contains('╰') && r.contains("L/q/esc close") && r.contains(" of ")), "{w}x24\n{screen}");
-
-            let mut v = BuildView::for_render();
-            v.reply = Some(crate::build_view::ReplyBox {
-                line: "/products".into(),
-                text: "shop\nblog".into(),
-                buttons: vec![("Open".into(), "/open shop".into())],
-                failed: false,
-                scroll: 0,
-                width: Default::default(),
-            });
-            let screen = render(&v, w, h);
-            let border = |needle: &str| screen.lines().any(|r| r.contains('╰') && r.contains(needle));
-            assert!(border("1-9 choose") && border("q/esc close"), "{w}x{h}\n{screen}");
+            assert!(screen.lines().any(|r| r.contains('╰') && r.contains("q/esc close") && r.contains(" of ")), "{w}x24\n{screen}");
         }
     }
 }

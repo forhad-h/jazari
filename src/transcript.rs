@@ -75,8 +75,9 @@ pub struct TranscriptReader {
     bash: HashMap<String, String>,
     /// TaskStop or KillShell tool_use id -> the background task it stops.
     stops: HashMap<String, String>,
-    /// (task id, unix launch time, command) of background shells not yet reported finished.
-    background: Vec<(String, f64, String)>,
+    /// (task id, unix launch time, command, output file) of background shells not yet reported
+    /// finished.
+    background: Vec<(String, f64, String, Option<PathBuf>)>,
     /// Unix time of the latest prompt, task notification or message from another agent.
     woke_at: Option<f64>,
     /// The team this session works in as a teammate.
@@ -353,7 +354,7 @@ impl TranscriptReader {
     /// A finished background task's notification names it by task id.
     fn close_task(&mut self, text: &str) {
         if let (Some(id), Some(_)) = (tag(text, "task-id"), tag(text, "status")) {
-            self.background.retain(|(task, _, _)| task != id);
+            self.background.retain(|(task, ..)| task != id);
         }
     }
 
@@ -395,13 +396,14 @@ impl TranscriptReader {
                     // A Bash command Claude ran in the background, or one moved there on timeout.
                     let tool = blocks.iter().find_map(|b| b["tool_use_id"].as_str()).unwrap_or_default();
                     if let (Some(label), Some(task)) = (self.bash.remove(tool), e["toolUseResult"]["backgroundTaskId"].as_str()) {
-                        self.background.push((task.to_string(), unix_ts(e).unwrap_or(0.0), label));
+                        let out = e["toolUseResult"]["backgroundOutputPath"].as_str().map(PathBuf::from);
+                        self.background.push((task.to_string(), unix_ts(e).unwrap_or(0.0), label, out));
                     }
                     for b in blocks.iter().filter(|b| b["type"] == "tool_result") {
                         // A shell Claude stopped itself gets no task notification.
                         if let Some(task) = b["tool_use_id"].as_str().and_then(|id| self.stops.remove(id))
                             && b["is_error"] != true {
-                                self.background.retain(|(t, _, _)| *t != task);
+                                self.background.retain(|(t, ..)| *t != task);
                             }
                         self.tool_result(b, e);
                     }
@@ -457,6 +459,16 @@ impl TranscriptReader {
         self.push(EventKind::Skill(self.runs.len() - 1), entry);
     }
 
+    /// Drops the background shells that ended without a notification in the transcript: Claude
+    /// Code does not always write one, for example when Claude read the output file first. A
+    /// finished shell's output file ends with `[exited with code N]`, and a file that is gone
+    /// belongs to a shell that no longer runs. True when a shell was dropped.
+    pub fn drop_ended_shells(&mut self) -> bool {
+        let before = self.background.len();
+        self.background.retain(|(.., out)| out.as_deref().is_none_or(|p| !shell_ended(p)));
+        self.background.len() != before
+    }
+
     pub fn stats(&self) -> TranscriptStats {
         let mut tokens = TokenUsage::default();
         let mut runs: Vec<SkillRun> = self
@@ -502,7 +514,7 @@ impl TranscriptReader {
             busy_secs: self.busy_secs,
             turn_started: self.open_turn.map(|(start, _)| start),
             turn_ended_at: self.turn_ended_at,
-            background: self.background.iter().map(|(_, at, label)| (*at, label.clone())).collect(),
+            background: self.background.iter().map(|(_, at, label, _)| (*at, label.clone())).collect(),
             woke_at: self.woke_at,
             teammate: self.teammate.clone(),
         }
@@ -737,6 +749,20 @@ fn typed_prompt(e: &Value) -> Option<TypedPrompt> {
     Some(TypedPrompt { uuid: e["uuid"].as_str()?.to_string(), at: unix_ts(e)?, text })
 }
 
+
+/// Whether a background shell's output file shows that the shell ended: the file is gone, or its
+/// last bytes hold the line that Claude Code adds when the command exits.
+fn shell_ended(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else { return true };
+    let len = f.metadata().map_or(0, |m| m.len());
+    let mut tail = Vec::new();
+    if f.seek(SeekFrom::Start(len.saturating_sub(64))).is_err() || f.read_to_end(&mut tail).is_err() {
+        return false;
+    }
+    String::from_utf8_lossy(&tail).contains("[exited with code ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -829,6 +855,27 @@ mod tests {
         // Unrelated notifications change nothing.
         let other = op.replace("<task-id>b1", "<task-id>zz");
         assert_eq!(reader_for(&[BASH, LAUNCHED, &other]).stats().background.len(), 1);
+    }
+
+    #[test]
+    fn a_shell_that_ends_without_a_notification_is_dropped_when_its_output_file_says_so() {
+        let dir = std::env::temp_dir().join(format!("jazari-shell-out-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("b1.output");
+        std::fs::write(&out, "").unwrap();
+        let launched = LAUNCHED.replace(r#"{"backgroundTaskId":"b1"}"#, &format!(r#"{{"backgroundTaskId":"b1","backgroundOutputPath":{}}}"#, serde_json::json!(out)));
+        let mut r = reader_for(&[BASH, &launched]);
+        assert!(!r.drop_ended_shells(), "an empty output file: the shell may still run");
+        assert_eq!(r.stats().background.len(), 1);
+        std::fs::write(&out, "success\n\n[exited with code 0]\n").unwrap();
+        assert!(r.drop_ended_shells());
+        assert!(r.stats().background.is_empty(), "the exit line ends it");
+        let mut r = reader_for(&[BASH, &launched]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(r.drop_ended_shells() && r.stats().background.is_empty(), "a removed output file ends it");
+        // Without an output path, only a notification ends a shell.
+        let mut r = reader_for(&[BASH, LAUNCHED]);
+        assert!(!r.drop_ended_shells());
     }
 
     #[test]

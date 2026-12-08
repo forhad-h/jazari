@@ -195,6 +195,10 @@ need to ask.
 - The answer shows as a note in the dashboard and in the chat's thread. When no other numbered
   questions are open, its proposals become numbered questions. Your yes runs them with the usual
   checks.
+- A proposal that answers the question of the same task does not become a numbered question.
+  It joins that task's question as the recommended first option, and the cause becomes the
+  question's reason. Telegram then gets the question again. See "What a blocked task waits for"
+  in `docs/build.md`.
 
 ## Your own sessions, at the computer
 

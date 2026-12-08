@@ -32,7 +32,7 @@ impl Card {
     }
 }
 
-fn now_iso() -> String {
+pub fn now_iso() -> String {
     chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }
 
@@ -99,7 +99,6 @@ fn limit(label: &str, w: Option<RateWindow>) -> Option<String> {
 pub struct Dashboard {
     pub alerts_on: bool,
     pub attention: crate::attention::Mode,
-    pub mouse_wheel: bool,
 }
 
 /// `/system`: the machine and the account's usage now.
@@ -130,7 +129,7 @@ pub fn system(snap: Option<&crate::system::Snapshot>, limits: Option<(Option<Rat
         None => lines.push("Usage     no session has reported it yet".to_string()),
     }
     let on = |b: bool| if b { "on" } else { "off" };
-    lines.push(format!("Dashboard alerts {} · attention {} · mouse {}", on(d.alerts_on), d.attention.as_str(), if d.mouse_wheel { "clicks and wheel" } else { "selects text" }));
+    lines.push(format!("Dashboard alerts {} · attention {}", on(d.alerts_on), d.attention.as_str()));
     Card::new("/system", lines)
 }
 
@@ -173,7 +172,7 @@ mod tests {
 
     #[test]
     fn system_says_when_nothing_is_known_yet() {
-        let d = Dashboard { alerts_on: true, attention: crate::attention::Mode::Frame, mouse_wheel: true };
+        let d = Dashboard { alerts_on: true, attention: crate::attention::Mode::Frame };
         let text = system(None, None, &d).text();
         assert!(text.contains("no reading yet"));
         assert!(text.contains("no session has reported"));

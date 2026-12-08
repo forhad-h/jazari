@@ -96,15 +96,85 @@ impl TextBox {
         self.chars.iter().collect()
     }
 
-    fn insert(&mut self, c: char) {
+    pub(crate) fn insert(&mut self, c: char) {
         self.chars.insert(self.cursor, c);
         self.cursor += 1;
     }
 
+    /// Where the line that holds the cursor starts.
+    fn line_start(&self) -> usize {
+        self.chars[..self.cursor].iter().rposition(|c| *c == '\n').map_or(0, |i| i + 1)
+    }
+
+    /// Where the line that holds the cursor ends: at its newline, or at the end of the text.
+    fn line_end(&self) -> usize {
+        self.chars[self.cursor..].iter().position(|c| *c == '\n').map_or(self.chars.len(), |i| self.cursor + i)
+    }
+
+    /// Moves the cursor to the line above, or below, in the same column or at that line's end.
+    /// False on the first line (or the last line), where the key belongs to the window.
+    pub(crate) fn move_line(&mut self, up: bool) -> bool {
+        let start = self.line_start();
+        let column = self.cursor - start;
+        let (from, to) = if up {
+            if start == 0 {
+                return false;
+            }
+            let end = start - 1;
+            (self.chars[..end].iter().rposition(|c| *c == '\n').map_or(0, |i| i + 1), end)
+        } else {
+            let end = self.line_end();
+            if end == self.chars.len() {
+                return false;
+            }
+            let next = end + 1;
+            (next, self.chars[next..].iter().position(|c| *c == '\n').map_or(self.chars.len(), |i| next + i))
+        };
+        self.cursor = from + column.min(to - from);
+        true
+    }
+
+    /// Deletes from the cursor to the end of its line, as ctrl+k does; at the end of a line it
+    /// joins the next line.
+    pub(crate) fn kill_to_end(&mut self) {
+        let end = self.line_end();
+        let end = if end == self.cursor && end < self.chars.len() { end + 1 } else { end };
+        self.chars.drain(self.cursor..end);
+    }
+
+    /// Deletes from the start of the cursor's line to the cursor, as ctrl+u does.
+    pub(crate) fn kill_to_start(&mut self) {
+        let start = self.line_start();
+        self.chars.drain(start..self.cursor);
+        self.cursor = start;
+    }
+
+    /// Moves the cursor to the start of the word before it, or past the end of the word after it.
+    fn word(&mut self, back: bool) {
+        let space = |c: &char| c.is_whitespace();
+        if back {
+            while self.cursor > 0 && space(&self.chars[self.cursor - 1]) {
+                self.cursor -= 1;
+            }
+            while self.cursor > 0 && !space(&self.chars[self.cursor - 1]) {
+                self.cursor -= 1;
+            }
+        } else {
+            while self.cursor < self.chars.len() && space(&self.chars[self.cursor]) {
+                self.cursor += 1;
+            }
+            while self.cursor < self.chars.len() && !space(&self.chars[self.cursor]) {
+                self.cursor += 1;
+            }
+        }
+    }
+
     /// Handles an editing key; false when the key isn't one. Home, End and Delete have a twin on
-    /// every keyboard: Ctrl+A, Ctrl+E and Ctrl+D.
+    /// every keyboard: Ctrl+A, Ctrl+E and Ctrl+D. Home and End go to the start and the end of the
+    /// cursor's line. Alt+B and Alt+F, or Alt with an arrow, move by a word.
     pub(crate) fn on_key(&mut self, key: KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT);
+        let alt = key.modifiers.contains(KeyModifiers::ALT) && !key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             // Ctrl+Alt together is AltGr on Windows, which types characters such as `@` and `{`.
             KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) || key.modifiers.contains(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
@@ -120,12 +190,14 @@ impl TextBox {
             KeyCode::Char('d') if ctrl && self.cursor < self.chars.len() => {
                 self.chars.remove(self.cursor);
             }
+            KeyCode::Left | KeyCode::Char('b') if alt => self.word(true),
+            KeyCode::Right | KeyCode::Char('f') if alt => self.word(false),
             KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
             KeyCode::Right => self.cursor = (self.cursor + 1).min(self.chars.len()),
-            KeyCode::Home => self.cursor = 0,
-            KeyCode::Char('a') if ctrl => self.cursor = 0,
-            KeyCode::End => self.cursor = self.chars.len(),
-            KeyCode::Char('e') if ctrl => self.cursor = self.chars.len(),
+            KeyCode::Home => self.cursor = self.line_start(),
+            KeyCode::Char('a') if ctrl => self.cursor = self.line_start(),
+            KeyCode::End => self.cursor = self.line_end(),
+            KeyCode::Char('e') if ctrl => self.cursor = self.line_end(),
             KeyCode::Char('d') if ctrl => {}
             KeyCode::Backspace | KeyCode::Delete => {}
             _ => return false,

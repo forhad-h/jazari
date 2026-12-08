@@ -1,5 +1,5 @@
 //! The sidebar's side of the dashboard: which row is selected, the view that belongs to it, and
-//! the keys and clicks that move between rows.
+//! the keys that move between rows.
 //!
 //! Each row has one base view, its conversation:
 //! - jazari watch: jazari's chat;
@@ -14,8 +14,6 @@ use crate::model::{Group, Status};
 use crate::sidebar::{self, Entry, Row};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-/// The rows that the mouse wheel and `pgup`/`pgdn` move a conversation by.
-const WHEEL_STEP: i32 = 3;
 const PAGE_STEP: i32 = 10;
 
 impl App {
@@ -74,7 +72,7 @@ impl App {
         }
         self.reply = None;
         // A docked question belongs to the row that was selected.
-        if self.view == View::Session {
+        if self.view == View::Session || self.answer_view.as_ref().is_some_and(|v| v.task.is_some()) {
             self.answer_view = None;
         }
         self.help.open = false;
@@ -121,30 +119,15 @@ impl App {
             self.scroll_session(delta);
             return true;
         }
-        false
-    }
-
-    /// The wheel over the conversation scrolls it. True when it did.
-    pub(crate) fn wheel_conversation(&mut self, down: bool) -> bool {
-        self.at_base() && self.scroll_conversation(if down { WHEEL_STEP } else { -WHEEL_STEP })
-    }
-
-    /// A click of the left mouse button: on a sidebar line, it selects that line.
-    pub(crate) fn on_click(&mut self, column: u16, row: u16) {
-        let area = self.sidebar_area.get();
-        if area.width == 0 || column < area.x || column >= area.x + area.width {
-            return;
-        }
-        let hit = self.sidebar_hits.borrow().iter().find(|(y, _)| *y == row).map(|(_, e)| e.clone());
-        if let Some(entry) = hit {
-            self.select_entry(entry);
-        }
+        // On jazari build, pgup/pgdn scroll a task's open details.
+        self.view == View::Build && self.build.as_mut().is_some_and(|b| b.scroll_details(delta))
     }
 
     /// Docks the selected session's waiting prompt over the input field, as Claude Code shows its
     /// questions, while its conversation is on screen. A prompt that the user closed with esc stays
     /// closed; `/answer` opens it again.
     pub(crate) fn dock_answer(&mut self) {
+        self.dock_worker();
         if self.row != Row::Session || self.view != View::Session || self.answer_view.is_some() || self.reply.is_some() || !self.bar.is_empty() {
             return;
         }
@@ -158,6 +141,86 @@ impl App {
         self.answer_view = Some(view);
     }
 
+    /// Docks the question or approval of a worker's task over the input field: on a team row its
+    /// waiting task, and on jazari build the oldest waiting task. The answer goes through the Build
+    /// view's own write, so the presence check and "Already answered in Telegram" apply. The box
+    /// closes when the task no longer waits, and esc closes it until the task asks again.
+    pub(crate) fn dock_worker(&mut self) {
+        if let Some(id) = self.answer_view.as_ref().and_then(|v| v.task) {
+            if self.build.as_ref().is_some_and(|b| b.loaded && !b.snap.needs_you().iter().any(|t| t.id == id)) {
+                self.answer_view = None;
+            }
+            return;
+        }
+        if self.answer_view.is_some() || !self.at_base() || self.help.open || !self.bar.is_empty() {
+            return;
+        }
+        let team_task = match self.row {
+            Row::Watch => return,
+            Row::Build => None,
+            Row::Session => match self.selected_session().and_then(|s| s.team()).and_then(|t| t.waiting()) {
+                Some(t) => Some(t.id),
+                None => return,
+            },
+        };
+        // A team row reads the question through a Build view of its own. Tests never open one.
+        if self.build.is_none() && !cfg!(test) {
+            self.build = Some(crate::build_view::BuildView::open());
+        }
+        let Some(build) = self.build.as_ref().filter(|b| !b.owns_keys()) else { return };
+        let waiting = build.snap.needs_you();
+        let task = match team_task {
+            Some(id) => waiting.iter().find(|t| t.id == id),
+            None => waiting.first(),
+        };
+        let Some(t) = task else { return };
+        if self.answer_dismissed.as_ref().is_some_and(|(s, at)| *s == format!("build-task-{}", t.id) && *at == t.updated) {
+            return;
+        }
+        let view = crate::answer_view::AnswerView::for_task(t, waiting.len(), build.checks);
+        self.answer_view = Some(view);
+    }
+
+    /// Records the exchanges with jazari that the last key started on a session's row, so that
+    /// they show in that session's conversation and not in a box under it.
+    pub(crate) fn keep_session_turns(&mut self, before: usize) {
+        if self.row != Row::Session || self.help.turns.len() <= before {
+            return;
+        }
+        let Some(id) = self.selected_session().map(|s| s.id.clone()) else { return };
+        let at = crate::cards::now_iso();
+        let list = self.session_turns.entry(id).or_default();
+        list.extend((before..self.help.turns.len()).map(|i| (at.clone(), i)));
+    }
+
+    /// Whether the right pane's conversation already shows the exchanges with jazari, so that the
+    /// box under it stays hidden: jazari watch's chat, or a session's conversation.
+    pub(crate) fn conversation_shows_chat(&self) -> bool {
+        self.watch_chat() || (self.row == Row::Session && self.view == View::Session && self.reply.is_none())
+    }
+
+    /// The selected session's cards: the `/` command cards and its exchanges with jazari, by time.
+    /// The newest exchange shows the choices that wait in the field, or the step jazari is on.
+    pub(crate) fn session_cards(&self, id: &str) -> Vec<crate::cards::Card> {
+        let mut out: Vec<crate::cards::Card> = self.cards.get(id).cloned().unwrap_or_default();
+        let newest = self.help.turns.len().checked_sub(1);
+        for (at, i) in self.session_turns.get(id).into_iter().flatten() {
+            let Some(t) = self.help.turns.get(*i) else { continue };
+            let mut lines: Vec<String> = match &t.answer {
+                Some(a) => a.lines().map(str::to_string).collect(),
+                None => vec![self.bar.step.clone().unwrap_or_else(|| "reading your request…".into())],
+            };
+            if Some(*i) == newest && !self.bar.choices.is_empty() {
+                let choices: Vec<String> = self.bar.choices.iter().enumerate().map(|(n, (label, _))| format!("{} {label}", n + 1)).collect();
+                lines.push(format!("{}   (type the number)", choices.join("   ")));
+            }
+            let title = if t.question.is_empty() { "jazari".to_string() } else { format!("› {}", t.question) };
+            out.push(crate::cards::Card { at: at.clone(), title, lines });
+        }
+        out.sort_by(|a, b| a.at.cmp(&b.at));
+        out
+    }
+
     /// Writes the terminal codes for a change of what waits: the background tint and the window
     /// title. `write` sends them to the terminal; tests give their own.
     pub(crate) fn update_signals(&mut self, write: &mut dyn FnMut(&str)) {
@@ -168,14 +231,23 @@ impl App {
     /// What waits for the user now: each of the user's sessions with a permission prompt, a
     /// question or a plan, and the questions and approvals of jazari's workers.
     pub(crate) fn waiting(&self) -> crate::attention::Waiting {
-        let names = self
+        let names: Vec<String> = self
             .visible()
             .into_iter()
             .filter(|s| Group::of(s) == Group::You && s.status.needs_user())
             .map(|s| format!("{} ({})", s.name(), if s.status == Status::Approve { "approval" } else { "question" }))
             .collect();
-        let build = self.build_watch.as_ref().map_or(0, |w| w.waiting);
-        crate::attention::Waiting { names, build }
+        // A team row whose task waits is named with that task; jazari build counts the rest.
+        let teams: Vec<String> = self
+            .visible()
+            .into_iter()
+            .filter_map(|s| s.team())
+            .filter_map(|t| t.waiting().map(|w| format!("{} #{} ({})", t.product, w.id, if w.note.starts_with("waits for your approval") { "approval" } else { "question" })))
+            .collect();
+        let build = self.build_watch.as_ref().map_or(0, |w| w.waiting).saturating_sub(teams.len());
+        let count = teams.len();
+        let names = names.into_iter().chain(teams).collect();
+        crate::attention::Waiting { names, build, teams: count }
     }
 }
 
@@ -234,17 +306,6 @@ mod tests {
     }
 
     #[test]
-    fn a_click_on_a_sidebar_line_selects_it() {
-        let mut app = app_with(&[session("a", Origin::You, Status::Idle)]);
-        app.sidebar_area.set(ratatui::layout::Rect::new(0, 1, 30, 20));
-        *app.sidebar_hits.borrow_mut() = vec![(2, Entry::Watch), (4, Entry::Session("a".into()))];
-        app.on_click(5, 4);
-        assert_eq!((app.row, app.selected.as_deref()), (Row::Session, Some("a")));
-        app.on_click(50, 2);
-        assert_eq!(app.row, Row::Session, "a click outside the sidebar changes nothing");
-    }
-
-    #[test]
     fn a_request_names_a_session_only_on_that_sessions_row() {
         let mut app = app_with(&[session("a", Origin::You, Status::Idle)]);
         app.move_row(1);
@@ -256,11 +317,130 @@ mod tests {
     }
 
     #[test]
+    fn an_exchange_with_jazari_on_a_session_row_shows_in_that_sessions_conversation() {
+        let mut app = app_with(&[session("a", Origin::You, Status::Idle)]);
+        app.move_row(1);
+        let before = app.help.turns.len();
+        app.help.asked("restart the services");
+        app.help.replied("Restart jazari's background services?");
+        app.bar.choices = vec![("Run it".into(), "yes".into()), ("No".into(), "no".into())];
+        app.keep_session_turns(before);
+        let cards = app.session_cards("a");
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].title, "› restart the services");
+        assert!(cards[0].lines.iter().any(|l| l.starts_with("1 Run it   2 No")), "{:?}", cards[0].lines);
+        assert!(app.conversation_shows_chat(), "the box under the conversation stays hidden");
+        app.move_row(-1);
+        let before = app.help.turns.len();
+        app.help.asked("usage");
+        app.keep_session_turns(before);
+        assert_eq!(app.session_cards("a").len(), 1, "jazari watch's exchanges stay in its own chat");
+    }
+
+    #[test]
     fn only_the_users_waiting_sessions_are_named() {
         let app = app_with(&[session("a", Origin::You, Status::Question), session("b", Origin::You, Status::Active), session("c", Origin::You, Status::Approve)]);
         let mut names = app.waiting().names;
         names.sort();
         assert_eq!(names.len(), 2);
         assert!(names[0].ends_with("(question)") && names[1].ends_with("(approval)"), "{names:?}");
+    }
+
+    fn build_with(tasks: Vec<crate::jazari::dashboard::TaskRow>, checks: bool) -> (crate::build_view::BuildView, std::sync::mpsc::Receiver<crate::jazari::dashboard::Action>) {
+        let snap = crate::jazari::dashboard::Snapshot { tasks, exists: true, ..Default::default() };
+        let (mut b, rx, tx) = crate::build_view::BuildView::for_tests(snap.clone(), checks);
+        tx.send(crate::build_view::Msg::Snapshot(Ok(snap))).unwrap();
+        b.tick();
+        (b, rx)
+    }
+
+    fn task(id: i64, question: Option<&str>, approval: Option<&str>) -> crate::jazari::dashboard::TaskRow {
+        crate::jazari::dashboard::TaskRow {
+            id,
+            product: "shop".into(),
+            role: "engineer".into(),
+            title: format!("task {id}"),
+            status: "blocked".into(),
+            summary: String::new(),
+            brief: String::new(),
+            branch: None,
+            question: question.map(str::to_string),
+            approval: approval.map(str::to_string),
+            answered_by: None,
+            answered: None,
+            updated: 1.0,
+            kind: "work".into(),
+            round: 0,
+            attempts: 0,
+            model_why: None,
+        }
+    }
+
+    const PROVIDER: &str = "Which SMS provider?\n1. Twilio: reliable\n2. MessageBird: cheap\nRecommended: Twilio";
+
+    fn screen(app: &App, w: u16, h: u16) -> String {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        term.draw(|f| crate::ui::draw(f, app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n")
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn jazari_build_docks_the_oldest_waiting_question_and_a_number_answers_it_through_the_build_view() {
+        let mut app = app_with(&[]);
+        let (b, rx) = build_with(vec![task(9, None, Some("Deploy")), task(7, Some(PROVIDER), None)], true);
+        app.build = Some(b);
+        app.select_entry(Entry::Build);
+        assert_eq!(app.answer_view.as_ref().and_then(|v| v.task), Some(7), "the oldest task first");
+        for (w, h) in [(182, 37), (110, 33)] {
+            let s = screen(&app, w, h);
+            assert!(s.contains("shop #7 asks · 2 waiting") && s.contains("1. Twilio (Recommended)") && s.contains("3. Type something"), "{w}x{h}:\n{s}");
+        }
+        press(&mut app, KeyCode::Char('2'));
+        let sent: Vec<_> = rx.try_iter().collect();
+        assert_eq!(sent, vec![crate::jazari::dashboard::Action::Pick { task: 7, label: "MessageBird".into() }]);
+        assert!(app.answer_view.is_none());
+        app.dock_answer();
+        assert!(app.answer_view.is_none(), "the answered question does not dock again before the store reloads");
+    }
+
+    #[test]
+    fn esc_closes_a_workers_box_until_answer_opens_it_again() {
+        let mut app = app_with(&[]);
+        app.build = Some(build_with(vec![task(7, Some(PROVIDER), None)], true).0);
+        app.select_entry(Entry::Build);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.answer_view.is_none());
+        app.dock_answer();
+        assert!(app.answer_view.is_none(), "esc keeps it closed");
+        app.answer_key();
+        assert_eq!(app.answer_view.as_ref().and_then(|v| v.task), Some(7));
+    }
+
+    #[test]
+    fn a_team_row_docks_its_own_waiting_task_and_the_header_names_it() {
+        use crate::model::{Team, TeamTask};
+        let waiting = TeamTask { id: 9, role: "ops".into(), title: "deploy".into(), status: "blocked".into(), note: "waits for your approval: Deploy".into(), waits: true };
+        let team = Team { product: "shop".into(), blocked: vec![waiting], ..Default::default() };
+        let mut app = app_with(&[session("team-shop", Origin::Team(team), Status::Approve)]);
+        let (b, rx) = build_with(vec![task(7, Some(PROVIDER), None), task(9, None, Some("Deploy"))], false);
+        app.build = Some(b);
+        app.select_entry(Entry::Session("team-shop".into()));
+        assert_eq!(app.view, View::History);
+        assert_eq!(app.answer_view.as_ref().and_then(|v| v.task), Some(9), "the team's own task, not the oldest");
+        assert!(app.waiting().names.contains(&"shop #9 (approval)".to_string()), "{:?}", app.waiting().names);
+        let s = screen(&app, 110, 33);
+        assert!(s.contains("shop #9 asks for your approval") && !s.contains("1. Approve"), "no presence check here, so only deny:\n{s}");
+        press(&mut app, KeyCode::Char('1'));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![crate::jazari::dashboard::Action::Deny { task: 9 }]);
+        app.answer_dismissed = None;
+        app.dock_answer();
+        assert!(app.answer_view.is_some());
+        app.select_entry(Entry::Watch);
+        assert!(app.answer_view.is_none(), "the box belongs to its row");
     }
 }

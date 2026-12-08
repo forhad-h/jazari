@@ -1069,6 +1069,26 @@ impl Store {
         Ok(())
     }
 
+    /// Replaces the question of a blocked task with a fuller form of the same question, such as
+    /// its full text or its cause. The task's state and its `updated` time stay. False when the
+    /// task no longer asks `old`, for example because it was answered meanwhile.
+    pub fn replace_question(&self, id: i64, old: &str, new: &str) -> anyhow::Result<bool> {
+        let n = self.conn.execute("UPDATE tasks SET question = ?2 WHERE id = ?1 AND status = 'blocked' AND approval IS NULL AND question IS ?3", params![id, new, old])?;
+        Ok(n == 1)
+    }
+
+    /// Queues a blocked task again without an answer from the founder, because what it waited
+    /// for may have changed: its question ends, `note` is added to its brief, and `summary` says
+    /// why it runs again. False when the task no longer asks `question`.
+    pub fn requeue_blocked(&self, id: i64, question: &str, note: &str, summary: &str, now: f64) -> anyhow::Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE tasks SET status = 'queued', question = NULL, brief = TRIM(brief || char(10) || char(10) || ?3), summary = ?4, updated = ?5
+             WHERE id = ?1 AND status = 'blocked' AND approval IS NULL AND question IS ?2",
+            params![id, question, note, summary, now],
+        )?;
+        Ok(n == 1)
+    }
+
     /// The founder's reply to a blocked task: added to its brief, and the task goes back in the
     /// queue with fresh attempts. A task that jazari answered by itself also takes a reply while
     /// it is still queued, so the founder can change jazari's answer before the work goes on.

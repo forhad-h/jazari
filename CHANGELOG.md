@@ -3,6 +3,32 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- The questions and approvals of jazari's workers dock over the input field: numbers pick, "Type something" answers
+- On a team row the box shows the team's task; on jazari build, the oldest waiting task
+- The header names a team's waiting task, such as `shop #9 (approval)`
+- jazari's replies show inside the selected row's conversation
+- `/connections` on jazari build shows what jazari is connected to
+- `pgup`/`pgdn` scroll a task's details on jazari build
+- The Build view's own command line, chat and letter keys are gone; the input field and `/discuss` do their work
+- A background shell leaves the working line when it ends, also without a notification
+- The working line no longer says "waiting for your prompt" while the session works
+- The input field is a box like Claude Code's prompt: several lines, `shift+enter` (or `\` + `enter`, `option+enter`, `ctrl+j`) for a new line
+- The input field takes Claude Code's line keys: `ctrl+a/e`, `ctrl+k`, `ctrl+u`, `alt+b/f`, and `↑↓` between lines
+- The selected sidebar row starts with `›`, and an approval shows as `!`; the sidebar stays down to 100 columns
+- A docked question hides the summary box, and its keys show once, in the footer, with the real number range
+- jazari watch counts your waiting sessions; jazari build counts every worker task, the products' tasks included
+- The dashboard no longer captures the mouse: a drag selects text, and the keyboard does the moving; `/mouse` is gone
+- A waiting build task shows one clear question: why it asks, the options with what each does, the recommended one first
+- The team row shows the question itself, never the first words of a worker's report
+- A task that waits for other work shows "waiting for #N", is not counted, and runs again when that work is ready (3 times at most)
+- Questions in a repo file (Q1, Q2 …) get one tab each in the question box; the answers go as one
+- When jazari finds why a task is stuck, its proposed answer becomes the recommended option, in the dashboard and in Telegram
+- Telegram question cards mark the recommended option and say that a plain reply is your own answer
+- A question that was cut short in the store shows in full, from the questions file on the task's branch
+- A question box that is taller than its room scrolls with `pgup`/`pgdn`
+
 ## 1.2.3 - 2026-12-08
 
 - Type `/` for a menu of the selected row's commands, as in Claude Code: it filters as you type, tab completes, enter runs

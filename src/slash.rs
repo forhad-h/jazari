@@ -36,6 +36,8 @@ pub enum Run {
     Build,
     /// Start or stop the supervisor: the argument is `start` or `stop`.
     Supervisor,
+    /// The box that says what jazari is connected to: Telegram, the supervisor, the services.
+    Connections,
     /// The `attention` setting: `tint`, `frame` or `off`.
     Attention,
     /// Clear the row's conversation.
@@ -67,7 +69,6 @@ const WATCH: &[Cmd] = &[
     c("share", "", "", Run::Action("view.share")),
     c("pin", "", "", Run::Action("pin.toggle")),
     c("alerts", "on|off", "turn sound and notice alerts on or off", Run::Action("alerts.on")),
-    c("mouse", "", "", Run::Action("mouse.toggle")),
     c("ended", "", "", Run::Action("list.ended")),
     c("sort", "status|project|context|time|tokens", "", Run::Action("list.sort")),
     c("attention", "tint|frame|off", "how a session that waits for you shows", Run::Attention),
@@ -98,6 +99,7 @@ const TEAM: &[Cmd] = &[
 ];
 
 const SUPERVISOR: Cmd = c("supervisor", "start|stop", "start or stop the supervisor", Run::Supervisor);
+const CONNECTIONS: Cmd = c("connections", "", "what jazari is connected to: Telegram, the supervisor, the services", Run::Connections);
 const HELP: Cmd = c("help", "", "how jazari works, or ask a question", Run::Action("help"));
 const CLEAR: Cmd = c("clear", "", "clear this conversation", Run::Clear);
 const QUIT: Cmd = c("quit", "", "quit the dashboard", Run::Quit);
@@ -120,7 +122,7 @@ pub fn commands(kind: Kind) -> Vec<Cmd> {
     let mut all: Vec<Cmd> = match kind {
         Kind::Watch => WATCH.to_vec(),
         Kind::Session => SESSION.to_vec(),
-        Kind::Build => build_list().chain([SUPERVISOR]).collect(),
+        Kind::Build => build_list().chain([SUPERVISOR, CONNECTIONS]).collect(),
         Kind::Team => TEAM.to_vec(),
     };
     if kind == Kind::Team {
@@ -197,8 +199,8 @@ mod tests {
 
     #[test]
     fn matches_put_prefixes_first_then_contains_then_letters_in_order() {
-        assert_eq!(names(&matches(Kind::Watch, "/se")), ["sessions", "settings", "mouse", "system", "usage", "share"]);
-        assert_eq!(names(&matches(Kind::Watch, "ue")), ["usage", "mouse"], "letters in order, without the slash");
+        assert_eq!(names(&matches(Kind::Watch, "/se")), ["sessions", "settings", "system", "usage", "share"]);
+        assert_eq!(names(&matches(Kind::Watch, "ue")), ["usage"], "letters in order, without the slash");
         assert_eq!(names(&matches(Kind::Session, "/re")), ["reply", "cancel-resume"]);
         // Only the first word counts, and case does not.
         assert_eq!(names(&matches(Kind::Watch, "/SORT tokens")), ["sort"]);
@@ -227,7 +229,7 @@ mod tests {
         let s = names(&commands(Kind::Session));
         assert!(!s.contains(&"clear") && s.contains(&"stop") && s.contains(&"cancel-resume"));
         let b = names(&commands(Kind::Build));
-        assert!(b.contains(&"tasks") && b.contains(&"supervisor") && b.contains(&"clear"));
+        assert!(b.contains(&"tasks") && b.contains(&"supervisor") && b.contains(&"connections") && b.contains(&"clear"));
         let t = commands(Kind::Team);
         assert!(!names(&t).contains(&"clear") && names(&t).contains(&"tasks"));
         assert_eq!(t.iter().find(|c| c.name == "answer").unwrap().run, Run::Action("session.answer"), "the team's own answer comes first");

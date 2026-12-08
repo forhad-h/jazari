@@ -341,7 +341,8 @@ command line, use `jazari build job <job> [product]`.
 
 The Build view shows a question and an approval the same way, in the task's details. The full question, the
 worker's summary and the brief stay hidden until you open the task's details with `enter` on an empty field. The full log is always in the task's brief.
-In the Build view, type `/answer <task> <text>` to answer, `/approve <task>` to approve and `/deny <task>` to deny. To close the task, type `/cancel <task>`.
+In the dashboard, the question or approval of the oldest waiting task docks over the input field on the jazari build row. On a product's team row, the box shows that team's task. Pick an option with its number, or type your own answer in "Type something". An approval offers Approve and Deny. See "Questions and permission prompts" in [watch.md](watch.md).
+You can also type `/answer <task> <text>` to answer, `/approve <task>` to approve and `/deny <task>` to deny. To close the task, type `/cancel <task>`.
 A task that waits for you stays paused until you answer.
 
 When a task keeps failing and the egress proxy refused a host that is not in `team/EGRESS` yet, the first
@@ -1154,7 +1155,9 @@ questions that workers ask you. Each product's team also shows in the session li
   row shows the session, the command and the time that the request ends. The next rows show the
   threads that jazari halted. The last rows show the requests that you confirmed in Telegram in
   the last 24 hours. The heading also says when away mode is on or Telegram control is locked.
-  This part shows only when it has something to show. See "Instructions from your Claude Code
+  To confirm a request, type `jazari build confirm <id>` in a terminal, or tap Confirm in
+  Telegram. `jazari build refuse <id>` refuses it. This part shows only when it has something to
+  show. See "Instructions from your Claude Code
   sessions".
 - **Products:** each product's mode, and how many tasks run, wait for you or wait in the queue.
 - **Tasks:** the selected product's tasks, in the same order as `jazari build tasks`. A task whose
@@ -1182,6 +1185,7 @@ jazari's chat. These keys work with an empty field:
 - `↑↓` select a row in the lists.
 - `tab` switches between Needs you, Products and Tasks, and From sessions while a request waits there.
 - `enter` opens the selected task's details.
+- `pgup`/`pgdn` scroll the open details.
 - `alt+↑↓` move to the previous or the next row of the sidebar.
 - `esc` clears the field. With an empty field, it closes an open box or the details.
 
@@ -1195,7 +1199,8 @@ the build shell and in Telegram. The exception is `/supervisor`, which works onl
 | `/answer <task> <text>` | answers the question of a task |
 | `/approve <task>` | approves a deploy, a spend or a contact |
 | `/deny <task>` | denies it |
-| `/discuss [product\|#task] [text]` | opens the discussion about a task or a product (see "Chat view") |
+| `/discuss [product\|#task] [text]` | opens the discussion about a task or a product (see "Discussions") |
+| `/connections` | opens the box that shows what jazari is connected to (see "Connections"). `↑↓` scroll it, `r` reads again, `esc` closes it |
 | `/use <product>` | chooses the product that commands use when you name none |
 
 Every other build command works the same way, for example `/status`, `/tasks`, `/idea`, `/task`,
@@ -1310,41 +1315,10 @@ Examples are `/idea`, `/task`, `/new`, `/mode`, `/feedback`, `/messages`, `/stat
 words, and so does the input field of every other window. You do not need to know the command.
 See "Requests in plain English".
 
-**Chat view.** The chat view shows one discussion (see "Discussions") over the whole Build view.
-You open it with `/discuss`:
-
-- `/discuss #24 why?` opens the discussion about task 24 and sends "why?" as the first message.
-- `/discuss shop` opens the discussion about the whole product `shop`.
-- `/discuss` alone opens the discussion about the current product.
-
-The title says what the discussion is about. Two examples are `💬 #24 · Fix the login · blocked:
-waits for your answer` and `💬 shop · project`. Your turns are on the right, and jazari's replies are on
-the left, with the newest turn at the bottom. The view follows the newest turn until you scroll up.
-
-The input box at the bottom is always ready for typing. `enter` sends your message. jazari can take
-up to 90 seconds to reply. In that time the view shows "jazari is thinking…", and you can scroll and
-type your next message. You send the next message after the reply is in.
-
-When jazari offers ways to settle, they show as numbered buttons under its last reply.
-`alt+1`–`3` picks one. `ctrl+1`–`3` also picks one in a terminal that sends these keys. A button runs
-its command in the same way as a typed command. So an answer, an idea or a task asks for Touch ID
-or the Mac password first. After the command works, the view shows "Settled: …", and jazari marks
-the discussion as settled.
-
-Letters, digits and `?` always go into the input box, also when the box is empty. So a message can
-start with any character, and a digit alone never settles anything. A line in the box that starts
-with `/` runs as a command, in the same way as a command on the jazari build row.
-
-Keys of the chat view (the footer shows all of them):
-
-- `enter` send the message.
-- `alt+1`–`3` settle with a button.
-- `↑↓` scroll the transcript by one line, `shift+↑↓` by 3 lines, and `pgup`/`pgdn` and the mouse wheel scroll it too.
-- `ctrl+g` jump to the top, and `ctrl+e` jump back to the newest turn.
-- `ctrl+a` moves the cursor to the start of the line.
-- `ctrl+t` or `/threads` show the list of discussions. `enter` opens one.
-- `ctrl+d` or `/done` close the discussion. `/done settled` marks it as settled.
-- `esc` go back to the Build view. The discussion stays open.
+**Discussions.** `/discuss #24 why?`, `/discuss shop` and `/discuss` work on the jazari build row
+in the same way as in the build shell (see "Discussions"). jazari's reply shows in the row's
+conversation. When it offers ways to settle, type the number of a choice. `/threads` lists the
+discussions, and `/done` closes the current one.
 
 ## jazari's teams in the session list
 
@@ -1384,6 +1358,93 @@ the details of the selected event.
 
 The Build view (the request `build`) shows every task.
 
+### What a blocked task waits for
+
+A blocked task waits for one of four things. The dashboard, Telegram and `jazari build tasks`
+read the same stored question. So they always show the same question and options.
+
+| Kind | What you see | What you do |
+|---|---|---|
+| Question | The question, why the team asks, and 2 to 4 options. The recommended option is first and marked. Each option says what the team does when you choose it. | Choose an option, or type your own answer. |
+| Approval | What the team wants to do (deploy, spend or contact), why, and Approve or Deny. | Approve or deny. Approve needs Touch ID or your password. |
+| Questions in a file | The numbered questions (`Q1`, `Q2` …) that the worker wrote in a file of the repo, such as `team/FOUNDER-QUESTIONS.md`. | Answer each question. jazari sends the answers to the task as one answer, one line for each: `Q1: Stripe`. |
+| Other work | `waiting for #12`, or `waiting for other work: M1 tasks 3, 5 and 7 are not on main yet`. | Nothing. |
+
+**A task that waits for other work** needs nothing from you. It is not counted in "wait for you", and
+it gets no question box and no Telegram message. `/tasks` lists it under "Waiting for other
+work". jazari queues the task again when that work might be ready:
+- The report can name jazari tasks, such as `#12` or "task 4". Then the task runs again when
+  each of those tasks has the status done or cancelled.
+- The report can name other work, such as "M1 tasks 3, 5 and 7" of the plan. Then the task runs
+  again after the next merge to main of its product.
+
+jazari queues a task again in this way at most 3 times. The store keeps the count, so a restart
+does not reset it. If the task still waits after that, it asks you: "Task #N still waits for … after
+3 tries". The options are **Explain the blocker** (recommended), **Try again** and **Cancel the
+task**. To run a waiting task at once, answer it with `Try again` in the Build view or with
+`/answer <id> Try again`.
+
+jazari reads a report as a wait for other work only when it is sure. Otherwise the report is a
+question for you. The report must meet all of these rules:
+- A sentence says that the work is not on main, is not merged, or that the task waits for it.
+- That sentence names the work by its number: `#12`, "task 4" or "M1 tasks 3, 5 and 7".
+- The report asks for nothing. It has no "?". Outside that sentence, it has no word such as
+  "need", "please", "key", "access", "decide", "choose" or "approve".
+
+**A report with no question.** Sometimes a worker stops as blocked, but it writes only a report
+and asks nothing. jazari then reads the report:
+- If the report names a questions file, the task asks you to answer the questions in that file.
+  jazari reads the questions from the task's branch, or else from the base branch.
+- If the report only says that other work is not on main yet (see the rules in the section before), the task waits for that work.
+- In every other case, the task asks how the team should go on. The report is the reason, and
+  **Explain the blocker** is the recommended option.
+
+An older blocked task that stored only a report is read in the same way. So the team row never
+shows the first words of a report as a question.
+
+**The question box.** On a team row, and on jazari build, the question of a waiting task docks over
+the input field:
+1. The first line is the question.
+2. The next lines say why the team asks, and what failed, when something failed.
+3. Then come the options, with the recommended option first and marked `(Recommended)`. What
+   each option does shows next to it, or under it when the line is too short.
+4. The last row is "Type something", for your own answer.
+
+Questions in a file show one tab for each question. Each tab takes your typed answer, and a last
+step sends all the answers together. An approval shows Approve and Deny with what each one does.
+Without Touch ID, the box offers only Deny.
+
+**The team row** shows the question of its waiting task. The question comes first, for example
+`#275 asks: How should the team go on? It failed 3 times in a row, and jazari stopped retrying it.`
+The Roles box shows the same line for each blocked task.
+
+**When jazari finds the cause.** jazari can study a stuck task by itself (see the diagnosis in
+`docs/control.md`). When that diagnosis proposes an answer to the task's question, the answer
+joins the question:
+- The cause from the diagnosis becomes the question's reason.
+- The proposed answer can start with an option's name, such as "Smaller steps: …". Then that option
+  becomes the recommended option and moves first. Its text then says what the team will do. It
+  keeps its name, so jazari still acts on it in the same way.
+- Any other proposed answer becomes a new first option, **jazari's answer**.
+
+Telegram then gets the question again, with the cause and the recommended answer. The buttons of
+the older card for the same question then do nothing. The reply to a tap says that a newer card waits.
+
+**A long question that was cut short.** jazari stores a worker's question with at most 400
+characters. It stores each option with at most 80 characters for its name and 160 for what it does. A
+longer text ends with "…" in the store. The worker often wrote the full text in its questions file,
+`team/FOUNDER-QUESTIONS.md` or the file that the question names. So jazari reads that file from the
+task's branch, or else from the base branch. It reads the file with `git show`, so it checks out
+nothing and writes nothing in the repo. jazari looks for the start of the question's
+text in the file. If it does not find it, it uses the `Qn` that the question names. Then:
+- The supervisor stores the full question and the full options, and Telegram gets the full question
+  again. The buttons of the older card then do nothing. The supervisor does this one time for each stored question.
+- The dashboard shows the full text at once, even before the supervisor stores it.
+- Each option keeps its place, so option 2 is the same option in every place.
+
+A question box can be taller than its room. Then `pgup` and `pgdn` move its text, and `↑↓`
+follow the highlighted option. So the box never cuts a long question.
+
 The request `hide jazari` on jazari watch hides the team rows, and `show jazari` shows them again.
 While they are hidden, the `jazari` header stays in the list with its counts. `↑↓` then moves only through your own sessions.
 
@@ -1396,8 +1457,8 @@ that are older than 30 days.
 
 A worker can't take a message while it runs, so the commands do different things on a team row:
 
-- `/answer` opens the Build view on the team's oldest question or approval. You answer it there,
-  with the same Touch ID or password check as everywhere else.
+- The team's waiting question or approval docks over the input field. You answer it there, with
+  the same Touch ID or password check as everywhere else. `/answer` opens it again after `esc`.
 - `/stop` stops the run that works now. jazari restarts the product's container, which
   ends the run at once. The task then waits for your reply, so jazari does not run it again until
   you answer. `/stop` works only while Claude works on the task. After the run's result, jazari checks

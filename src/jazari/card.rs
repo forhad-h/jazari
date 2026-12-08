@@ -90,17 +90,23 @@ impl Card {
         if let Some(why) = &self.why {
             out += &format!("\n\nWhy: {}", why.trim());
         }
+        // The recommended option is marked in the list; the reason follows the list.
+        let listed = self.recommend.as_ref().filter(|(label, _)| self.choices.iter().any(|c| c.label == *label));
         if !self.choices.is_empty() {
             out += "\n\nOptions:";
             for (i, c) in self.choices.iter().enumerate() {
                 let effect = if c.effect.trim().is_empty() { String::new() } else { format!(": {}", c.effect.trim()) };
-                out += &format!("\n  {}. {}{effect}", i + 1, c.label.trim());
+                let mark = if listed.is_some_and(|(label, _)| *label == c.label) { " (recommended)" } else { "" };
+                out += &format!("\n  {}. {}{mark}{effect}", i + 1, c.label.trim());
             }
         }
-        if let Some((label, because)) = &self.recommend {
-            let n = self.choices.iter().position(|c| c.label == *label).map(|i| format!("{}. ", i + 1)).unwrap_or_default();
-            let because = if because.trim().is_empty() { String::new() } else { format!(" ({})", because.trim()) };
-            out += &format!("\nRecommended: {n}{}{because}", label.trim());
+        match (&self.recommend, listed) {
+            (Some((_, because)), Some(_)) if !because.trim().is_empty() => out += &format!("\nWhy recommended: {}", because.trim()),
+            (Some((label, because)), None) => {
+                let because = if because.trim().is_empty() { String::new() } else { format!(" ({})", because.trim()) };
+                out += &format!("\nRecommended: {}{because}", label.trim());
+            }
+            _ => {}
         }
         for d in &self.details {
             out += &format!("\n{}", d.trim());
@@ -110,7 +116,7 @@ impl Card {
         }
         if self.asks() {
             out += if self.reply.is_some() { "\n" } else { "\n\n" };
-            out += "Or reply to this card with your answer.";
+            out += "To answer in your own words, reply to this message with plain text.";
         }
         out
     }
@@ -195,7 +201,7 @@ mod tests {
             .task(12);
         assert_eq!(
             card.text(),
-            "❓ Login: which SMS provider?\nThe login task needs your choice.\n\nWhy: Users get a one-time code by SMS.\n\nOptions:\n  1. Twilio: costs more, and is reliable worldwide\n  2. MessageBird: costs less, and is good in Europe\nRecommended: 1. Twilio (most users are in Asia)\n\nReply: tap a button, or /answer 12 <text>\nOr reply to this card with your answer."
+            "❓ Login: which SMS provider?\nThe login task needs your choice.\n\nWhy: Users get a one-time code by SMS.\n\nOptions:\n  1. Twilio (recommended): costs more, and is reliable worldwide\n  2. MessageBird: costs less, and is good in Europe\nWhy recommended: most users are in Asia\n\nReply: tap a button, or /answer 12 <text>\nTo answer in your own words, reply to this message with plain text."
         );
         assert_eq!(
             card.buttons(),
@@ -207,11 +213,11 @@ mod tests {
     fn an_approval_card_can_be_discussed_but_only_its_own_buttons_decide() {
         let card = Card::new("🔐", "#7 needs your approval", "It wants to deploy.").task(7).actions(vec![("✅ Approve".into(), "/approve 7".into()), ("❌ Deny".into(), "/deny 7".into())]);
         assert_eq!(card.buttons().iter().map(|b| b.1.as_str()).collect::<Vec<_>>(), ["/approve 7", "/deny 7", "/discuss #7"]);
-        assert!(!card.text().contains("reply to this card"), "a typed reply never approves");
+        assert!(!card.text().contains("reply to this message"), "a typed reply never approves");
         // A question with no options still gets the Discuss button and the reply hint.
         let open = Card::new("⚠️", "#7 is still blocked", "It asks again.").task(7);
         assert_eq!(open.buttons(), vec![("💬 Discuss".to_string(), "/discuss #7".to_string())]);
-        assert!(open.text().ends_with("\n\nOr reply to this card with your answer."), "{}", open.text());
+        assert!(open.text().ends_with("\n\nTo answer in your own words, reply to this message with plain text."), "{}", open.text());
     }
 
     #[test]

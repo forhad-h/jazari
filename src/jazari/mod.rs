@@ -860,7 +860,7 @@ fn run_cmd(cmd: JazariCmd) -> anyhow::Result<()> {
                 ensure_product(&store, p)?;
             }
             for t in store.tasks(product.as_deref(), limit)? {
-                let waiting = t.question.as_deref().or(t.approval.as_deref()).map(|q| format!(" — waits for you: {}", crate::hook::truncate(q, 70)));
+                let waiting = asks::Wait::of(t.id, t.question.as_deref(), t.approval.as_deref(), &t.summary).filter(|_| t.status == "blocked").map(|w| format!(" — {}", crate::hook::truncate(&w.line, 90)));
                 let note = waiting.unwrap_or_else(|| if t.summary.is_empty() { String::new() } else { format!(" — {}", crate::hook::truncate(&t.summary, 70)) });
                 let note = if t.answered_by.is_some() { format!(" — answered by jazari{note}") } else { note };
                 println!("#{:<4} {:<8} {:<10} {:<16} {}{note}", t.id, t.status, t.product, crate::hook::truncate(&t.role, 16), t.title);
@@ -1741,18 +1741,22 @@ pub(crate) fn task_summary(store: &store::Store, product: Option<&str>) -> anyho
     // A waiting or queued task whose branch is behind the base branch, or conflicts with it, says
     // so on its own line: "behind main by 2 commits".
     let flags = |t: &store::Task| branch_flags(store, t).map(|f| format!("\n   ⚠ {f}")).unwrap_or_default();
-    let waiting: Vec<_> = tasks
-        .iter()
-        .filter(|t| t.status == "blocked")
-        .map(|t| format!("{}\n   ↳ {}{}", line(t), crate::hook::truncate(t.question.as_deref().or(t.approval.as_deref()).unwrap_or(&t.summary), 120), flags(t)))
-        .collect();
+    // A blocked task says what it waits for in the line that the dashboard shows too. A task that
+    // waits for other work is listed apart: it needs nothing from the founder.
+    let wait_line = |t: &store::Task| match asks::Wait::of(t.id, t.question.as_deref(), t.approval.as_deref(), &t.summary) {
+        Some(w) => (w.needs_founder(), crate::hook::truncate(&w.line, 160)),
+        None => (true, crate::hook::truncate(t.summary.lines().next().unwrap_or("blocked"), 120)),
+    };
+    let blocked: Vec<_> = tasks.iter().filter(|t| t.status == "blocked").map(|t| (wait_line(t), t)).collect();
+    let waiting: Vec<_> = blocked.iter().filter(|((you, _), _)| *you).map(|((_, said), t)| format!("{}\n   ↳ {said}{}", line(t), flags(t))).collect();
+    let on_work: Vec<_> = blocked.iter().filter(|((you, _), _)| !*you).map(|((_, said), t)| format!("{}\n   ↳ {said}{}", line(t), flags(t))).collect();
     let queued: Vec<_> = tasks
         .iter()
         .filter(|t| t.status == "queued")
         .take(8)
         .map(|t| format!("{}{}{}", line(t), t.after_task.map(|a| format!(" (after #{a})")).unwrap_or_default(), flags(t)))
         .collect();
-    for (head, list) in [("Running", running), ("Waiting for you", waiting), ("Next up", queued)] {
+    for (head, list) in [("Running", running), ("Waiting for you", waiting), ("Waiting for other work", on_work), ("Next up", queued)] {
         if !list.is_empty() {
             out.push(format!("{head}:\n{}", list.join("\n")));
         }
@@ -2553,6 +2557,20 @@ mod tests {
         let text = super::task_summary(&store, None).unwrap();
         assert_eq!(text.matches("⚠").count(), 1, "#{fresh} has no branch: {text}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tasks_show_what_each_blocked_task_waits_for_and_list_waits_for_other_work_apart() {
+        let store = super::store::Store::memory();
+        store.add_product("shop", "/nonexistent/shop", 0.0).unwrap();
+        let add = |title: &str| store.add_task(&super::store::NewTask { product: "shop", role: "backend-engineer", title, ..Default::default() }, 0.0).unwrap();
+        let (asks, dep) = (add("Load test"), add("Report"));
+        store.wait_for_founder(asks, Some("Task #1 failed 3 times. How should the team go on?\nWhy: It ran out of turns.\n1. Smaller steps: one step\nRecommended: Smaller steps"), None, 1.0).unwrap();
+        store.wait_for_founder(dep, Some("I made no changes, because M1 tasks 3, 5 and 7 are not on main yet."), None, 1.0).unwrap();
+        let text = super::task_summary(&store, None).unwrap();
+        assert!(text.contains("Waiting for you:\n#1 shop · backend-engineer · Load test\n   ↳ asks: How should the team go on? It failed 3 times."), "{text}");
+        assert!(text.contains("Waiting for other work:\n#2 shop · backend-engineer · Report\n   ↳ waiting for other work: M1 tasks 3, 5 and 7 are not on main yet"), "{text}");
+        assert!(!text.contains("Why: It ran out"), "the line, not the stored text: {text}");
     }
 
     #[test]

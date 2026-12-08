@@ -54,6 +54,12 @@ impl App {
                 "start" => self.send_request("start the supervisor"),
                 _ => self.info = Some("type /supervisor start or /supervisor stop ".into()),
             },
+            Run::Connections => {
+                self.back_to_row();
+                if let Some(build) = self.build.as_mut() {
+                    build.open_connections();
+                }
+            }
             Run::Attention => match crate::attention::Mode::parse(&rest) {
                 Some(mode) => {
                     self.attention = mode;
@@ -107,7 +113,7 @@ impl App {
                 self.session_scroll = None;
             }
             Card::System => {
-                let d = crate::cards::Dashboard { alerts_on: self.alerts_on, attention: self.attention, mouse_wheel: self.mouse_wheel };
+                let d = crate::cards::Dashboard { alerts_on: self.alerts_on, attention: self.attention };
                 let card = crate::cards::system(self.system.as_ref(), self.rate_limits(), &d);
                 self.chat_card(&card);
             }
