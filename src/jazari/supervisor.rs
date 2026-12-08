@@ -2608,9 +2608,13 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
                 say(d, &card); // push: the run that looked for the blocker stopped at its turn limit, and its finding needs the founder
                 return end(d, task, o, branch);
             }
-            // Only a run that reported that it failed moves the next run up a model step.
+            // Only a run that reported that it failed moves the next run up a model step. A run
+            // that ran out of turns moves it down a step, and the next run gets a smaller scope.
             if o.reported_failure {
                 model_choice::note_failure(s, task.id)?;
+            }
+            if o.turn_limit {
+                model_choice::note_turn_limit(s, task.id)?;
             }
             let why = o.summary.clone();
             let attempts = s.bump_attempts(task.id)?;
@@ -3484,6 +3488,7 @@ mod tests {
         assert_eq!((kept["commits"].as_i64(), kept["new"].as_str()), (Some(2), Some("c2bbbbbbbbbbbb")));
         let t = w.store.task(id).unwrap().unwrap();
         assert_eq!((t.status.as_str(), t.attempts), ("queued", 1));
+        assert_eq!(model_choice::turn_limits(&w.store, id), 1, "the run out of turns is counted, so the effort never rises for it");
         // The retry starts on the kept commits, knows what they did and what was left, and gets
         // half as many turns again.
         w.tick();
