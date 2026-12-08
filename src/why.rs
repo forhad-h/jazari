@@ -275,11 +275,11 @@ fn classify(s: &Session, c: &Ctx) -> Option<Reason> {
         Status::Approve => {
             let command = s.approve_command.as_deref().or(Some(s.detail.as_str()).filter(|d| !d.is_empty()));
             let wait = c.prompt.map(prompt_lines).unwrap_or_else(|| vec![format!("Allow or deny: {}", command.map_or_else(|| "a tool call".to_string(), |d| cut(&flat(d), LINE)))]);
-            return Some(reason(Tone::Waiting, "It waits for your approval.", "needs approval").wait(wait).go("Answer it with r, or type yes or no on the session screen."));
+            return Some(reason(Tone::Waiting, "It waits for your approval.", "needs approval").wait(wait).go("Answer it in the box over the input field, or type yes or no."));
         }
         Status::Question => {
             let wait = c.prompt.map(prompt_lines).unwrap_or_else(|| vec![format!("Answer: {}", if s.detail.is_empty() { "it asked a question".to_string() } else { cut(&flat(&s.detail), LINE) })]);
-            return Some(reason(Tone::Waiting, "It asked you a question and waits for the answer.", "asked you").wait(wait).go("Answer it with r, or type the answer on the session screen."));
+            return Some(reason(Tone::Waiting, "It asked you a question and waits for the answer.", "asked you").wait(wait).go("Answer it in the box over the input field, or type the answer."));
         }
         _ => {}
     }
@@ -287,9 +287,9 @@ fn classify(s: &Session, c: &Ctx) -> Option<Reason> {
         return Some(reason(Tone::Stopped, "The context is full. The session cannot take much more work before it compacts.", "context full").go("Type /compact in the session, or hand the work to a fresh session."));
     }
     Some(match s.idle_cause {
-        IdleCause::Finished => reason(Tone::Done, "It finished its turn.", "done").go("Type the next step, or press t to message it."),
-        IdleCause::Interrupted => reason(Tone::Idle, "You interrupted the turn.", "interrupted").go("Type what it should do now, or press t to message it."),
-        IdleCause::Other => reason(Tone::Idle, "It waits at its prompt.", "waits for a prompt").go("Type the next step, or press t to message it."),
+        IdleCause::Finished => reason(Tone::Done, "It finished its turn.", "done").go("Type the next step in the input field."),
+        IdleCause::Interrupted => reason(Tone::Idle, "You interrupted the turn.", "interrupted").go("Type what it should do now in the input field."),
+        IdleCause::Other => reason(Tone::Idle, "It waits at its prompt.", "waits for a prompt").go("Type the next step in the input field."),
     })
 }
 

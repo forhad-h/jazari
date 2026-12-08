@@ -42,7 +42,7 @@ impl App {
             return Some(Action::None);
         };
         match cmd.run {
-            Run::Quit => return Some(Action::Quit),
+            Run::Quit => return Some(self.quit_action()),
             Run::Clear => {
                 self.help = crate::help_view::HelpView::default();
                 self.info = Some("new conversation ".into());

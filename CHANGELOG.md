@@ -14,6 +14,9 @@ GitHub release. Keep each bullet to one short line.
 - `(Recommended)` options show in green
 - On jazari watch and jazari build, the chat reads every session; on a session's row, text goes to that session only
 - `/attention tint|frame|off` changes how a wait shows
+- The dashboard has no single-letter keys: every letter types; actions are `/` commands such as `/reply`, `/copy` and `/stop`
+- `ctrl+o`, `ctrl+y`, `ctrl+x` and the single keys after esc are gone; esc on an empty field goes back to the conversation
+- Windows that are lists (usage, disk, settings, board, details) keep their own keys while open
 
 ## 1.2.2 - 2026-12-08
 

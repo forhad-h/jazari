@@ -657,6 +657,7 @@ pub mod server {
             self.pending.iter().map(|p| &p.req).filter(|r| r.session == session).collect()
         }
 
+        #[cfg(test)]
         pub fn count(&self) -> usize {
             self.pending.len()
         }

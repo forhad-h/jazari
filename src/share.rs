@@ -1036,7 +1036,7 @@ pub struct ShareArgs {
 /// `jazari watch share --print`: sync, snapshot, draft the line, print the post and write the card.
 pub fn run(a: ShareArgs) -> anyhow::Result<()> {
     if !a.print {
-        anyhow::bail!("use `jazari watch share --print`, or press p in the dashboard to review and share");
+        anyhow::bail!("use `jazari watch share --print`, or type /share in the dashboard to review and share");
     }
     store::open_and_sync()?;
     let conn = store::open_readonly()?;
