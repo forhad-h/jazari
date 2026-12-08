@@ -1250,7 +1250,9 @@ fn help_stuck(d: &Deps, settings: &crate::control::ChatSettings) {
     let Ok(tasks) = d.store.tasks(None, 10_000) else { return };
     // A diagnosis of a task that waits with a question joins that question, and the founder gets
     // the question again with the cause and the recommended answer.
-    for t in tasks.iter().filter(|t| t.status == "blocked" && t.question.is_some()) {
+    // A task whose question waits for the engine's decision is the engine's until it decided.
+    let engine = |id: i64| d.store.get(&engine_wait_key(id)).ok().flatten().is_some_and(|w| !w.is_empty());
+    for t in tasks.iter().filter(|t| t.status == "blocked" && t.question.is_some() && !engine(t.id)) {
         complete_waiting(d, t);
         let Ok(Some(t)) = d.store.task(t.id) else { continue };
         let t = &t;
@@ -1273,7 +1275,7 @@ fn help_stuck(d: &Deps, settings: &crate::control::ChatSettings) {
     let mut diagnose_now = Vec::new();
     // A task stopped for a conflicting branch already asks the founder with the full facts.
     let conflicts: Vec<i64> = stopped(d.store).iter().map(|s| s.task).collect();
-    for t in tasks.iter().filter(|t| matches!(t.status.as_str(), "blocked" | "failed") && !conflicts.contains(&t.id)) {
+    for t in tasks.iter().filter(|t| matches!(t.status.as_str(), "blocked" | "failed") && !conflicts.contains(&t.id) && !engine(t.id)) {
         let (key, state) = (handled_key(t.id), stuck_state(t));
         if d.store.get(&key).ok().flatten().as_deref() != Some(state.as_str()) {
             let hands = Hands { d, on: settings.auto };
@@ -1356,7 +1358,9 @@ fn decide_tick(d: &Deps) -> anyhow::Result<Tick> {
     cancel_chosen(d, now);
     chain_after(d);
     wake_waiting(d, None);
-    help_stuck(d, &crate::control::chat_settings());
+    let chat = crate::control::chat_settings();
+    engine_decisions(d, &chat);
+    help_stuck(d, &chat);
     // Each saved token's own stop (Claude's usage windows, a refusal, a full token cap) and
     // budget. A stopped token starts only work that needs no tokens.
     let tokens = (d.tokens)();
@@ -2655,11 +2659,11 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
                     }
                     return end(d, task, o, branch);
                 }
-                if let (routine::Verdict::Answer(label), Some(asked)) = (&routine, decided) {
-                    // No push: a team role decides and records it. The founder sees it on the
-                    // dashboard and can change it with /answer while the task is queued.
-                    team_decision(d, task, asked, label, now)?;
-                    (d.audit)("task.auto_answer", json!({ "task": task.id, "question": asked.question, "answer": label }));
+                // A question that the team may decide goes first to jazari's chat engine, as the
+                // product's role. No push until the engine decided or failed ([`engine_decisions`]).
+                if let Some(asked) = decided.filter(|a| engine_may_decide(s, task, a, answers.is_empty())) {
+                    s.put(&engine_wait_key(task.id), ENGINE_DUE)?;
+                    (d.audit)("task.to_engine", json!({ "task": task.id, "question": asked.question, "role": decider(task, asked) }));
                     return end(d, task, o, branch);
                 }
                 tell_sessions(d, task.id, "question", &session_line(task.id, &question));
@@ -2671,14 +2675,7 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
                 if let routine::Verdict::Founder(r) = &routine {
                     (d.audit)("task.ask_founder", json!({ "task": task.id, "why": r.text() }));
                 }
-                let (icon, reply) = if question.file.is_some() || !question.questions.is_empty() {
-                    ("📝", format!("/answer {} Q1: <answer> Q2: <answer> …", task.id))
-                } else if question.choices.is_empty() {
-                    ("❓", format!("/answer {} <your answer>", task.id))
-                } else {
-                    ("❓", format!("tap a button, or /answer {} <your answer>", task.id))
-                };
-                let mut card = question.card(icon, task.id, &format!("Task #{}: {}", task.id, task.title), reply);
+                let mut card = question_card(task, &question);
                 if let Some(last) = answers.last() {
                     let text = crate::hook::truncate(last, 120);
                     card = card.detail(match &effect {
@@ -2996,6 +2993,183 @@ fn cancel_chosen(d: &Deps, now: f64) {
     }
 }
 
+/// The card of a question for the founder, with the reply that fits it.
+fn question_card(task: &Task, question: &asks::Question) -> Card {
+    let (icon, reply) = if question.file.is_some() || !question.questions.is_empty() {
+        ("📝", format!("/answer {} Q1: <answer> Q2: <answer> …", task.id))
+    } else if question.choices.is_empty() {
+        ("❓", format!("/answer {} <your answer>", task.id))
+    } else {
+        ("❓", format!("tap a button, or /answer {} <your answer>", task.id))
+    };
+    question.card(icon, task.id, &format!("Task #{}: {}", task.id, task.title), reply)
+}
+
+/// The store key of a task whose worker's question waits for the chat engine's decision.
+fn engine_wait_key(task: i64) -> String {
+    format!("engine_wait:{task}")
+}
+
+/// The value of [`engine_wait_key`] before the engine call starts. After the start, the value is
+/// the time it started.
+const ENGINE_DUE: &str = "due";
+
+/// How long jazari waits for the engine's decision before it asks the founder instead: an engine
+/// call that never ended, for example because the supervisor restarted while it ran.
+const ENGINE_WAIT_SECS: f64 = 15.0 * 60.0;
+
+/// Whether jazari's chat engine may decide a worker's question for the team: auto-answers are on
+/// for the product, the founder's answers did not fail to help, it is one question with at least
+/// two options and no hard line, and the team answered this task fewer than
+/// [`routine::MAX_PER_TASK`] times.
+fn engine_may_decide(s: &Store, task: &Task, asked: &worker::Ask, no_repeats: bool) -> bool {
+    no_repeats
+        && s.auto_answers_on(&task.product).unwrap_or(false)
+        && !asked.hard_line
+        && asked.options.len() >= 2
+        && asked.questions.is_empty()
+        && task.auto_answers < routine::MAX_PER_TASK
+}
+
+/// The worker's question that the engine decides, as the routine check reads it, with the
+/// engine's choice and why as the recommendation.
+fn engine_ask(q: &asks::Question, label: &str, why: &str) -> worker::Ask {
+    worker::Ask { question: q.decision.clone(), why: q.why.clone(), options: q.choices.clone(), recommend: Some((label.to_string(), why.to_string())), hard_line: false, questions: Vec::new() }
+}
+
+/// The option that a proposed answer names: its label, "option 2", "2", or a text that starts
+/// with the label and goes on after ": ".
+fn named_option(q: &asks::Question, text: &str) -> Option<String> {
+    let t = text.trim().trim_matches(['"', '`', '.']).trim();
+    let lower = t.to_lowercase();
+    let n = lower.strip_prefix("option ").unwrap_or(&lower).parse::<usize>().ok();
+    if let Some(c) = n.and_then(|n| n.checked_sub(1)).and_then(|i| q.choices.get(i)) {
+        return Some(c.label.clone());
+    }
+    q.choices
+        .iter()
+        .find(|c| {
+            let label = c.label.to_lowercase();
+            lower == label || lower.strip_prefix(&label).is_some_and(|rest| rest.starts_with(':'))
+        })
+        .map(|c| c.label.clone())
+}
+
+/// Asks the founder a task's question that the engine did not decide: its card, and the short
+/// form for the linked sessions. `why` goes in the audit record.
+fn ask_founder_now(d: &Deps, t: &Task, why: &str) {
+    let Some(stored) = t.question.as_deref() else { return };
+    let q = asks::Question::parse(stored);
+    (d.audit)("task.ask_founder", json!({ "task": t.id, "why": why }));
+    tell_sessions(d, t.id, "question", &session_line(t.id, &q));
+    say(d, &question_card(t, &q)); // push: a question only the founder can answer, which jazari's chat engine did not decide
+}
+
+/// The chat engine's decisions of the workers' questions that wait for it:
+/// - A question that waits gets an engine call as the product's role, on a thread, when the chat
+///   may run now ([`diagnose::decide_due`]). When the budget or the usage guard refuses, or the
+///   chat is off, the founder gets the question at once. At most one call for each task state.
+/// - The engine's answer is data. Code applies it only when it names one option and that option
+///   passes the routine check ([`routine::check`]): it only changes code, tests or docs in the
+///   task's branch. Then the role decides for the team, with a decision record.
+/// - Any other answer, a call that failed and a call that never ended go to the founder. The
+///   engine's proposal is then the recommended option of the question ([`diagnose::fold`]).
+fn engine_decisions(d: &Deps, settings: &crate::control::ChatSettings) {
+    use crate::control::diagnose;
+    let s = d.store;
+    let now = (d.now)();
+    let Ok(tasks) = s.tasks(None, 10_000) else { return };
+    let mut start = Vec::new();
+    for t in tasks.iter() {
+        let Some(waited) = s.get(&engine_wait_key(t.id)).ok().flatten().filter(|w| !w.is_empty()) else { continue };
+        let done = |why: &str| {
+            let _ = s.put(&engine_wait_key(t.id), "");
+            let _ = s.put(&diagnose::deciding_key(t.id), "");
+            if !why.is_empty() {
+                (d.audit)("task.engine_done", json!({ "task": t.id, "why": why }));
+            }
+        };
+        if t.status != "blocked" || t.question.is_none() {
+            done("");
+            continue;
+        }
+        let state = stuck_state(t);
+        let event = super::feed::of_task(s, t.id).ok().and_then(|es| es.into_iter().rev().find(|e| e.kind == notes::DIAGNOSIS && e.data["decide"] == true && e.data["state"].as_str() == Some(state.as_str())));
+        if let Some(e) = event {
+            done("");
+            apply_engine(d, t, &e, &state, now);
+            continue;
+        }
+        if s.get(&diagnose::failed_key(t.id)).ok().flatten().as_deref() == Some(state.as_str()) {
+            done("the engine call failed");
+            ask_founder_now(d, t, "jazari's chat engine could not decide");
+            continue;
+        }
+        let started = (waited != ENGINE_DUE).then(|| waited.parse::<f64>().ok()).flatten();
+        match started {
+            Some(at) if now - at > ENGINE_WAIT_SECS => {
+                done("the engine call did not end");
+                ask_founder_now(d, t, "jazari's chat engine did not decide in time");
+            }
+            Some(_) => {}
+            None => match diagnose::decide_due(s, settings, t.id, &state, now) {
+                Ok(true) => {
+                    let q = asks::Question::parse(t.question.as_deref().unwrap_or(""));
+                    let p = personas::find(decider(t, &engine_ask(&q, "", "")));
+                    start.push((t.clone(), state, diagnose::Decider { key: p.key.clone(), title: p.title.clone(), mandate: p.mandate.clone() }));
+                }
+                _ => {
+                    done("the chat may not run now");
+                    ask_founder_now(d, t, "jazari's chat engine may not run now: it is off, or its budget or the usage limit refuses");
+                }
+            },
+        }
+    }
+    let ids: Vec<i64> = start.iter().map(|(t, _, _)| t.id).collect();
+    if diagnose::start_decisions(s, start) {
+        for id in ids {
+            let _ = s.put(&engine_wait_key(id), &now.to_string());
+        }
+    }
+}
+
+/// Applies the engine's answer to a task's question: the role decides for the team when the
+/// proposed option passes the routine check, else the founder gets the question with the proposal
+/// first.
+fn apply_engine(d: &Deps, t: &Task, e: &super::feed::Event, state: &str, now: f64) {
+    let s = d.store;
+    let q = asks::Question::parse(t.question.as_deref().unwrap_or(""));
+    let proposal = e.data["asks"].as_array().into_iter().flatten().filter(|k| k["action"] == "answer" && k["args"]["task"].as_str().is_some_and(|n| n.trim_start_matches('#') == t.id.to_string())).collect::<Vec<_>>();
+    let chosen = match proposal.as_slice() {
+        [one] => named_option(&q, one["args"]["text"].as_str().unwrap_or("")).map(|label| (label, one["why"].as_str().unwrap_or("").trim().to_string())),
+        _ => None,
+    };
+    if let Some((label, why)) = &chosen {
+        let why = if why.is_empty() { "jazari's chat engine chose it for the team." } else { why.as_str() };
+        let asked = engine_ask(&q, label, why);
+        if routine::check(routine::Input { enabled: true, ask: Some(&asked), approval: false, answered: t.auto_answers }) == routine::Verdict::Answer(label.clone()) {
+            match team_decision(d, t, &asked, label, now) {
+                Ok(()) => {
+                    (d.audit)("task.auto_answer", json!({ "task": t.id, "question": asked.question, "answer": label, "by": "engine" }));
+                    return;
+                }
+                Err(e) => eprintln!("jazari: can't apply the engine's decision for #{}: {e:#}", t.id),
+            }
+        }
+    }
+    // Not routine, not one clear option, or nothing proposed: the founder decides, with the
+    // engine's proposal first when it made one.
+    match crate::control::diagnose::fold(s, t, state) {
+        Ok(Some(folded)) => {
+            let Ok(Some(now_t)) = s.task(t.id) else { return };
+            (d.audit)("task.ask_founder", json!({ "task": t.id, "why": "jazari's chat engine proposed an answer that only the founder may give" }));
+            tell_sessions(d, t.id, "question", &session_line(t.id, &folded));
+            say(d, &question_card(&now_t, &folded).detail("jazari's chat engine looked at it first. Its proposal is the recommended option.")); // push: a question only the founder can answer, with jazari's chat engine's proposal
+        }
+        _ => ask_founder_now(d, t, "jazari's chat engine proposed no answer that it may give"),
+    }
+}
+
 /// The role that decides a routine question for the team: the security architect for a security
 /// task or a question about auth, secrets or permissions, else the chief of staff.
 fn decider(task: &Task, asked: &worker::Ask) -> &'static str {
@@ -3030,7 +3204,7 @@ fn team_decision(d: &Deps, task: &Task, asked: &worker::Ask, label: &str, now: f
     let others: Vec<String> = asked.options.iter().filter(|o| o.label != label).map(|o| format!("- {}: {}", o.label, o.effect)).collect();
     let date = chrono::DateTime::from_timestamp(now as i64, 0).map(|t| t.format("%Y-%m-%d").to_string()).unwrap_or_default();
     let record = format!(
-        "# {n:04}. {}\n\n- Decided by: {title} (jazari), {date}\n- Task: #{} {}\n\n## Question\n\n{}\n\n## Choice\n\n{label}: {chosen}\n\n## Why\n\n{why}\n\n## How to undo\n\nWhile task #{} is queued, the founder can answer it with another option (`/answer {} <option>`). Later, a new task can change this decision. The other options were:\n{}",
+        "# {n:04}. {}\n\n- Decided by: {title}, through jazari's chat engine, {date}\n- Task: #{} {}\n\n## Question\n\n{}\n\n## Choice\n\n{label}: {chosen}\n\n## Why\n\n{why}\n\n## How to undo\n\nWhile task #{} is queued, the founder can answer it with another option (`/answer {} <option>`). Later, a new task can change this decision. The other options were:\n{}",
         asked.question.trim(),
         task.id,
         task.title,
@@ -3084,9 +3258,21 @@ fn failed_ask(id: i64, attempts: i64, why: &str) -> asks::Question {
 /// message ledger: each session gets it at its next tool call, marked as not from the founder.
 /// A failure here never stops the work, because the card and the Build view still show it.
 fn tell_sessions(d: &Deps, task: i64, kind: &str, text: &str) {
-    if let Err(e) = crate::instruct::to_sessions(d.store, &format!("task:{task}"), kind, Some(task), text, (d.now)()) {
+    // The id of jazari's chat question about this state of the task, so a session can pass on the
+    // founder's short answer with `--question <id>`.
+    let id = chat_question_id(d.store, task).map(|id| format!(" (question {id})")).unwrap_or_default();
+    let text = format!("{text}{id}");
+    if let Err(e) = crate::instruct::to_sessions(d.store, &format!("task:{task}"), kind, Some(task), &text, (d.now)()) {
         eprintln!("[jazari] couldn't hand task #{task}'s question to the linked sessions: {e}");
     }
+}
+
+/// The id of jazari's newest chat question about the task's current state: `data.question` of its
+/// newest diagnosis or proposal event since the task last changed. None when there is none.
+fn chat_question_id(s: &Store, task: i64) -> Option<String> {
+    let since = s.task(task).ok()??.updated;
+    let events = super::feed::of_task(s, task).ok()?;
+    events.iter().rev().filter(|e| e.at >= since && (e.kind == notes::DIAGNOSIS || e.kind == "control.propose")).find_map(|e| e.data["question"].as_str().filter(|q| q.starts_with('q')).map(String::from))
 }
 
 /// The short form of a question for a founder session: the decision and the numbered choices,
@@ -3225,6 +3411,8 @@ mod tests {
             "supervisor.rs: the run that looked for the blocker stopped at its turn limit, and its finding needs the founder",
             "supervisor.rs: a task is set aside until the founder says how to go on",
             "supervisor.rs: the full text of a question that waits for the founder, which was cut short before",
+            "supervisor.rs: a question only the founder can answer, which jazari's chat engine did not decide",
+            "supervisor.rs: a question only the founder can answer, with jazari's chat engine's proposal",
             "mod.rs: helper; each caller gives its reason",
             "mod.rs: the supervisor won't start until the founder fixes the personas",
             "mod.rs: the supervisor won't start until the founder fixes a judge check",
@@ -4688,6 +4876,16 @@ mod tests {
         assert_eq!(w.audit.borrow().iter().filter(|k| *k == "egress.denied").count(), 2);
     }
 
+    /// jazari's chat engine answers the question that task `id` waits with, as a script: it
+    /// proposes `text` with the reason `why`. Then the supervisor's engine step runs.
+    fn engine_says(w: &World, id: i64, text: &str, why: &str) {
+        let t = w.store.task(id).unwrap().unwrap();
+        let asks = if text.is_empty() { json!([]) } else { json!([{"question": "Answer it?", "action": "answer", "args": {"task": id.to_string(), "text": text}, "why": why}]) };
+        let data = json!({"question": "q1796717254607", "cause": ["The spec leaves it open."], "asks": asks, "decide": true, "role": "chief-of-staff"});
+        ledger::note_event(&w.store, notes::DIAGNOSIS, &id.to_string(), &stuck_state(&t), Some("shop"), Some(id), "#", data, w.now.get()).unwrap();
+        w.with_deps(&w.runner, |d| engine_decisions(d, &on()));
+    }
+
     /// A blocked result with a naming question. `effect` is what the recommended option does.
     fn naming_question(effect: &str) -> String {
         result_line(json!({"status": "blocked", "summary": "Need a name.", "needs_founder": {
@@ -4707,6 +4905,7 @@ mod tests {
             vec![naming_question("also rotates the API key")],
             vec![result_line(json!({"status": "blocked", "summary": "Ready.", "approval_needed": {"kind": "deploy", "detail": "Deploy v1 to fly.io"}}))],
         ]);
+        w.store.set_auto_answers("shop", false).unwrap();
         link_session(&w);
         let asked = w.add("Helpers");
         w.tick();
@@ -4726,6 +4925,7 @@ mod tests {
     #[test]
     fn no_session_is_told_without_a_link() {
         let w = World::new(vec![vec![naming_question("also rotates the API key")]]);
+        w.store.set_auto_answers("shop", false).unwrap();
         w.add("Helpers");
         w.tick();
         assert!(ledger::undelivered(&w.store, "founder-session", 1e9).unwrap().is_empty());
@@ -4780,6 +4980,11 @@ mod tests {
         let id = w.add("Helpers");
         let pushed = w.sent.borrow().len();
         assert_eq!(w.tick(), Tick::Ran { task: id, kind: Kind::Blocked });
+        // The question waits for jazari's chat engine, with no push.
+        assert_eq!(w.store.task(id).unwrap().unwrap().status, "blocked");
+        assert!(w.audit.borrow().iter().any(|k| k == "task.to_engine"));
+        assert_eq!(w.sent.borrow().len(), pushed);
+        engine_says(&w, id, "utils", "it matches the code");
         let t = w.store.task(id).unwrap().unwrap();
         assert_eq!((t.status.as_str(), t.answered_by.as_deref(), t.question), ("queued", Some("jazari"), None));
         assert!(t.brief.contains("The team chose option 1: \"utils\" (decided by Chief of Staff). Why: it matches the code"), "{}", t.brief);
@@ -4788,7 +4993,7 @@ mod tests {
         assert!(w.audit.borrow().iter().any(|k| k == "task.end"));
         // The decision record: the next run commits it on the task's branch.
         assert!(t.brief.contains("# Decision record\n\nChief of Staff decided this question for the team. In your first commit on this branch, add this record as `team/decisions/0001-which-name-for-the-helper-module.md`"), "{}", t.brief);
-        for part in ["# 0001. Which name for the helper module?", "- Decided by: Chief of Staff (jazari)", "## Choice\n\nutils: a longer name", "## Why\n\nit matches the code", "## How to undo", "- helpers: a longer name"] {
+        for part in ["# 0001. Which name for the helper module?", "- Decided by: Chief of Staff, through jazari's chat engine", "## Choice\n\nutils: a longer name", "## Why\n\nit matches the code", "## How to undo", "- helpers: a longer name"] {
             assert!(t.brief.contains(part), "{part}: {}", t.brief);
         }
         let decided = w.records.borrow().iter().find(|(k, _)| k == "task.decided").map(|(_, v)| v.clone()).expect("audited");
@@ -4808,11 +5013,13 @@ mod tests {
         ]);
         let login = w.add("Login");
         w.tick();
+        engine_says(&w, login, "argon2 helper", "one helper is easier to review");
         let t = w.store.task(login).unwrap().unwrap();
         assert!(t.brief.contains("(decided by Security Architect)"), "{}", t.brief);
         let w = World::new(vec![vec![result_line(json!({"status": "blocked", "summary": "I could not finish because the build script changed under me."}))]]);
         let plain = w.add("Docs");
         w.tick();
+        engine_says(&w, plain, "Explain the blocker", "the cause is not clear yet");
         let t = w.store.task(plain).unwrap().unwrap();
         assert_eq!(t.status, "queued", "the team chose how to go on");
         assert!(t.brief.contains("\"Explain the blocker\" (decided by Chief of Staff)") && t.brief.contains("team/decisions/0001-"), "{}", t.brief);
@@ -4820,13 +5027,61 @@ mod tests {
     }
 
     #[test]
+    fn the_engine_starts_once_and_its_failure_the_chat_being_off_or_no_end_asks_the_founder() {
+        let w = World::new(vec![vec![naming_question("a longer name")], vec![naming_question("a longer name")], vec![naming_question("a longer name")]]);
+        // The chat may run: the engine call starts on its thread, one time for the state.
+        let a = w.add("Helpers");
+        w.tick();
+        w.with_deps(&w.runner, |d| engine_decisions(d, &on()));
+        assert!(diagnosed().contains(&a), "the engine call started");
+        w.with_deps(&w.runner, |d| engine_decisions(d, &on()));
+        assert_eq!(diagnosed().iter().filter(|id| **id == a).count(), 1, "one call per state");
+        assert!(w.sent.borrow().is_empty());
+        // It failed: the founder gets the question.
+        let t = w.store.task(a).unwrap().unwrap();
+        w.store.put(&crate::control::diagnose::failed_key(a), &stuck_state(&t)).unwrap();
+        w.with_deps(&w.runner, |d| engine_decisions(d, &on()));
+        assert!(w.last().starts_with("❓ Which name for the helper module?") && w.last().contains(&format!("Task #{a}")), "{}", w.last());
+        // The chat is off: the founder gets the question at once.
+        let b = w.add("More helpers");
+        w.tick();
+        w.with_deps(&w.runner, |d| engine_decisions(d, &off()));
+        assert!(w.last().contains(&format!("Task #{b}")), "{}", w.last());
+        // A call that never ends: after 15 minutes the founder gets it.
+        let c = w.add("Even more helpers");
+        w.tick();
+        w.with_deps(&w.runner, |d| engine_decisions(d, &on()));
+        w.now.set(w.now.get() + ENGINE_WAIT_SECS + 1.0);
+        w.with_deps(&w.runner, |d| engine_decisions(d, &on()));
+        assert!(w.last().contains(&format!("Task #{c}")), "{}", w.last());
+        assert_eq!(w.store.get(&engine_wait_key(c)).unwrap().as_deref(), Some(""));
+    }
+
+    #[test]
+    fn a_session_message_about_a_question_names_the_chat_question_s_id() {
+        let w = World::new(vec![vec![naming_question("also rotates the API key")]]);
+        link_session(&w);
+        let id = w.add("Helpers");
+        w.tick();
+        engine_says(&w, id, "utils", "it matches the code");
+        let waiting = ledger::undelivered(&w.store, "founder-session", 1e9).unwrap();
+        let m = waiting.iter().find(|m| m.task == Some(id)).expect("the question reaches the session");
+        assert!(m.text.ends_with("(question q1796717254607)"), "{}", m.text);
+    }
+
+    #[test]
     fn a_risky_option_or_a_product_with_auto_answers_off_asks_the_founder() {
         let w = World::new(vec![vec![naming_question("also rotates the API key")], vec![naming_question("a longer name")]]);
         let risky = w.add("Helpers");
         w.tick();
+        assert!(w.sent.borrow().is_empty(), "the engine looks first");
+        // The engine proposes the option that rotates a key: code refuses it, and the founder gets
+        // the question with the engine's proposal first.
+        engine_says(&w, risky, "utils", "it matches the code");
         let t = w.store.task(risky).unwrap().unwrap();
         assert_eq!((t.status.as_str(), t.answered_by), ("blocked", None));
         assert!(w.last().starts_with("❓ Which name for the helper module?") && w.last().contains(&format!("Task #{risky}: Helpers")), "{}", w.last());
+        assert!(w.last().contains("1. utils (recommended)") && w.last().contains("jazari's chat engine looked at it first"), "{}", w.last());
         assert!(w.audit.borrow().iter().any(|k| k == "task.ask_founder"));
         w.store.set_auto_answers("shop", false).unwrap();
         let off = w.add("More helpers");
@@ -4841,6 +5096,8 @@ mod tests {
         let id = w.add("Helpers");
         for n in 1..=routine::MAX_PER_TASK {
             w.tick();
+            w.now.set(w.now.get() + 1.0);
+            engine_says(&w, id, "utils", "it matches the code");
             let t = w.store.task(id).unwrap().unwrap();
             assert_eq!((t.status.as_str(), t.auto_answers), ("queued", n));
         }
@@ -5098,6 +5355,7 @@ mod tests {
         let options: Vec<serde_json::Value> = cut.choices.iter().map(|c| json!({"label": c.label, "effect": c.effect})).collect();
         let long_question = format!("Q3 (production list): {Q3_LONG}");
         let w = World::new(vec![vec![result_line(json!({"status": "blocked", "summary": "Q3 needs the founder. See team/FOUNDER-QUESTIONS.md.", "needs_founder": {"question": long_question, "options": options, "recommend": cut.choices[0].label}}))]]);
+        w.store.set_auto_answers("shop", false).unwrap();
         let id = w.add("Production list");
         w.repo.shown.borrow_mut().insert(format!("jazari/task-{id}:team/FOUNDER-QUESTIONS.md"), q3_file());
         w.tick();
