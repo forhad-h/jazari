@@ -1226,7 +1226,7 @@ pub(crate) mod tests {
     }
 
     /// The question as the worker's answer stores it: the question cut at 400 characters, each
-    /// label at 80 and each effect at 160.
+    /// label at 80 and each effect at the worker's limit for option text.
     pub(crate) fn q3_stored() -> String {
         let file = q3_file();
         let opts = sections(&file).into_iter().find(|s| s.n == 3).unwrap().lines;
@@ -1236,7 +1236,7 @@ pub(crate) mod tests {
         let ask = Ask {
             question: cut(&format!("Q3 (production list): {Q3_LONG}"), 400),
             why: "The answer decides which hosts get load.".into(),
-            options: vec![Choice { label: cut(&l1, 80), effect: cut(&e1, 160) }, Choice { label: cut(&l2, 80), effect: cut(&e2, 160) }],
+            options: vec![Choice { label: cut(&l1, 80), effect: cut(&e1, super::super::worker::OPTION_TEXT) }, Choice { label: cut(&l2, 80), effect: cut(&e2, super::super::worker::OPTION_TEXT) }],
             recommend: Some((cut(&l1, 80), "nobody outside the team must agree".into())),
             hard_line: false,
             questions: Vec::new(),

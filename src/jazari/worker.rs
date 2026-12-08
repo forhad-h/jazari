@@ -12,7 +12,13 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 /// The shape of a worker's final answer.
-pub const RESULT_SCHEMA: &str = r#"{"type":"object","properties":{"status":{"type":"string","enum":["done","blocked","failed"]},"summary":{"type":"string"},"verdict":{"type":"string","enum":["approve","changes"]},"score":{"type":"integer","minimum":1,"maximum":5},"criteria":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"pass":{"type":"boolean"},"evidence":{"type":"string"}},"required":["name","pass"]}},"follow_ups":{"type":"array","maxItems":8,"items":{"type":"object","properties":{"role":{"type":"string"},"title":{"type":"string"},"brief":{"type":"string"}},"required":["role","title"]}},"needs_founder":{"type":"object","properties":{"question":{"type":"string"},"why":{"type":"string"},"options":{"type":"array","maxItems":4,"items":{"type":"object","properties":{"label":{"type":"string"},"effect":{"type":"string"}},"required":["label","effect"]}},"recommend":{"type":"string"},"recommend_why":{"type":"string"},"hard_line":{"type":"boolean"},"questions":{"type":"array","maxItems":9,"items":{"type":"string"},"description":"Several open questions for the founder at once, each one plain sentence. They reach the founder as one card, and one answer covers them all."}},"required":["question"]},"approval_needed":{"type":"object","properties":{"kind":{"type":"string","enum":["deploy","spend","contact"]},"detail":{"type":"string"}},"required":["kind","detail"]}},"required":["status","summary"]}"#;
+pub const RESULT_SCHEMA: &str = r#"{"type":"object","properties":{"status":{"type":"string","enum":["done","blocked","failed"]},"summary":{"type":"string"},"verdict":{"type":"string","enum":["approve","changes"]},"score":{"type":"integer","minimum":1,"maximum":5},"criteria":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"pass":{"type":"boolean"},"evidence":{"type":"string"}},"required":["name","pass"]}},"follow_ups":{"type":"array","maxItems":8,"items":{"type":"object","properties":{"role":{"type":"string"},"title":{"type":"string"},"brief":{"type":"string"}},"required":["role","title"]}},"needs_founder":{"type":"object","properties":{"question":{"type":"string"},"why":{"type":"string"},"options":{"type":"array","maxItems":4,"items":{"type":"object","properties":{"label":{"type":"string","description":"At most 80 characters."},"effect":{"type":"string","description":"What this option changes, in at most 400 characters."}},"required":["label","effect"]}},"recommend":{"type":"string","description":"The label of the recommended option, as written."},"recommend_why":{"type":"string","description":"At most 400 characters."},"hard_line":{"type":"boolean"},"questions":{"type":"array","maxItems":9,"items":{"type":"string"},"description":"Several open questions for the founder at once, each one plain sentence. They reach the founder as one card, and one answer covers them all."}},"required":["question"]},"approval_needed":{"type":"object","properties":{"kind":{"type":"string","enum":["deploy","spend","contact"]},"detail":{"type":"string"}},"required":["kind","detail"]}},"required":["status","summary"]}"#;
+
+/// The longest option effect and reason for the recommendation that a question keeps, in
+/// characters. The schema tells the worker the same limit, so a worker's text is not cut: the
+/// routine check refuses a chosen option whose text was cut short, because the cut part could hide
+/// a risky word.
+pub(crate) const OPTION_TEXT: usize = 400;
 
 /// The longest a run may take before it is stopped, in seconds.
 pub const RUN_TIMEOUT_SECS: u64 = 45 * 60;
@@ -51,11 +57,11 @@ impl Ask {
             .map(Vec::as_slice)
             .unwrap_or_default()
             .iter()
-            .filter_map(|o| Some(super::card::Choice { label: one_line(o["label"].as_str()?, 80), effect: one_line(o["effect"].as_str().unwrap_or(""), 160) }))
+            .filter_map(|o| Some(super::card::Choice { label: one_line(o["label"].as_str()?, 80), effect: one_line(o["effect"].as_str().unwrap_or(""), OPTION_TEXT) }))
             .filter(|c| !c.label.is_empty())
             .take(4)
             .collect::<Vec<_>>();
-        let recommend = Some(one_line(v["recommend"].as_str().unwrap_or(""), 80)).filter(|r| options.iter().any(|o| o.label == *r)).map(|r| (r, short("recommend_why", 160)));
+        let recommend = Some(one_line(v["recommend"].as_str().unwrap_or(""), 80)).filter(|r| options.iter().any(|o| o.label == *r)).map(|r| (r, short("recommend_why", OPTION_TEXT)));
         // The worker's own flag, as it gave it: every automatic path refuses a hard line. Only the
         // written-override check needs a recommendation, and it skips a hard line without one.
         let hard_line = v["hard_line"] == true;
@@ -1026,5 +1032,21 @@ pub mod tests {
         let many = read(&[result_line(json!({"status": "blocked", "summary": "x", "needs_founder": {"question": "Open points.", "questions": several}}))]).needs_founder.unwrap();
         assert_eq!((many.questions.len(), many.questions[0].as_str()), (super::super::asks::MAX_FILE_QUESTIONS, "Question 1?"));
         assert!(RESULT_SCHEMA.contains("\"questions\":{\"type\":\"array\""));
+    }
+
+    #[test]
+    fn a_long_option_stays_whole_so_the_routine_check_can_answer_it() {
+        let effect = "A fix task makes the 9 commits of this task's branch again, without the line that the gate found. The content stays the same, and the gate passes. The commits get new IDs, and the docs stay as they are.";
+        assert!(effect.chars().count() > 160 && effect.chars().count() <= OPTION_TEXT);
+        let ask = read(&[result_line(json!({"status": "blocked", "summary": "x", "needs_founder": {
+            "question": "May the team make the branch commits again?", "why": "The gate finds one word in an old commit.",
+            "options": [{"label": "A. Remake the branch commits", "effect": effect}, {"label": "B. Squash the branch when it merges", "effect": "The gate still fails on the branch."}],
+            "recommend": "A. Remake the branch commits", "recommend_why": "It keeps the content and passes the gate without weakening it.", "hard_line": false}}))])
+        .needs_founder
+        .unwrap();
+        assert_eq!(ask.options[0].effect, effect, "an effect up to OPTION_TEXT characters is kept whole");
+        let verdict = super::super::routine::check(super::super::routine::Input { enabled: true, ask: Some(&ask), approval: false, answered: 0 });
+        assert_eq!(verdict, super::super::routine::Verdict::Answer("A. Remake the branch commits".into()));
+        assert!(RESULT_SCHEMA.contains("in at most 400 characters"), "the schema tells the worker the limit");
     }
 }
