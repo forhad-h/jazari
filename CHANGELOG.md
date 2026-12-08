@@ -3,7 +3,7 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## Unreleased
+## 1.2.0 - 2026-12-08
 
 - The next run's prompt lists the commits that an unfinished run kept, and what that run had not done yet
 - After a run that reached its turn limit, the next run gets half as many turns again (at most 75), once
