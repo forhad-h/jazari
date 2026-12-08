@@ -300,6 +300,9 @@ pub struct App {
     /// The waiting prompt that the user closed with esc, as (session, when it opened), so that it
     /// does not dock again until another prompt comes.
     answer_dismissed: Option<(String, f64)>,
+    /// The exchanges with jazari typed on each session's row: (when, index into `help.turns`),
+    /// so that the session's conversation shows them.
+    pub session_turns: HashMap<String, Vec<(String, usize)>>,
 }
 
 /// A message being typed to one session.
@@ -934,6 +937,7 @@ impl App {
             signals: crate::attention::Signals::default(),
             cards: HashMap::new(),
             answer_dismissed: None,
+            session_turns: HashMap::new(),
         }
     }
 
@@ -2001,7 +2005,10 @@ impl App {
         }
         self.bar.kind = self.slash_kind();
         let k = self.bar.on_key(key);
-        self.on_bar_key(k)
+        let before = self.help.turns.len();
+        let action = self.on_bar_key(k);
+        self.keep_session_turns(before);
+        action
     }
 
     /// A key for the open window itself: its own keys in window focus, or every key while its own

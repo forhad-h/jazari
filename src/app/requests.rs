@@ -1000,7 +1000,8 @@ mod tests {
         assert!(app.bar.strip && app.info.is_none(), "offline, the note has no ask");
         for (w, h) in [(182, 37), (110, 33)] {
             let s = screen(&app, w, h);
-            assert!(s.contains("│jazari 14:02 #104 may repeat #97: Add the cart"), "{w}x{h}:\n{s}");
+            // jazari watch shows the note in its conversation, not in a box under it.
+            assert!(s.contains("14:02 #104 may repeat #97: Add the cart"), "{w}x{h}:\n{s}");
         }
         // While a request waits for its reply, the note goes to the footer.
         app.help.asked("why is #119 blocked?");

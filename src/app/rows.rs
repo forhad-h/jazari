@@ -158,6 +158,46 @@ impl App {
         self.answer_view = Some(view);
     }
 
+    /// Records the exchanges with jazari that the last key started on a session's row, so that
+    /// they show in that session's conversation and not in a box under it.
+    pub(crate) fn keep_session_turns(&mut self, before: usize) {
+        if self.row != Row::Session || self.help.turns.len() <= before {
+            return;
+        }
+        let Some(id) = self.selected_session().map(|s| s.id.clone()) else { return };
+        let at = crate::cards::now_iso();
+        let list = self.session_turns.entry(id).or_default();
+        list.extend((before..self.help.turns.len()).map(|i| (at.clone(), i)));
+    }
+
+    /// Whether the right pane's conversation already shows the exchanges with jazari, so that the
+    /// box under it stays hidden: jazari watch's chat, or a session's conversation.
+    pub(crate) fn conversation_shows_chat(&self) -> bool {
+        self.watch_chat() || (self.row == Row::Session && self.view == View::Session && self.reply.is_none())
+    }
+
+    /// The selected session's cards: the `/` command cards and its exchanges with jazari, by time.
+    /// The newest exchange shows the choices that wait in the field, or the step jazari is on.
+    pub(crate) fn session_cards(&self, id: &str) -> Vec<crate::cards::Card> {
+        let mut out: Vec<crate::cards::Card> = self.cards.get(id).cloned().unwrap_or_default();
+        let newest = self.help.turns.len().checked_sub(1);
+        for (at, i) in self.session_turns.get(id).into_iter().flatten() {
+            let Some(t) = self.help.turns.get(*i) else { continue };
+            let mut lines: Vec<String> = match &t.answer {
+                Some(a) => a.lines().map(str::to_string).collect(),
+                None => vec![self.bar.step.clone().unwrap_or_else(|| "reading your request…".into())],
+            };
+            if Some(*i) == newest && !self.bar.choices.is_empty() {
+                let choices: Vec<String> = self.bar.choices.iter().enumerate().map(|(n, (label, _))| format!("{} {label}", n + 1)).collect();
+                lines.push(format!("{}   (type the number)", choices.join("   ")));
+            }
+            let title = if t.question.is_empty() { "jazari".to_string() } else { format!("› {}", t.question) };
+            out.push(crate::cards::Card { at: at.clone(), title, lines });
+        }
+        out.sort_by(|a, b| a.at.cmp(&b.at));
+        out
+    }
+
     /// Writes the terminal codes for a change of what waits: the background tint and the window
     /// title. `write` sends them to the terminal; tests give their own.
     pub(crate) fn update_signals(&mut self, write: &mut dyn FnMut(&str)) {
@@ -253,6 +293,27 @@ mod tests {
         assert_eq!(app.row, Row::Watch);
         assert_eq!(app.selected.as_deref(), Some("a"), "the last session stays selected");
         assert_eq!(app.request_place().session, None, "jazari watch reads every session");
+    }
+
+    #[test]
+    fn an_exchange_with_jazari_on_a_session_row_shows_in_that_sessions_conversation() {
+        let mut app = app_with(&[session("a", Origin::You, Status::Idle)]);
+        app.move_row(1);
+        let before = app.help.turns.len();
+        app.help.asked("restart the services");
+        app.help.replied("Restart jazari's background services?");
+        app.bar.choices = vec![("Run it".into(), "yes".into()), ("No".into(), "no".into())];
+        app.keep_session_turns(before);
+        let cards = app.session_cards("a");
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].title, "› restart the services");
+        assert!(cards[0].lines.iter().any(|l| l.starts_with("1 Run it   2 No")), "{:?}", cards[0].lines);
+        assert!(app.conversation_shows_chat(), "the box under the conversation stays hidden");
+        app.move_row(-1);
+        let before = app.help.turns.len();
+        app.help.asked("usage");
+        app.keep_session_turns(before);
+        assert_eq!(app.session_cards("a").len(), 1, "jazari watch's exchanges stay in its own chat");
     }
 
     #[test]
