@@ -370,7 +370,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         }
         _ => {
             draw_list(f, body, app, &listed);
-            crate::keys::list(&crate::keys::ListState::of(app))
+            crate::keys::list()
         }
     };
     let keys = match &app.reply {
@@ -420,26 +420,23 @@ pub fn draw(f: &mut Frame, app: &App) {
     // The conversation lists the whole table of the window under it, so the footer and the
     // table never disagree. The footer shows the field's keys while it has the keys.
     let help = false;
-    let typing = bar && app.bar.focus == crate::input_bar::Focus::Typing;
     let keys = if app.help.open {
         crate::help_ui::draw(f, body, &app.help, &keys);
         ranked(app.help.keys().into_iter().chain(app.bar.keys(false)))
-    } else if typing && app.view == View::Session {
-        ranked([("enter", "send to the session"), ("↑↓", "session"), ("pgup/pgdn", "scroll"), ("ctrl+v", "image"), ("ctrl+o", "reply"), ("ctrl+x", "stop"), ("→ on empty", "details"), (":", "to jazari"), ("ctrl+b", "sidebar"), ("esc", "keys")])
-    } else if typing || (bar && app.view == View::List) {
-        let mut keys = ranked(app.bar.keys(app.view == View::List));
-        // Build questions that wait: the request `build` opens them.
+    } else if bar && app.view == View::Session {
+        ranked([("enter", "send to the session"), ("/", "commands"), ("↑↓", "session"), ("pgup/pgdn", "scroll"), ("ctrl+v", "image"), (":", "to jazari"), ("ctrl+b", "sidebar")])
+    } else if bar && app.view == View::List {
+        let mut keys = ranked(app.bar.keys(true));
+        // Build questions that wait: jazari build shows them.
         let waiting = app.build_watch.as_ref().map_or(0, |w| w.waiting);
-        if app.view == View::List && waiting > 0 {
-            keys.insert(0, crate::keys::Key::new("build", format!("{waiting} question{} wait", if waiting == 1 { "" } else { "s" }), 0));
+        if waiting > 0 {
+            keys.insert(0, crate::keys::Key::new("jazari build", format!("{waiting} question{} wait", if waiting == 1 { "" } else { "s" }), 0));
         }
         keys
     } else if bar {
-        // Window focus in a window: its own keys, and `:` to write.
-        let mut keys = keys;
-        keys.push(crate::keys::Key::new(":", "write", 9));
-        keys
+        ranked(app.bar.keys(false))
     } else {
+        // A window that has its own keys, such as disk cleanup.
         keys
     };
     let note = app.footer_note().map(|n| match n {

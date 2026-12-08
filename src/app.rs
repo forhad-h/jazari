@@ -981,7 +981,7 @@ impl App {
     /// Says that the selected team row has no run for a key to act on.
     fn no_run(&mut self) {
         if let Some(t) = self.selected_session().and_then(|s| s.team()) {
-            self.info = Some(format!("no worker of {} runs now; B shows its tasks ", t.product));
+            self.info = Some(format!("no worker of {} runs now; /tasks shows its tasks ", t.product));
         }
     }
 
@@ -1400,7 +1400,7 @@ impl App {
             },
             Key::Message if view.ended => self.info = Some(format!("{} has ended, so it can't get a message ", view.name)),
             Key::Message if self.sessions.get(&view.session).is_some_and(|s| s.worker().is_some()) => {
-                self.info = Some("a jazari worker runs headless and takes no messages: answer its questions with r ".into());
+                self.info = Some("a jazari worker runs headless and takes no messages: answer its questions with /answer ".into());
             }
             Key::Message => self.compose = Some(Compose::open(view.session.clone(), view.name.clone())),
         }
@@ -1624,7 +1624,7 @@ impl App {
         if let Some(Ok(bytes)) = self.clean_hint_rx.as_ref().map(|rx| rx.try_recv()) {
             self.clean_hint_rx = None;
             if self.info.is_none() && self.error.is_none() {
-                self.info = Some(format!("{} can be freed · press D ", crate::clean::fmt_bytes(bytes)));
+                self.info = Some(format!("{} can be freed · type /disk ", crate::clean::fmt_bytes(bytes)));
             }
         }
         if let Ok(notice) = self.update_rx.try_recv() {
@@ -1996,12 +1996,11 @@ impl App {
         }
         (self.error, self.info, self.note_shown, self.copy_note) = (None, None, None, None);
         // The open conversation scrolls with the arrows, and esc closes it, while the field is empty.
-        if self.help.open && self.bar.is_empty() && self.bar.focus == crate::input_bar::Focus::Typing && self.help.on_key(key) {
+        if self.help.open && self.bar.is_empty() && self.help.on_key(key) {
             return Action::None;
         }
-        let list = self.view == View::List;
         self.bar.kind = self.slash_kind();
-        let k = self.bar.on_key(key, list);
+        let k = self.bar.on_key(key);
         self.on_bar_key(k)
     }
 
@@ -2050,20 +2049,6 @@ impl App {
                     self.back_to_row();
                 }
             }
-            (View::Session, KeyCode::Esc | KeyCode::Char('q' | 'h') | KeyCode::Left) => self.back_to_row(),
-            (View::Session, KeyCode::Right | KeyCode::Char('i')) => self.open_details(),
-            (View::Session, KeyCode::Down | KeyCode::Char('j')) => self.scroll_session(1),
-            (View::Session, KeyCode::Up | KeyCode::Char('k')) => self.scroll_session(-1),
-            (View::Session, KeyCode::Char('J')) => self.scroll_session(crate::keys::SCROLL_STEP),
-            (View::Session, KeyCode::Char('K')) => self.scroll_session(-crate::keys::SCROLL_STEP),
-            (View::Session, KeyCode::Char('g')) => self.session_scroll = Some(0),
-            (View::Session, KeyCode::Char('G')) => self.session_scroll = None,
-            (View::Session, KeyCode::Char('o')) => self.open_reply(),
-            (View::Session, KeyCode::Char('y')) => self.copy_session_id(),
-            (View::Session, KeyCode::Char('r')) => self.answer_key(),
-            (View::Session, KeyCode::Char('x')) => self.send_request("stop this"),
-            (View::Session, KeyCode::Char('X')) => self.send_request("interrupt this"),
-            (View::History, KeyCode::Char('o')) => self.open_reply(),
             (View::Clean, code) => {
                 if !self.clean.as_mut().is_some_and(|c| c.on_key(code)) {
                     self.back_to_row();
@@ -2075,9 +2060,6 @@ impl App {
                     self.back_to_row();
                 }
             }
-            (View::History, KeyCode::Char('y')) => self.copy_session_id(),
-            (View::History, KeyCode::Char('b')) => self.open_board(),
-            (View::Board, KeyCode::Char('c')) => self.open_rules_picker(),
             (View::Board, KeyCode::Esc | KeyCode::Char('q' | 'b') | KeyCode::Left | KeyCode::Char('h')) => self.back_to_row(),
             (View::Board, KeyCode::Down | KeyCode::Char('j')) => self.board.scroll(1),
             (View::Board, KeyCode::Up | KeyCode::Char('k')) => self.board.scroll(-1),

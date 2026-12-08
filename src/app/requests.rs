@@ -26,7 +26,10 @@ impl App {
             || self.share.is_some()
             || self.rules_picker.is_some()
             || self.reply.is_some()
-            || (self.view == View::Clean && self.clean.as_ref().is_some_and(|c| c.confirm.is_some()))
+            // A window over the conversation that is a list keeps its own keys: ↑↓, space, enter,
+            // its letters, and esc to go back.
+            || matches!(self.view, View::Usage | View::Clean | View::Settings | View::Board)
+            || (self.view == View::History && !self.at_base())
             || (self.view == View::Build && self.build.as_ref().is_some_and(|b| b.owns_keys()))
             || (self.view == View::Settings && self.settings.as_ref().is_some_and(|s| s.popup_open()));
         !own_box
@@ -90,13 +93,6 @@ impl App {
     /// comes back through a channel read in `refresh()`.
     pub(crate) fn send_request(&mut self, text: &str) {
         self.send_request_with(text, Vec::new());
-    }
-
-    /// A session action from a single key, such as ctrl+x: it asks y/n first, because one key is
-    /// easy to press by mistake. Without a selected session, the request asks which one.
-    fn key_request(&mut self, action: &str, text: &str) {
-        let Some(id) = self.selected_session().map(|s| s.id.clone()) else { return self.send_request(text) };
-        self.key_action(action, Args::from([("session".to_string(), id)]), text);
     }
 
     /// An action from a single key: it asks y/n before it runs (`request::by_key`).
@@ -422,18 +418,8 @@ impl App {
                 self.move_row(1);
                 Action::None
             }
-            Key::Top if rows => {
-                self.move_row(isize::MIN / 2);
-                Action::None
-            }
-            Key::Bottom if rows => {
-                self.move_row(isize::MAX / 2);
-                Action::None
-            }
             Key::Up => forward(self, KeyCode::Up),
             Key::Down => forward(self, KeyCode::Down),
-            Key::Top => forward(self, KeyCode::Char('g')),
-            Key::Bottom => forward(self, KeyCode::Char('G')),
             // jazari watch's chat has no session to open.
             Key::Open if list && self.row == crate::sidebar::Row::Watch => Action::None,
             Key::Open if list => {
@@ -441,47 +427,20 @@ impl App {
                 Action::None
             }
             Key::Open => forward(self, KeyCode::Enter),
-            Key::Details if list && self.row == crate::sidebar::Row::Watch => Action::None,
-            Key::Details if list || self.view == View::Session => {
-                self.open(View::History);
-                Action::None
-            }
-            Key::Details => forward(self, KeyCode::Right),
             Key::Back if list => Action::None,
             Key::Back => {
                 self.go_back();
                 Action::None
             }
-            Key::Reply => {
-                self.open_reply();
-                Action::None
-            }
-            Key::Copy => {
-                self.copy_session_id();
-                Action::None
-            }
-            Key::Stop => {
-                self.key_request("session.stop", "stop this");
-                Action::None
-            }
-            Key::Interrupt => {
-                self.key_request("session.interrupt", "interrupt this");
-                Action::None
-            }
-            Key::Answer => {
-                self.answer_key();
-                Action::None
-            }
-            Key::Message => {
-                self.message_key();
-                Action::None
-            }
-            Key::Quit => {
-                let armed = std::mem::take(&mut self.quit_armed);
-                if self.quit_held(armed) { Action::None } else { Action::Quit }
-            }
             Key::Window(key) => self.view_key(key),
         }
+    }
+
+    /// `/quit`: quits, unless a hidden prompt writer or share holds unsaved work; then a second
+    /// `/quit` quits.
+    pub(super) fn quit_action(&mut self) -> Action {
+        let armed = std::mem::take(&mut self.quit_armed);
+        if self.quit_held(armed) { Action::None } else { Action::Quit }
     }
 
     /// Back to the list from any window.
@@ -504,17 +463,6 @@ impl App {
                 Some((task, false)) => self.info = Some(format!("task #{task} has no question or approval waiting for you ")),
                 None => self.open_answer(),
             },
-        }
-    }
-
-    /// `t`: a message to the selected session.
-    pub(crate) fn message_key(&mut self) {
-        match self.selected_session().filter(|s| s.status != Status::Ended) {
-            Some(s) if Group::of(s) == Group::Jazari => {
-                self.info = Some("jazari's workers run headless and take no messages: answer their questions with r ".into());
-            }
-            Some(s) => self.compose = Some(super::Compose::open(s.id.clone(), s.project())),
-            None => {}
         }
     }
 
@@ -831,11 +779,6 @@ impl App {
         }
         self.open(View::Session);
         self.session_scroll = None;
-    }
-
-    /// The selected session's details.
-    pub(crate) fn open_details(&mut self) {
-        self.open(View::History);
     }
 
     pub(crate) fn scroll_session(&mut self, d: i32) {

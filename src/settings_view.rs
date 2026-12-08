@@ -612,7 +612,7 @@ pub fn write_command(w: Write) -> String {
         Write::UsageResume(on) => format!("jazari watch usage-guard --resume {}", on_off(on)),
         Write::HandoffPick(on) => format!("jazari handoff --pick {}", on_off(on)),
         Write::HandoffClose(on) => format!("jazari handoff --auto-close {}", on_off(on)),
-        Write::AutoClean(on) => format!("press o in the disk view to turn auto-clean {}", on_off(on)),
+        Write::AutoClean(on) => format!("type /disk, then press o in the disk view to turn auto-clean {}", on_off(on)),
         Write::AutoCleanB(on) => format!("jazari watch clean --auto-clean-tier-b {}", on_off(on)),
         Write::AutoCleanFrom(level) => format!("jazari watch clean --auto-from {}", level.key()),
         Write::FocusAuto(on) => format!("jazari watch focus --auto {}", on_off(on)),
@@ -632,8 +632,8 @@ pub fn write_command(w: Write) -> String {
                 None => format!("jazari build limits {} {value}", cap.flag()),
             }
         }
-        Write::Alerts(_) => "press m in the list".into(),
-        Write::MouseWheel(_) => "press M in the list".into(),
+        Write::Alerts(_) => "type /alerts on or /alerts off".into(),
+        Write::MouseWheel(_) => "type /mouse".into(),
         Write::LaunchMode(_) => "choose it in the c picker".into(),
     }
 }

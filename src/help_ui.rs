@@ -208,7 +208,7 @@ mod tests {
 
     #[test]
     fn the_window_shows_every_key_and_the_conversation() {
-        let keys = crate::keys::list(&crate::keys::ListState::default());
+        let keys = crate::keys::list();
         let v = view();
         for (w, h) in [(180, 35), (108, 31)] {
             let rows = screen(w, h, &v, &keys);
@@ -225,7 +225,7 @@ mod tests {
 
     #[test]
     fn a_short_window_cuts_the_keys_and_keeps_the_chat() {
-        let keys = crate::keys::list(&crate::keys::ListState::default());
+        let keys = crate::keys::list();
         let rows = screen(100, 16, &view(), &keys);
         let all = rows.join("|");
         assert!(all.contains("more keys. Make the window taller") && all.contains("Conversation"), "{all}");

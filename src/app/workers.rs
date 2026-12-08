@@ -272,7 +272,7 @@ pub fn stop_refusal(s: &Session, stopping: bool) -> Option<String> {
     if stopping {
         Some("a worker is being stopped; wait until that stop ends ".to_string())
     } else if s.status != Status::Active {
-        Some(format!("{} isn't running: answer it with r, or deny it in B ", s.name()))
+        Some(format!("{} isn't running: answer it with /answer, or /deny it on jazari build ", s.name()))
     } else if s.stats.turn_ended_at.is_some() {
         Some(format!("{}'s run has finished, and jazari checks its work now. That can't be stopped ", s.name()))
     } else {
