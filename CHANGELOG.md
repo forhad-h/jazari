@@ -3,7 +3,7 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## Unreleased
+## 1.2.4 - 2026-12-08
 
 - `tab` on an empty field goes to the next question or approval that waits for you, oldest first
 - jazari watch shows an inbox of everything that waits for you, with jazari's chat under it
