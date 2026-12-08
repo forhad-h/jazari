@@ -5,6 +5,10 @@
 //! A permission prompt or a plan opens a small box. A question (AskUserQuestion) fills the screen
 //! and works like Claude Code's own question prompt: a tab per question, options with their
 //! descriptions, the highlighted option's preview beside them, and a review step before sending.
+//!
+//! The dashboard also docks the same prompt in a box above the session's input field
+//! ([`AnswerView::draw_docked`]), like Claude Code's own question prompt: numbered options, the
+//! recommended one marked, a last row to type an answer.
 
 use crate::answer::{Answer, MAX_TYPED, Question, Request, clean};
 use crate::keys::ranked;
@@ -22,6 +26,37 @@ const DETAIL_LINES: usize = 14;
 /// The narrowest window, inside its border, that shows a preview beside the options; a narrower
 /// one shows it below them.
 const SIDE_PREVIEW_WIDTH: u16 = 120;
+/// The tallest preview box that the docked box makes room for.
+const DOCKED_PREVIEW_ROWS: usize = 8;
+/// The ending of an option label that Claude Code uses to mark its recommended choice.
+const RECOMMENDED: &str = "(Recommended)";
+/// The row of the highlighted option in the docked box.
+const HIGHLIGHT: Color = Color::Indexed(238);
+
+/// An option label without its trailing `(Recommended)`, and whether it had one.
+pub fn mark_recommended(label: &str) -> (String, bool) {
+    let t = label.trim_end();
+    let cut = t.len().saturating_sub(RECOMMENDED.len());
+    if t.len() > RECOMMENDED.len() && t.is_char_boundary(cut) && t[cut..].eq_ignore_ascii_case(RECOMMENDED) {
+        let base = t[..cut].trim_end();
+        if !base.is_empty() {
+            return (base.to_string(), true);
+        }
+    }
+    (label.to_string(), false)
+}
+
+/// What the docked box shows, in the order it stacks: fixed lines, detail lines that give way to
+/// the rows below them, then the rows (the options).
+struct Docked {
+    head: Vec<Line<'static>>,
+    cut: Vec<Line<'static>>,
+    list: Vec<Line<'static>>,
+    /// The row each line of `list` belongs to.
+    rows: Vec<usize>,
+    /// The highlighted row, which stays in view.
+    at: Option<usize>,
+}
 
 pub struct AnswerView {
     pub session: String,
@@ -181,10 +216,26 @@ impl AnswerView {
                 KeyCode::Char('y') if self.can_allow => Key::Send(Answer::Allow),
                 KeyCode::Char('A') if self.can_allow && self.req.rule.is_some() => Key::Send(Answer::AlwaysAllow),
                 KeyCode::Char('n') => Key::Send(Answer::Deny),
+                // The numbers are the rows as the docked box lists them.
+                KeyCode::Char(d @ '1'..='9') => self.permission_choices().into_iter().nth(d as usize - '1' as usize).map_or(Key::Stay, |(_, a)| Key::Send(a)),
                 _ => Key::Stay,
             };
         }
         self.on_question_key(code)
+    }
+
+    /// The choices of a permission prompt, in the order of their numbers. Without a presence check
+    /// only deny is offered, and "always allow" only when the prompt has a rule to add.
+    fn permission_choices(&self) -> Vec<(String, Answer)> {
+        let mut choices = Vec::new();
+        if self.can_allow {
+            choices.push(("Allow".to_string(), Answer::Allow));
+            if self.req.rule.is_some() {
+                choices.push(("Always allow".to_string(), Answer::AlwaysAllow));
+            }
+        }
+        choices.push(("Deny".to_string(), Answer::Deny));
+        choices
     }
 
     /// A key on a question or the review step. Without a presence check the keys only move around,
@@ -278,7 +329,11 @@ impl AnswerView {
                     keys.push(("A", "always allow".into()));
                 }
             }
-            keys.extend([("n", "deny".into()), leave]);
+            keys.push(("n", "deny".into()));
+            if self.can_allow {
+                keys.push(("1-3", "choose".into()));
+            }
+            keys.push(leave);
             return keys;
         }
         let several = self.req.questions.len() > 1;
@@ -445,6 +500,264 @@ impl AnswerView {
         }
     }
 
+    /// The rows that the docked box needs at `width` columns, border included: at least 5 and at
+    /// most `max`. A preview adds its rows only when they fit within `max` too.
+    pub fn docked_height(&self, width: u16, max: u16) -> u16 {
+        let d = self.docked_content((width.saturating_sub(4) as usize).max(1));
+        let mut rows = d.head.len() + d.cut.len().min(DETAIL_LINES) + d.list.len() + 2;
+        if let Some(preview) = self.docked_preview_rows()
+            && rows + preview <= max as usize
+        {
+            rows += preview;
+        }
+        (rows.min(u16::MAX as usize) as u16).max(5).min(max)
+    }
+
+    /// The question prompt or permission prompt, docked in `area` above the session's input field.
+    /// It draws inside `area` only: a bordered box, then the question or the command, then the
+    /// numbered options, and the preview when there is room for it.
+    pub fn draw_docked(&self, f: &mut Frame, area: Rect, _now: f64) {
+        f.render_widget(Clear, area);
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(Color::Yellow))
+            .title(self.docked_title())
+            .title_bottom(crate::ui::window_keys(&ranked(self.keys()), area.width));
+        let inner = block.inner(area).inner(Margin { horizontal: 1, vertical: 0 });
+        f.render_widget(block, area);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        let d = self.docked_content(inner.width as usize);
+        let avail = inner.height as usize;
+        // The options matter most: a tall question gives up its first lines before they lose room.
+        let head_h = d.head.len().min(avail.saturating_sub(d.list.len().min(3)));
+        let after_head = avail - head_h;
+        let list_h = d.list.len().min(after_head);
+        let cut_h = d.cut.len().min(after_head - list_h);
+        let spare = after_head - list_h - cut_h;
+        let take = |y: usize, h: usize| Rect { x: inner.x, y: inner.y + y as u16, width: inner.width, height: h as u16 };
+        f.render_widget(Paragraph::new(d.head.iter().take(head_h).cloned().collect::<Vec<_>>()), take(0, head_h));
+        if cut_h > 0 {
+            let mut cut: Vec<Line> = d.cut.iter().take(cut_h).cloned().collect();
+            if d.cut.len() > cut_h {
+                cut.truncate(cut_h - 1);
+                cut.push(Line::from(Span::styled(format!("… {} more lines", d.cut.len() - cut.len()), Style::new().fg(Color::DarkGray))));
+            }
+            f.render_widget(Paragraph::new(cut), take(head_h, cut_h));
+        }
+        let list = take(head_h + cut_h, list_h);
+        let end = d.at.and_then(|at| d.rows.iter().rposition(|r| *r == at)).map_or(0, |e| e + 1);
+        let skip = end.saturating_sub(list_h);
+        f.render_widget(Paragraph::new(d.list.iter().skip(skip).take(list_h).cloned().collect::<Vec<_>>()), list);
+        crate::ui::scrollbar_beside(f, list, d.list.len(), skip, list_h);
+        if self.is_question() && !self.reviewing() && self.docked_preview_rows().is_some() && spare >= 3 {
+            let q = &self.req.questions[self.step];
+            draw_preview(f, take(head_h + cut_h + list_h, spare.min(DOCKED_PREVIEW_ROWS)), q, self.cursor[self.step]);
+        }
+    }
+
+    /// The rows of the highlighted question's preview box, when it has a preview.
+    fn docked_preview_rows(&self) -> Option<usize> {
+        if !self.is_question() || self.reviewing() {
+            return None;
+        }
+        let q = &self.req.questions[self.step];
+        q.previews.iter().any(|p| !p.trim().is_empty()).then(|| (q.previews.iter().map(|p| p.lines().count()).max().unwrap_or(0).max(1) + 2).min(DOCKED_PREVIEW_ROWS))
+    }
+
+    /// The docked box's title: the session, what waits, and where the user is among the questions.
+    fn docked_title(&self) -> Line<'static> {
+        let what = if self.req.is_plan() {
+            " asks to approve a plan".to_string()
+        } else if self.is_question() {
+            " asks".to_string()
+        } else {
+            format!(" asks to use {}", clean(&self.req.tool))
+        };
+        let mut more = String::new();
+        if self.req.questions.len() > 1 {
+            more = if self.reviewing() { " · review".to_string() } else { format!(" · {} of {}", self.step + 1, self.req.questions.len()) };
+        }
+        if self.waiting > 1 {
+            more.push_str(&format!(" · {} waiting", self.waiting));
+        }
+        Line::from(format!(" {}{what}{more} ", clean(&self.name))).bold()
+    }
+
+    /// The tab chips on one line; the arrows go first when the line is too wide for `width`.
+    fn docked_tabs(&self, width: usize) -> Line<'static> {
+        let tabs = self.tabs();
+        if tabs.width() <= width {
+            return tabs;
+        }
+        let mut spans = tabs.spans;
+        spans.pop();
+        spans.remove(0);
+        Line::from(spans)
+    }
+
+    fn docked_content(&self, width: usize) -> Docked {
+        let muted = Style::new().fg(Color::DarkGray);
+        let accent = Style::new().fg(Color::Cyan);
+        if self.is_question() {
+            let mut head = Vec::new();
+            if self.req.questions.len() > 1 {
+                head.push(self.docked_tabs(width));
+            }
+            if self.reviewing() {
+                return Docked { head, cut: Vec::new(), list: self.docked_review(width), rows: Vec::new(), at: None };
+            }
+            let q = &self.req.questions[self.step];
+            head.extend(clean(&q.question).lines().flat_map(|l| wrap_line(Line::from(l.to_string()).bold(), width)).take(6));
+            if q.multi {
+                head.push(Line::from(Span::styled("Choose any that apply.", muted)));
+            }
+            let (list, rows) = self.docked_list(q, width);
+            return Docked { head, cut: Vec::new(), list, rows, at: Some(self.cursor[self.step]) };
+        }
+        let plan = self.req.is_plan();
+        let first = if plan {
+            Line::from(vec![Span::raw("Approve the "), Span::raw(clean(&self.req.summary)).bold()])
+        } else {
+            Line::from(vec![Span::raw(format!("{}: ", clean(&self.req.tool))), Span::raw(clean(self.req.summary.trim().trim_matches('`'))).bold()])
+        };
+        let head: Vec<Line> = wrap_line(first, width).into_iter().take(2).collect();
+        // A command that the summary already shows in full is not repeated.
+        let repeated = self.req.detail.trim() == self.req.summary.trim().trim_matches('`');
+        let detail = if repeated { "" } else { self.req.detail.as_str() };
+        let cut: Vec<Line> = detail
+            .lines()
+            .flat_map(|l| {
+                let color = if plan { None } else if l.starts_with("- ") { Some(Color::Red) } else if l.starts_with("+ ") { Some(Color::Green) } else { Some(Color::Yellow) };
+                let style = color.map_or(Style::new(), |c| Style::new().fg(c));
+                wrap_line(Line::from(Span::styled(clean(l), style)), width)
+            })
+            .collect();
+        let number = |i: usize, label: &str, rest: Option<&str>| {
+            let mut spans = vec![Span::styled(format!("  {}. ", i + 1), muted), Span::raw(label.to_string())];
+            if let Some(rest) = rest {
+                spans.extend([Span::raw("  "), Span::styled(clean(rest), muted)]);
+            }
+            Line::from(spans)
+        };
+        let mut list: Vec<Line> = Vec::new();
+        if plan {
+            let key = |k: &'static str, text: &'static str| Line::from(vec![Span::raw("  "), Span::styled(k, accent.bold()), Span::raw(format!("  {text}"))]);
+            if self.can_allow {
+                list.extend([key("y", "Approve, ask before each edit"), key("A", "Approve, accept edits"), key("e", "Keep planning with a note")]);
+            }
+            list.push(key("n", "Keep planning"));
+            if let Some(text) = &self.typing {
+                list.push(input_line(" Your note: ", text, width as u16));
+            }
+        } else {
+            for (i, (label, answer)) in self.permission_choices().iter().enumerate() {
+                let rule = if *answer == Answer::AlwaysAllow { self.req.rule.as_deref() } else { None };
+                list.push(number(i, label, rule));
+            }
+        }
+        let rows = (0..list.len()).collect();
+        Docked { head, cut, list, rows, at: None }
+    }
+
+    /// The options of `q` for the docked box: numbered, the highlighted one marked with `›` and a
+    /// background, each description beside its option when it fits and under it when it doesn't,
+    /// then the row to type an answer (or "Next"); and for each line, the row it belongs to.
+    fn docked_list(&self, q: &Question, width: usize) -> (Vec<Line<'static>>, Vec<usize>) {
+        let muted = Style::new().fg(Color::DarkGray);
+        let accent = Style::new().fg(Color::Cyan);
+        let at = self.cursor[self.step];
+        let answer = self.chosen.get(&q.question);
+        let typed = self.typed.contains(&q.question);
+        let (mut lines, mut rows) = (Vec::new(), Vec::new());
+        let marker = |cur: bool| Span::styled(if cur { "› " } else { "  " }, accent.bold());
+        for (i, label) in q.options.iter().enumerate() {
+            let cur = at == i;
+            let mut spans = vec![marker(cur), Span::styled(format!("{}. ", i + 1), if cur { accent } else { muted })];
+            if q.multi {
+                let on = self.marked[self.step][i];
+                spans.push(Span::styled(if on { "[✔] " } else { "[ ] " }, if on { Style::new().fg(Color::Green) } else { muted }));
+            }
+            let (base, recommended) = mark_recommended(&clean(label).replace('\n', " "));
+            spans.push(Span::styled(base, if cur { accent.bold() } else { Style::new() }));
+            if recommended {
+                spans.push(Span::styled(format!(" {RECOMMENDED}"), Style::new().fg(Color::Green)));
+            }
+            if !q.multi && !typed && answer == Some(label) {
+                spans.push(Span::styled(" ✔", Style::new().fg(Color::Green)));
+            }
+            let description = q.descriptions.get(i).map(|d| clean(d)).unwrap_or_default();
+            let description = description.lines().map(str::trim).filter(|d| !d.is_empty()).collect::<Vec<_>>().join(" ");
+            let mut under = Vec::new();
+            if !description.is_empty() {
+                if Line::from(spans.clone()).width() + 2 + Span::raw(description.as_str()).width() <= width {
+                    spans.extend([Span::raw("  "), Span::styled(description, muted)]);
+                } else {
+                    under = wrap_line(Line::from(Span::styled(description, muted)), width.saturating_sub(5)).into_iter().take(3).collect();
+                }
+            }
+            for l in wrap_line(Line::from(spans), width) {
+                lines.push(if cur { highlight(l, width) } else { l });
+                rows.push(i);
+            }
+            for l in under {
+                let mut spans = vec![Span::raw("     ")];
+                spans.extend(l.spans);
+                lines.push(Line::from(spans));
+                rows.push(i);
+            }
+        }
+        let i = q.options.len();
+        let cur = at == i;
+        let last = if q.multi {
+            let label = if self.req.questions.len() > 1 { "Next →" } else { "Submit" };
+            let style = if self.answered(self.step) { if cur { accent.bold() } else { Style::new().bold() } } else { muted };
+            Line::from(vec![marker(cur), Span::styled(label, style)])
+        } else {
+            let mut spans = vec![marker(cur), Span::styled(format!("{}. ", i + 1), if cur { accent } else { muted })];
+            match (&self.typing, answer) {
+                (Some(text), _) => {
+                    spans.push(Span::raw(tail(text, width.saturating_sub(8))));
+                    spans.push(Span::styled("▏", accent));
+                }
+                (None, Some(text)) if typed => spans.extend([Span::raw(clean(text)), Span::styled(" ✔", Style::new().fg(Color::Green))]),
+                _ => spans.push(Span::styled("Type something.", if cur { accent.bold() } else { muted })),
+            }
+            Line::from(spans)
+        };
+        for l in wrap_line(last, width) {
+            lines.push(if cur { highlight(l, width) } else { l });
+            rows.push(i);
+        }
+        (lines, rows)
+    }
+
+    /// Every question with its answer on one line, for the review step of the docked box.
+    fn docked_review(&self, width: usize) -> Vec<Line<'static>> {
+        let muted = Style::new().fg(Color::DarkGray);
+        let mut lines = Vec::new();
+        for q in &self.req.questions {
+            let header = clean(&q.header).replace('\n', " ");
+            let name = if header.trim().is_empty() { clean(&q.question).replace('\n', " ") } else { header };
+            let mut spans = vec![Span::styled("● ", Style::new().fg(Color::Cyan)), Span::styled(format!("{name}  "), muted)];
+            match self.chosen.get(&q.question) {
+                Some(a) if self.typed.contains(&q.question) => spans.extend([Span::styled(format!("→ {}", clean(a)), Style::new().fg(Color::Green)), Span::styled(" (typed)", muted)]),
+                Some(a) => spans.push(Span::styled(format!("→ {}", clean(a)), Style::new().fg(Color::Green))),
+                None => spans.push(Span::styled("→ not answered yet", Style::new().fg(Color::Yellow))),
+            }
+            lines.extend(wrap_line(Line::from(spans), width).into_iter().take(2));
+        }
+        lines.push(if !self.can_allow {
+            Line::from(Span::styled("Answer at the terminal.", muted))
+        } else if self.all_answered() {
+            Line::from(vec![Span::raw("Ready to send? "), Span::styled("enter", Style::new().fg(Color::Cyan).bold()), Span::raw(" sends the answers.")])
+        } else {
+            Line::from(Span::styled("Answer every question before sending: enter goes to the first one left.", Style::new().fg(Color::Yellow)))
+        });
+        lines
+    }
+
     /// One chip per question, marked when answered, then the review step.
     fn tabs(&self) -> Line<'static> {
         let muted = Style::new().fg(Color::DarkGray);
@@ -485,7 +798,11 @@ impl AnswerView {
                 let mark = if self.marked[self.step][i] { "[✔] " } else { "[ ] " };
                 spans.push(Span::styled(mark, if self.marked[self.step][i] { Style::new().fg(Color::Green) } else { muted }));
             }
-            spans.push(Span::styled(clean(label).replace('\n', " "), if cur { accent.bold() } else { Style::new() }));
+            let (base, recommended) = mark_recommended(&clean(label).replace('\n', " "));
+            spans.push(Span::styled(base, if cur { accent.bold() } else { Style::new() }));
+            if recommended {
+                spans.push(Span::styled(format!(" {RECOMMENDED}"), Style::new().fg(Color::Green)));
+            }
             if !q.multi && !typed && answer == Some(label) {
                 spans.push(Span::styled(" ✔", Style::new().fg(Color::Green)));
             }
@@ -597,6 +914,17 @@ fn draw_preview(f: &mut Frame, area: Rect, q: &Question, at: usize) {
 fn tail(text: &str, room: usize) -> String {
     let n = text.chars().count();
     if n > room { format!("…{}", text.chars().skip(n + 1 - room.max(1)).collect::<String>()) } else { text.to_string() }
+}
+
+/// `line` with the highlight behind it, out to `width` columns.
+fn highlight(line: Line<'static>, width: usize) -> Line<'static> {
+    let bg = Style::new().bg(HIGHLIGHT);
+    let used = line.width();
+    let mut spans: Vec<Span<'static>> = line.spans.into_iter().map(|s| Span::styled(s.content, s.style.patch(bg))).collect();
+    if used < width {
+        spans.push(Span::styled(" ".repeat(width - used), bg));
+    }
+    Line::from(spans)
 }
 
 /// The typed text on one line, with its end in view, so long text doesn't push the rest of the box
@@ -896,5 +1224,238 @@ mod tests {
             let rows = draw_rows(&questions, w, h);
             assert!(border(&rows, "↑↓ move") && border(&rows, "q/esc leave it to the terminal"), "{w}x{h}\n{}", rows.join("\n"));
         }
+    }
+
+    fn docked_rows(v: &AnswerView, w: u16, h: u16) -> Vec<String> {
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        t.draw(|f| v.draw_docked(f, f.area(), 0.0)).unwrap();
+        let b = t.backend().buffer().clone();
+        (0..h).map(|y| (0..w).map(|x| b[(x, y)].symbol().to_string()).collect::<String>()).collect()
+    }
+
+    fn fruit_view() -> AnswerView {
+        let mut fruit = q("Which fruit?", &["Apple (Recommended)", "Pear", "Plum"], false);
+        fruit.header = "Fruit".into();
+        fruit.descriptions = vec!["Crisp and sweet".into(), "Soft, and it takes a long time to ripen on the shelf so plan ahead".into(), String::new()];
+        let mut size = q("Size?", &["Small", "Big"], false);
+        size.header = "Size".into();
+        AnswerView::open("s1", "fix login".into(), req(vec![fruit, size], None), 1, true)
+    }
+
+    #[test]
+    fn mark_recommended_splits_the_ending_off_a_label() {
+        assert_eq!(mark_recommended("Apple (Recommended)"), ("Apple".to_string(), true));
+        assert_eq!(mark_recommended("Apple (recommended)  "), ("Apple".to_string(), true));
+        assert_eq!(mark_recommended("Apple"), ("Apple".to_string(), false));
+        assert_eq!(mark_recommended("(Recommended)"), ("(Recommended)".to_string(), false), "a label of only the mark stays");
+        assert_eq!(mark_recommended("Café (Recommended) now"), ("Café (Recommended) now".to_string(), false), "only an ending counts");
+        assert_eq!(mark_recommended("ééé"), ("ééé".to_string(), false));
+    }
+
+    #[test]
+    fn the_docked_box_numbers_the_options_marks_the_highlight_and_shows_the_tabs() {
+        let mut v = fruit_view();
+        for (w, h) in [(140, 12), (90, 10)] {
+            let rows = docked_rows(&v, w, h);
+            let all = rows.join("\n");
+            for part in ["fix login asks · 1 of 2", "Fruit", "Size", "Submit", "Which fruit?", "› 1. Apple (Recommended)", "2. Pear", "3. Plum", "4. Type something.", "Crisp and sweet", "↑↓ move"] {
+                assert!(all.contains(part), "{part} at {w}x{h}\n{all}");
+            }
+            let tabs = rows.iter().position(|r| r.contains("Fruit") && r.contains("Size")).expect("one tab line");
+            let question = rows.iter().position(|r| r.contains("Which fruit?")).unwrap();
+            assert!(tabs < question, "the tabs come first");
+            assert!(rows.iter().filter(|r| r.contains('›')).count() == 1, "one highlighted row at {w}x{h}");
+        }
+        // Wide: a description sits beside its option; the long one wraps under its option.
+        let wide = docked_rows(&v, 140, 12);
+        assert!(wide.iter().any(|r| r.contains("1. Apple (Recommended)  Crisp and sweet")));
+        assert!(wide.iter().any(|r| r.contains("2. Pear  Soft, and it takes a long time to ripen on the shelf so plan ahead")));
+        let narrow = docked_rows(&v, 60, 12);
+        let pear = narrow.iter().position(|r| r.contains("2. Pear")).unwrap();
+        assert!(!narrow[pear].contains("Soft") && narrow[pear + 1].contains("Soft"), "{}", narrow.join("\n"));
+        v.on_key(KeyCode::Down);
+        let rows = docked_rows(&v, 140, 12);
+        assert!(rows.iter().any(|r| r.contains("› 2. Pear")) && !rows.iter().any(|r| r.contains("› 1.")));
+        // The recommended mark is green and the rest of the label is not.
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 12)).unwrap();
+        t.draw(|f| v.draw_docked(f, f.area(), 0.0)).unwrap();
+        let b = t.backend().buffer().clone();
+        let y = wide.iter().position(|r| r.contains("1. Apple")).unwrap() as u16;
+        let x = wide[y as usize].find("(Recommended)").map(|byte| wide[y as usize][..byte].chars().count()).unwrap() as u16;
+        assert_eq!(b[(x, y)].fg, Color::Green);
+        assert_ne!(b[(x - 3, y)].fg, Color::Green);
+    }
+
+    #[test]
+    fn the_docked_box_follows_a_question_to_the_review_and_shows_typed_text() {
+        let mut v = fruit_view();
+        press(&mut v, &[KeyCode::Down, KeyCode::Down, KeyCode::Down, KeyCode::Enter]);
+        type_text(&mut v, "Kiwi");
+        let all = docked_rows(&v, 140, 12).join("\n");
+        assert!(all.contains("› 4. Kiwi▏"), "{all}");
+        press(&mut v, &[KeyCode::Enter, KeyCode::Char('2')]);
+        let all = docked_rows(&v, 90, 10).join("\n");
+        assert!(v.reviewing() && all.contains("fix login asks · review"), "{all}");
+        assert!(all.contains("Fruit  → Kiwi (typed)") && all.contains("Size  → Big") && all.contains("enter sends the answers"), "{all}");
+    }
+
+    #[test]
+    fn a_multi_select_question_docks_with_its_marks_and_a_next_row() {
+        let mut v = open(vec![q("Extras?", &["Nuts", "Honey"], true)]);
+        v.on_key(KeyCode::Char('2'));
+        let all = docked_rows(&v, 90, 10).join("\n");
+        for part in ["Choose any that apply.", "1. [ ] Nuts", "2. [✔] Honey", "Submit"] {
+            assert!(all.contains(part), "{part}\n{all}");
+        }
+    }
+
+    #[test]
+    fn a_long_list_scrolls_to_keep_the_highlighted_option_in_view() {
+        let options: Vec<String> = (1..=9).map(|i| format!("Option {i}")).collect();
+        let options: Vec<&str> = options.iter().map(String::as_str).collect();
+        let mut v = open(vec![q("Which?", &options, false)]);
+        for _ in 0..9 {
+            v.on_key(KeyCode::Down);
+        }
+        let all = docked_rows(&v, 90, 8).join("\n");
+        assert!(all.contains("› 10. Type something.") && !all.contains("1. Option 1"), "{all}");
+    }
+
+    #[test]
+    fn the_docked_box_shows_a_preview_only_when_there_is_room() {
+        let mut fruit = q("Which fruit?", &["Apple", "Pear"], false);
+        fruit.previews = vec!["fn apple() {}".into(), String::new()];
+        let v = open(vec![fruit]);
+        let tight = v.docked_height(90, 8);
+        assert_eq!(tight, 6, "the question, three rows and the borders; no preview when max leaves no room");
+        let roomy = v.docked_height(90, 30);
+        assert_eq!(roomy, 9, "the preview's line and its borders come on top");
+        assert!(!docked_rows(&v, 90, tight).join("\n").contains("fn apple"));
+        let all = docked_rows(&v, 90, roomy).join("\n");
+        assert!(all.contains("Preview") && all.contains("fn apple() {}"), "{all}");
+    }
+
+    #[test]
+    fn the_docked_height_is_at_least_five_and_at_most_the_max() {
+        let v = open(vec![q("Fruit?", &["Apple"], false)]);
+        assert_eq!(v.docked_height(100, 30), 5, "question, option, type row, borders");
+        assert_eq!(v.docked_height(100, 5), 5);
+        assert_eq!(v.docked_height(100, 3), 3, "the max wins");
+        let prompt = AnswerView::open("s1", "app".into(), req(vec![], None), 1, true);
+        assert_eq!(prompt.docked_height(100, 30), 5);
+        let mut big = req(vec![], None);
+        big.detail = (0..40).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let big = AnswerView::open("s1", "app".into(), big, 1, true);
+        assert_eq!(big.docked_height(100, 40), 1 + DETAIL_LINES as u16 + 2 + 2, "head, capped detail, two rows, borders");
+        assert_eq!(big.docked_height(100, 9), 9);
+    }
+
+    #[test]
+    fn a_permission_prompt_docks_with_numbered_choices_and_cuts_the_command_to_the_room() {
+        let mut r = req(vec![], Some("Bash(cargo test:*)"));
+        r.summary = "`cargo test --all`".into();
+        r.detail = "cargo test --all\n--  -- --nocapture\nsecond line".into();
+        let v = AnswerView::open("s1", "fix login".into(), r, 1, true);
+        for (w, h) in [(140, 12), (90, 10)] {
+            let all = docked_rows(&v, w, h).join("\n");
+            for part in ["fix login asks to use Bash", "Bash: cargo test --all", "1. Allow", "2. Always allow  Bash(cargo test:*)", "3. Deny", "y allow"] {
+                assert!(all.contains(part), "{part} at {w}x{h}\n{all}");
+            }
+            assert!(all.contains("second line"), "the command shows when there is room");
+        }
+        let all = docked_rows(&v, 90, 7).join("\n");
+        assert!(all.contains("… 3 more lines") && all.contains("3. Deny"), "the choices keep their rows, the command gives way\n{all}");
+        // A command that the summary repeats in full is not shown twice.
+        let plain = AnswerView::open("s1", "app".into(), req(vec![], None), 1, true);
+        let all = docked_rows(&plain, 90, 8).join("\n");
+        assert_eq!(all.matches("mkdir out").count(), 1, "{all}");
+        assert!(all.contains("1. Allow") && all.contains("2. Deny") && !all.contains("Always"), "{all}");
+    }
+
+    #[test]
+    fn a_plan_docks_with_its_keys_and_without_a_presence_check_only_deny_is_listed() {
+        let v = AnswerView::open("s1", "app".into(), plan_req(), 1, true);
+        let all = docked_rows(&v, 100, 12).join("\n");
+        for part in ["app asks to approve a plan", "Approve the plan plan-hello.md", "Create it.", "y  Approve, ask before each edit", "A  Approve, accept edits", "e  Keep planning with a note", "n  Keep planning"] {
+            assert!(all.contains(part), "{part}\n{all}");
+        }
+        let v = AnswerView::open("s1", "app".into(), req(vec![], None), 1, false);
+        let all = docked_rows(&v, 100, 8).join("\n");
+        assert!(all.contains("1. Deny") && !all.contains("Allow"), "{all}");
+    }
+
+    #[test]
+    fn the_docked_box_survives_a_tiny_area() {
+        let mut v = fruit_view();
+        let prompt = AnswerView::open("s1", "app".into(), req(vec![], Some("Bash(mkdir:*)")), 1, true);
+        let plan = AnswerView::open("s1", "app".into(), plan_req(), 1, true);
+        for (w, h) in [(30, 4), (30, 1), (3, 3), (1, 1), (0, 0), (30, 12), (12, 5)] {
+            for view in [&v, &prompt, &plan] {
+                docked_rows(view, w, h);
+            }
+        }
+        press(&mut v, &[KeyCode::Char('1'), KeyCode::Char('1')]);
+        assert!(v.reviewing());
+        docked_rows(&v, 30, 4);
+        // The box draws inside the area it is given.
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 20)).unwrap();
+        t.draw(|f| v.draw_docked(f, Rect::new(5, 10, 40, 6), 0.0)).unwrap();
+        let b = t.backend().buffer().clone();
+        for y in 0..20 {
+            for x in 0..60 {
+                let inside = (5..45).contains(&x) && (10..16).contains(&y);
+                assert!(inside || b[(x, y)].symbol() == " ", "({x},{y}) is outside the area");
+            }
+        }
+    }
+
+    #[test]
+    fn number_keys_choose_the_same_answer_as_the_arrows_and_enter() {
+        for (n, key) in [(0, '1'), (1, '2'), (2, '3')] {
+            let mut by_number = open(vec![q("Fruit?", &["Apple", "Pear", "Plum"], false)]);
+            let mut by_arrows = open(vec![q("Fruit?", &["Apple", "Pear", "Plum"], false)]);
+            for _ in 0..n {
+                by_arrows.on_key(KeyCode::Down);
+            }
+            assert_eq!(by_number.on_key(KeyCode::Char(key)), by_arrows.on_key(KeyCode::Enter), "{key}");
+        }
+        // With several questions a number answers the current one and moves on, like enter.
+        let mut v = fruit_view();
+        assert_eq!(v.on_key(KeyCode::Char('2')), Key::Stay);
+        assert_eq!((v.step, v.chosen["Which fruit?"].as_str()), (1, "Pear"));
+        let mut w = fruit_view();
+        press(&mut w, &[KeyCode::Down, KeyCode::Enter]);
+        assert_eq!((w.step, w.chosen.clone()), (v.step, v.chosen.clone()));
+        // Digits are text while the input line is open.
+        let mut v = open(vec![q("Fruit?", &["Apple", "Pear"], false)]);
+        v.on_key(KeyCode::Char('e'));
+        assert_eq!(v.on_key(KeyCode::Char('2')), Key::Stay);
+        assert_eq!(v.typing.as_deref(), Some("2"));
+        // A permission prompt: the numbers are the rows as listed.
+        let rule = || AnswerView::open("s1", "app".into(), req(vec![], Some("Bash(mkdir:*)")), 1, true);
+        assert_eq!(rule().on_key(KeyCode::Char('1')), Key::Send(Answer::Allow));
+        assert_eq!(rule().on_key(KeyCode::Char('2')), Key::Send(Answer::AlwaysAllow));
+        assert_eq!(rule().on_key(KeyCode::Char('3')), Key::Send(Answer::Deny));
+        assert_eq!(rule().on_key(KeyCode::Char('4')), Key::Stay);
+        let mut plain = AnswerView::open("s1", "app".into(), req(vec![], None), 1, true);
+        assert_eq!(plain.on_key(KeyCode::Char('3')), Key::Stay, "no third row");
+        assert_eq!(plain.on_key(KeyCode::Char('2')), Key::Send(Answer::Deny));
+        let mut alone = AnswerView::open("s1", "app".into(), req(vec![], Some("Bash(mkdir:*)")), 1, false);
+        assert_eq!(alone.on_key(KeyCode::Char('2')), Key::Stay);
+        assert_eq!(alone.on_key(KeyCode::Char('1')), Key::Send(Answer::Deny), "only deny is listed");
+        assert!(rule().keys().iter().any(|(k, _)| *k == "1-3"));
+        assert!(!alone.keys().iter().any(|(k, _)| *k == "1-3"));
+    }
+
+    #[test]
+    fn the_full_screen_window_shows_the_recommended_mark_too() {
+        let v = open(vec![q("Fruit?", &["Apple (Recommended)", "Pear"], false)]);
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 33)).unwrap();
+        t.draw(|f| v.draw(f, f.area(), 0.0)).unwrap();
+        let b = t.backend().buffer().clone();
+        let rows: Vec<String> = (0..33).map(|y| (0..110).map(|x| b[(x, y)].symbol().to_string()).collect()).collect();
+        let y = rows.iter().position(|r| r.contains("1. Apple (Recommended)")).expect("the option is shown");
+        let x = rows[y].find("(Recommended)").map(|byte| rows[y][..byte].chars().count()).unwrap() as u16;
+        assert_eq!(b[(x, y as u16)].fg, Color::Green);
     }
 }
