@@ -4,7 +4,7 @@ use crate::model::{EventKind, Group, RateWindow, Session, SortKey, Status, Subag
 use crate::transcript::{self, TranscriptReader};
 use crate::badges::Badges;
 use crate::share_view::{Outcome, ShareView};
-use ratatui::crossterm::event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
+use ratatui::crossterm::event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::backend::Backend;
 use ratatui::crossterm::execute;
 use std::collections::HashMap;
@@ -187,9 +187,6 @@ pub struct App {
     pub update: Option<crate::update::Notice>,
     /// Sounds and notifications for sessions that need the user or finish; `m` toggles.
     pub alerts_on: bool,
-    /// Whether the dashboard captures the mouse so the wheel scrolls it; `M` toggles. Off, the
-    /// terminal selects text with a drag.
-    pub mouse_wheel: bool,
     /// A failure to show in the footer, such as settings that couldn't be saved; the next key clears it.
     pub error: Option<String>,
     /// A success to show in the footer; the next key or `INFO_FOR` clears it.
@@ -287,10 +284,6 @@ pub struct App {
     pub row: crate::sidebar::Row,
     /// Whether the sidebar shows; `ctrl+b` toggles it. A narrow window hides it anyway.
     pub sidebar_open: bool,
-    /// Each sidebar line's screen row, set when the sidebar is drawn, for mouse clicks.
-    pub sidebar_hits: std::cell::RefCell<Vec<(u16, crate::sidebar::Entry)>>,
-    /// The sidebar's area on screen, set when it is drawn; empty while it is hidden.
-    pub sidebar_area: std::cell::Cell<ratatui::layout::Rect>,
     /// How the dashboard shows that something waits for the user (the `attention` setting).
     pub attention: crate::attention::Mode,
     /// The terminal changes that show that something waits: the tint and the window title.
@@ -799,7 +792,6 @@ struct Sources {
     hooks_installed: bool,
     compact_window: Option<u64>,
     alerts_on: bool,
-    mouse_wheel: bool,
     log: JsonlTail,
     account: crate::account::Watcher,
     update_rx: std::sync::mpsc::Receiver<crate::update::Notice>,
@@ -824,7 +816,6 @@ impl App {
             hooks_installed,
             compact_window: crate::model::auto_compact_window(),
             alerts_on: crate::settings::alerts(),
-            mouse_wheel: crate::settings::mouse_wheel(),
             log: JsonlTail::new(dir.join("events.jsonl")),
             account: crate::account::Watcher::new(crate::account::config_path()),
             update_rx: crate::update::background(),
@@ -849,7 +840,6 @@ impl App {
             hooks_installed: false,
             compact_window: None,
             alerts_on: true,
-            mouse_wheel: false,
             log: JsonlTail::new(nowhere.join("events.jsonl")),
             account: crate::account::Watcher::new(nowhere.join(".claude.json")),
             update_rx: std::sync::mpsc::channel().1,
@@ -878,7 +868,6 @@ impl App {
             usage: crate::usage::Usage::new(),
             update: None,
             alerts_on: src.alerts_on,
-            mouse_wheel: src.mouse_wheel,
             error: None,
             info: None,
             note_shown: None,
@@ -931,8 +920,6 @@ impl App {
             session_last: std::cell::Cell::new(0),
             row: crate::sidebar::Row::default(),
             sidebar_open: true,
-            sidebar_hits: std::cell::RefCell::new(Vec::new()),
-            sidebar_area: std::cell::Cell::new(ratatui::layout::Rect::default()),
             attention: crate::attention::Mode::default(),
             signals: crate::attention::Signals::default(),
             cards: HashMap::new(),
@@ -1621,7 +1608,6 @@ impl App {
         if let Some(settings) = self.settings.as_mut() {
             settings.tick();
             self.alerts_on = settings.snap.alerts;
-            self.mouse_wheel = settings.snap.mouse_wheel;
         }
         if let Some(watch) = self.build_watch.as_mut() {
             watch.poll();
@@ -1901,45 +1887,6 @@ impl App {
 }
 
 impl App {
-    /// Scrolls the wheel as ↓/↑ would, except over a text box or a waiting y/n question, which a
-    /// stray scroll shouldn't type into or answer.
-    fn on_wheel(&mut self, down: bool) {
-        if self.help.open {
-            self.help.on_wheel(down);
-            return;
-        }
-        // chat view: the wheel scrolls its transcript, although its input box has the keys.
-        if self.view == View::Build && self.build.as_mut().is_some_and(|b| b.on_wheel(down)) {
-            return;
-        }
-        if self.wheel_conversation(down) {
-            return;
-        }
-        let asking = self.compose.is_some()
-            || self.control.is_some()
-            || self.answer_view.is_some()
-            || self.prompt_view.is_some()
-            || self.share.as_ref().is_some_and(|s| s.editing())
-            || self.rules_picker.as_ref().is_some_and(|p| p.deleting.is_some())
-            || (self.view == View::Clean && self.clean.as_ref().is_some_and(|c| c.confirm.is_some()))
-            || (self.view == View::Build && self.build.as_ref().is_some_and(|b| b.asking()));
-        if !asking {
-            let code = if down { KeyCode::Down } else { KeyCode::Up };
-            self.on_key(KeyEvent::new(code, KeyModifiers::NONE));
-        }
-    }
-
-    /// Switches between selecting text with a drag and scrolling with the wheel, saves the choice
-    /// with `save`, and says what happened. The run loop applies it to the terminal.
-    fn switch_mouse(&mut self, save: impl FnOnce(bool) -> anyhow::Result<()>) {
-        let (wheel, result) = mouse_switched(self.mouse_wheel, save);
-        self.mouse_wheel = wheel;
-        match result {
-            Ok(note) => self.info = Some(note.into()),
-            Err(e) => self.error = Some(e),
-        }
-    }
-
     /// Where the user is, in words, for the Help window's model: the window or view on top.
     fn place(&self) -> &'static str {
         if self.share.is_some() {
@@ -2211,10 +2158,10 @@ fn history_of(s: &Session, filter: HistoryFilter) -> Vec<TimelineEntry<'_>> {
 type Tui = ratatui::Terminal<crate::term::Aligned<ratatui::backend::CrosstermBackend<std::io::Stdout>>>;
 
 /// ratatui's terminal setup (raw mode, alternate screen, panic hook), drawing through
-/// `term::Aligned` so complex-script text can't shift a row's columns. With `wheel`, mouse capture
-/// sends the wheel to jazari; without it, the terminal selects text with a drag and most terminals
-/// turn the wheel into ↑/↓ keys on the alternate screen.
-fn init_terminal(wheel: bool) -> std::io::Result<Tui> {
+/// `term::Aligned` so complex-script text can't shift a row's columns. The mouse stays the
+/// terminal's: a drag selects text, and most terminals turn the wheel into ↑/↓ keys on the
+/// alternate screen.
+fn init_terminal() -> std::io::Result<Tui> {
     drop(ratatui::init());
     static RELEASE_MOUSE_ON_PANIC: std::sync::Once = std::sync::Once::new();
     RELEASE_MOUSE_ON_PANIC.call_once(|| {
@@ -2224,9 +2171,6 @@ fn init_terminal(wheel: bool) -> std::io::Result<Tui> {
             hook(info);
         }));
     });
-    if wheel {
-        let _ = execute!(std::io::stdout(), EnableMouseCapture);
-    }
     ratatui::Terminal::new(crate::term::Aligned::new(ratatui::backend::CrosstermBackend::new(std::io::stdout())))
 }
 
@@ -2247,33 +2191,6 @@ fn restore_codes() -> String {
     codes
 }
 
-/// The mouse mode after `M` and the status line for it. The mode changes even when `save` fails,
-/// so the key always does what it says now.
-fn mouse_switched(wheel: bool, save: impl FnOnce(bool) -> anyhow::Result<()>) -> (bool, Result<&'static str, String>) {
-    let wheel = !wheel;
-    let note = if wheel { "mouse: the wheel scrolls, a drag no longer selects text (M to select text) " } else { "mouse: select text with a drag (M for wheel scrolling) " };
-    (wheel, save(wheel).map(|()| note).map_err(|e| format!("couldn't save mouse setting: {e}")))
-}
-
-/// Brings the terminal's mouse capture in line with `want`, calling `switch` only on a change.
-/// `on` is what the terminal has now. A failed switch leaves `on` as it was, so the next call tries
-/// again.
-fn sync_mouse(on: &mut bool, want: bool, switch: impl FnOnce(bool) -> std::io::Result<()>) {
-    if *on == want {
-        return;
-    }
-    if switch(want).is_ok() {
-        *on = want;
-    }
-}
-
-/// Turns the terminal's mouse capture on or off. crossterm writes escape codes, or on an old
-/// Windows console calls the console API.
-fn set_mouse_capture(want: bool) -> std::io::Result<()> {
-    let mut out = std::io::stdout();
-    if want { execute!(out, EnableMouseCapture) } else { execute!(out, DisableMouseCapture) }
-}
-
 /// Undoes `init_terminal`.
 fn restore_terminal() {
     use ratatui::crossterm::{cursor::Show, terminal::LeaveAlternateScreen};
@@ -2292,7 +2209,7 @@ fn write_codes(codes: &str) {
 
 /// Restores the terminal when the dashboard is stopped by SIGTERM, SIGHUP (its tab was closed),
 /// SIGINT or SIGQUIT, then exits with 128 + the signal number. Without this, the terminal stays in
-/// raw mode with mouse capture on, and every mouse move is typed into the shell.
+/// raw mode, and the shell shows no typed text.
 ///
 /// The handler only calls `write`, `tcsetattr` and `_exit`, which are safe in a signal handler.
 /// So the escape codes and the terminal settings from before raw mode are prepared here.
@@ -2355,10 +2272,10 @@ mod on_signal {
 
 /// Hands the terminal to the user's editor for `text`, then takes it back: a fresh terminal and what
 /// was saved.
-fn edit_suspended(text: &str, kind: &str, ext: &str, wheel: bool) -> std::io::Result<(Tui, Result<String, String>)> {
+fn edit_suspended(text: &str, kind: &str, ext: &str) -> std::io::Result<(Tui, Result<String, String>)> {
     restore_terminal();
     let edited = crate::share_view::edit_in_editor(text, kind, ext);
-    let terminal = init_terminal(wheel)?;
+    let terminal = init_terminal()?;
     let _ = execute!(std::io::stdout(), EnableBracketedPaste);
     Ok((terminal, edited))
 }
@@ -2373,9 +2290,7 @@ pub fn run() -> anyhow::Result<()> {
     app.attention = crate::settings::attention();
     app.refresh();
     on_signal::install();
-    let mut terminal = init_terminal(app.mouse_wheel)?;
-    // What the terminal has now; `sync_mouse` follows `app.mouse_wheel` from it.
-    let mut mouse_on = app.mouse_wheel;
+    let mut terminal = init_terminal()?;
     app.cell_aspect = crate::ui::cell_aspect(terminal.backend_mut().window_size().ok());
     // Bracketed paste, so a pasted newline while editing the share line doesn't confirm it.
     let _ = execute!(std::io::stdout(), EnableBracketedPaste);
@@ -2383,7 +2298,6 @@ pub fn run() -> anyhow::Result<()> {
     write_codes(crate::attention::save_title());
     let result = (|| -> anyhow::Result<()> {
         loop {
-            sync_mouse(&mut mouse_on, app.mouse_wheel, set_mouse_capture);
             terminal.draw(|f| crate::ui::draw(f, &app))?;
             app.after_draw();
             app.update_signals(&mut |codes| write_codes(codes));
@@ -2397,10 +2311,6 @@ pub fn run() -> anyhow::Result<()> {
                             share.on_paste(&text);
                         } else if let Some(view) = app.prompt_view.as_mut() {
                             view.on_paste(&text);
-                        } else if app.view == View::Build
-                            && let Some(build) = app.build.as_mut()
-                        {
-                            build.on_paste(&text);
                         } else if app.view == View::Settings
                             && let Some(settings) = app.settings.as_mut()
                         {
@@ -2412,8 +2322,7 @@ pub fn run() -> anyhow::Result<()> {
                         Action::Quit => return Ok(()),
                         Action::EditPost(text) => {
                             let edited;
-                            (terminal, edited) = edit_suspended(&text, "post", ".txt", app.mouse_wheel)?;
-                            mouse_on = app.mouse_wheel;
+                            (terminal, edited) = edit_suspended(&text, "post", ".txt")?;
                             app.signals.reset();
                             if let Some(share) = app.share.as_mut() {
                                 share.edited_post(edited);
@@ -2421,19 +2330,12 @@ pub fn run() -> anyhow::Result<()> {
                         }
                         Action::EditPrompt(text) => {
                             let edited;
-                            (terminal, edited) = edit_suspended(&text, "prompt", ".md", app.mouse_wheel)?;
-                            mouse_on = app.mouse_wheel;
+                            (terminal, edited) = edit_suspended(&text, "prompt", ".md")?;
                             app.signals.reset();
                             if let Some(view) = app.prompt_view.as_mut() {
                                 view.edited(edited);
                             }
                         }
-                    },
-                    Event::Mouse(mouse) => match mouse.kind {
-                        MouseEventKind::ScrollDown => app.on_wheel(true),
-                        MouseEventKind::ScrollUp => app.on_wheel(false),
-                        MouseEventKind::Down(event::MouseButton::Left) => app.on_click(mouse.column, mouse.row),
-                        _ => {}
                     },
                     Event::Resize(..) => app.cell_aspect = crate::ui::cell_aspect(terminal.backend_mut().window_size().ok()),
                     _ => {}
@@ -2748,50 +2650,6 @@ fn step_selection(visible: &[&Session], current: Option<&str>, delta: isize) -> 
         let at = |code: &str| text.find(code).unwrap();
         assert!(at("?1000l") < at("?1049l") && at("?2004l") < at("?1049l"), "the alternate screen is left last");
         assert!(text.contains("]111") && text.contains("\x1b[23;0t"), "the background and the window title come back");
-    }
-
-    #[test]
-    fn m_switches_the_mouse_mode_and_saves_it() {
-        let saved = std::cell::RefCell::new(Vec::new());
-        let save = |on: bool| {
-            saved.borrow_mut().push(on);
-            Ok(())
-        };
-        let (wheel, note) = mouse_switched(false, save);
-        assert!(wheel, "the default is to select text, so the first M turns the wheel on");
-        assert!(note.unwrap().contains("wheel scrolls"));
-        let (wheel, note) = mouse_switched(wheel, save);
-        assert!(!wheel);
-        assert!(note.unwrap().starts_with("mouse: select text with a drag (M for wheel scrolling)"));
-        assert_eq!(*saved.borrow(), [true, false]);
-        let (wheel, note) = mouse_switched(false, |_| anyhow::bail!("disk full"));
-        assert!(wheel, "a failed save still switches the mode");
-        assert!(note.unwrap_err().contains("disk full"));
-    }
-
-    #[test]
-    fn the_terminal_follows_the_mouse_mode_and_switches_only_on_a_change() {
-        let mut calls = Vec::new();
-        let mut on = false;
-        let mut step = |on: &mut bool, want: bool| sync_mouse(on, want, |w| {
-            calls.push(w);
-            Ok(())
-        });
-        step(&mut on, false);
-        assert!(!on, "select text is already what the terminal has");
-        step(&mut on, true);
-        assert!(on);
-        step(&mut on, true);
-        step(&mut on, false);
-        assert!(!on);
-        assert_eq!(calls, [true, false]);
-    }
-
-    #[test]
-    fn a_failed_switch_leaves_the_mouse_mode_to_be_tried_again() {
-        let mut on = false;
-        sync_mouse(&mut on, true, |_| Err(std::io::Error::other("closed")));
-        assert!(!on);
     }
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";

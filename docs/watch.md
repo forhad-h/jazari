@@ -59,8 +59,7 @@ Keys:
 
 - `↑↓` on an empty field selects the previous or the next row.
 - `alt+↑↓` does the same in every window.
-- A mouse click on a row selects it.
-- `pgup`/`pgdn` and the mouse wheel scroll the conversation.
+- `pgup`/`pgdn` scroll the conversation.
 - `ctrl+b` hides or shows the sidebar. In a window narrower than 120 columns, the sidebar hides
   itself, and the title over the conversation names the selected session.
 
@@ -68,8 +67,9 @@ The line under the input field shows usage. With a session row selected, it star
 session's context. Then come the account's 5-hour and 7-day usage, from the newest report of any
 session. So a session that stopped at 50% does not hide that the account is now at 80%.
 
-The mouse is captured by default, so that a click selects a row. To select text with a drag,
-type `/mouse`, or set `mouse_wheel` to `false` in `settings.json`.
+The keyboard does all the moving around. The dashboard does not capture the mouse, so the mouse
+works as in any terminal app: a drag selects text, and `Cmd+C` copies it (`Ctrl+Shift+C` in most
+Linux terminals).
 
 ### Where text goes
 
@@ -91,9 +91,9 @@ as in Claude Code:
 
 | Row | Commands |
 |---|---|
-| jazari watch | `/system`, `/sessions`, `/usage`, `/disk`, `/settings`, `/launch`, `/prompt`, `/share`, `/pin`, `/alerts on\|off`, `/mouse`, `/ended`, `/sort`, `/attention tint\|frame\|off`, `/handoff`, `/notes`, `/chat` |
+| jazari watch | `/system`, `/sessions`, `/usage`, `/disk`, `/settings`, `/launch`, `/prompt`, `/share`, `/pin`, `/alerts on\|off`, `/ended`, `/sort`, `/attention tint\|frame\|off`, `/handoff`, `/notes`, `/chat` |
 | A session | `/info`, `/details`, `/reply`, `/copy`, `/answer`, `/wake`, `/stop`, `/interrupt`, `/cancel-resume`, `/board` |
-| jazari build | every build command, such as `/status`, `/tasks`, `/new` and `/pause`, and `/supervisor start\|stop` |
+| jazari build | every build command, such as `/status`, `/tasks`, `/new` and `/pause`, `/supervisor start\|stop`, and `/connections` |
 | A product's team | `/info`, `/details`, `/reply`, `/answer`, `/stop`, and the build commands |
 
 `/help`, `/quit` and, on jazari watch and jazari build, `/clear` work on every row. A command
@@ -116,6 +116,8 @@ cards of your commands, in time order.
 
 While the session works, the last line has a spinner. It says what the session does now, for how
 long, and what runs in the background, such as `⠋ working · 3m · Bash: cargo test`.
+A background shell leaves the line when it ends. jazari sees the end in the transcript, or in the
+shell's output file when the transcript has no line about it.
 
 When the session stops, its last reply gets a coloured bar and a label:
 
@@ -146,13 +148,25 @@ same way as Claude Code shows it:
 `esc` closes the box until another prompt comes, and `/answer` opens it again. `alt+↑↓` still
 moves to another row while the box is open. Answering needs `jazari watch answering on`.
 
+The questions and approvals of jazari's workers dock in the same box:
+
+- On a product's team row, the box shows the team's waiting task, such as `shop #9 asks`.
+- On jazari build, it shows the oldest task that waits for you. The title says how many wait.
+- A question has numbered options, `(Recommended)` in green, and "Type something" for your own
+  answer. A number key picks an option.
+- An approval offers `1` Approve and `2` Deny. Approve asks for Touch ID or your password, and it
+  shows only on a computer that can ask for them.
+- The answer goes to jazari's store in the same way as `/answer`, `/approve` and `/deny`. If you
+  already answered the task in Telegram, the status line says so and nothing changes.
+
 ### When something waits for you
 
 A session can wait for your answer to a permission prompt, a question or a plan. A jazari worker
 can wait for you too. Then the dashboard shows it in five ways:
 
 1. The frame round the dashboard turns amber, and it changes between amber and bright amber.
-2. The header shows an amber band, such as `⚠ 2 wait for you: fix login (question) · jazari build (1)`.
+2. The header shows an amber band, such as `⚠ 3 wait for you: fix login (question) · shop #9 (approval) · jazari build (1)`.
+   A product's team row names its waiting task. `jazari build (N)` counts the other worker tasks.
 3. The session's mark in the sidebar blinks.
 4. The terminal's background turns dark amber. When nothing waits any more, and when the
    dashboard quits, the background goes back to its own colour. This works in iTerm2, Ghostty,
@@ -218,7 +232,7 @@ Keys in the input field:
   same in every window.
 - `tab` with an empty field goes to the open window. For example, it switches the pane in jazari
   build.
-- `pgup`/`pgdn` and the mouse wheel scroll the conversation.
+- `pgup`/`pgdn` scroll the conversation.
 - `ctrl+b` hides or shows the sidebar.
 - `ctrl+v` pastes an image from the clipboard.
 - `ctrl+p` and `ctrl+n` bring back your earlier and later requests.
@@ -280,11 +294,10 @@ shows the help of that command.
 
 The dashboard needs a terminal of at least 100 columns by 24 rows. In a smaller window it draws only the message "Make the window larger". The message shows the size that jazari needs and the size that the window has. A smaller window would cut the session table, the details and the System panel. Keys still work. You cannot make the window that `/pin` opens smaller than one full session row and the machine lines. So its text is never cut.
 
-Select and copy text: by default the dashboard does not capture the mouse. A drag selects text as in any terminal app, and `Cmd+C` copies it (`Ctrl+Shift+C` in most Linux terminals). `/copy` copies the session name and id. `y` copies in the windows that have it: a command or path in the disk view, and the reply in the reply view.
-The wheel scrolls through the terminal's own "alternate screen" setting, which turns it into `↑↓` keys. macOS Terminal does this by default. In iTerm2, turn on "Scroll wheel sends arrow keys when in alternate screen mode" in Settings > Profiles > Terminal. Or type `/mouse`.
-In this default mode the wheel is a real key press. Over a text box it arrives as an arrow key. Over a `y/n` confirmation it ends the question and keeps your data.
-`/mouse`, the request `mouse wheel` and the "Mouse" row in the settings view switch to wheel scrolling. Then jazari captures the mouse. The wheel scrolls every list and pane, and it never types into a text box or answers a question. A drag no longer selects text. The choice is saved as `mouse_wheel` in `settings.json`, and the status line says which mode is on.
-After `kill -9`, the dashboard cannot restore the terminal. Then mouse moves appear in the shell as text such as `35;32;21M`. Run `reset` to fix the terminal.
+Select and copy text: the dashboard never captures the mouse. A drag selects text as in any terminal app, and `Cmd+C` copies it (`Ctrl+Shift+C` in most Linux terminals). `/copy` copies the session name and id. `y` copies in the windows that have it: a command or path in the disk view, and the reply in the reply view.
+Some terminals turn the mouse wheel into `↑↓` keys in a full-screen app. macOS Terminal does this by default, and iTerm2 does it with "Scroll wheel sends arrow keys when in alternate screen mode". Then the wheel does what `↑↓` do: in a list or a window it scrolls, and on a row's conversation it moves to another row. To scroll a conversation, use `pgup`/`pgdn`.
+Over a text box the wheel arrives as an arrow key. Over a `y/n` confirmation it ends the question and keeps your data.
+Older versions saved `mouse_wheel` in `settings.json`. The dashboard now ignores this setting.
 In session details: `↑↓` scroll · `J`/`K` scroll by 3 lines · `g`/`G` top/bottom · `esc` back.
 In session details also: `f` filter by event kind · `J`/`K` scroll the selected event's details. For a jazari team, `J`/`K` scroll the Roles box when the team has no run. When it has a run, `tab` moves `J`/`K` between the Roles box and the event's details.
 History lists the newest events first. By default, sessions that are working or waiting on you sit on top. The rest keep their place. So rows don't jump around as sessions run.
@@ -681,10 +694,10 @@ Text that you type there goes to that session:
   conversation instead.
 
 An ended session shows its conversation only. `/copy` copies its name and id for
-`claude --resume`, and text goes to jazari. A jazari worker or team row takes no messages: `/answer`
-opens the Build view at its waiting task.
+`claude --resume`, and text goes to jazari. A jazari worker or team row takes no messages. Its
+waiting question docks over the input field, and `/answer` opens it again after `esc`.
 
-`pgup`/`pgdn` and the mouse wheel scroll the conversation. These commands work on a session's
+`pgup`/`pgdn` scroll the conversation. These commands work on a session's
 row:
 
 | Command | What it does |

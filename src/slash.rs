@@ -69,7 +69,6 @@ const WATCH: &[Cmd] = &[
     c("share", "", "", Run::Action("view.share")),
     c("pin", "", "", Run::Action("pin.toggle")),
     c("alerts", "on|off", "turn sound and notice alerts on or off", Run::Action("alerts.on")),
-    c("mouse", "", "", Run::Action("mouse.toggle")),
     c("ended", "", "", Run::Action("list.ended")),
     c("sort", "status|project|context|time|tokens", "", Run::Action("list.sort")),
     c("attention", "tint|frame|off", "how a session that waits for you shows", Run::Attention),
@@ -200,8 +199,8 @@ mod tests {
 
     #[test]
     fn matches_put_prefixes_first_then_contains_then_letters_in_order() {
-        assert_eq!(names(&matches(Kind::Watch, "/se")), ["sessions", "settings", "mouse", "system", "usage", "share"]);
-        assert_eq!(names(&matches(Kind::Watch, "ue")), ["usage", "mouse"], "letters in order, without the slash");
+        assert_eq!(names(&matches(Kind::Watch, "/se")), ["sessions", "settings", "system", "usage", "share"]);
+        assert_eq!(names(&matches(Kind::Watch, "ue")), ["usage"], "letters in order, without the slash");
         assert_eq!(names(&matches(Kind::Session, "/re")), ["reply", "cancel-resume"]);
         // Only the first word counts, and case does not.
         assert_eq!(names(&matches(Kind::Watch, "/SORT tokens")), ["sort"]);

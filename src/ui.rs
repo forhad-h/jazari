@@ -265,11 +265,9 @@ pub fn draw(f: &mut Frame, app: &App) {
             watch_waiting: waiting.names.len(),
             tick: app.tick,
         };
-        *app.sidebar_hits.borrow_mut() = crate::sidebar::draw(f, side, &view);
-        app.sidebar_area.set(side);
+        crate::sidebar::draw(f, side, &view);
         main
     } else {
-        app.sidebar_area.set(Rect::default());
         rest
     };
     let listed = app.listed();

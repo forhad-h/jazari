@@ -493,11 +493,6 @@ impl ShareView {
         }
     }
 
-    /// True while the line is being edited.
-    pub fn editing(&self) -> bool {
-        matches!(self.phase, Phase::Editing { .. })
-    }
-
     pub fn on_key(&mut self, key: KeyEvent) -> Outcome {
         let code = key.code;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT);

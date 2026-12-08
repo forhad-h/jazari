@@ -725,10 +725,6 @@ impl App {
                     _ => Some(format!("The supervisor is already {}, or busy.", if on { "running" } else { "stopped" })),
                 }
             }
-            ("mouse.toggle", Some(_)) => {
-                self.switch_mouse(crate::settings::set_mouse_wheel);
-                None
-            }
             ("pin.toggle", Some(_)) => {
                 self.toggle_pin();
                 None

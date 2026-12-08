@@ -3,6 +3,19 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- The questions and approvals of jazari's workers dock over the input field: numbers pick, "Type something" answers
+- On a team row the box shows the team's task; on jazari build, the oldest waiting task
+- The header names a team's waiting task, such as `shop #9 (approval)`
+- jazari's replies show inside the selected row's conversation
+- `/connections` on jazari build shows what jazari is connected to
+- `pgup`/`pgdn` scroll a task's details on jazari build
+- The Build view's own command line, chat and letter keys are gone; the input field and `/discuss` do their work
+- A background shell leaves the working line when it ends, also without a notification
+- The working line no longer says "waiting for your prompt" while the session works
+- The dashboard no longer captures the mouse: a drag selects text, and the keyboard does the moving; `/mouse` is gone
+
 ## 1.2.3 - 2026-12-08
 
 - Type `/` for a menu of the selected row's commands, as in Claude Code: it filters as you type, tab completes, enter runs

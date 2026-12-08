@@ -8,8 +8,6 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use std::cell::Cell;
 use std::time::Instant;
 
-/// The rows that one turn of the mouse wheel scrolls.
-const WHEEL: i32 = 3;
 /// The most exchanges that a help question carries to the model.
 const HISTORY: usize = 6;
 
@@ -74,10 +72,6 @@ impl HelpView {
     /// The line over the transcript when it is scrolled up.
     pub fn status(&self) -> Option<(String, bool)> {
         self.scroll.is_some_and(|s| s < self.last_row.get()).then(|| ("You scrolled up. ↓ goes back to the newest reply.".to_string(), false))
-    }
-
-    pub fn on_wheel(&mut self, down: bool) {
-        self.scroll_by(if down { WHEEL } else { -WHEEL });
     }
 
     pub(crate) fn scroll_by(&mut self, d: i32) {

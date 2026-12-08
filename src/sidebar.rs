@@ -96,8 +96,8 @@ pub struct View<'a> {
     pub tick: u64,
 }
 
-/// Draws the sidebar and returns the screen row of each entry, for mouse clicks.
-pub fn draw(f: &mut Frame, area: Rect, v: &View) -> Vec<(u16, Entry)> {
+/// Draws the sidebar.
+pub fn draw(f: &mut Frame, area: Rect, v: &View) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -138,10 +138,6 @@ pub fn draw(f: &mut Frame, area: Rect, v: &View) -> Vec<(u16, Entry)> {
     let at = hits.iter().position(|(_, e)| e == v.current).map_or(0, |i| hits[i].0 - inner.y);
     let skip = at.saturating_sub(inner.height.saturating_sub(1));
     f.render_widget(Paragraph::new(lines).scroll((skip, 0)), inner);
-    hits.into_iter()
-        .filter(|(y, _)| *y >= inner.y + skip && *y < inner.y + skip + inner.height)
-        .map(|(y, e)| (y - skip, e))
-        .collect()
 }
 
 fn rule(width: usize) -> Line<'static> {

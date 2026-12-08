@@ -108,7 +108,11 @@ last reply, copy and stop are `/` commands: `/reply`, `/copy` and `/stop`.
 
 The sidebar on the left lists jazari watch, your sessions, then jazari build and its products.
 The right pane shows the conversation of the selected row. When something waits for your answer,
-the frame and the terminal turn amber. See [The sidebar](docs/watch.md#the-sidebar).
+the frame and the terminal turn amber. The question docks over the input field, and number keys
+pick an option. This works for your sessions and for the tasks of jazari's workers. See
+[The sidebar](docs/watch.md#the-sidebar).
+
+The mouse only selects and copies text. The keyboard does all the moving around.
 
 On a session's screen, text goes to that session: `yes`, `always` or `no` answers its waiting
 prompt, and other text is a message. Text that starts with `:` goes to jazari. The full key list

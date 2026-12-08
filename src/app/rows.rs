@@ -1,5 +1,5 @@
 //! The sidebar's side of the dashboard: which row is selected, the view that belongs to it, and
-//! the keys and clicks that move between rows.
+//! the keys that move between rows.
 //!
 //! Each row has one base view, its conversation:
 //! - jazari watch: jazari's chat;
@@ -14,8 +14,6 @@ use crate::model::{Group, Status};
 use crate::sidebar::{self, Entry, Row};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-/// The rows that the mouse wheel and `pgup`/`pgdn` move a conversation by.
-const WHEEL_STEP: i32 = 3;
 const PAGE_STEP: i32 = 10;
 
 impl App {
@@ -121,24 +119,8 @@ impl App {
             self.scroll_session(delta);
             return true;
         }
-        false
-    }
-
-    /// The wheel over the conversation scrolls it. True when it did.
-    pub(crate) fn wheel_conversation(&mut self, down: bool) -> bool {
-        self.at_base() && self.scroll_conversation(if down { WHEEL_STEP } else { -WHEEL_STEP })
-    }
-
-    /// A click of the left mouse button: on a sidebar line, it selects that line.
-    pub(crate) fn on_click(&mut self, column: u16, row: u16) {
-        let area = self.sidebar_area.get();
-        if area.width == 0 || column < area.x || column >= area.x + area.width {
-            return;
-        }
-        let hit = self.sidebar_hits.borrow().iter().find(|(y, _)| *y == row).map(|(_, e)| e.clone());
-        if let Some(entry) = hit {
-            self.select_entry(entry);
-        }
+        // On jazari build, pgup/pgdn scroll a task's open details.
+        self.view == View::Build && self.build.as_mut().is_some_and(|b| b.scroll_details(delta))
     }
 
     /// Docks the selected session's waiting prompt over the input field, as Claude Code shows its
@@ -320,17 +302,6 @@ mod tests {
         assert!(app.nav_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)));
         assert!(!app.sidebar_open);
         assert!(!app.nav_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)), "a plain arrow is for the field");
-    }
-
-    #[test]
-    fn a_click_on_a_sidebar_line_selects_it() {
-        let mut app = app_with(&[session("a", Origin::You, Status::Idle)]);
-        app.sidebar_area.set(ratatui::layout::Rect::new(0, 1, 30, 20));
-        *app.sidebar_hits.borrow_mut() = vec![(2, Entry::Watch), (4, Entry::Session("a".into()))];
-        app.on_click(5, 4);
-        assert_eq!((app.row, app.selected.as_deref()), (Row::Session, Some("a")));
-        app.on_click(50, 2);
-        assert_eq!(app.row, Row::Session, "a click outside the sidebar changes nothing");
     }
 
     #[test]

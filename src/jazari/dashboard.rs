@@ -160,11 +160,6 @@ pub enum Action {
     Pick { task: i64, label: String },
     Approve { task: i64 },
     Deny { task: i64 },
-    /// Confirms a high-risk request from a session, and runs its command: with the code from the
-    /// authenticator app, or with Touch ID when `code` is None.
-    ConfirmRequest { id: i64, code: Option<String> },
-    /// Refuses a request from a session. It only stops something, so it needs no check.
-    RefuseRequest { id: i64 },
 }
 
 impl Action {
@@ -187,9 +182,6 @@ impl Action {
             Action::Answer { task, text } => (task, text.as_str()),
             Action::Pick { task, label } => (task, label.as_str()),
             Action::Approve { task } | Action::Deny { task } => (task, ""),
-            Action::ConfirmRequest { id, .. } | Action::RefuseRequest { id } => {
-                return crate::act::Action::new(crate::act::Kind::Answer, format!("session request M{id}"));
-            }
         };
         crate::act::Action::new(crate::act::Kind::Answer, format!("build task #{task}")).detail(said)
     }
@@ -201,8 +193,6 @@ impl Action {
             Action::Answer { task, .. } | Action::Pick { task, .. } => format!("answer build task #{task}"),
             Action::Approve { task } => format!("approve the request of build task #{task}"),
             Action::Deny { task } => format!("deny the request of build task #{task}"),
-            Action::ConfirmRequest { id, .. } => format!("confirm the request M{id} from a session"),
-            Action::RefuseRequest { id } => format!("refuse the request M{id} from a session"),
         }
     }
 }
@@ -313,19 +303,6 @@ impl Db {
         let s = &self.store;
         let task = match a {
             Action::Answer { task, .. } | Action::Pick { task, .. } | Action::Approve { task } | Action::Deny { task } => *task,
-            // The gate in `crate::instruct` checks Touch ID or the code for these itself.
-            Action::ConfirmRequest { id, code } => {
-                let env = crate::instruct::Env::real();
-                let step = match code {
-                    Some(c) => super::session_cli::Step::Code(c),
-                    None => super::session_cli::Step::Presence(&env),
-                };
-                return super::session_cli::confirm_and_run(s, *id, step, crate::now())?.map_err(|e| anyhow::anyhow!(e));
-            }
-            Action::RefuseRequest { id } => {
-                crate::instruct::refuse_request(s, *id, crate::now())?.map_err(|e| anyhow::anyhow!(e))?;
-                return Ok(format!("Refused M{id}. Nothing changed."));
-            }
         };
         // A task answered meanwhile in another place (Telegram, the shell) says so and changes
         // nothing.
@@ -342,7 +319,6 @@ impl Db {
             }
             Action::Approve { task } => super::decide(s, *task, true),
             Action::Deny { task } => super::decide(s, *task, false),
-            Action::ConfirmRequest { .. } | Action::RefuseRequest { .. } => unreachable!("handled above"),
         }
     }
 }
@@ -493,7 +469,7 @@ mod tests {
     }
 
     #[test]
-    fn the_snapshot_holds_the_requests_from_sessions_and_n_refuses_one() {
+    fn the_snapshot_holds_the_requests_from_sessions() {
         use super::super::ledger::{self, SessionIncoming};
         let d = db();
         let now = crate::now();
@@ -506,9 +482,6 @@ mod tests {
         assert_eq!(s.sessions.halted[0].0, "task:9");
         assert_eq!(s.sessions.phone.as_ref().map(|p| p.away_until), Some(None));
         assert_eq!(d.gate(now).unwrap().1, 1, "the header counts the waiting request");
-        assert!(d.run(&Action::RefuseRequest { id }, &yes).unwrap().contains(&format!("Refused M{id}")));
-        assert!(ledger::waiting_confirms(&d.store, None, now).unwrap().is_empty());
-        assert!(d.run(&Action::RefuseRequest { id }, &yes).is_err(), "it waits no more");
     }
 
     #[test]

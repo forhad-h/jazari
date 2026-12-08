@@ -113,7 +113,7 @@ impl App {
                 self.session_scroll = None;
             }
             Card::System => {
-                let d = crate::cards::Dashboard { alerts_on: self.alerts_on, attention: self.attention, mouse_wheel: self.mouse_wheel };
+                let d = crate::cards::Dashboard { alerts_on: self.alerts_on, attention: self.attention };
                 let card = crate::cards::system(self.system.as_ref(), self.rate_limits(), &d);
                 self.chat_card(&card);
             }

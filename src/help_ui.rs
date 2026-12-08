@@ -10,7 +10,7 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 
-// The same colors as `ui.rs` and `chat_ui.rs`.
+// The same colors as `ui.rs`.
 const ACCENT: Color = Color::Cyan;
 const MUTED: Color = Color::Indexed(247);
 const FRAME: Style = Style::new().fg(Color::Indexed(240));
