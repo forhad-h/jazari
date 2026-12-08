@@ -186,6 +186,13 @@ pub struct Question {
     pub choices: Vec<Choice>,
     /// The label of the recommended choice and why.
     pub recommend: Option<(String, String)>,
+    /// The other work that the task waits for, when it waits for that work and not for the
+    /// founder: "M1 tasks 3, 5 and 7 are not on main yet".
+    pub waits_for: Option<String>,
+    /// The file of the product's repo that holds questions for the founder.
+    pub file: Option<String>,
+    /// The questions of that file, in order: the text of `Q1`, `Q2` and so on.
+    pub questions: Vec<String>,
 }
 
 impl Question {
@@ -198,7 +205,39 @@ impl Question {
             let first = choices.remove(i);
             choices.insert(0, first);
         }
-        Question { decision: ask.question.clone(), why: flat(&ask.why), failed: Vec::new(), choices, recommend: ask.recommend.clone() }
+        Question { decision: ask.question.clone(), why: flat(&ask.why), choices, recommend: ask.recommend.clone(), ..Default::default() }
+    }
+
+    /// A stored question read back. The reason of the recommendation is not stored, so it is
+    /// empty here.
+    pub fn parse(stored: &str) -> Question {
+        let s = parse(stored);
+        Question {
+            decision: s.decision,
+            why: s.why.unwrap_or_default(),
+            failed: s.failed,
+            choices: s.options.into_iter().map(|(label, effect)| Choice { label, effect }).collect(),
+            recommend: s.recommended.map(|r| (r, String::new())),
+            waits_for: s.waits_for,
+            file: s.file,
+            questions: s.questions,
+        }
+    }
+
+    /// Moves the choice with this label to the front and recommends it. False when no choice has
+    /// the label.
+    pub fn recommend_first(&mut self, label: &str, because: &str) -> bool {
+        let Some(i) = self.choices.iter().position(|c| c.label == label) else { return false };
+        let first = self.choices.remove(i);
+        self.choices.insert(0, first);
+        self.recommend = Some((label.to_string(), because.to_string()));
+        true
+    }
+
+    /// Adds a choice in front and recommends it.
+    pub fn recommend_new(&mut self, label: &str, effect: &str, because: &str) {
+        self.choices.insert(0, Choice { label: label.into(), effect: effect.into() });
+        self.recommend = Some((label.to_string(), because.to_string()));
     }
 
     /// The question as stored with the task. A reply such as "option 2" is read from it later.
@@ -206,6 +245,15 @@ impl Question {
         let mut q = self.decision.clone();
         if !self.why.trim().is_empty() {
             q += &format!("\nWhy: {}", flat(&self.why));
+        }
+        if let Some(w) = self.waits_for.as_deref().filter(|w| !w.trim().is_empty()) {
+            q += &format!("\nWaits for: {}", flat(w));
+        }
+        if let Some(f) = self.file.as_deref().filter(|f| !f.trim().is_empty()) {
+            q += &format!("\nFile: {}", flat(f));
+        }
+        for (i, text) in self.questions.iter().enumerate() {
+            q += &format!("\nQ{}. {}", i + 1, flat(text));
         }
         if !self.failed.is_empty() {
             q += "\nFailed:";
@@ -229,6 +277,12 @@ impl Question {
         }
         if !self.why.trim().is_empty() {
             lead.push(format!("Why: {}", flat(&self.why)));
+        }
+        if let Some(w) = self.waits_for.as_deref().filter(|w| !w.trim().is_empty()) {
+            lead.push(format!("Waits for: {}", flat(w)));
+        }
+        if !self.questions.is_empty() {
+            lead.push(format!("Questions:\n{}", self.questions.iter().enumerate().map(|(i, q)| format!("Q{}. {}", i + 1, flat(q))).collect::<Vec<_>>().join("\n")));
         }
         if !self.failed.is_empty() {
             lead.push(format!("What failed:\n{}", self.failed.iter().map(|l| format!("- {}", flat(l))).collect::<Vec<_>>().join("\n")));
@@ -269,6 +323,7 @@ pub fn fix_question(id: i64, tries: i64, findings: &str, hosts: &[String]) -> Qu
                 try_again,
             ],
             recommend: Some((format!("Allow `{host}`"), "The same work fails again until the host is allowed.".into())),
+            ..Default::default()
         },
         None => Question {
             decision,
@@ -276,6 +331,7 @@ pub fn fix_question(id: i64, tries: i64, findings: &str, hosts: &[String]) -> Qu
             failed: failing_lines(findings),
             choices: vec![try_again],
             recommend: Some(("Try again".into(), "A hint helps the team more than a plain retry.".into())),
+            ..Default::default()
         },
     }
 }
@@ -289,6 +345,16 @@ pub struct Shown {
     /// Each option's label and what it does.
     pub options: Vec<(String, String)>,
     pub recommended: Option<String>,
+    pub waits_for: Option<String>,
+    pub file: Option<String>,
+    pub questions: Vec<String>,
+}
+
+/// The text of a stored line `Q3. Which provider?`.
+fn file_question(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix('Q')?;
+    let digits = rest.chars().take_while(char::is_ascii_digit).count();
+    (digits > 0).then(|| rest[digits..].strip_prefix(". ")).flatten()
 }
 
 /// Splits a stored question. An older question with only text shows as the decision.
@@ -304,6 +370,14 @@ pub fn parse(stored: &str) -> Shown {
         } else if let Some(rest) = t.strip_prefix("Why: ").filter(|_| s.options.is_empty() && s.why.is_none()) {
             s.why = Some(rest.trim().to_string());
             in_failed = false;
+        } else if let Some(rest) = t.strip_prefix("Waits for: ").filter(|_| s.options.is_empty() && s.waits_for.is_none()) {
+            s.waits_for = Some(rest.trim().to_string());
+            in_failed = false;
+        } else if let Some(rest) = t.strip_prefix("File: ").filter(|_| s.options.is_empty() && s.file.is_none()) {
+            s.file = Some(rest.trim().to_string());
+            in_failed = false;
+        } else if let Some(rest) = file_question(t).filter(|_| s.options.is_empty() && !in_failed) {
+            s.questions.push(rest.trim().to_string());
         } else if t == "Failed:" && s.options.is_empty() {
             in_failed = true;
         } else if let Some(rest) = t.strip_prefix("- ").filter(|_| in_failed) {
@@ -351,6 +425,256 @@ impl Approval {
         let lead = if self.why.is_empty() { self.effect.clone() } else { format!("Why: {}\n\n{}", self.why, self.effect) };
         Card::new("🔐", cut(&self.decision, TITLE), lead).task(task).question(stored.to_string()).actions(vec![("✅ Approve".into(), format!("/approve {task}")), ("❌ Deny".into(), format!("/deny {task}"))])
     }
+}
+
+/// What a blocked task waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A question: options with what each one does, and free text.
+    Question,
+    /// A deploy, a spend or a contact to approve or deny.
+    Approval,
+    /// Answers to the numbered questions (`Q1`, `Q2` …) in a file of the product's repo.
+    FounderFile,
+    /// Other work that is not on main yet. Nothing for the founder to decide.
+    Dependency,
+}
+
+/// A blocked task's wait, as the dashboard and Telegram show it. It is read from the stored
+/// question or approval, so every place shows the same question, cause and options.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Wait {
+    pub kind: Kind,
+    /// The question, its cause, its options (the recommended one first) and, for a founder file,
+    /// its questions. For an approval, the options are Approve and Deny.
+    pub q: Question,
+    /// One line for lists and rows: `asks: How should the team go on? …`, `waits for your
+    /// approval: deploy: v1`, `waiting for #12`.
+    pub line: String,
+}
+
+/// What the founder's choice of Approve and Deny does.
+pub const APPROVE_EFFECT: &str = "The team goes on and does it.";
+pub const DENY_EFFECT: &str = "The team does not do it.";
+
+impl Wait {
+    /// The wait of task `id`, from its stored question or approval and its summary. None when the
+    /// task waits for neither. An older question is read as well as it can be:
+    /// - a report with no options that names work not on main yet is a dependency;
+    /// - a text that names a questions file (`team/FOUNDER-QUESTIONS.md`) is a founder file;
+    /// - any other report with no options becomes "How should the team go on?", with the report
+    ///   as its cause.
+    pub fn of(id: i64, question: Option<&str>, approval: Option<&str>, summary: &str) -> Option<Wait> {
+        if let Some(a) = approval {
+            let ap = self::approval(a, summary);
+            let choices = vec![Choice { label: "Approve".into(), effect: APPROVE_EFFECT.into() }, Choice { label: "Deny".into(), effect: DENY_EFFECT.into() }];
+            let q = Question { decision: ap.decision, why: ap.why, choices, ..Default::default() };
+            let line = format!("waits for your approval: {}", flat(a.lines().next().unwrap_or_default()));
+            return Some(Wait { kind: Kind::Approval, q, line });
+        }
+        let mut q = Question::parse(question?);
+        if q.waits_for.is_some() {
+            return Some(Wait::dependency(id, q));
+        }
+        if q.file.is_some() || !q.questions.is_empty() {
+            return Some(Wait::founder_file(q));
+        }
+        if q.choices.is_empty() && !q.decision.trim_end().ends_with('?') {
+            let report = [q.decision.as_str(), q.why.as_str()].iter().filter(|t| !t.trim().is_empty()).copied().collect::<Vec<_>>().join(" ");
+            if let Some(file) = founder_file(&report) {
+                q.decision = format!("Task #{id} needs your answers to the questions in {file}.");
+                q.why = cut(&flat(&report), 300);
+                q.file = Some(file);
+                return Some(Wait::founder_file(q));
+            }
+            if let Some(what) = dependency(&report) {
+                q.decision = format!("Task #{id} waits for other work: {what}.");
+                q.why = cut(&flat(&report), 300);
+                q.waits_for = Some(what);
+                return Some(Wait::dependency(id, q));
+            }
+            q.why = cut(&format!("The worker said: {}", flat(&report)), 300);
+            q.decision = "The worker asked no clear question. How should the team go on?".into();
+        }
+        let line = format!("asks: {}", headline(&q.decision, id));
+        Some(Wait { kind: Kind::Question, q, line })
+    }
+
+    fn dependency(id: i64, q: Question) -> Wait {
+        let what = q.waits_for.clone().unwrap_or_default();
+        let refs: Vec<String> = task_refs(&format!("{what} {}", q.why)).into_iter().filter(|n| *n != id).map(|n| format!("#{n}")).collect();
+        let line = if refs.is_empty() { format!("waiting for other work: {what}") } else { format!("waiting for {}", refs.join(", ")) };
+        Wait { kind: Kind::Dependency, q, line }
+    }
+
+    fn founder_file(q: Question) -> Wait {
+        let file = q.file.clone().unwrap_or_else(|| "a file of the repo".into());
+        let line = match (q.questions.len(), highest_q(&format!("{} {}", q.decision, q.why))) {
+            (0, Some(n)) if n > 1 => format!("asks you to answer Q1–Q{n} in {file}"),
+            (0, _) => format!("asks you to answer the questions in {file}"),
+            (1, _) => format!("asks you to answer 1 question in {file}"),
+            (n, _) => format!("asks you to answer {n} questions in {file}"),
+        };
+        Wait { kind: Kind::FounderFile, q, line }
+    }
+
+    /// Whether the founder must answer or decide. A task that waits for other work needs nothing
+    /// from the founder: it is not counted, gets no question box and no Telegram message.
+    pub fn needs_founder(&self) -> bool {
+        self.kind != Kind::Dependency
+    }
+}
+
+/// The decision with its question first, for a line that may be cut: "Task #275 failed 3 times.
+/// How should the team go on?" becomes "How should the team go on? It failed 3 times."
+pub fn headline(decision: &str, id: i64) -> String {
+    let text = flat(decision);
+    let mut sentences: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        current.push(c);
+        if matches!(c, '.' | '?' | '!') && chars.peek().is_none_or(|n| *n == ' ') {
+            sentences.push(current.trim().to_string());
+            current.clear();
+        }
+    }
+    if !current.trim().is_empty() {
+        sentences.push(current.trim().to_string());
+    }
+    let (asks, said): (Vec<String>, Vec<String>) = sentences.into_iter().partition(|s| s.ends_with('?'));
+    let said: Vec<String> = said
+        .into_iter()
+        .map(|s| match (s.strip_prefix(&format!("Task #{id}: ")), s.strip_prefix(&format!("Task #{id} "))) {
+            (Some(rest), _) => capital(rest),
+            (None, Some(rest)) => format!("It {rest}"),
+            (None, None) => s,
+        })
+        .collect();
+    asks.into_iter().chain(said).collect::<Vec<_>>().join(" ")
+}
+
+fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+/// The task numbers that a text names as `#12`.
+fn task_refs(text: &str) -> Vec<i64> {
+    let mut out = Vec::new();
+    for part in text.split('#').skip(1) {
+        let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
+        if let Ok(n) = digits.parse::<i64>()
+            && !out.contains(&n)
+        {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// The highest `Qn` that a text names, such as 5 in "answers to Q1-Q5".
+fn highest_q(text: &str) -> Option<usize> {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter_map(|w| w.strip_prefix('Q').and_then(|n| n.parse::<usize>().ok()))
+        .max()
+}
+
+/// The words that say that a task waits for other work to reach main.
+const WAITS_FOR_WORK: &[&str] = &[
+    "not on main",
+    "isn't on main",
+    "aren't on main",
+    "not in main",
+    "not merged",
+    "isn't merged",
+    "aren't merged",
+    "not landed",
+    "hasn't landed",
+    "haven't landed",
+    "depends on #",
+    "depends on task",
+    "blocked by #",
+    "blocked by task",
+    "blocked on #",
+    "blocked on task",
+    "waiting for #",
+    "waiting for task",
+    "waits for #",
+    "waits for task",
+    "wait for #",
+    "wait for task",
+    "until #",
+    "until task",
+];
+
+/// What a report says the task waits for, when it waits for other work that is not on main yet:
+/// "I made no changes, because M1 tasks 3, 5 and 7 are not on main yet." gives "M1 tasks 3, 5 and
+/// 7 are not on main yet". A question is never a dependency.
+pub fn dependency(report: &str) -> Option<String> {
+    let text = flat(report);
+    if text.ends_with('?') {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    let at = WAITS_FOR_WORK.iter().filter_map(|w| lower.find(w)).min()?;
+    let start = text[..at].rfind(['.', '!', '?', ';']).map_or(0, |i| i + 1);
+    let end = text[at..].find(['.', '!', '?', ';']).map_or(text.len(), |i| at + i);
+    let mut sentence = text[start..end].trim();
+    if let Some(i) = sentence.to_ascii_lowercase().find("because ") {
+        sentence = &sentence[i + "because ".len()..];
+    }
+    Some(cut(sentence.trim().trim_end_matches(','), 120)).filter(|s| !s.is_empty())
+}
+
+/// The questions file that a text names, such as `team/FOUNDER-QUESTIONS.md`: a Markdown file
+/// whose name has "question" in it, or any Markdown file when the text names `Q1`.
+pub fn founder_file(text: &str) -> Option<String> {
+    let names_q1 = text.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "Q1");
+    text.split(|c: char| c.is_whitespace() || "`'\"()[],;".contains(c))
+        .map(|w| w.trim_end_matches(['.', ':']))
+        .find(|w| {
+            let lower = w.to_ascii_lowercase();
+            lower.len() > 3 && lower.ends_with(".md") && (lower.contains("question") || names_q1) && !lower.contains("://")
+        })
+        .map(str::to_string)
+}
+
+/// The most questions of a founder file that a question shows.
+pub const MAX_FILE_QUESTIONS: usize = 9;
+
+/// The numbered questions of a questions file, in order: a line that starts with `Q1`, `Q2` …
+/// after any Markdown marks, such as `## Q1. Which provider?`, `- **Q2:** Price?` or `Q3) Logo`.
+/// A heading with only the number takes the next line with text. Each number counts once.
+pub fn file_questions(markdown: &str) -> Vec<String> {
+    let mut out: Vec<(usize, String)> = Vec::new();
+    let mut open: Option<usize> = None;
+    for raw in markdown.lines() {
+        let line = raw.trim().trim_start_matches(['#', '-', '*', '>', ' ']).trim_start_matches("**").trim();
+        let n_digits = line.strip_prefix('Q').map_or(0, |r| r.chars().take_while(char::is_ascii_digit).count());
+        if n_digits > 0 {
+            let n: usize = line[1..1 + n_digits].parse().unwrap_or(0);
+            let rest = line[1 + n_digits..].trim_start_matches(['*', '.', ':', ')', '-', '–', '—', ' ']).trim().trim_end_matches("**").trim();
+            if out.iter().any(|(m, _)| *m == n) {
+                open = None;
+                continue;
+            }
+            if rest.is_empty() {
+                open = Some(n);
+            } else {
+                out.push((n, cut(&flat(rest), 240)));
+                open = None;
+            }
+        } else if let Some(n) = open.filter(|_| !line.is_empty()) {
+            out.push((n, cut(&flat(line), 240)));
+            open = None;
+        }
+        if out.len() == MAX_FILE_QUESTIONS {
+            break;
+        }
+    }
+    out.sort_by_key(|(n, _)| *n);
+    out.into_iter().map(|(_, q)| q).collect()
 }
 
 #[cfg(test)]
@@ -516,7 +840,7 @@ mod tests {
         let text = card.text();
         assert!(text.starts_with("❓ Task #119 keeps failing its checks (4 tries). How should the team go on?\nWhy: The team could not fix it in 4 tries."), "{text}");
         assert!(text.contains("What failed:\n- not ok 9 - the egress list has the k6 hosts"), "{text}");
-        assert!(text.contains("Options:\n  1. Try again: ") && text.contains("Recommended: 1. Try again"), "{text}");
+        assert!(text.contains("Options:\n  1. Try again (recommended): ") && text.contains("Why recommended: A hint helps"), "{text}");
         assert!(text.contains("Reply: tap a button, or /answer 119 <hint>"), "{text}");
         assert!(!text.contains("duration_ms") && !text.contains("Subtest") && !text.contains("```"), "{text}");
         assert!(text.lines().count() <= 16, "{text}");
@@ -541,5 +865,76 @@ mod tests {
         assert_eq!(card.buttons().iter().map(|b| b.1.as_str()).collect::<Vec<_>>(), ["/approve 7", "/deny 7", "/discuss #7"]);
         assert_eq!(approval("something odd", "").decision, "The team asks for your approval: something odd. Approve it?");
         assert!(approval("spend: 20 USD", "").why.is_empty());
+    }
+
+    #[test]
+    fn every_part_of_a_question_is_stored_and_read_back_the_same() {
+        let q = Question {
+            decision: "Task #87 needs your answers to 2 questions in team/FOUNDER-QUESTIONS.md.".into(),
+            why: "The plan has open points.".into(),
+            file: Some("team/FOUNDER-QUESTIONS.md".into()),
+            questions: vec!["Which payment provider?".into(), "Which countries first?".into()],
+            ..Default::default()
+        };
+        assert_eq!(Question::parse(&q.stored()), q);
+        let dep = Question { decision: "Task #9 waits for other work: #4 is not merged.".into(), waits_for: Some("#4 is not merged".into()), choices: vec![Choice { label: "Try again".into(), effect: "now".into() }], ..Default::default() };
+        assert_eq!(Question::parse(&dep.stored()), dep);
+        let mut asked = fix_question(7, 3, "not ok 1 - login", &["dl.k6.io".to_string()]);
+        let read = Question::parse(&asked.stored());
+        asked.recommend = asked.recommend.map(|(l, _)| (l, String::new()));
+        assert_eq!(read, asked, "only the reason of the recommendation is not stored");
+    }
+
+    #[test]
+    fn a_report_that_waits_for_work_not_on_main_is_a_dependency_with_no_question() {
+        let report = "I made no changes, because M1 tasks 3, 5 and 7 are not on main yet. The branch is clean.";
+        assert_eq!(dependency(report).as_deref(), Some("M1 tasks 3, 5 and 7 are not on main yet"));
+        let w = Wait::of(259, Some(report), None, "").unwrap();
+        assert_eq!(w.kind, Kind::Dependency);
+        assert!(!w.needs_founder());
+        assert_eq!(w.line, "waiting for other work: M1 tasks 3, 5 and 7 are not on main yet");
+        assert_eq!(Wait::of(12, Some("Blocked by #9: the API client is not merged."), None, "").unwrap().line, "waiting for #9");
+        // A question, or a question with options, is never a dependency.
+        assert_eq!(dependency("Should I wait until #9 is merged?"), None);
+        assert_eq!(Wait::of(3, Some("Wait for #9?\n1. Wait: later\n2. Stub it: now"), None, "").unwrap().kind, Kind::Question);
+        assert_eq!(dependency("The login test fails."), None);
+    }
+
+    #[test]
+    fn a_report_that_names_a_questions_file_asks_the_founder_to_answer_it() {
+        let w = Wait::of(87, Some("Waiting for the founder's answers to Q1-Q5 in `team/FOUNDER-QUESTIONS.md`."), None, "").unwrap();
+        assert_eq!((w.kind, w.needs_founder()), (Kind::FounderFile, true));
+        assert_eq!(w.line, "asks you to answer Q1–Q5 in team/FOUNDER-QUESTIONS.md");
+        assert_eq!(w.q.decision, "Task #87 needs your answers to the questions in team/FOUNDER-QUESTIONS.md.");
+        let listed = Question { decision: "Task #87 needs your answers to 2 questions in team/FOUNDER-QUESTIONS.md.".into(), file: Some("team/FOUNDER-QUESTIONS.md".into()), questions: vec!["Price?".into(), "Logo?".into()], ..Default::default() };
+        let w = Wait::of(87, Some(&listed.stored()), None, "").unwrap();
+        assert_eq!((w.kind, w.line.as_str(), w.q.questions.len()), (Kind::FounderFile, "asks you to answer 2 questions in team/FOUNDER-QUESTIONS.md", 2));
+        let text = listed.card("📝", 87, "Task #87: Plan", "/answer 87 Q1: <answer>".into()).text();
+        assert!(text.contains("Questions:\nQ1. Price?\nQ2. Logo?") && text.contains("reply to this message with plain text"), "{text}");
+        assert_eq!(founder_file("see docs/README.md"), None, "a Markdown file is a questions file only by its name or with Q1");
+        assert_eq!(founder_file("answer Q1 and Q2 in notes/open.md.").as_deref(), Some("notes/open.md"));
+    }
+
+    #[test]
+    fn the_questions_of_a_founder_file_are_read_from_its_markdown() {
+        let md = "# Founder questions\n\n## Q1. Which payment provider?\nStripe or Paddle.\n\n- **Q2:** Which countries first?\nQ3) Do we need a logo?\n## Q4\n\nWhat is the launch date?\nQ2: repeated\n";
+        assert_eq!(file_questions(md), ["Which payment provider?", "Which countries first?", "Do we need a logo?", "What is the launch date?"]);
+        assert!(file_questions("no questions here").is_empty());
+        let many: String = (1..=12).map(|n| format!("Q{n}. question {n}\n")).collect();
+        assert_eq!(file_questions(&many).len(), MAX_FILE_QUESTIONS);
+    }
+
+    #[test]
+    fn a_line_puts_the_question_first_and_never_shows_a_bare_report() {
+        assert_eq!(headline("Task #275 failed 3 times in a row, and jazari stopped retrying it. How should the team go on?", 275), "How should the team go on? It failed 3 times in a row, and jazari stopped retrying it.");
+        assert_eq!(headline("Which SMS provider?", 4), "Which SMS provider?");
+        let w = Wait::of(259, Some("I made no changes and the build is green."), None, "").unwrap();
+        assert_eq!(w.kind, Kind::Question);
+        assert_eq!(w.line, "asks: How should the team go on? The worker asked no clear question.");
+        assert_eq!(w.q.why, "The worker said: I made no changes and the build is green.");
+        let a = Wait::of(9, None, Some("deploy: v1 to fly.io"), "Tests pass.").unwrap();
+        assert_eq!((a.kind, a.line.as_str()), (Kind::Approval, "waits for your approval: deploy: v1 to fly.io"));
+        assert_eq!(a.q.choices.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["Approve", "Deny"]);
+        assert!(Wait::of(1, None, None, "").is_none());
     }
 }

@@ -68,9 +68,23 @@ impl TaskRow {
         Ok(TaskRow { answered, ..TaskRow::of(t) })
     }
 
-    /// Whether the task waits for the founder: a question or an approval.
+    /// Whether the task is blocked with a question or an approval, so an answer can unblock it.
     pub fn waits(&self) -> bool {
         self.status == "blocked" && (self.question.is_some() || self.approval.is_some())
+    }
+
+    /// What the blocked task waits for, as the dashboard and Telegram show it.
+    pub fn wait(&self) -> Option<super::asks::Wait> {
+        if !self.waits() {
+            return None;
+        }
+        super::asks::Wait::of(self.id, self.question.as_deref(), self.approval.as_deref(), &self.summary)
+    }
+
+    /// Whether the task waits for the founder's answer or decision. A task that waits for other
+    /// work to reach main does not: it is not counted and gets no question box.
+    pub fn needs_founder(&self) -> bool {
+        self.wait().is_some_and(|w| w.needs_founder())
     }
 
     /// The labels of the options in the stored question (lines like `1. label: effect`), in order.
@@ -139,9 +153,10 @@ impl FromSessions {
 }
 
 impl Snapshot {
-    /// The tasks that wait for the founder, by task number (oldest first).
+    /// The tasks that wait for the founder, by task number (oldest first). A task that waits for
+    /// other work is not one of them.
     pub fn needs_you(&self) -> Vec<&TaskRow> {
-        let mut v: Vec<&TaskRow> = self.tasks.iter().filter(|t| t.waits()).collect();
+        let mut v: Vec<&TaskRow> = self.tasks.iter().filter(|t| t.needs_founder()).collect();
         v.sort_by_key(|t| t.id);
         v
     }
@@ -247,7 +262,7 @@ impl Db {
 
     /// How many tasks wait for the founder, for the count in the List view.
     pub fn waiting(&self) -> anyhow::Result<usize> {
-        Ok(self.store.tasks(None, 1000)?.into_iter().map(TaskRow::of).filter(TaskRow::waits).count())
+        Ok(self.store.tasks(None, 1000)?.into_iter().map(TaskRow::of).filter(TaskRow::needs_founder).count())
     }
 
     /// Telegram control, and how many requests from sessions wait for the founder, for the
@@ -459,13 +474,19 @@ mod tests {
         let d = db();
         let a = task(&d, "a");
         let b = task(&d, "b");
-        let _c = task(&d, "c");
+        let c = task(&d, "c");
         d.store.wait_for_founder(b, Some("Which?"), None, 0.0).unwrap();
         d.store.wait_for_founder(a, None, Some("deploy: to production"), 0.0).unwrap();
         let s = snapshot_with(&d.store, &one(limits::Caps::default()), 1000.0).unwrap();
         assert_eq!(s.needs_you().iter().map(|t| t.id).collect::<Vec<_>>(), vec![a, b]);
         assert_eq!(s.products, vec![ProductRow { name: "shop".into(), mode: "normal".into(), running: 0, blocked: 2, queued: 1 }]);
         assert_eq!(s.current.as_deref(), Some("shop"), "the only product is the current one");
+        // A task that waits for other work is blocked but asks the founder nothing.
+        d.store.wait_for_founder(c, Some("Task #3 waits for other work: #1 is not merged yet.\nWaits for: #1 is not merged yet\n1. Try again: now"), None, 0.0).unwrap();
+        let s = snapshot_with(&d.store, &one(limits::Caps::default()), 1000.0).unwrap();
+        assert_eq!(s.needs_you().iter().map(|t| t.id).collect::<Vec<_>>(), vec![a, b]);
+        assert_eq!(d.waiting().unwrap(), 2);
+        assert!(s.tasks.iter().any(|t| t.id == c && t.waits() && !t.needs_founder()), "it can still be answered");
     }
 
     #[test]

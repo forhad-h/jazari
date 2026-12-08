@@ -965,6 +965,7 @@ fn merge(d: &Deps, task: &Task, branch: &str, head: &str, title: &str) -> anyhow
             }
             let sha = d.repo.advance(&repo, &base, &staged)?;
             d.store.land_branch(branch)?;
+            wake_waiting(d, &task.product);
             (d.audit)("merge", json!({ "task": task.id, "branch": branch, "approved": head, "base": base, "commit": sha }));
             ci_cleanup(d, task, &repo, branch);
             note(&Card::new("🚀", format!("Merged: {title}"), format!("It is now on {base}.")).detail(format!("{branch} · {}", &sha[..sha.len().min(10)])));
@@ -1246,10 +1247,25 @@ impl crate::control::auto::Hands for Hands<'_, '_> {
 ///    (`control::diagnose`), within the chat's budget.
 fn help_stuck(d: &Deps, settings: &crate::control::ChatSettings) {
     use crate::control::{auto, diagnose};
+    let Ok(tasks) = d.store.tasks(None, 10_000) else { return };
+    // A diagnosis of a task that waits with a question joins that question, and the founder gets
+    // the question again with the cause and the recommended answer.
+    for t in tasks.iter().filter(|t| t.status == "blocked" && t.question.is_some()) {
+        match diagnose::fold(d.store, t, &stuck_state(t)) {
+            Ok(Some(q)) => {
+                (d.audit)("task.question_updated", json!({ "task": t.id, "recommended": q.recommend.as_ref().map(|r| r.0.clone()) }));
+                let card = q
+                    .card("🔎", t.id, &format!("Task #{}: {}", t.id, t.title), format!("tap a button, or /answer {} <your answer>", t.id))
+                    .detail("jazari looked into why the task is stuck. This replaces the earlier question about it.");
+                say(d, &card); // push: the question that waits for the founder now has its cause and a recommended answer
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("jazari: can't add the diagnosis of #{} to its question: {e:#}", t.id),
+        }
+    }
     if !settings.auto {
         return;
     }
-    let Ok(tasks) = d.store.tasks(None, 10_000) else { return };
     let now = (d.now)();
     let mut diagnose_now = Vec::new();
     // A task stopped for a conflicting branch already asks the founder with the full facts.
@@ -1815,6 +1831,7 @@ fn blocker_ask(id: i64, words: &str) -> asks::Question {
             choice("Smaller steps", "The team splits the task into smaller steps and does the first one now."),
         ],
         recommend: None,
+        ..Default::default()
     }
 }
 
@@ -1933,6 +1950,7 @@ fn conflict_question(task: &Task, s: &Stopped) -> asks::Question {
             choice(KEEP_BRANCH, format!("You merge {base} into {} and resolve the conflicts. jazari starts the task again when the branch no longer conflicts.", s.branch)),
         ],
         recommend: Some((START_AGAIN.into(), format!("{base} already changes the same files, so new work on top of {base} costs less than resolving the conflicts."))),
+        ..Default::default()
     }
 }
 
@@ -2507,8 +2525,18 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
                     summary: &o.summary,
                     answered: task.auto_answers,
                 });
-                let question = asks::Question::from_worker(&ask);
+                // A report with no question is read for what the task waits for.
+                let question = match &o.needs_founder {
+                    Some(a) => asks::Question::from_worker(a),
+                    None => report_question(d, task, branch, &o.summary),
+                };
                 s.wait_for_founder_on(task.id, Some(&question.stored()), None, ask.hard_line, now)?;
+                if let Some(what) = &question.waits_for {
+                    // No push and no question: nothing waits for the founder. The task runs again
+                    // after the next merge to main ([`wake_waiting`]).
+                    (d.audit)("task.waits_for", json!({ "task": task.id, "what": what }));
+                    return end(d, task, o, branch);
+                }
                 if let routine::Verdict::Answer(label) = &routine {
                     // No push: the founder sees it on the dashboard and can change it with /answer.
                     s.auto_answer(task.id, label, now)?;
@@ -2524,7 +2552,14 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
                 if let routine::Verdict::Founder(r) = &routine {
                     (d.audit)("task.ask_founder", json!({ "task": task.id, "why": r.text() }));
                 }
-                let mut card = question.card("❓", task.id, &format!("Task #{}: {}", task.id, task.title), if ask.options.is_empty() { format!("/answer {} <your answer>", task.id) } else { format!("tap a button, or /answer {} <your answer>", task.id) });
+                let (icon, reply) = if question.file.is_some() {
+                    ("📝", format!("/answer {} Q1: <answer> Q2: <answer> …", task.id))
+                } else if question.choices.is_empty() {
+                    ("❓", format!("/answer {} <your answer>", task.id))
+                } else {
+                    ("❓", format!("tap a button, or /answer {} <your answer>", task.id))
+                };
+                let mut card = question.card(icon, task.id, &format!("Task #{}: {}", task.id, task.title), reply);
                 if let Some(last) = answers.last() {
                     let text = crate::hook::truncate(last, 120);
                     card = card.detail(match &effect {
@@ -2590,6 +2625,69 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
     end(d, task, o, branch)
 }
 
+/// The question for a blocked run that reported a problem but asked nothing (no `needs_founder`):
+/// - the report names a questions file of the repo (`team/FOUNDER-QUESTIONS.md`): its numbered
+///   questions, read from the task's branch or else the base branch, to answer one by one;
+/// - the report says that other work is not on main yet: a wait for that work, which needs nothing
+///   from the founder;
+/// - else: how the team should go on, with "Explain the blocker" recommended.
+fn report_question(d: &Deps, task: &Task, branch: &str, report: &str) -> asks::Question {
+    let id = task.id;
+    let why = crate::hook::truncate(&report.split_whitespace().collect::<Vec<_>>().join(" "), 300);
+    let choice = |label: &str, effect: &str| super::card::Choice { label: label.into(), effect: effect.into() };
+    if let Some(file) = asks::founder_file(report) {
+        let repo = d.store.product(&task.product).ok().flatten().map(|p| PathBuf::from(p.repo));
+        let text = repo.and_then(|r| d.repo.show(&r, branch, &file).or_else(|| d.repo.default_branch(&r).ok().and_then(|b| d.repo.show(&r, &b, &file))));
+        let questions = text.map(|t| asks::file_questions(&t)).unwrap_or_default();
+        let decision = match questions.len() {
+            0 => format!("Task #{id} needs your answers to the questions in {file}."),
+            1 => format!("Task #{id} needs your answer to 1 question in {file}."),
+            n => format!("Task #{id} needs your answers to {n} questions in {file}."),
+        };
+        return asks::Question { decision, why, file: Some(file), questions, ..Default::default() };
+    }
+    if let Some(what) = asks::dependency(report) {
+        return asks::Question {
+            decision: format!("Task #{id} waits for other work: {what}."),
+            why,
+            choices: vec![choice("Try again", "The team runs the task again now. jazari also runs it again by itself after the next merge to main.")],
+            waits_for: Some(what),
+            ..Default::default()
+        };
+    }
+    asks::Question {
+        decision: format!("Task #{id} is blocked, and the worker asked no clear question. How should the team go on?"),
+        why: crate::hook::truncate(&format!("The worker said: {why}"), 300),
+        choices: vec![
+            choice(EXPLAIN, "The team changes no code. It finds what blocks the task and asks you one exact question."),
+            choice("Try again", "The team runs the task again as it is. To give it a hint, type the hint instead."),
+        ],
+        recommend: Some((EXPLAIN.into(), "The worker reported a problem but asked nothing, so the cause is not clear yet.".into())),
+        ..Default::default()
+    }
+}
+
+/// Main moved: each blocked task of the product that waits for other work runs again, because
+/// that work may be on main now. A task that still waits says so again after its run.
+fn wake_waiting(d: &Deps, product: &str) {
+    let now = (d.now)();
+    let Ok(tasks) = d.store.tasks(Some(product), 10_000) else { return };
+    for t in tasks.iter().filter(|t| t.status == "blocked" && t.approval.is_none()) {
+        let Some(w) = asks::Wait::of(t.id, t.question.as_deref(), None, &t.summary).filter(|w| w.kind == asks::Kind::Dependency) else { continue };
+        let what = w.q.waits_for.clone().unwrap_or_default();
+        let brief = format!("{}\n\nThis task waited for other work ({what}). Main moved since then, so check first whether that work is on main now.", t.brief);
+        let moved = d.store.conn().execute(
+            "UPDATE tasks SET status = 'queued', question = NULL, brief = ?2, summary = ?3, updated = ?4 WHERE id = ?1 AND status = 'blocked' AND question IS ?5",
+            rusqlite::params![t.id, brief.trim(), "Main moved, so it runs again.", now, t.question],
+        );
+        match moved {
+            Ok(1) => (d.audit)("task.woken", json!({ "task": t.id, "waited_for": what })),
+            Ok(_) => {}
+            Err(e) => eprintln!("[jazari] couldn't queue #{} again after main moved: {e}", t.id),
+        }
+    }
+}
+
 /// The question for a task that failed [`MAX_ATTEMPTS`] times: what happened, and three ways to
 /// go on. A run that ended without a clear error is often a one-off, so trying again comes first.
 /// Otherwise smaller steps come first, because the same work failed every time.
@@ -2615,6 +2713,7 @@ fn failed_ask(id: i64, attempts: i64, why: &str) -> asks::Question {
         failed: Vec::new(),
         choices: options,
         recommend: Some(recommend),
+        ..Default::default()
     };
     // Recommended first.
     if let Some(i) = q.recommend.as_ref().and_then(|(r, _)| q.choices.iter().position(|c| c.label == *r)) {
@@ -2756,6 +2855,7 @@ mod tests {
             "supervisor.rs: helper; each caller gives its reason",
             "supervisor.rs: a worker needs a host that only the founder can allow",
             "supervisor.rs: CI on GitHub can't run until the founder fixes gh, the remote or the workflow",
+            "supervisor.rs: the question that waits for the founder now has its cause and a recommended answer",
             "supervisor.rs: a product is on hold, and Docker or the repo may need the founder",
             "supervisor.rs: a task's branch conflicts with main, and only the founder can choose how to go on",
             "supervisor.rs: a task keeps failing, and the team needs the founder's guidance",
@@ -4449,6 +4549,46 @@ mod tests {
         w.tick();
         assert_eq!(w.store.task(id).unwrap().unwrap().status, "blocked");
         assert!(w.last().contains("Need Stripe API key."), "{}", w.last());
+        // The report is the reason of a real question with options, not the question itself.
+        let text = w.last();
+        assert!(text.starts_with(&format!("❓ Task #{id} is blocked, and the worker asked no clear question. How should the team go on?")), "{text}");
+        assert!(text.contains("Why: The worker said: Need Stripe API key.") && text.contains("1. Explain the blocker (recommended): ") && text.contains("2. Try again: "), "{text}");
+    }
+
+    #[test]
+    fn a_report_that_waits_for_other_work_asks_nothing_and_runs_again_after_the_next_merge() {
+        let w = World::new(vec![vec![result_line(json!({"status": "blocked", "summary": "I made no changes, because M1 tasks 3, 5 and 7 are not on main yet."}))]]);
+        let id = w.add("Load test");
+        w.tick();
+        let t = w.store.task(id).unwrap().unwrap();
+        assert_eq!(t.status, "blocked");
+        let question = t.question.clone().unwrap();
+        assert!(question.contains("\nWaits for: M1 tasks 3, 5 and 7 are not on main yet"), "{question}");
+        assert!(w.sent.borrow().is_empty(), "no push: nothing waits for the founder");
+        assert!(w.audit.borrow().contains(&"task.waits_for".to_string()));
+        let w8 = asks::Wait::of(id, t.question.as_deref(), None, &t.summary).unwrap();
+        assert!(!w8.needs_founder());
+        // Main moves: the task runs again, with a note in its brief.
+        w.with_deps(&w.runner, |d| wake_waiting(d, "shop"));
+        let t = w.store.task(id).unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.question), ("queued", None));
+        assert!(t.brief.contains("waited for other work (M1 tasks 3, 5 and 7 are not on main yet)"), "{}", t.brief);
+        assert!(w.audit.borrow().contains(&"task.woken".to_string()));
+    }
+
+    #[test]
+    fn a_report_that_names_a_questions_file_lists_its_questions() {
+        let w = World::new(vec![vec![result_line(json!({"status": "blocked", "summary": "I wrote the open points to team/FOUNDER-QUESTIONS.md. Waiting for the founder's answers to Q1-Q2."}))]]);
+        let id = w.add("Plan");
+        w.repo.shown.borrow_mut().insert(format!("jazari/task-{id}:team/FOUNDER-QUESTIONS.md"), "# Questions\n## Q1. Which payment provider?\n## Q2. Which countries first?\n".into());
+        w.tick();
+        let t = w.store.task(id).unwrap().unwrap();
+        let q = asks::Question::parse(t.question.as_deref().unwrap());
+        assert_eq!((q.file.as_deref(), q.questions.len()), (Some("team/FOUNDER-QUESTIONS.md"), 2));
+        assert_eq!(q.decision, format!("Task #{id} needs your answers to 2 questions in team/FOUNDER-QUESTIONS.md."));
+        let text = w.last();
+        assert!(text.starts_with("📝 ") && text.contains("Questions:\nQ1. Which payment provider?\nQ2. Which countries first?"), "{text}");
+        assert!(text.contains(&format!("/answer {id} Q1: <answer>")), "{text}");
     }
 
     #[test]
@@ -5055,6 +5195,21 @@ mod tests {
         let events: Vec<String> = b.store.conn().prepare("SELECT data FROM build_events WHERE kind = 'control.auto'").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
         assert!(events.iter().all(|e| e.contains("\"by\":\"event\"")), "{events:?}");
         assert!(diagnosed().is_empty(), "the fix helped, so no diagnosis runs");
+    }
+
+    #[test]
+    fn a_diagnosis_joins_the_waiting_question_and_the_founder_gets_it_again_even_with_the_chat_off() {
+        let b = stuck_task("fold", false);
+        let t = b.store.task(1).unwrap().unwrap();
+        let data = json!({"cause": ["Main's checks have a new lint stage."], "asks": [{"question": "Answer #1?", "action": "answer", "args": {"task": "1", "text": "Smaller steps: fix the lint stage first."}}]});
+        ledger::note_event(&b.store, notes::DIAGNOSIS, "1", &stuck_state(&t), Some("shop"), Some(1), "#1 blocked", data, 2.0).unwrap();
+        b.with(|d| help_stuck(d, &off()));
+        let now = b.store.task(1).unwrap().unwrap();
+        let q = asks::Question::parse(now.question.as_deref().unwrap());
+        assert_eq!((q.why.as_str(), q.choices[0].label.as_str(), q.recommend.map(|r| r.0)), ("Main's checks have a new lint stage.", "Smaller steps", Some("Smaller steps".into())));
+        assert_eq!(ledger::last_question(&b.store, 1).unwrap().map(|c| c.1), now.question, "the new card asks the new question");
+        b.with(|d| help_stuck(d, &off()));
+        assert_eq!(b.store.conn().query_row("SELECT COUNT(*) FROM cards WHERE task = 1", [], |r| r.get::<_, i64>(0)).unwrap(), 1, "one card for one diagnosis");
     }
 
     #[test]

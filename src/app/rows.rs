@@ -434,7 +434,7 @@ mod tests {
         assert_eq!(app.answer_view.as_ref().and_then(|v| v.task), Some(9), "the team's own task, not the oldest");
         assert!(app.waiting().names.contains(&"shop #9 (approval)".to_string()), "{:?}", app.waiting().names);
         let s = screen(&app, 110, 33);
-        assert!(s.contains("shop #9 asks for your approval") && !s.contains("Approve"), "no presence check here, so only deny:\n{s}");
+        assert!(s.contains("shop #9 asks for your approval") && !s.contains("1. Approve"), "no presence check here, so only deny:\n{s}");
         press(&mut app, KeyCode::Char('1'));
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![crate::jazari::dashboard::Action::Deny { task: 9 }]);
         app.answer_dismissed = None;

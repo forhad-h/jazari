@@ -47,29 +47,48 @@ pub fn mark_recommended(label: &str) -> (String, bool) {
     (label.to_string(), false)
 }
 
-/// The stored question of a worker's task as a question for the box. `options` are the labels that
-/// [`TaskRow::options`] reads; the recommended one gets Claude Code's `(Recommended)` ending.
-fn task_question(text: &str, options: &[String], recommended: Option<&str>) -> Question {
-    let mut question = Vec::new();
-    let mut descriptions = Vec::new();
-    for l in text.lines() {
-        let numbered = l.split_once(". ").filter(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
-        match numbered {
-            Some((_, rest)) => descriptions.push(rest.split_once(": ").map(|(_, d)| d.trim().to_string()).unwrap_or_default()),
-            None if l.starts_with("Recommended: ") => {}
-            None => question.push(l),
-        }
+/// The question of a worker's task as a question for the box: its options in the stored order
+/// (the recommended one first), the recommended one with Claude Code's `(Recommended)` ending,
+/// and what each one does as its description.
+fn task_question(q: &crate::jazari::asks::Question) -> Question {
+    let recommended = q.recommend.as_ref().map(|(r, _)| r.as_str());
+    let options = q.choices.iter().map(|c| if Some(c.label.as_str()) == recommended { format!("{} {RECOMMENDED}", c.label) } else { c.label.clone() }).collect();
+    let descriptions = q.choices.iter().map(|c| c.effect.clone()).collect();
+    Question { question: q.decision.trim().to_string(), options, multi: false, header: String::new(), descriptions, previews: Vec::new() }
+}
+
+/// The lines between a worker's question and its options: why it asks, and what failed.
+fn task_context(q: &crate::jazari::asks::Question) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !q.why.trim().is_empty() {
+        lines.push(format!("Why: {}", q.why.trim()));
     }
-    let options = options.iter().map(|o| if Some(o.as_str()) == recommended { format!("{o} {RECOMMENDED}") } else { o.clone() }).collect();
-    Question { question: question.join("\n").trim().to_string(), options, multi: false, header: String::new(), descriptions, previews: Vec::new() }
+    if !q.failed.is_empty() {
+        lines.push("What failed:".into());
+        lines.extend(q.failed.iter().take(3).map(|l| format!("- {l}")));
+    }
+    lines
+}
+
+/// The number of a founder file's question as the box asks it: 2 for `Q2. Price?`.
+fn file_question_number(question: &str) -> Option<usize> {
+    let rest = question.strip_prefix('Q')?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    rest[digits.len()..].starts_with(". ").then(|| digits.parse().ok()).flatten()
 }
 
 /// The Build view's write for an answer in a worker's box: an option is a pick, typed text is an
-/// answer, allow approves and deny denies.
+/// answer, allow approves and deny denies. The answers to a founder file's questions (`Q1. …`)
+/// go as one answer, a line for each: `Q1: Stripe`.
 pub fn task_action(task: i64, answer: Answer) -> Option<Action> {
     match answer {
         Answer::Allow | Answer::AlwaysAllow => Some(Action::Approve { task }),
         Answer::Deny => Some(Action::Deny { task }),
+        Answer::Choose { answers, .. } if answers.keys().any(|q| file_question_number(q).is_some()) => {
+            let mut lines: Vec<(usize, String)> = answers.into_iter().map(|(q, a)| (file_question_number(&q).unwrap_or(usize::MAX), a)).map(|(n, a)| (n, format!("Q{n}: {}", a.trim()))).collect();
+            lines.sort();
+            Some(Action::Answer { task, text: lines.into_iter().map(|(_, l)| l).collect::<Vec<_>>().join("\n") })
+        }
         Answer::Choose { answers, typed } => {
             let (q, text) = answers.into_iter().next()?;
             if typed.contains(&q) {
@@ -123,6 +142,8 @@ pub struct AnswerView {
     /// The build task whose question or approval this is, when it comes from one of jazari's
     /// workers and not from a session's hook.
     pub task: Option<i64>,
+    /// For a worker's task: the lines between the question and its options, such as why it asks.
+    context: Vec<String>,
 }
 
 /// What a key press did.
@@ -137,29 +158,47 @@ impl AnswerView {
     pub fn open(session: &str, name: String, req: Request, waiting: usize, can_allow: bool) -> AnswerView {
         let marked = req.questions.iter().map(|q| vec![false; q.options.len()]).collect();
         let cursor = vec![0; req.questions.len()];
-        AnswerView { session: session.to_string(), name, req, waiting, step: 0, cursor, chosen: BTreeMap::new(), typed: BTreeSet::new(), typing: None, marked, can_allow, task: None }
+        AnswerView { session: session.to_string(), name, req, waiting, step: 0, cursor, chosen: BTreeMap::new(), typed: BTreeSet::new(), typing: None, marked, can_allow, task: None, context: Vec::new() }
     }
 
-    /// The question or approval of a worker's task, for the docked box. A question becomes one
-    /// single-select question: the stored option lines (`1. label: effect`) are its options, the
-    /// `Recommended:` line marks one of them, and the rest of the text is the question. An
-    /// approval offers Approve, and Deny. `can_approve` says whether the presence check can run:
-    /// without it, only Deny is offered, as in the Build view.
+    /// The question or approval of a worker's task, for the docked box, read the same way as
+    /// Telegram reads it ([`crate::jazari::asks::Wait`]):
+    /// - a question: the question, then why it asks, then its options (the recommended one first
+    ///   and marked) with what each one does, then a row to type an answer;
+    /// - a founder file's questions: one tab for each `Q1`, `Q2` …, each answered with typed text;
+    /// - an approval: what the team wants to do and why, then Approve and Deny. `can_approve` says
+    ///   whether the presence check can run: without it, only Deny is offered, as in the Build view.
     pub fn for_task(t: &TaskRow, waiting: usize, can_approve: bool) -> AnswerView {
+        use crate::jazari::asks::Kind;
         let name = format!("{} #{}", t.product, t.id);
         let mut req = Request { session: format!("build-task-{}", t.id), project: t.product.clone(), tool: String::new(), summary: String::new(), detail: String::new(), questions: Vec::new(), rule: None, opened: t.updated, until: f64::INFINITY };
         let mut can_allow = true;
-        match (&t.approval, &t.question) {
-            (Some(what), _) => {
+        let mut context = Vec::new();
+        match t.wait() {
+            Some(w) if w.kind == Kind::Approval => {
                 req.tool = "Approval".into();
-                req.summary = what.lines().next().unwrap_or_default().to_string();
-                req.detail = what.lines().skip(1).collect::<Vec<_>>().join("\n");
+                req.summary = w.q.decision.clone();
+                req.detail = t.approval.as_deref().unwrap_or_default().lines().skip(1).collect::<Vec<_>>().join("\n");
+                context = task_context(&w.q);
                 can_allow = can_approve;
             }
-            (None, Some(q)) => req.questions.push(task_question(q, &t.options(), t.recommended().as_deref())),
-            (None, None) => {}
+            Some(w) if w.kind == Kind::FounderFile && !w.q.questions.is_empty() => {
+                for (i, text) in w.q.questions.iter().enumerate() {
+                    req.questions.push(Question { question: format!("Q{}. {text}", i + 1), options: Vec::new(), multi: false, header: format!("Q{}", i + 1), descriptions: Vec::new(), previews: Vec::new() });
+                }
+                context.push(w.q.decision.clone());
+                context.extend(task_context(&w.q));
+            }
+            Some(w) => {
+                req.questions.push(task_question(&w.q));
+                context = task_context(&w.q);
+                if w.kind == Kind::FounderFile {
+                    context.push("Type your answers here, one for each question: Q1: …, Q2: …".into());
+                }
+            }
+            None => {}
         }
-        AnswerView { task: Some(t.id), ..AnswerView::open(&req.session.clone(), name, req, waiting, can_allow) }
+        AnswerView { task: Some(t.id), context, ..AnswerView::open(&req.session.clone(), name, req, waiting, can_allow) }
     }
 
     fn is_question(&self) -> bool {
@@ -547,6 +586,7 @@ impl AnswerView {
         if q.multi {
             head.push(Line::from(Span::styled("Choose any that apply.", muted)));
         }
+        head.extend(self.context_lines(width));
         let [head_rect, body] = Layout::vertical([Constraint::Length(head.len() as u16 + 1), Constraint::Fill(1)]).areas(body);
         f.render_widget(Paragraph::new(head), head_rect);
         let has_preview = q.previews.iter().any(|p| !p.trim().is_empty());
@@ -667,6 +707,28 @@ impl AnswerView {
         Line::from(spans)
     }
 
+    /// The context lines of a worker's question, wrapped: why it asks in plain text after a muted
+    /// label, and what failed in yellow.
+    fn context_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let muted = Style::new().fg(Color::DarkGray);
+        self.context
+            .iter()
+            .flat_map(|l| {
+                let l = clean(l);
+                let line = if let Some(rest) = l.strip_prefix("Why: ") {
+                    Line::from(vec![Span::styled("Why: ", muted), Span::raw(rest.to_string())])
+                } else if l.starts_with("- ") {
+                    Line::from(Span::styled(l.clone(), Style::new().fg(Color::Yellow)))
+                } else if l == "What failed:" {
+                    Line::from(Span::styled(l.clone(), muted))
+                } else {
+                    Line::from(Span::raw(l.clone()))
+                };
+                wrap_line(line, width).into_iter().take(4)
+            })
+            .collect()
+    }
+
     fn docked_content(&self, width: usize) -> Docked {
         let muted = Style::new().fg(Color::DarkGray);
         let accent = Style::new().fg(Color::Cyan);
@@ -684,11 +746,13 @@ impl AnswerView {
                 head.push(Line::from(Span::styled("Choose any that apply.", muted)));
             }
             let (list, rows) = self.docked_list(q, width);
-            return Docked { head, cut: Vec::new(), list, rows, at: Some(self.cursor[self.step]) };
+            return Docked { head, cut: self.context_lines(width), list, rows, at: Some(self.cursor[self.step]) };
         }
         let plan = self.req.is_plan();
         let first = if plan {
             Line::from(vec![Span::raw("Approve the "), Span::raw(clean(&self.req.summary)).bold()])
+        } else if self.task.is_some() {
+            Line::from(Span::raw(clean(&self.req.summary)).bold())
         } else {
             Line::from(vec![Span::raw(format!("{}: ", clean(&self.req.tool))), Span::raw(clean(self.req.summary.trim().trim_matches('`'))).bold()])
         };
@@ -696,14 +760,12 @@ impl AnswerView {
         // A command that the summary already shows in full is not repeated.
         let repeated = self.req.detail.trim() == self.req.summary.trim().trim_matches('`');
         let detail = if repeated { "" } else { self.req.detail.as_str() };
-        let cut: Vec<Line> = detail
-            .lines()
-            .flat_map(|l| {
-                let color = if plan { None } else if l.starts_with("- ") { Some(Color::Red) } else if l.starts_with("+ ") { Some(Color::Green) } else { Some(Color::Yellow) };
-                let style = color.map_or(Style::new(), |c| Style::new().fg(c));
-                wrap_line(Line::from(Span::styled(clean(l), style)), width)
-            })
-            .collect();
+        let mut cut = self.context_lines(width);
+        cut.extend(detail.lines().flat_map(|l| {
+            let color = if plan { None } else if l.starts_with("- ") { Some(Color::Red) } else if l.starts_with("+ ") { Some(Color::Green) } else { Some(Color::Yellow) };
+            let style = color.map_or(Style::new(), |c| Style::new().fg(c));
+            wrap_line(Line::from(Span::styled(clean(l), style)), width)
+        }));
         let number = |i: usize, label: &str, rest: Option<&str>| {
             let mut spans = vec![Span::styled(format!("  {}. ", i + 1), muted), Span::raw(label.to_string())];
             if let Some(rest) = rest {
@@ -723,8 +785,14 @@ impl AnswerView {
             }
         } else {
             for (i, (label, answer)) in self.permission_choices().iter().enumerate() {
-                let rule = if *answer == Answer::AlwaysAllow { self.req.rule.as_deref() } else { None };
-                list.push(number(i, label, rule));
+                let rest = match answer {
+                    Answer::AlwaysAllow => self.req.rule.as_deref(),
+                    // What a worker's approval does when chosen.
+                    Answer::Allow if self.task.is_some() => Some(crate::jazari::asks::APPROVE_EFFECT),
+                    Answer::Deny if self.task.is_some() => Some(crate::jazari::asks::DENY_EFFECT),
+                    _ => None,
+                };
+                list.push(number(i, label, rest));
             }
         }
         let rows = (0..list.len()).collect();
@@ -1584,13 +1652,48 @@ mod tests {
     fn a_workers_approval_offers_approve_only_with_the_presence_check() {
         let mut v = AnswerView::for_task(&task_row(9, None, Some("Deploy to production")), 1, true);
         let screen = docked_rows(&v, 110, 8).join("\n");
-        assert!(screen.contains("shop #9 asks for your approval") && screen.contains("Approval: Deploy to production"), "{screen}");
+        assert!(screen.contains("shop #9 asks for your approval") && screen.contains("The team asks for your approval: Deploy to production. Approve it?"), "{screen}");
+        assert!(screen.contains("1. Approve  The team goes on and does it.") && screen.contains("2. Deny  The team does not do it."), "{screen}");
         assert!(screen.contains("1. Approve") && screen.contains("2. Deny"), "{screen}");
         let Key::Send(answer) = v.on_key(KeyCode::Char('1')) else { panic!("1 approves") };
         assert_eq!(task_action(9, answer), Some(Action::Approve { task: 9 }));
         let mut v = AnswerView::for_task(&task_row(9, None, Some("Deploy to production")), 1, false);
-        assert!(!docked_rows(&v, 110, 8).join("\n").contains("Approve"));
+        assert!(!docked_rows(&v, 110, 8).join("\n").contains("1. Approve"));
         let Key::Send(answer) = v.on_key(KeyCode::Char('1')) else { panic!("1 is deny here") };
         assert_eq!(task_action(9, answer), Some(Action::Deny { task: 9 }));
+    }
+
+    /// The question of a task that failed 3 times, as the supervisor stores it.
+    const STUCK: &str = "Task #275 failed 3 times in a row, and jazari stopped retrying it. How should the team go on?\nWhy: Each run ran out of turns before it finished.\n1. Smaller steps: The team does one small step now.\n2. Try again: The team runs the task again as it is.\n3. Explain the blocker: The team changes no code and asks you one exact question.\nRecommended: Smaller steps";
+
+    #[test]
+    fn a_workers_question_shows_why_it_asks_between_the_question_and_its_options() {
+        let v = AnswerView::for_task(&task_row(275, Some(STUCK), None), 1, true);
+        assert_eq!(v.req.questions[0].question, "Task #275 failed 3 times in a row, and jazari stopped retrying it. How should the team go on?");
+        assert_eq!(v.req.questions[0].options, ["Smaller steps (Recommended)", "Try again", "Explain the blocker"]);
+        for (w, h) in [(182, 12), (110, 12)] {
+            let rows = docked_rows(&v, w, h);
+            let at = |text: &str| rows.iter().position(|r| r.contains(text)).unwrap_or_else(|| panic!("{text} at {w}x{h}:\n{}", rows.join("\n")));
+            assert!(at("failed 3 times") < at("Why: Each run ran out of turns") && at("Why: Each run ran out of turns") < at("1. Smaller steps (Recommended)"), "{}", rows.join("\n"));
+            assert!(at("The team does one small step now") == at("1. Smaller steps") || at("The team does one small step now") == at("1. Smaller steps") + 1);
+            at("4. Type something");
+            at("q/esc close");
+        }
+    }
+
+    #[test]
+    fn a_founder_file_asks_each_question_on_its_own_tab_and_sends_the_answers_as_one() {
+        let stored = "Task #87 needs your answers to 2 questions in team/FOUNDER-QUESTIONS.md.\nWhy: The plan has open points.\nFile: team/FOUNDER-QUESTIONS.md\nQ1. Which payment provider?\nQ2. Which countries first?";
+        let mut v = AnswerView::for_task(&task_row(87, Some(stored), None), 1, true);
+        assert_eq!(v.req.questions.iter().map(|q| q.header.as_str()).collect::<Vec<_>>(), ["Q1", "Q2"]);
+        let screen = docked_rows(&v, 110, 12).join("\n");
+        assert!(screen.contains("Q1. Which payment provider?") && screen.contains("needs your answers to 2 questions") && screen.contains("1. Type something"), "{screen}");
+        press(&mut v, &[KeyCode::Enter]);
+        type_text(&mut v, "Stripe");
+        press(&mut v, &[KeyCode::Enter, KeyCode::Enter]);
+        type_text(&mut v, "EU");
+        press(&mut v, &[KeyCode::Enter]);
+        let Key::Send(answer) = v.on_key(KeyCode::Enter) else { panic!("the review step sends") };
+        assert_eq!(task_action(87, answer), Some(Action::Answer { task: 87, text: "Q1: Stripe\nQ2: EU".into() }));
     }
 }
