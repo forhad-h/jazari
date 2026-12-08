@@ -93,8 +93,11 @@ in every window, in Telegram and with `jazari ask`. See [docs/control.md](docs/c
 
 | Key | What it does |
 |---|---|
-| `enter` | send the request. With an empty field: open the selected session's screen |
-| `↑↓` | select a session, or move in the open window |
+| `enter` | send the request, or the message to the selected session |
+| `↑↓` on an empty field | select the previous or the next row in the sidebar, or move in the open window |
+| `alt+↑↓` | select the previous or the next row in the sidebar, in every window |
+| `ctrl+b` | hide or show the sidebar |
+| `pgup` / `pgdn` | scroll the conversation |
 | `→` on an empty field | the session's details |
 | `ctrl+o` | read the session's last reply |
 | `ctrl+y` | copy the session's name and id |
@@ -102,6 +105,10 @@ in every window, in Telegram and with `jazari ask`. See [docs/control.md](docs/c
 | `ctrl+v` | paste an image; a dragged image file works too. On a session's screen it goes to the session, elsewhere to Claude |
 | `ctrl+p` / `ctrl+n` | earlier and later requests |
 | `esc` | clear the field. On an empty field: single keys `j k i o y x X r t q`, and `:` to type again |
+
+The sidebar on the left lists jazari watch, your sessions, then jazari build and its products.
+The right pane shows the conversation of the selected row. When something waits for your answer,
+the frame and the terminal turn amber. See [The sidebar](docs/watch.md#the-sidebar).
 
 On a session's screen, text goes to that session: `yes`, `always` or `no` answers its waiting
 prompt, and other text is a message. Text that starts with `:` goes to jazari. The old single keys,

@@ -243,6 +243,35 @@ pub fn draw(f: &mut Frame, app: &App) {
         draw_too_small(f, f.area());
         return;
     }
+    // A frame round the whole dashboard. It turns amber while something waits for the user.
+    let waiting = app.waiting();
+    let frame = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(crate::attention::frame_color(waiting.count() > 0, app.attention, app.tick)));
+    let inside = frame.inner(f.area());
+    f.render_widget(frame, f.area());
+    let [header, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inside);
+    // The sidebar on the left; everything else goes into the right pane.
+    let main = if crate::sidebar::shown(app.sidebar_open, f.area().width) {
+        let [side, main] = Layout::horizontal([Constraint::Length(crate::sidebar::WIDTH), Constraint::Min(0)]).areas(rest);
+        let visible = app.visible();
+        let entries = crate::sidebar::entries(&visible);
+        let current = app.current_entry();
+        let view = crate::sidebar::View {
+            entries: &entries,
+            sessions: &visible,
+            current: &current,
+            build_waiting: waiting.build,
+            watch_waiting: waiting.names.len(),
+            tick: app.tick,
+        };
+        *app.sidebar_hits.borrow_mut() = crate::sidebar::draw(f, side, &view);
+        app.sidebar_area.set(side);
+        main
+    } else {
+        app.sidebar_area.set(Rect::default());
+        rest
+    };
     let listed = app.listed();
     let note_height = if app.copy_note.is_some() { 4 } else { 0 };
     let status = status_row(app);
@@ -251,28 +280,28 @@ pub fn draw(f: &mut Frame, app: &App) {
     let strip = match app.help.last() {
         Some(t) if bar && app.bar.strip && !app.help.open => {
             let lines = crate::input_bar::strip_lines(&t.question, t.answer.as_deref(), app.bar.step.as_deref(), &app.bar.choices);
-            let h = crate::input_bar::strip_height(&lines, f.area().width);
+            let h = crate::input_bar::strip_height(&lines, main.width);
             Some((lines, h))
         }
         _ => None,
     };
-    let [header, body, copy_note, status_area, strip_area, field, footer] = Layout::vertical([
-        Constraint::Length(1),
+    // The usage line sits at the very bottom, under the field and over the key hints.
+    let [body, copy_note, strip_area, field, status_area, footer] = Layout::vertical([
         Constraint::Min(4),
         Constraint::Length(note_height),
-        Constraint::Length(u16::from(status.is_some())),
         Constraint::Length(strip.as_ref().map_or(0, |s| s.1)),
         Constraint::Length(u16::from(bar)),
+        Constraint::Length(u16::from(status.is_some())),
         Constraint::Length(1),
     ])
-    .areas(f.area());
+    .areas(main);
     if let Some((lines, _)) = strip {
         crate::input_bar::draw_strip(f, strip_area, lines);
     }
     if bar {
         crate::input_bar::draw_field(f, field, &app.bar, &app.bar_label());
     }
-    draw_header(f, header, app, &listed);
+    draw_header(f, header, app, &listed, &waiting);
     if let Some(build) = status {
         // Reset times go first when the row doesn't fit.
         let line = Some(build(true)).filter(|l| l.width() <= status_area.width as usize).unwrap_or_else(|| build(false));
@@ -320,6 +349,11 @@ pub fn draw(f: &mut Frame, app: &App) {
         (View::Board, _) => {
             draw_board(f, body, app);
             crate::keys::board()
+        }
+        // jazari watch: jazari's chat fills the right pane.
+        _ if app.watch_chat() => {
+            crate::help_ui::draw_conversation(f, body, &app.help, "jazari watch");
+            Vec::new()
         }
         _ => {
             draw_list(f, body, app, &listed);
@@ -376,7 +410,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         crate::help_ui::draw(f, body, &app.help, &keys);
         ranked(app.help.keys().into_iter().chain(app.bar.keys(false)))
     } else if typing && app.view == View::Session {
-        ranked([("enter", "send to the session"), ("ctrl+v", "image"), ("ctrl+o", "reply"), ("ctrl+x", "stop"), ("→ on empty", "details"), (":", "to jazari"), ("esc", "keys"), ("← on empty", "back")])
+        ranked([("enter", "send to the session"), ("↑↓", "session"), ("pgup/pgdn", "scroll"), ("ctrl+v", "image"), ("ctrl+o", "reply"), ("ctrl+x", "stop"), ("→ on empty", "details"), (":", "to jazari"), ("ctrl+b", "sidebar"), ("esc", "keys")])
     } else if typing || (bar && app.view == View::List) {
         let mut keys = ranked(app.bar.keys(app.view == View::List));
         // Build questions that wait: the request `build` opens them.
@@ -470,16 +504,17 @@ fn fit_hints(keys: &[(&str, &str)], width: usize, help: bool) -> Line<'static> {
     Line::from(spans)
 }
 
-fn draw_header(f: &mut Frame, area: Rect, app: &App, visible: &[&Session]) {
-    let waiting = visible.iter().filter(|s| s.status.needs_user()).count();
+fn draw_header(f: &mut Frame, area: Rect, app: &App, visible: &[&Session], waiting: &crate::attention::Waiting) {
     let active = visible.iter().filter(|s| s.status == Status::Active).count();
     let mut left = vec![
         Span::styled(" jazari ", Style::new().fg(Color::Black).bg(ACCENT).bold()),
         Span::raw(format!("  {} sessions", visible.len())),
         Span::styled(format!(" · {active} active"), Style::new().fg(Color::Green)),
     ];
-    if waiting > 0 {
-        left.push(Span::styled(format!(" · {waiting} need you"), Style::new().fg(Color::Yellow).bold()));
+    // What waits for the user, on an amber band that is hard to miss.
+    if waiting.count() > 0 {
+        left.push(Span::raw("  "));
+        left.push(Span::styled(format!(" ⚠ {} ", waiting.line()), Style::new().fg(Color::Black).bg(crate::sidebar::ATTENTION).bold()));
     }
     if let Some(w) = app.build_watch.as_ref() {
         left.extend(gate_spans(w.phone.as_ref(), w.requests));
@@ -530,8 +565,11 @@ fn gate_spans(phone: Option<&crate::instruct::Phone>, requests: usize) -> Vec<Sp
 /// The row above the footer, laid out like Claude Code's own status line: the selected session's
 /// context, then the 5-hour and 7-day limits. None when there is nothing to show. The builder
 /// takes whether to include reset times.
+/// The usage line: the selected session's context, and the account's 5-hour and 7-day usage.
+/// The limits come from the newest report of any session, because a session that stopped keeps
+/// an old figure. The context shows only while a session row is selected.
 fn status_row(app: &App) -> Option<impl Fn(bool) -> Line<'static>> {
-    let ctx = app.selected_session().and_then(|s| s.context(app.compact_window));
+    let ctx = (app.row == crate::sidebar::Row::Session).then(|| app.selected_run().and_then(|s| s.context(app.compact_window))).flatten();
     let limits = app.rate_limits();
     let prompt = hidden_prompt_status(app);
     let share = hidden_share_status(app);

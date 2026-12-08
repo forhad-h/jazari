@@ -1,0 +1,233 @@
+//! The sidebar's side of the dashboard: which row is selected, the view that belongs to it, and
+//! the keys and clicks that move between rows.
+//!
+//! Each row has one base view, its conversation:
+//! - jazari watch: jazari's chat;
+//! - a session of the user's: the session screen;
+//! - a team row of jazari's: the team's details;
+//! - jazari build: the Build view.
+//!
+//! Every other view opens as a panel over the base view, and `esc` goes back to the base view.
+
+use super::{App, View};
+use crate::model::{Group, Status};
+use crate::sidebar::{self, Entry, Row};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+/// The rows that the mouse wheel and `pgup`/`pgdn` move a conversation by.
+const WHEEL_STEP: i32 = 3;
+const PAGE_STEP: i32 = 10;
+
+impl App {
+    /// The sidebar's lines, in order.
+    pub(crate) fn sidebar_entries(&self) -> Vec<Entry> {
+        sidebar::entries(&self.visible())
+    }
+
+    /// The selected sidebar line.
+    pub(crate) fn current_entry(&self) -> Entry {
+        let id = self.selected_session().map(|s| s.id.clone());
+        sidebar::current(self.row, id.as_deref())
+    }
+
+    /// The view that belongs to the selected row.
+    pub(crate) fn base_view(&self) -> View {
+        match self.row {
+            Row::Watch => View::List,
+            Row::Build => View::Build,
+            Row::Session => match self.selected_session() {
+                Some(s) if Group::of(s) == Group::Jazari => View::History,
+                Some(_) => View::Session,
+                None => View::List,
+            },
+        }
+    }
+
+    /// Whether the selected row's own view shows, with no panel over it.
+    pub(crate) fn at_base(&self) -> bool {
+        self.view == self.base_view() && self.reply.is_none()
+    }
+
+    /// Whether jazari's chat fills the right pane: jazari watch with no panel over it.
+    pub(crate) fn watch_chat(&self) -> bool {
+        self.row == Row::Watch && self.view == View::List && self.reply.is_none() && !self.help.open
+    }
+
+    /// Goes back to the selected row's own view.
+    pub(crate) fn back_to_row(&mut self) {
+        let view = self.base_view();
+        if view == View::Build && self.build.is_none() {
+            self.build = Some(crate::build_view::BuildView::open());
+        }
+        self.view = view;
+    }
+
+    /// Selects a sidebar line and shows its view.
+    pub(crate) fn select_entry(&mut self, entry: Entry) {
+        match entry {
+            Entry::Watch => self.row = Row::Watch,
+            Entry::Build => self.row = Row::Build,
+            Entry::Session(id) => {
+                self.row = Row::Session;
+                self.selected = Some(id);
+            }
+        }
+        self.reply = None;
+        self.help.open = false;
+        self.session_scroll = None;
+        self.history_scroll = 0;
+        self.detail_scroll = 0;
+        self.roles_scroll = 0;
+        self.roles_focus = false;
+        self.back_to_row();
+    }
+
+    /// Selects the line `delta` lines away from the selected one.
+    pub(crate) fn move_row(&mut self, delta: isize) {
+        let entries = self.sidebar_entries();
+        if let Some(next) = sidebar::step(&entries, &self.current_entry(), delta) {
+            self.select_entry(next);
+        }
+    }
+
+    /// The keys that work in every view: `alt+↑↓` move between rows, `ctrl+b` hides or shows the
+    /// sidebar, and `pgup`/`pgdn` scroll the conversation. True when the key was used.
+    pub(crate) fn nav_key(&mut self, key: KeyEvent) -> bool {
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !alt;
+        match key.code {
+            KeyCode::Up if alt => self.move_row(-1),
+            KeyCode::Down if alt => self.move_row(1),
+            KeyCode::Char('b') if ctrl => self.sidebar_open = !self.sidebar_open,
+            KeyCode::PageUp if self.at_base() => return self.scroll_conversation(-PAGE_STEP),
+            KeyCode::PageDown if self.at_base() => return self.scroll_conversation(PAGE_STEP),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Scrolls the conversation of the selected row, when it has one that scrolls.
+    pub(crate) fn scroll_conversation(&mut self, delta: i32) -> bool {
+        if self.watch_chat() {
+            self.help.scroll_by(delta);
+            return true;
+        }
+        if self.view == View::Session && self.reply.is_none() {
+            self.scroll_session(delta);
+            return true;
+        }
+        false
+    }
+
+    /// The wheel over the conversation scrolls it. True when it did.
+    pub(crate) fn wheel_conversation(&mut self, down: bool) -> bool {
+        self.at_base() && self.scroll_conversation(if down { WHEEL_STEP } else { -WHEEL_STEP })
+    }
+
+    /// A click of the left mouse button: on a sidebar line, it selects that line.
+    pub(crate) fn on_click(&mut self, column: u16, row: u16) {
+        let area = self.sidebar_area.get();
+        if area.width == 0 || column < area.x || column >= area.x + area.width {
+            return;
+        }
+        let hit = self.sidebar_hits.borrow().iter().find(|(y, _)| *y == row).map(|(_, e)| e.clone());
+        if let Some(entry) = hit {
+            self.select_entry(entry);
+        }
+    }
+
+    /// Writes the terminal codes for a change of what waits: the background tint and the window
+    /// title. `write` sends them to the terminal; tests give their own.
+    pub(crate) fn update_signals(&mut self, write: &mut dyn FnMut(&str)) {
+        let count = self.waiting().count();
+        self.signals.update(count, self.attention, crate::attention::in_tmux(), write);
+    }
+
+    /// What waits for the user now: each of the user's sessions with a permission prompt, a
+    /// question or a plan, and the questions and approvals of jazari's workers.
+    pub(crate) fn waiting(&self) -> crate::attention::Waiting {
+        let names = self
+            .visible()
+            .into_iter()
+            .filter(|s| Group::of(s) == Group::You && s.status.needs_user())
+            .map(|s| format!("{} ({})", s.name(), if s.status == Status::Approve { "approval" } else { "question" }))
+            .collect();
+        let build = self.build_watch.as_ref().map_or(0, |w| w.waiting);
+        crate::attention::Waiting { names, build }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Origin, Session};
+
+    fn session(id: &str, origin: Origin, status: Status) -> Session {
+        let mut s = Session::new(id, 1.0);
+        s.origin = origin;
+        s.status = status;
+        s.cwd = format!("/p/{id}");
+        s.status_since = crate::now();
+        s
+    }
+
+    fn app_with(list: &[Session]) -> App {
+        let mut app = App::for_tests();
+        for s in list {
+            app.sessions.insert(s.id.clone(), s.clone());
+        }
+        app
+    }
+
+    #[test]
+    fn arrows_walk_from_jazari_watch_through_the_sessions_and_the_rows_open_their_view() {
+        let mut app = app_with(&[session("a", Origin::You, Status::Idle)]);
+        assert_eq!(app.row, Row::Watch);
+        app.move_row(1);
+        assert_eq!((app.row, app.selected.as_deref(), app.view), (Row::Session, Some("a"), View::Session));
+        app.move_row(-1);
+        assert_eq!((app.row, app.view), (Row::Watch, View::List));
+        assert!(app.watch_chat(), "jazari watch shows jazari's chat");
+    }
+
+    #[test]
+    fn esc_from_a_panel_goes_back_to_the_rows_own_view() {
+        let mut app = app_with(&[session("a", Origin::You, Status::Idle)]);
+        app.move_row(1);
+        app.view = View::History;
+        assert!(!app.at_base());
+        app.back_to_row();
+        assert_eq!(app.view, View::Session);
+    }
+
+    #[test]
+    fn alt_arrows_and_ctrl_b_work_in_every_view() {
+        let mut app = app_with(&[session("a", Origin::You, Status::Idle)]);
+        app.view = View::Usage;
+        assert!(app.nav_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)));
+        assert_eq!((app.row, app.view), (Row::Session, View::Session));
+        assert!(app.nav_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)));
+        assert!(!app.sidebar_open);
+        assert!(!app.nav_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)), "a plain arrow is for the field");
+    }
+
+    #[test]
+    fn a_click_on_a_sidebar_line_selects_it() {
+        let mut app = app_with(&[session("a", Origin::You, Status::Idle)]);
+        app.sidebar_area.set(ratatui::layout::Rect::new(0, 1, 30, 20));
+        *app.sidebar_hits.borrow_mut() = vec![(2, Entry::Watch), (4, Entry::Session("a".into()))];
+        app.on_click(5, 4);
+        assert_eq!((app.row, app.selected.as_deref()), (Row::Session, Some("a")));
+        app.on_click(50, 2);
+        assert_eq!(app.row, Row::Session, "a click outside the sidebar changes nothing");
+    }
+
+    #[test]
+    fn only_the_users_waiting_sessions_are_named() {
+        let app = app_with(&[session("a", Origin::You, Status::Question), session("b", Origin::You, Status::Active), session("c", Origin::You, Status::Approve)]);
+        let mut names = app.waiting().names;
+        names.sort();
+        assert_eq!(names.len(), 2);
+        assert!(names[0].ends_with("(question)") && names[1].ends_with("(approval)"), "{names:?}");
+    }
+}

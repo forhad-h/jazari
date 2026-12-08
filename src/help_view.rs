@@ -80,7 +80,7 @@ impl HelpView {
         self.scroll_by(if down { WHEEL } else { -WHEEL });
     }
 
-    fn scroll_by(&mut self, d: i32) {
+    pub(crate) fn scroll_by(&mut self, d: i32) {
         let last = self.last_row.get();
         let top = (i32::from(self.scroll.unwrap_or(last)) + d).clamp(0, last.into()) as u16;
         self.scroll = (top < last).then_some(top);

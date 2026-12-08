@@ -3,6 +3,16 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## 1.2.2 - 2026-12-08
+
+- The dashboard has a sidebar: jazari watch, your sessions, jazari build and its products
+- The right pane shows the selected row's conversation; other windows open over it, and esc goes back
+- `↑↓` on an empty field and `alt+↑↓` everywhere move between rows; a click selects a row; `ctrl+b` hides the sidebar
+- When something waits for you, the frame and the header turn amber, and the terminal background and window title change
+- The `attention` setting chooses the signals: `tint` (default), `frame` or `off`
+- The mouse is captured by default, so that a click selects a row
+- The usage line sits under the input field: the selected session's context, and the account's newest 5h and 7d usage
+
 ## 1.2.1 - 2026-12-08
 
 - New setting `weekly_pace`: turn it off and jazari can use the 7-day window up to the 7-day cap or the plan's reserve. It is a Settings row and a request, with temporary forms such as "until Friday"

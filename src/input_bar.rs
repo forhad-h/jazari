@@ -491,7 +491,7 @@ impl InputBar {
     pub fn keys(&self, list: bool) -> Vec<(&'static str, &'static str)> {
         match (self.focus, list) {
             (Focus::Typing, true) => {
-                vec![("enter", "send"), ("↑↓", "select"), ("enter on empty", "open"), ("→", "details"), ("ctrl+o", "reply"), ("ctrl+v", "image"), ("ctrl+x", "stop"), ("ctrl+y", "copy"), ("esc", "keys")]
+                vec![("enter", "send"), ("↑↓", "session"), ("pgup/pgdn", "scroll"), ("ctrl+b", "sidebar"), ("ctrl+v", "image"), ("esc", "keys")]
             }
             (Focus::Typing, false) => vec![("enter", "send"), ("↑↓", "move"), ("ctrl+p/n", "earlier"), ("ctrl+v", "image"), ("esc", "keys"), ("← on empty", "back")],
             (Focus::Window, true) => {
