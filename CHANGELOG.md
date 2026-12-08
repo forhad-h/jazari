@@ -5,8 +5,7 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
-- A builder run that stops before it finishes keeps its commits, and the next run starts on top of them
-- The next run's prompt lists those commits and what the earlier run had not done yet
+- The next run's prompt lists the commits that an unfinished run kept, and what that run had not done yet
 - After a run that reached its turn limit, the next run gets half as many turns again (at most 75), once
 - After you answer "Smaller steps", the next run does one small step, skips the docs and does not read the whole project again
 - jazari no longer starts a worker on a task branch that conflicts with main. It asks you: start again from main, cancel the task, or keep the branch
@@ -124,6 +123,10 @@ GitHub release. Keep each bullet to one short line.
 - An end time more than 6 days away shows its date
 - A session can name only itself with `--session` in `jazari handoff` and `jazari handoff close`
 - `jazari resume --account` from a session asks first, and uses only the account that jazari would pick itself
+
+## 1.1.23 - 2026-12-07
+
+- A failed task run keeps its commits, so the next run continues from them
 
 ## 1.1.22 - 2026-12-07
 

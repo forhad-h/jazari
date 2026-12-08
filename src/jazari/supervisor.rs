@@ -1654,6 +1654,8 @@ fn run_task(d: &Deps, task: &Task, now: f64, estimate: Option<u64>, on: Option<&
         d.store.put(&more_turns_key(task.id), MORE_DUE)?;
     }
     // The worker's commits come back as a bundle the container writes; judges change nothing.
+    // An unfinished run's commits stay on the task branch, so that the next run goes on from them.
+    // They pass no gate here: only a run that ends done sends the branch to the gates.
     let mut built = false;
     if !judge && outcome.kind != Kind::Done && outcome.kind != Kind::Blocked && outcome.rejected.is_none() && !since.is_empty() {
         // The run is still recorded when its commits can't be kept.
@@ -4319,6 +4321,24 @@ mod tests {
         assert!(failed_ask(1, 3, "cargo test failed: 2 tests").stored().ends_with("Recommended: Smaller steps"));
         w.paused.set(true);
         assert_eq!(w.tick(), Tick::Paused);
+    }
+
+    #[test]
+    fn a_failed_run_keeps_its_commits_on_the_branch_once_and_sends_them_to_no_gate() {
+        let w = World::new(vec![vec![], vec![]]);
+        *w.repo.bundles.borrow_mut() = vec![vec!["c1aaaaaaaaaaaa Add the plan".into()]];
+        let id = w.add("Long plan");
+        assert_eq!(w.tick(), Tick::Ran { task: id, kind: Kind::Failed });
+        assert_eq!(w.runner.of("bundle").len(), 1, "the failed run's commits come back");
+        assert_eq!(w.repo.head(Path::new("/r"), "refs/heads/jazari/task-1").as_deref(), Some("c1aaaaaaaaaaaa"), "the next run starts from them");
+        assert_eq!((w.repo.moves.borrow().len(), w.repo.imports.get()), (1, 0), "kept once, never imported over the branch as well");
+        assert!(w.runner.of("checks").is_empty(), "a failed run sends nothing to the gates");
+        assert!(w.audit.borrow().iter().any(|k| k == "task.kept"));
+        assert_eq!(w.store.task(id).unwrap().unwrap().status, "queued");
+        // A run that made no commits leaves the branch as it was.
+        w.runner.no_bundle.set(true);
+        assert_eq!(w.tick(), Tick::Ran { task: id, kind: Kind::Failed });
+        assert_eq!((w.repo.moves.borrow().len(), w.repo.imports.get()), (1, 0));
     }
 
     #[test]

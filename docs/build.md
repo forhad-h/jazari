@@ -700,7 +700,8 @@ or fail. When the worker made commits before that, jazari keeps them on the task
 
 The next run of the task starts on top of these commits. Its prompt lists them and any commits that jazari
 did not keep. It also lists the open steps of the earlier run's to-do list, or the earlier run's last words.
-So the next run does not read the whole project again. A run with no commits changes nothing.
+So the next run does not read the whole project again. A run with no commits changes nothing. The gates
+check the kept commits only after a later run of the task ends done.
 
 A run can reach its turn limit. Then the next run of the task gets half as many turns again, at most 75.
 For example, it gets 45 turns instead of 30 on Max 5x. A task gets these extra turns only once, and no other
