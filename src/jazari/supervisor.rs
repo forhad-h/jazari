@@ -1824,12 +1824,11 @@ fn one_step_section(store: &Store, task: &Task) -> String {
 /// one step only, and no reading of the whole project again. Empty for any other task. The
 /// answer is in the task's brief, so a later answer with another option ends the section.
 fn smaller_steps_section(task: &Task) -> String {
-    let chose = task.brief.lines().rev().find(|l| l.starts_with("The founder chose option "));
-    if !chose.is_some_and(|l| l.contains("\"Smaller steps\"")) {
+    if last_choice(task).as_deref() != Some("Smaller steps") {
         return String::new();
     }
     format!(
-        "\n\n# Smaller steps\n\nThe founder chose \"Smaller steps\" for this task, so this run does one step only.\n\
+        "\n\n# Smaller steps\n\n\"Smaller steps\" was chosen for this task, so this run does one step only.\n\
          - Pick the one smallest part of the task that can pass `{CHECKS}` on its own. Take it from the open items of the evaluator or the reviewer in this brief. If there are none, take the first open item of the task. Name that step in your first message.\n\
          - Don't read the whole project again. Use the \"Work from an earlier run\" section, if there is one, and the files of this step only.\n\
          - Skip docs and README changes in this step.\n\
@@ -1837,6 +1836,16 @@ fn smaller_steps_section(task: &Task) -> String {
          - In the result, use the status \"done\" and name the step in the summary. Put what is left in one follow-up for your own role, with a title that names the remaining work. The rest of the task stays open for the next run."
     )
 }
+
+/// The option that the team applies by itself the first time a task fails 3 times.
+const SMALLER: &str = "Smaller steps";
+/// The store key of the automatic "Smaller steps" of a task: [`AUTO_SMALLER_DUE`] after jazari
+/// applied it, [`AUTO_SMALLER_ASKED`] after the smaller step failed too and the founder was asked.
+fn auto_smaller_key(task: i64) -> String {
+    format!("auto_smaller:{task}")
+}
+const AUTO_SMALLER_DUE: &str = "due";
+const AUTO_SMALLER_ASKED: &str = "asked";
 
 /// The labels of the options that jazari's own questions offer and that jazari acts on.
 const START_AGAIN: &str = "Start again from main";
@@ -1847,9 +1856,14 @@ const EXPLAIN: &str = "Explain the blocker";
 /// The option that the founder's last answer in a task's brief picked. None when the last answer
 /// was written, not picked, or when there is no answer.
 fn last_choice(task: &Task) -> Option<String> {
-    let last = task.brief.lines().rev().find(|l| ["The founder chose option ", "The founder replied: ", "The founder changed that answer to: "].iter().any(|p| l.starts_with(p)))?;
-    let (_, label) = last.strip_prefix("The founder chose option ")?.split_once(": \"")?;
-    Some(label.split("\". ").next()?.trim_end_matches('"').to_string())
+    let prefixes = ["The founder chose option ", "The team chose option ", "The founder replied: ", "The founder changed that answer to: ", "jazari chose your recommended option: "];
+    let last = task.brief.lines().rev().find(|l| prefixes.iter().any(|p| l.starts_with(p)))?;
+    if let Some(label) = last.strip_prefix("jazari chose your recommended option: ") {
+        return Some(label.trim().to_string());
+    }
+    let chose = last.strip_prefix("The founder chose option ").or_else(|| last.strip_prefix("The team chose option "))?;
+    let (_, label) = chose.split_once(": \"")?;
+    Some(label.split('"').next()?.to_string())
 }
 
 /// The part of a run's prompt after the founder's last answer "Explain the blocker". The run finds
@@ -1859,7 +1873,7 @@ fn explain_section(task: &Task) -> String {
         return String::new();
     }
     format!(
-        "\n\n# Explain the blocker\n\nThe founder chose \"{EXPLAIN}\" for this task, so this run changes no code. The structured result is the only thing it delivers.\n\
+        "\n\n# Explain the blocker\n\n\"{EXPLAIN}\" was chosen for this task, so this run changes no code. The structured result is the only thing it delivers.\n\
          - Find why the task keeps failing. Start from the failure in this brief, and check the facts with git, the logs and `{CHECKS}`.\n\
          - As soon as you know the cause, stop and write the structured result with the status \"blocked\". Put the cause in the summary, and one exact question in needs_founder, with its options and the one you recommend.\n\
          - Don't write or polish notes, docs, LEARNINGS or ROADMAP files, and don't run text checkers. jazari keeps your result and shows it to the founder.\n\
@@ -2696,10 +2710,28 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
             }
             let why = o.summary.clone();
             let attempts = s.bump_attempts(task.id)?;
-            if attempts >= MAX_ATTEMPTS {
+            let auto = s.get(&auto_smaller_key(task.id))?.unwrap_or_default();
+            if attempts >= MAX_ATTEMPTS && auto.is_empty() {
+                // The first time a task fails 3 times, the team takes smaller steps by itself.
+                // The dashboard shows the decision; nothing is pushed.
                 let ask = failed_ask(task.id, attempts, &why);
                 s.wait_for_founder(task.id, Some(&ask.stored()), None, now)?;
-                let card = ask.card("⛔", task.id, &format!("Task: {}", task.title), format!("tap a button, or /answer {} <what the team should do next>", task.id));
+                s.team_decides(task.id, SMALLER, "jazari", &format!("the task failed {attempts} times in a row, and a smaller step is more likely to pass"), now)?;
+                s.put(&auto_smaller_key(task.id), AUTO_SMALLER_DUE)?;
+                (d.audit)("task.auto_smaller_steps", json!({ "task": task.id, "attempts": attempts, "why": crate::hook::truncate(&why, 300) }));
+            } else if attempts >= MAX_ATTEMPTS || auto == AUTO_SMALLER_DUE {
+                // The smaller step failed too, so the founder decides.
+                if auto == AUTO_SMALLER_DUE {
+                    s.put(&auto_smaller_key(task.id), AUTO_SMALLER_ASKED)?;
+                }
+                // The failures before the smaller step count too.
+                let failed = if auto == AUTO_SMALLER_DUE { attempts + MAX_ATTEMPTS } else { attempts };
+                let ask = failed_ask(task.id, failed, &why);
+                s.wait_for_founder(task.id, Some(&ask.stored()), None, now)?;
+                let mut card = ask.card("⛔", task.id, &format!("Task: {}", task.title), format!("tap a button, or /answer {} <what the team should do next>", task.id));
+                if auto == AUTO_SMALLER_DUE {
+                    card = card.detail("jazari already tried smaller steps by itself, and that run failed too.");
+                }
                 say(d, &card); // push: a task is set aside until the founder says how to go on
             } else {
                 s.set_status(task.id, "queued", Some(&why), None, now)?;
@@ -4651,21 +4683,30 @@ mod tests {
     }
 
     #[test]
-    fn a_failing_task_is_retried_then_set_aside() {
-        let w = World::new(vec![vec![], vec![], vec![]]);
+    fn a_failing_task_takes_smaller_steps_by_itself_then_asks_the_founder_if_that_fails_too() {
+        let w = World::new(vec![vec![], vec![], vec![], vec![]]);
         let id = w.add("Flaky");
         for _ in 0..2 {
             assert_eq!(w.tick(), Tick::Ran { task: id, kind: Kind::Failed });
             assert_eq!(w.store.task(id).unwrap().unwrap().status, "queued");
         }
+        // The third failure: the team chooses smaller steps by itself, with no push.
         w.tick();
+        let t = w.store.task(id).unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.answered_by.as_deref(), t.attempts), ("queued", Some("jazari"), 0));
+        assert!(t.brief.contains("The team chose option 2: \"Smaller steps\" (decided by jazari). Why: the task failed 3 times in a row"), "{}", t.brief);
+        assert!(w.sent.borrow().is_empty(), "no push");
+        assert!(w.audit.borrow().contains(&"task.auto_smaller_steps".to_string()));
+        assert_eq!(w.store.last_answer(id).unwrap().map(|a| (a.text, a.source)), Some(("Smaller steps".into(), "jazari".into())), "the dashboard shows the answer");
+        // The smaller step's run is told to do one step, and it fails too: now the founder decides.
+        w.tick();
+        assert!(turns_and_prompts(&w)[3].1.contains("# Smaller steps"), "the fourth run does one step");
         assert_eq!(w.store.task(id).unwrap().unwrap().status, "blocked");
-        assert_eq!(w.tick(), Tick::Idle);
-        assert!(w.last().contains("failed 3 times") && w.last().contains("How should the team go on?"), "{}", w.last());
+        assert!(w.last().contains("failed") && w.last().contains("How should the team go on?") && w.last().contains("jazari already tried smaller steps by itself"), "{}", w.last());
         let q = w.store.task(id).unwrap().unwrap().question.unwrap();
-        assert!(q.contains("\n1. Try again: ") && q.contains("\n2. Smaller steps: ") && q.contains("\n3. Explain the blocker: "), "{q}");
-        assert!(q.ends_with("Recommended: Try again"), "a run without a result is likely a one-off: {q}");
+        assert!(q.contains("Try again") && q.contains("Smaller steps") && q.contains("Explain the blocker"), "{q}");
         assert!(failed_ask(1, 3, "cargo test failed: 2 tests").stored().ends_with("Recommended: Smaller steps"));
+        assert!(failed_ask(1, 3, "the worker ended without a result").stored().ends_with("Recommended: Try again"));
         w.paused.set(true);
         assert_eq!(w.tick(), Tick::Paused);
     }
@@ -4692,11 +4733,11 @@ mod tests {
     fn a_task_gets_its_report_when_it_stops_and_a_retry_gets_none() {
         let build = std::env::temp_dir().join(format!("jazari-supervisor-reports-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&build);
-        let mut w = World::new(vec![vec![], vec![], vec![]]);
+        let mut w = World::new(vec![vec![], vec![], vec![], vec![]]);
         w.build_dir = Some(build.clone());
         let id = w.add("Flaky");
         let human = super::super::report::path(&build, "shop", id, false);
-        for _ in 0..2 {
+        for _ in 0..3 {
             w.tick();
             assert!(!human.exists(), "a run that goes back in the queue writes no report");
         }
@@ -4765,12 +4806,12 @@ mod tests {
     #[test]
     fn an_answer_to_a_set_aside_task_does_not_count_as_one_that_did_not_help() {
         let ask = || vec![result_line(json!({"status": "blocked", "summary": "Need a choice.", "needs_founder": "Which SMS provider should the login use?"}))];
-        let w = World::new(vec![vec![], vec![], vec![], ask()]);
+        let w = World::new(vec![vec![], vec![], vec![], vec![], ask()]);
         let id = w.add("Login");
-        for _ in 0..3 {
+        for _ in 0..4 {
             w.tick();
         }
-        assert!(w.last().contains("failed 3 times"));
+        assert!(w.last().contains("failed 4 times"), "{}", w.last());
         w.store.add_reply(id, "answer", "use sqlite instead", true, 5.0).unwrap();
         w.store.reply(id, "use sqlite instead", 5.0).unwrap();
         w.tick();

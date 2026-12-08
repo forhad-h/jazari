@@ -1205,6 +1205,23 @@ impl Store {
         self.add_answer(id, "answer", t.question.as_deref(), label, "jazari", now)
     }
 
+    /// A routine decision that the team made by itself on a blocked task's question: like
+    /// [`Store::auto_answer`], but the brief names the option, who decided and why, so the next
+    /// run acts on it as on a picked option. The founder can still change it with an answer while
+    /// the task is queued.
+    pub fn team_decides(&self, id: i64, label: &str, by: &str, why: &str, now: f64) -> anyhow::Result<()> {
+        let t = self.task(id)?.ok_or_else(|| anyhow::anyhow!("no task #{id}"))?;
+        anyhow::ensure!(t.status == "blocked" && t.question.is_some(), "task #{id} has no question waiting");
+        let question = t.question.as_deref().unwrap_or("");
+        let n = picked_option(question, label).map_or_else(|| "?".to_string(), |(n, _)| n);
+        let brief = format!("{}\n\nYou asked: {question}\nThe team chose option {n}: \"{label}\" (decided by {by}). Why: {why}", t.brief);
+        self.conn.execute(
+            "UPDATE tasks SET status = 'queued', brief = ?2, question = NULL, approval = NULL, attempts = 0, answered_by = 'jazari', auto_answers = auto_answers + 1, updated = ?3 WHERE id = ?1",
+            params![id, brief.trim(), now],
+        )?;
+        self.add_answer(id, "answer", t.question.as_deref(), label, "jazari", now)
+    }
+
     /// Whether jazari may answer routine worker questions for a product. On unless turned off.
     pub fn auto_answers_on(&self, product: &str) -> anyhow::Result<bool> {
         Ok(self.get(&format!("auto_answers:{product}"))?.as_deref() != Some("off"))
