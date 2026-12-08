@@ -403,7 +403,7 @@ pub fn tokens_from(j: &Value, caps: &Caps, plan: limits::Plan, stored: &dyn Fn(&
             let (caps, plan) = if t.id == DEFAULT_TOKEN {
                 (*caps, plan)
             } else {
-                (t.extra.get("caps").map(Caps::from_settings).unwrap_or_default(), t.plan.as_deref().and_then(limits::Plan::parse).unwrap_or(limits::Plan::Pro))
+                (Caps { pace_off: caps.pace_off, ..t.extra.get("caps").map(Caps::from_settings).unwrap_or_default() }, t.plan.as_deref().and_then(limits::Plan::parse).unwrap_or(limits::Plan::Pro))
             };
             Token { profile: token_profile(plan, t.mine), id: t.id, name: t.name, caps }
         })
@@ -1312,6 +1312,20 @@ mod tests {
         assert_eq!(t, Tokens::single(Caps::default(), limits::Plan::Max5.profile()));
         assert!(!t.named());
         assert!(tokens_from(&old, &Caps::default(), limits::Plan::Max5, &|_| false).list.is_empty());
+    }
+
+    #[test]
+    fn a_saved_token_follows_the_weekly_pace_setting_of_the_default_token() {
+        use serde_json::json;
+        let j = json!({"weekly_pace": false, "claude_tokens": [
+            {"id": "work", "name": "Work", "caps": {"max_tokens_5h": 200_000}},
+            {"id": "default", "name": "default"},
+        ]});
+        let t = tokens_from(&j, &Caps::from_settings(&j), limits::Plan::Max5, &|_| true);
+        assert!(t.list.iter().all(|t| t.caps.pace_off), "{t:?}");
+        assert_eq!(t.list[0].caps.max_tokens_5h, Some(200_000), "its own caps stay");
+        let on = tokens_from(&j, &Caps::default(), limits::Plan::Max5, &|_| true);
+        assert!(on.list.iter().all(|t| !t.caps.pace_off));
     }
 
     #[test]

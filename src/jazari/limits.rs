@@ -111,7 +111,14 @@ pub struct Caps {
     pub max_7d_pct: Option<u32>,
     pub max_tokens_5h: Option<u64>,
     pub max_tokens_7d: Option<u64>,
+    /// The founder turned the weekly pace off (`jazari.weekly_pace` is false): only the hard
+    /// limits stop work. It is not a cap: [`set_caps`] leaves it as it is, and
+    /// [`set_weekly_pace`] changes it.
+    pub pace_off: bool,
 }
+
+/// The `jazari` setting that turns the weekly pace on or off. A missing key means on.
+pub const PACE_KEY: &str = "weekly_pace";
 
 const CAP_KEYS: [&str; 4] = ["max_5h_pct", "max_7d_pct", "max_tokens_5h", "max_tokens_7d"];
 
@@ -119,7 +126,7 @@ impl Caps {
     pub fn from_settings(j: &Value) -> Caps {
         let pct = |k: &str| j[k].as_u64().filter(|n| (1..=100).contains(n)).map(|n| n as u32);
         let tokens = |k: &str| j[k].as_u64().filter(|n| *n > 0);
-        Caps { max_5h_pct: pct("max_5h_pct"), max_7d_pct: pct("max_7d_pct"), max_tokens_5h: tokens("max_tokens_5h"), max_tokens_7d: tokens("max_tokens_7d") }
+        Caps { max_5h_pct: pct("max_5h_pct"), max_7d_pct: pct("max_7d_pct"), max_tokens_5h: tokens("max_tokens_5h"), max_tokens_7d: tokens("max_tokens_7d"), pace_off: j[PACE_KEY].as_bool() == Some(false) }
     }
 
     fn write(&self, j: &mut Value) {
@@ -151,6 +158,9 @@ impl Caps {
         }
         if let Some(n) = self.max_tokens_7d {
             out.push(format!("jazari at most {} tokens per 7 days", crate::model::fmt_count(n)));
+        }
+        if self.pace_off {
+            out.push("weekly pace off".into());
         }
         if out.is_empty() { "no caps".into() } else { out.join(", ") }
     }
@@ -192,6 +202,20 @@ pub fn caps() -> Caps {
 pub fn set_caps(caps: &Caps) -> anyhow::Result<()> {
     let mut j = jazari_settings();
     caps.write(&mut j);
+    crate::settings::set("jazari", j)
+}
+
+/// Turns the weekly pace on or off. It is stored in the `jazari` settings, so
+/// [`budget_fingerprint`] changes with it and the supervisor decides again at once.
+pub fn set_weekly_pace(on: bool) -> anyhow::Result<()> {
+    let mut j = jazari_settings();
+    if let Some(map) = j.as_object_mut() {
+        if on {
+            map.remove(PACE_KEY);
+        } else {
+            map.insert(PACE_KEY.into(), Value::Bool(false));
+        }
+    }
     crate::settings::set("jazari", j)
 }
 
@@ -570,8 +594,11 @@ fn decide(l: &Limits, p: &Profile, now: f64) -> Decision {
 
 /// The 7-day use that the weekly pace allows now, or None without a current reading. The pace
 /// spreads the week evenly: by the time a share of the week has passed, about that share of the
-/// allowance may be used.
+/// allowance may be used. None while the founder has turned the weekly pace off.
 pub fn pace(l: &Limits, p: &Profile, caps: &Caps, now: f64) -> Option<f64> {
+    if caps.pace_off {
+        return None;
+    }
     let w = l.seven_day.filter(|w| w.resets_at > now)?;
     let allowance_7d = caps.max_7d_pct.map_or(100.0 - p.reserve_7d, f64::from);
     let left = ((w.resets_at - now) / 3600.0).clamp(0.0, WEEK_HOURS);
@@ -843,7 +870,7 @@ mod tests {
         assert_eq!(parse_tokens("1200").unwrap(), 1200);
         assert!(parse_tokens("0").is_err() && parse_tokens("-3k").is_err() && parse_tokens("lots").is_err());
 
-        let caps = Caps { max_5h_pct: Some(40), max_7d_pct: None, max_tokens_5h: None, max_tokens_7d: Some(9_000_000) };
+        let caps = Caps { max_5h_pct: Some(40), max_7d_pct: None, max_tokens_5h: None, max_tokens_7d: Some(9_000_000), pace_off: false };
         let mut j = json!({"plan": "max5", "max_7d_pct": 30});
         caps.write(&mut j);
         assert_eq!(j, json!({"plan": "max5", "max_5h_pct": 40, "max_tokens_7d": 9_000_000}), "a cap that is not set is removed");
@@ -882,6 +909,60 @@ mod tests {
         assert_eq!(decide(&limits(0.0, 15.0, day_in), &p, now), Decision::Go);
         let Decision::Sleep { reason, .. } = decide_capped(&limits(0.0, 15.0, day_in), &p, &caps, &Spent::default(), now) else { panic!() };
         assert!(reason.contains("weekly pace"), "{reason}");
+    }
+
+    #[test]
+    fn with_the_weekly_pace_off_only_the_hard_limits_stop_work() {
+        let p = Plan::Max20.profile();
+        let now = 1_000_000.0;
+        let day_in = now + 6.0 * 86_400.0;
+        let none = Spent::default();
+        let caps = Caps { max_7d_pct: Some(95), ..Default::default() };
+        let off = Caps { pace_off: true, ..caps };
+        // A day into the week the pace allows about 23%: 65% is ahead of it, and below the cap.
+        let l = limits(0.0, 65.0, day_in);
+        assert!(matches!(decide_capped(&l, &p, &caps, &none, now), Decision::Sleep { reason, .. } if reason.contains("weekly pace")));
+        assert_eq!(pace(&l, &p, &off, now), None);
+        assert_eq!(decide_capped(&l, &p, &off, &none, now), Decision::Go);
+        assert_eq!(check_token(&Store::memory(), &l, &p, &off, DEFAULT_TOKEN, true, None, now), Decision::Go);
+        // The 7-day cap still stops work.
+        let Decision::Sleep { reason, .. } = decide_capped(&limits(0.0, 95.0, day_in), &p, &off, &none, now) else { panic!() };
+        assert!(reason.contains("your 7-day cap is 95%"), "{reason}");
+        // So does the plan's reserve, with no cap: 25% is kept in the 7-day window.
+        let reserve = Caps { pace_off: true, ..Default::default() };
+        let Decision::Sleep { reason, .. } = decide_capped(&limits(0.0, 76.0, day_in), &p, &reserve, &none, now) else { panic!() };
+        assert!(reason.contains("is kept for you"), "{reason}");
+        assert_eq!(decide_capped(&limits(0.0, 74.0, day_in), &p, &reserve, &none, now), Decision::Go);
+        // A refusal by Claude and a token cap still stop it.
+        let refused = Limits { five_hour: None, seven_day: Some(Window { used_pct: 10.0, resets_at: day_in, allowed: false }) };
+        assert!(matches!(decide_capped(&refused, &p, &off, &none, now), Decision::Sleep { .. }));
+        let tokens = Caps { max_tokens_7d: Some(1_000), pace_off: true, ..Default::default() };
+        assert!(matches!(decide_capped(&limits(0.0, 10.0, day_in), &p, &tokens, &Spent { tokens_5h: 0, tokens_7d: 2_000 }, now), Decision::Sleep { .. }));
+    }
+
+    #[test]
+    fn the_weekly_pace_setting_is_read_written_and_described() {
+        let off = json!({"weekly_pace": false});
+        assert!(Caps::from_settings(&off).pace_off);
+        assert!(!Caps::from_settings(&json!({"weekly_pace": true})).pace_off);
+        assert!(!Caps::from_settings(&json!({})).pace_off, "a missing key means on");
+        assert_eq!(Caps::from_settings(&off).describe(), "weekly pace off");
+        // The caps' own write leaves the pace as it is.
+        let mut j = off.clone();
+        Caps::default().write(&mut j);
+        assert_eq!(j, off);
+    }
+
+    #[test]
+    fn the_budget_fingerprint_changes_with_the_weekly_pace() {
+        let modes: Vec<(String, String)> = Vec::new();
+        let mut j = json!({"plan": "max5"});
+        let on = fingerprint(&j, &modes);
+        j[PACE_KEY] = json!(false);
+        let off = fingerprint(&j, &modes);
+        assert_ne!(on, off, "turning the pace off wakes the supervisor");
+        j.as_object_mut().unwrap().remove(PACE_KEY);
+        assert_eq!(on, fingerprint(&j, &modes), "turning it on again restores the print");
     }
 
     #[test]
