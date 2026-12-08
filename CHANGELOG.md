@@ -3,7 +3,7 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## Unreleased
+## 1.2.4 - 2026-12-08
 
 - The questions and approvals of jazari's workers dock over the input field: numbers pick, "Type something" answers
 - On a team row the box shows the team's task; on jazari build, the oldest waiting task
