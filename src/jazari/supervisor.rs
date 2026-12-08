@@ -1354,6 +1354,7 @@ fn decide_tick(d: &Deps) -> anyhow::Result<Tick> {
     watch_main(d, now);
     settle_conflicts(d, now);
     cancel_chosen(d, now);
+    chain_after(d);
     wake_waiting(d, None);
     help_stuck(d, &crate::control::chat_settings());
     // Each saved token's own stop (Claude's usage windows, a refusal, a full token cap) and
@@ -2646,9 +2647,12 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
                 });
                 s.wait_for_founder_on(task.id, Some(&question.stored()), None, ask.hard_line, now)?;
                 if let Some(what) = &question.waits_for {
-                    // No push and no question: nothing waits for the founder. The task runs again
-                    // after the next merge to main ([`wake_waiting`]).
-                    (d.audit)("task.waits_for", json!({ "task": task.id, "what": what }));
+                    // No push and no question: nothing waits for the founder. A task that names
+                    // jazari tasks waits in the queue until they are merged ([`queue_after_work`]).
+                    // Any other task runs again after the next merge to main ([`wake_waiting`]).
+                    if !queue_after_work(d, task, what, &question.stored(), now)? {
+                        (d.audit)("task.waits_for", json!({ "task": task.id, "what": what }));
+                    }
                     return end(d, task, o, branch);
                 }
                 if let (routine::Verdict::Answer(label), Some(asked)) = (&routine, decided) {
@@ -2852,6 +2856,59 @@ fn complete_waiting(d: &Deps, t: &Task) {
         }
         Ok(false) => {}
         Err(e) => eprintln!("jazari: can't store the full question of #{}: {e:#}", t.id),
+    }
+}
+
+/// The store key of the jazari tasks that a queued task still waits for after its `after_task`,
+/// as numbers joined with `,`.
+fn after_key(task: i64) -> String {
+    format!("after:{task}")
+}
+
+/// Whether a task that another task waits for no longer holds it up: it is merged, cancelled or
+/// gone.
+fn resolved(s: &Store, id: i64) -> bool {
+    s.is_landed(id).unwrap_or(false) || s.task(id).ok().flatten().is_none_or(|t| t.status == super::store::CANCELLED)
+}
+
+/// A task that waits for jazari tasks (`#88, #90 and #94 are not merged yet`) goes back in the
+/// queue behind them: its `after_task` is the first of them that is not merged yet, and
+/// [`chain_after`] moves it to the next one as each lands. So the queue's own order starts it,
+/// and the founder is not asked. False when the text names no jazari task of the product that
+/// still holds it up.
+fn queue_after_work(d: &Deps, task: &Task, what: &str, stored: &str, now: f64) -> anyhow::Result<bool> {
+    let s = d.store;
+    let open: Vec<i64> = asks::work_refs(what)
+        .into_iter()
+        .filter(|n| *n != task.id)
+        .filter(|n| s.task(*n).ok().flatten().is_some_and(|o| o.product == task.product))
+        .filter(|n| !resolved(s, *n))
+        .collect();
+    let Some((first, rest)) = open.split_first() else { return Ok(false) };
+    let names: Vec<String> = open.iter().map(|n| format!("#{n}")).collect();
+    let note = format!("This task waits for other work ({what}). It starts again after {} {} merged. Check first that that work is on main.", names.join(", "), if names.len() == 1 { "is" } else { "are" });
+    if !s.queue_after(task.id, *first, stored, &note, now)? {
+        return Ok(false);
+    }
+    s.put(&after_key(task.id), &rest.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","))?;
+    (d.audit)("task.after", json!({ "task": task.id, "after": open, "what": what }));
+    Ok(true)
+}
+
+/// Moves each queued task that waits for several jazari tasks on to the next one that is not
+/// merged yet, after the one it waited for is merged.
+fn chain_after(d: &Deps) {
+    let s = d.store;
+    let Ok(tasks) = s.tasks(None, 10_000) else { return };
+    for t in tasks.iter().filter(|t| t.status == "queued") {
+        let Some(list) = s.get(&after_key(t.id)).ok().flatten().filter(|l| !l.is_empty()) else { continue };
+        if t.after_task.is_some_and(|a| !resolved(s, a)) {
+            continue;
+        }
+        let rest: Vec<i64> = list.split(',').filter_map(|n| n.trim().parse().ok()).filter(|n| !resolved(s, *n)).collect();
+        if let Err(e) = s.set_after(t.id, rest.first().copied()).and_then(|_| s.put(&after_key(t.id), &rest.iter().skip(1).map(|n| n.to_string()).collect::<Vec<_>>().join(","))) {
+            eprintln!("[jazari] couldn't move #{} on to the next task it waits for: {e}", t.id);
+        }
     }
 }
 
@@ -4972,6 +5029,31 @@ mod tests {
         w.tick();
         assert_eq!(w.store.task(id).unwrap().unwrap().status, "cancelled");
         assert!(w.audit.borrow().contains(&"task.wait_cancelled".to_string()));
+    }
+
+    #[test]
+    fn a_task_that_waits_for_jazari_tasks_waits_in_the_queue_behind_them() {
+        let w2 = World::new(vec![vec![result_line(json!({"status": "blocked", "summary": "I made no changes, because #1 and #2 are not merged yet."}))]]);
+        let (a, b) = (w2.add("API client"), w2.add("Schema"));
+        assert_eq!((a, b), (1, 2));
+        for id in [a, b] {
+            w2.store.set_status(id, "running", None, None, 1.0).unwrap();
+        }
+        let id = w2.add("Load test");
+        w2.tick();
+        let t = w2.store.task(id).unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.after_task, t.question.as_deref()), ("queued", Some(a), None), "it waits in the queue, not for the founder");
+        assert!(t.brief.contains(&format!("It starts again after #{a}, #{b} are merged.")), "{}", t.brief);
+        assert!(w2.sent.borrow().is_empty() && w2.audit.borrow().contains(&"task.after".to_string()));
+        assert!(!w2.store.ready_tasks_except(&[]).unwrap().iter().any(|r| r.id == id));
+        // #a lands: it now waits for #b. #b lands: it is ready.
+        w2.store.land(a).unwrap();
+        w2.with_deps(&w2.runner, chain_after);
+        assert_eq!(w2.store.task(id).unwrap().unwrap().after_task, Some(b));
+        assert!(!w2.store.ready_tasks_except(&[]).unwrap().iter().any(|r| r.id == id));
+        w2.store.land(b).unwrap();
+        w2.with_deps(&w2.runner, chain_after);
+        assert!(w2.store.ready_tasks_except(&[]).unwrap().iter().any(|r| r.id == id));
     }
 
     #[test]

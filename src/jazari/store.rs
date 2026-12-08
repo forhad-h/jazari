@@ -1089,6 +1089,29 @@ impl Store {
         Ok(n == 1)
     }
 
+    /// Queues a blocked task again to start only after the task `after` has landed, through the
+    /// queue's own order (`after_task`), instead of a wait for the founder. `note` is added to its
+    /// brief. False when the task no longer asks `question`.
+    pub fn queue_after(&self, id: i64, after: i64, question: &str, note: &str, now: f64) -> anyhow::Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE tasks SET status = 'queued', after_task = ?2, question = NULL, brief = TRIM(brief || char(10) || char(10) || ?4), summary = ?5, updated = ?6
+             WHERE id = ?1 AND status = 'blocked' AND approval IS NULL AND question IS ?3",
+            params![id, after, question, note, format!("Waits until #{after} is merged."), now],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Sets the task that a queued task waits for, or none.
+    pub fn set_after(&self, id: i64, after: Option<i64>) -> anyhow::Result<()> {
+        self.conn.execute("UPDATE tasks SET after_task = ?2 WHERE id = ?1 AND status = 'queued'", params![id, after])?;
+        Ok(())
+    }
+
+    /// Whether a task's work is on the default branch.
+    pub fn is_landed(&self, id: i64) -> anyhow::Result<bool> {
+        Ok(self.conn.query_row("SELECT landed FROM tasks WHERE id = ?1", [id], |r| r.get::<_, bool>(0)).optional()?.unwrap_or(false))
+    }
+
     /// The founder's reply to a blocked task: added to its brief, and the task goes back in the
     /// queue with fresh attempts. A task that jazari answered by itself also takes a reply while
     /// it is still queued, so the founder can change jazari's answer before the work goes on.
