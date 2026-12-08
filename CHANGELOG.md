@@ -3,12 +3,15 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## 1.2.4 - 2026-12-08
+## Unreleased
 
 - `tab` on an empty field goes to the next question or approval that waits for you, oldest first
 - jazari watch shows an inbox of everything that waits for you, with jazari's chat under it
 - On jazari watch, `↑↓` select an inbox item, and `enter` goes to it; the sidebar count is the total
 - `shift+tab` switches the Build view's pane and a team's Roles box, which `tab` did before
+
+## 1.2.4 - 2026-12-08
+
 - The questions and approvals of jazari's workers dock over the input field: numbers pick, "Type something" answers
 - On a team row the box shows the team's task; on jazari build, the oldest waiting task
 - The header names a team's waiting task, such as `shop #9 (approval)`
