@@ -789,6 +789,12 @@ fn follows_recommendation(question: &str, rec: &(String, String), reply: &str) -
     }
 }
 
+/// The store keys of a task's wait for other work: the rest of the tasks it waits for, when it
+/// began to wait, and whether the founder was told about a long wait.
+pub(crate) fn wait_keys(task: i64) -> [String; 3] {
+    [format!("after:{task}"), format!("dep_since:{task}"), format!("dep_told:{task}")]
+}
+
 /// The store key of the worker's own recommended option of a hard-line question: its number and
 /// label, one on each line.
 fn hard_rec_key(task: i64) -> String {
@@ -1438,9 +1444,17 @@ impl Store {
     /// Queues a failed or cancelled task again, with its attempts reset.
     pub fn retry(&self, id: i64, now: f64) -> anyhow::Result<Task> {
         let t = self.task(id)?.ok_or_else(|| anyhow::anyhow!("no task #{id}"))?;
+        // A queued task that waits for another task: the founder ends the wait, and it starts.
+        if t.status == "queued" && t.after_task.is_some() {
+            self.conn.execute("UPDATE tasks SET after_task = NULL, updated = ?2 WHERE id = ?1", params![id, now])?;
+            for key in wait_keys(id) {
+                self.put(&key, "")?;
+            }
+            return Ok(t);
+        }
         anyhow::ensure!(
             matches!(t.status.as_str(), "failed" | CANCELLED),
-            "task #{id} is {}. Only a failed or cancelled task can be tried again{}",
+            "task #{id} is {}. Only a failed or cancelled task, or a queued task that waits for another task, can be tried again{}",
             t.status,
             if t.status == "blocked" { "; this one waits for your answer (/answer)" } else { "" }
         );

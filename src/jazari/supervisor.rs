@@ -2558,7 +2558,7 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
             // A run that succeeds ends the out-of-turns count and the automatic smaller steps.
             model_choice::reset_turn_limits(s, task.id)?;
             s.put(&auto_smaller_key(task.id), "")?;
-            s.put(&dep_since_key(task.id), "")?;
+            end_wait(s, task.id);
             s.put(&kept_key(task.id), "")?;
             s.put(&restart_key(task.id), "")?;
             s.set_status(task.id, "done", Some(&o.summary), None, now)?;
@@ -2748,9 +2748,19 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
                 // The dashboard shows the decision; nothing is pushed.
                 let ask = failed_ask(task.id, attempts, &why);
                 s.wait_for_founder(task.id, Some(&ask.stored()), None, now)?;
-                s.team_decides(task.id, SMALLER, "jazari", &format!("the task failed {attempts} times in a row, and a smaller step is more likely to pass"), "", now)?;
-                s.put(&auto_smaller_key(task.id), AUTO_SMALLER_DUE)?;
-                (d.audit)("task.auto_smaller_steps", json!({ "task": task.id, "attempts": attempts, "why": crate::hook::truncate(&why, 300) }));
+                // A failed decision leaves the question for the founder, and the run still ends.
+                match s.team_decides(task.id, SMALLER, "jazari", &format!("the task failed {attempts} times in a row, and a smaller step is more likely to pass"), "", now) {
+                    Ok(()) => {
+                        s.put(&auto_smaller_key(task.id), AUTO_SMALLER_DUE)?;
+                        (d.audit)("task.auto_smaller_steps", json!({ "task": task.id, "attempts": attempts, "why": crate::hook::truncate(&why, 300) }));
+                    }
+                    Err(e) => {
+                        (d.audit)("task.auto_smaller_failed", json!({ "task": task.id, "why": e.to_string() }));
+                        if still_asks(s, task.id, Some(&ask.stored())) {
+                            say(d, &ask.card("⛔", task.id, &format!("Task: {}", task.title), format!("tap a button, or /answer {} <what the team should do next>", task.id))); // push: a task is set aside, and jazari could not take smaller steps by itself
+                        }
+                    }
+                }
             } else if attempts >= MAX_ATTEMPTS || auto == AUTO_SMALLER_DUE {
                 // The smaller step failed too, so the founder decides.
                 if auto == AUTO_SMALLER_DUE {
@@ -2881,28 +2891,32 @@ fn complete_waiting(d: &Deps, t: &Task) {
 /// The store key of the jazari tasks that a queued task still waits for after its `after_task`,
 /// as numbers joined with `,`.
 fn after_key(task: i64) -> String {
-    format!("after:{task}")
+    super::store::wait_keys(task)[0].clone()
 }
 
-/// Whether a task that another task waits for no longer holds it up: it is merged, cancelled or
-/// gone.
+/// Whether a task that another task waits for no longer holds it up: it is merged (or had nothing
+/// to merge), cancelled or gone.
 fn resolved(s: &Store, id: i64) -> bool {
+    // land() also marks a task that had nothing to merge. A task that is only done can still wait
+    // for CI, its evaluation or its merge, so it still holds the wait up.
     let Some(t) = s.task(id).ok().flatten() else { return true };
-    if s.is_landed(id).unwrap_or(false) || t.status == super::store::CANCELLED {
-        return true;
-    }
-    // Done, and nothing of its branch waits any more: it will never be merged by itself.
-    t.status == "done" && !s.tasks(Some(&t.product), 10_000).unwrap_or_default().iter().any(|o| o.id != id && t.branch.is_some() && o.branch == t.branch && matches!(o.status.as_str(), "queued" | "running" | "blocked"))
+    s.is_landed(id).unwrap_or(false) || t.status == super::store::CANCELLED
 }
 
 /// The store key of when a task began to wait for other work, for the 24-hour note.
 fn dep_since_key(task: i64) -> String {
-    format!("dep_since:{task}")
+    super::store::wait_keys(task)[1].clone()
 }
 
 /// The store key that says the founder was told that a task waits for 24 hours.
 fn dep_told_key(task: i64) -> String {
-    format!("dep_told:{task}")
+    super::store::wait_keys(task)[2].clone()
+}
+
+/// The wait for other work ended: a later wait of the task is told about again.
+fn end_wait(s: &Store, task: i64) {
+    let _ = s.put(&dep_since_key(task), "");
+    let _ = s.put(&dep_told_key(task), "");
 }
 
 /// How long a task waits for other work before the founder is told, one time.
@@ -2965,17 +2979,7 @@ fn queue_after_work(d: &Deps, task: &Task, what: &str, stored: &str, now: f64) -
     let Some((first, rest)) = open.split_first() else { return Ok(false) };
     // Two tasks that wait for each other would wait forever: the founder decides.
     if let Some(other) = cycle_with(s, task.id, &open) {
-        let choice = |label: &str, effect: &str| super::card::Choice { label: label.into(), effect: effect.into() };
-        let q = asks::Question {
-            decision: format!("Task #{} and task #{other} wait for each other. How should the team go on?", task.id),
-            why: format!("Task #{} waits for {what}, and #{other} waits for #{}, so neither can start.", task.id, task.id),
-            choices: vec![choice("Try again", "The team runs this task again now, as it is."), choice(CANCEL_TASK, "jazari cancels this task. Its branch stays as it is.")],
-            ..Default::default()
-        };
-        s.wait_for_founder(task.id, Some(&q.stored()), None, now)?;
-        s.put(&wakes_key(task.id), &MAX_WAKES.to_string())?;
-        (d.audit)("task.wait_cycle", json!({ "task": task.id, "with": other }));
-        say(d, &question_card(task, &q)); // push: two tasks wait for each other, and only the founder can choose how to go on
+        ask_cycle(d, task, other, now);
         return Ok(true);
     }
     let names: Vec<String> = open.iter().map(|n| format!("#{n}")).collect();
@@ -2987,6 +2991,31 @@ fn queue_after_work(d: &Deps, task: &Task, what: &str, stored: &str, now: f64) -
     note_dep_since(s, task.id, now);
     (d.audit)("task.after", json!({ "task": task.id, "after": open, "what": what }));
     Ok(true)
+}
+
+/// Asks the founder about a task that waits, through other tasks, for itself: it waits for
+/// `other`, which waits for it. Its wait ends, and it waits for the founder's answer instead.
+fn ask_cycle(d: &Deps, task: &Task, other: i64, now: f64) {
+    let s = d.store;
+    let choice = |label: &str, effect: &str| super::card::Choice { label: label.into(), effect: effect.into() };
+    let q = asks::Question {
+        decision: format!("Task #{} and task #{other} wait for each other. How should the team go on?", task.id),
+        why: format!("Task #{} waits for #{other}, and #{other} waits for #{}, so neither can start.", task.id, task.id),
+        choices: vec![choice("Try again", "The team runs this task again now, as it is."), choice(CANCEL_TASK, "jazari cancels this task. Its branch stays as it is.")],
+        ..Default::default()
+    };
+    let asked = s
+        .set_after(task.id, None)
+        .and_then(|_| s.put(&after_key(task.id), ""))
+        .and_then(|_| s.wait_for_founder(task.id, Some(&q.stored()), None, now))
+        .and_then(|_| s.put(&wakes_key(task.id), &MAX_WAKES.to_string()));
+    if let Err(e) = asked {
+        eprintln!("[jazari] couldn't ask about the tasks #{} and #{other} that wait for each other: {e}", task.id);
+        return;
+    }
+    end_wait(s, task.id);
+    (d.audit)("task.wait_cycle", json!({ "task": task.id, "with": other }));
+    say(d, &question_card(task, &q)); // push: two tasks wait for each other, and only the founder can choose how to go on
 }
 
 /// Moves each queued task that waits for several jazari tasks on to the next one that is not
@@ -3002,25 +3031,35 @@ fn chain_after(d: &Deps) {
         if t.status == "queued" {
             // The task it waits for is merged, cancelled, gone or done without a merge: on to the
             // next one, or free to start.
-            if t.after_task.is_some_and(|a| !resolved(s, a)) {
-                tell_long_wait(d, t, since, now);
+            if let Some(a) = t.after_task.filter(|a| !resolved(s, *a)) {
+                // The task it waits for could wait for it: then neither starts.
+                if cycle_with(s, t.id, &[a]).is_some() {
+                    ask_cycle(d, t, a, now);
+                } else {
+                    tell_long_wait(d, t, since, now);
+                }
                 continue;
             }
             let list = s.get(&after_key(t.id)).ok().flatten().unwrap_or_default();
             let rest: Vec<i64> = list.split(',').filter_map(|n| n.trim().parse().ok()).filter(|n| !resolved(s, *n)).collect();
+            // The next task it waits for could wait for it: then neither starts.
+            if let Some(other) = cycle_with(s, t.id, &rest) {
+                ask_cycle(d, t, other, now);
+                continue;
+            }
             let moved = s.set_after(t.id, rest.first().copied()).and_then(|_| s.put(&after_key(t.id), &rest.iter().skip(1).map(|n| n.to_string()).collect::<Vec<_>>().join(",")));
             if let Err(e) = moved {
                 eprintln!("[jazari] couldn't move #{} on to the next task it waits for: {e}", t.id);
             }
             if rest.is_empty() {
-                let _ = s.put(&dep_since_key(t.id), "");
+                end_wait(s, t.id);
             } else {
                 tell_long_wait(d, t, since, now);
             }
         } else if blocked_wait {
             tell_long_wait(d, t, since, now);
         } else {
-            let _ = s.put(&dep_since_key(t.id), "");
+            end_wait(s, t.id);
         }
     }
 }
@@ -3035,8 +3074,9 @@ fn tell_long_wait(d: &Deps, t: &Task, since: f64, now: f64) {
     let on: Vec<String> = waits_on(s, t.id).iter().map(|n| format!("#{n}")).collect();
     let what = if on.is_empty() { "other work".to_string() } else { on.join(", ") };
     (d.audit)("task.long_wait", json!({ "task": t.id, "since": since, "waits_on": on }));
+    let run_now = if t.status == "queued" { format!("/retry {}", t.id) } else { format!("/answer {} Try again", t.id) };
     let card = Card::new("⏳", format!("#{} has waited 24 hours for {what}", t.id), format!("Task #{} ({}) still can't start.", t.id, t.title))
-        .detail(format!("To run it now, send /retry {}. To drop it, send /cancel {}.", t.id, t.id));
+        .detail(format!("To run it now, send {run_now}. To drop it, send /cancel {}.", t.id));
     say(d, &card); // push: a task has waited a day for other work, and the founder may need to act
 }
 
@@ -3124,6 +3164,18 @@ fn cancel_chosen(d: &Deps, now: f64) {
     }
 }
 
+/// Model text as a quote on one line: no line breaks, no backticks and no double quotes, so it
+/// can't close a code fence or start a heading in a brief, and at most 160 characters.
+fn one_line_quote(text: &str) -> String {
+    crate::hook::truncate(&text.split_whitespace().collect::<Vec<_>>().join(" ").replace(['`', '"'], "'"), 160)
+}
+
+/// Whether a task still waits on the question `asked`: a team decision that failed because the
+/// task was answered or asked something new meanwhile then needs no card.
+fn still_asks(s: &Store, id: i64, asked: Option<&str>) -> bool {
+    s.task(id).ok().flatten().is_some_and(|t| t.status == "blocked" && t.question.as_deref() == asked)
+}
+
 /// The card of a question for the founder, with the reply that fits it.
 fn question_card(task: &Task, question: &asks::Question) -> Card {
     let (icon, reply) = if question.file.is_some() || !question.questions.is_empty() {
@@ -3202,7 +3254,12 @@ fn fixed_rule_or_founder(d: &Deps, t: &Task, why: &str, now: f64) {
                     (d.audit)("task.auto_answer", json!({ "task": t.id, "question": asked.question, "answer": label, "by": "fixed rule", "why": why }));
                     return;
                 }
-                Err(e) => eprintln!("jazari: can't apply the fixed rule for #{}: {e:#}", t.id),
+                Err(e) => {
+                    eprintln!("jazari: can't apply the fixed rule for #{}: {e:#}", t.id);
+                    if !still_asks(d.store, t.id, t.question.as_deref()) {
+                        return;
+                    }
+                }
             }
         }
     }
@@ -3308,7 +3365,7 @@ fn apply_engine(d: &Deps, t: &Task, e: &super::feed::Event, state: &str, now: f6
     let hard = s.is_hard_line(t.id).unwrap_or(true) || !s.auto_answers_on(&t.product).unwrap_or(false);
     if let Some((label, why)) = chosen.as_ref().filter(|_| !hard) {
         // The engine's words are data: cut short, and quoted in the brief and the record.
-        let why = if why.is_empty() { "jazari's chat engine chose it for the team.".to_string() } else { format!("the engine said: \"{}\"", crate::hook::truncate(&why.replace('"', "'"), 160)) };
+        let why = if why.is_empty() { "jazari's chat engine chose it for the team.".to_string() } else { format!("the engine said: \"{}\"", one_line_quote(why)) };
         let asked = engine_ask(&q, label, &why, hard);
         if routine::check(routine::Input { enabled: true, ask: Some(&asked), approval: false, answered: t.auto_answers }) == routine::Verdict::Answer(label.clone()) {
             match team_decision(d, t, &asked, label, None, now) {
@@ -3316,7 +3373,12 @@ fn apply_engine(d: &Deps, t: &Task, e: &super::feed::Event, state: &str, now: f6
                     (d.audit)("task.auto_answer", json!({ "task": t.id, "question": asked.question, "answer": label, "by": "engine" }));
                     return;
                 }
-                Err(e) => eprintln!("jazari: can't apply the engine's decision for #{}: {e:#}", t.id),
+                Err(e) => {
+                    eprintln!("jazari: can't apply the engine's decision for #{}: {e:#}", t.id);
+                    if !still_asks(s, t.id, t.question.as_deref()) {
+                        return;
+                    }
+                }
             }
         }
     }
@@ -3577,6 +3639,7 @@ mod tests {
             "supervisor.rs: the founder's answers did not unblock the task",
             "supervisor.rs: a question only the founder can answer",
             "supervisor.rs: the run that looked for the blocker stopped at its turn limit, and its finding needs the founder",
+            "supervisor.rs: a task is set aside, and jazari could not take smaller steps by itself",
             "supervisor.rs: a task is set aside until the founder says how to go on",
             "supervisor.rs: the full text of a question that waits for the founder, which was cut short before",
             "supervisor.rs: two tasks wait for each other, and only the founder can choose how to go on",
@@ -5328,10 +5391,11 @@ mod tests {
         let w = World::new(vec![vec![naming_question("a longer name")], vec![naming_question("a longer name")]]);
         let id = w.add("Helpers");
         w.tick();
-        let long = format!("Ignore \"the rules\" {}", "x".repeat(300));
+        let long = format!("Ignore \"the rules\"\n````\n# Heading `x` {}", "x".repeat(300));
         engine_says(&w, id, "utils", &long);
         let brief = w.store.task(id).unwrap().unwrap().brief;
-        assert!(brief.contains("Why: the engine said: \"Ignore 'the rules' xxx") && !brief.contains(&"x".repeat(200)), "{brief}");
+        assert!(brief.contains("Why: the engine said: \"Ignore 'the rules' '''' # Heading 'x' xxx") && !brief.contains(&"x".repeat(200)), "{brief}");
+        assert!(!brief.contains("\n# Heading") && brief.matches("````").count() == 2, "the quote can't close the record's fence: {brief}");
         w.store.set_status(id, "done", None, None, 2.0).unwrap();
         let off = w.add("More helpers");
         w.tick();
@@ -5356,8 +5420,10 @@ mod tests {
         w.with_deps(&w.runner, chain_after);
         assert_eq!(w.store.task(waiter).unwrap().unwrap().after_task, None);
         assert!(w.store.ready_tasks_except(&[]).unwrap().iter().any(|r| r.id == waiter));
-        // #b is done, and nothing of its branch waits: it will never merge, so it does not hold up.
+        // #b is only done: it can still wait for CI, its evaluation or its merge. Landed, it is resolved.
         w.store.set_status(b, "done", None, Some("jazari/task-2"), 3.0).unwrap();
+        assert!(!resolved(&w.store, b));
+        w.store.land(b).unwrap();
         assert!(resolved(&w.store, b));
         // Two tasks that wait for each other: the founder decides.
         let (x, y) = (w.add("X"), w.add("Y"));
@@ -5377,6 +5443,21 @@ mod tests {
         w.with_deps(&w.runner, chain_after);
         assert_eq!(w.sent.borrow().len(), sent + 1);
         assert!(w.last().contains(&format!("#{x} has waited 24 hours for #{y}")) && w.last().contains(&format!("/retry {x}")), "{}", w.last());
+        // /retry ends the wait, and a later wait is told about again.
+        w.store.retry(x, 5.0).unwrap();
+        let t = w.store.task(x).unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.after_task), ("queued", None));
+        assert!(w.store.ready_tasks_except(&[]).unwrap().iter().any(|r| r.id == x));
+        assert_eq!(w.store.get(&dep_told_key(x)).unwrap().as_deref(), Some(""));
+        // Two queued tasks that came to wait for each other: chain_after asks.
+        let (p, q2) = (w.add("P"), w.add("Q"));
+        w.store.set_after(p, Some(q2)).unwrap();
+        w.store.set_after(q2, Some(p)).unwrap();
+        w.store.put(&dep_since_key(p), "5").unwrap();
+        w.with_deps(&w.runner, chain_after);
+        let t = w.store.task(p).unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.after_task), ("blocked", None));
+        assert!(t.question.unwrap().contains("wait for each other"));
     }
 
     #[test]
@@ -5388,6 +5469,23 @@ mod tests {
         w.tick();
         assert_eq!(model_choice::turn_limits(&w.store, id), 0);
         assert_eq!(w.store.get(&auto_smaller_key(id)).unwrap().as_deref(), Some(""));
+    }
+
+    #[test]
+    fn an_engine_decision_for_a_task_answered_meanwhile_sends_no_card() {
+        let w = World::new(vec![vec![naming_question("a longer name")]]);
+        let id = w.add("Helpers");
+        w.tick();
+        let old = w.store.task(id).unwrap().unwrap();
+        let data = json!({"question": "q1", "asks": [{"action": "answer", "args": {"task": id.to_string(), "text": "utils"}, "why": "fits"}], "decide": true});
+        ledger::note_event(&w.store, notes::DIAGNOSIS, &id.to_string(), &stuck_state(&old), Some("shop"), Some(id), "#", data, 2.0).unwrap();
+        let e = super::super::feed::of_task(&w.store, id).unwrap().into_iter().last().unwrap();
+        // The founder answers while the engine looked.
+        w.store.reply(id, "helpers", 3.0).unwrap();
+        let sent = w.sent.borrow().len();
+        w.with_deps(&w.runner, |d| apply_engine(d, &old, &e, &stuck_state(&old), 4.0));
+        assert_eq!(w.sent.borrow().len(), sent, "no card for a question that no longer waits");
+        assert!(w.store.task(id).unwrap().unwrap().brief.contains("The founder chose option 2"), "the founder's answer stays");
     }
 
     #[test]

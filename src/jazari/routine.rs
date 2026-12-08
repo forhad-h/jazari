@@ -39,9 +39,35 @@ pub const RISK_WORDS: &[&str] = &[
     // the sandbox and the network outside it
     "sandbox", "disable", "turn off", "bypass", "egress", "allow host", "proxy", "firewall", "open port", "curl",
     "wget", "http", "https", "url", "upload", "download", "webhook", "external", "third party",
+    // reaching many people, live systems and infrastructure
+    "network", "public", "all users", "everyone", "live", "invite", "post", "flag", "restart", "scale", "cluster",
+    "k8s", "kubernetes", "nginx", "fly toml", "tier", "upgrade",
+    // more ways to lose data or secrets
+    "table", "db", "clear", "empty", "git clean", "vault", "bearer", "jwt",
     // hard lines
     "legal", "illegal", "license", "lawsuit", "compliance", "hard line",
 ];
+
+/// The options that jazari writes itself, with their fixed text. The word check skips them and
+/// the reason for choosing them: what they do is known, and it only changes the task's own work.
+/// A worker's own option is always checked, with its reason.
+pub const JAZARI_OPTIONS: &[(&str, &str)] = &[
+    ("Smaller steps", "The team splits the task into smaller steps and does the first one now."),
+    ("Try again", "The team runs the task again as it is."),
+    ("Try again", "The team runs the task again now."),
+    ("Try again", "The team runs this task again now, as it is."),
+    ("Try again", "The team runs the task again as it is. To give it a hint, type the hint instead."),
+    ("Try again", "The team runs the task again as it is. To give it what it needs, answer with it instead."),
+    ("Try again", "The team runs the task again now. jazari also runs it again by itself after the next merge to main."),
+    ("Explain the blocker", "The team changes no code. It finds what blocks the task and asks you one exact question."),
+    ("Explain the blocker", "The team changes no code. It writes down what blocks the task and asks you one exact question."),
+    ("Explain the blocker", "The team changes no code. It finds out why the task still waits and asks you one exact question."),
+];
+
+/// Whether an option is one of jazari's own, word for word.
+pub fn is_jazari_option(label: &str, effect: &str) -> bool {
+    JAZARI_OPTIONS.iter().any(|(l, e)| *l == label.trim() && *e == effect.trim())
+}
 
 /// Endings a risk word may carry and still match, such as "tokens" or "deploying".
 const ENDINGS: &[&str] = &["", "s", "es", "ed", "d", "ing", "er", "ers", "ion", "ions", "ment", "ments"];
@@ -148,8 +174,12 @@ fn decide(i: Input) -> Result<String, Reason> {
     }
     // Only what the chosen option does counts: the question and the other options are context.
     let chosen = ask.options.iter().find(|o| o.label == *rec).ok_or(Reason::NoRecommendation)?;
-    for (field, text) in [("chosen option", chosen.label.as_str()), ("chosen option", chosen.effect.as_str()), ("recommendation", rec_why.as_str())] {
-        scan(field, text)?;
+    // jazari's own options are known, so only a worker's option, with its reason, is checked for
+    // words. The hard-line flag was checked before, for every option.
+    if !is_jazari_option(&chosen.label, &chosen.effect) {
+        for (field, text) in [("chosen option", chosen.label.as_str()), ("chosen option", chosen.effect.as_str()), ("recommendation", rec_why.as_str())] {
+            scan(field, text)?;
+        }
     }
     if chosen.effect.trim().is_empty() {
         return Err(Reason::Unsure("the chosen option does not say what it does"));
@@ -277,7 +307,7 @@ mod tests {
         let a = routine();
         assert_eq!(check(input(&a)), Verdict::Answer("utils".into()));
         let mut second = a.clone();
-        second.recommend = Some(("helpers".into(), "clearer".into()));
+        second.recommend = Some(("helpers".into(), "easier to read".into()));
         assert_eq!(check(input(&second)), Verdict::Answer("helpers".into()), "the recommendation, not the first option");
     }
 
@@ -308,6 +338,33 @@ mod tests {
             let a = ask("How should the team go on?", &[("Do it", effect), ("Wait", "The team waits.")], Some("Do it"));
             assert!(matches!(check(input(&a)), Verdict::Founder(Reason::Risk { .. })), "{effect}");
         }
+    }
+
+    #[test]
+    fn more_options_that_reach_many_people_live_systems_or_data_go_to_the_founder() {
+        for effect in [
+            "Open the network to the service", "Make the bucket public", "Email all users", "Tell everyone", "Change the live config",
+            "Invite the team", "Post it on the forum", "Turn on the flag", "Restart the worker", "Scale the app to 3", "Use the cluster",
+            "Apply it with k8s", "Edit the kubernetes manifest", "Reload nginx", "Edit fly.toml", "Move to the paid tier", "Upgrade the plan",
+            "Change the orders table", "Query the db", "Clear the cache folder of users", "Empty the queue", "Run git clean -fdx",
+            "Read the vault", "Send a bearer header", "Sign a jwt",
+        ] {
+            let a = ask("How should the team go on?", &[("Do it", effect), ("Wait", "The team waits.")], Some("Do it"));
+            assert!(matches!(check(input(&a)), Verdict::Founder(Reason::Risk { .. })), "{effect}");
+        }
+    }
+
+    #[test]
+    fn jazari_s_own_options_skip_the_word_check_but_never_the_hard_line_flag() {
+        let wait = ("Try again", "The team runs the task again now. jazari also runs it again by itself after the next merge to main.");
+        let a = ask("Task #4 waits for other work: #2 is not merged yet.", &[wait, ("Smaller steps", "The team splits the task into smaller steps and does the first one now.")], Some("Try again"));
+        assert_eq!(check(input(&a)), Verdict::Answer("Try again".into()), "\"merge\" in jazari's own text");
+        // The same words in a worker's own option are checked.
+        let a = ask("How?", &[("Try again", "The team runs it again and merges it."), ("Wait", "nothing")], Some("Try again"));
+        assert!(matches!(check(input(&a)), Verdict::Founder(Reason::Risk { .. })));
+        let mut a = ask("How?", &[wait, ("Wait", "nothing")], Some("Try again"));
+        a.hard_line = true;
+        assert_eq!(check(input(&a)), Verdict::Founder(Reason::HardLine));
     }
 
     #[test]
