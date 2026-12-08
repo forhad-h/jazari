@@ -2637,7 +2637,7 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
                 // A report that names a hard line itself ("Need the Stripe API key") goes to the
                 // founder as it is.
                 let report_ask = (o.needs_founder.is_none() && !still_waits && question.waits_for.is_none() && question.file.is_none() && question.choices.len() > 1 && routine::risk_word(&o.summary).is_none())
-                    .then(|| worker::Ask { question: question.decision.clone(), why: question.why.clone(), options: question.choices.clone(), recommend: question.recommend.clone(), hard_line: false });
+                    .then(|| worker::Ask { question: question.decision.clone(), why: question.why.clone(), options: question.choices.clone(), recommend: question.recommend.clone(), hard_line: false, questions: Vec::new() });
                 let decided = o.needs_founder.as_ref().or(report_ask.as_ref());
                 let routine = routine::check(routine::Input {
                     enabled: s.auto_answers_on(&task.product)? && answers.is_empty(),
@@ -2671,7 +2671,7 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
                 if let routine::Verdict::Founder(r) = &routine {
                     (d.audit)("task.ask_founder", json!({ "task": task.id, "why": r.text() }));
                 }
-                let (icon, reply) = if question.file.is_some() {
+                let (icon, reply) = if question.file.is_some() || !question.questions.is_empty() {
                     ("📝", format!("/answer {} Q1: <answer> Q2: <answer> …", task.id))
                 } else if question.choices.is_empty() {
                     ("❓", format!("/answer {} <your answer>", task.id))
@@ -4752,6 +4752,26 @@ mod tests {
         let statuses: Vec<String> = ledger::trail(&w.store, note).unwrap().unwrap().1.into_iter().map(|e| e.status).collect();
         assert!(statuses.contains(&"in_run".to_string()), "the note was in the run: {statuses:?}");
         assert!(!w.store.task(id).unwrap().unwrap().brief.contains("Notes from the founder"), "the stored brief stays as it was");
+    }
+
+    #[test]
+    fn several_questions_in_one_result_reach_the_founder_as_one_card_and_one_answer() {
+        let w = World::new(vec![vec![result_line(json!({"status": "blocked", "summary": "The plan has open points.", "needs_founder": {
+            "question": "Three points of the plan need your choice.", "why": "The spec leaves them open.",
+            "questions": ["Which payment provider?", "Which countries first?", "Do we need a logo now?"]}}))]]);
+        let id = w.add("Plan");
+        w.tick();
+        let t = w.store.task(id).unwrap().unwrap();
+        let wait = asks::Wait::of(id, t.question.as_deref(), None, &t.summary).unwrap();
+        assert_eq!((wait.kind, wait.q.questions.len()), (asks::Kind::FounderFile, 3));
+        assert_eq!(wait.line, "asks you 3 questions: Three points of the plan need your choice.");
+        let text = w.last();
+        assert!(text.starts_with("📝 Three points of the plan need your choice.") && text.contains("Questions:\nQ1. Which payment provider?\nQ2. Which countries first?\nQ3. Do we need a logo now?"), "{text}");
+        assert!(text.contains(&format!("/answer {id} Q1: <answer> Q2: <answer>")), "{text}");
+        // One answer covers them all.
+        w.store.reply(id, "Q1: Stripe\nQ2: EU\nQ3: later", 5.0).unwrap();
+        let t = w.store.task(id).unwrap().unwrap();
+        assert!(t.status == "queued" && t.brief.contains("Q3. Do we need a logo now?") && t.brief.ends_with("Q3: later"), "{}", t.brief);
     }
 
     #[test]

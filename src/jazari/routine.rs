@@ -70,6 +70,8 @@ pub enum Reason {
     NoQuestion,
     /// Fewer than two options to choose from.
     NoOptions,
+    /// Several open questions at once, which only the founder answers.
+    Several,
     /// No recommended option, or one the check can't tie to exactly one option.
     NoRecommendation,
     /// The task already had [`MAX_PER_TASK`] auto-answers.
@@ -89,6 +91,7 @@ impl Reason {
             Reason::HardLine => "a hard-line question".into(),
             Reason::NoQuestion => "no structured question".into(),
             Reason::NoOptions => "fewer than two options".into(),
+            Reason::Several => "several questions at once".into(),
             Reason::NoRecommendation => "no single recommended option".into(),
             Reason::TooMany => format!("the task already had {MAX_PER_TASK} auto-answers"),
             Reason::Unsure(why) => format!("unsure: {why}"),
@@ -131,6 +134,9 @@ fn decide(i: Input) -> Result<String, Reason> {
     }
     if i.answered >= MAX_PER_TASK {
         return Err(Reason::TooMany);
+    }
+    if !ask.questions.is_empty() {
+        return Err(Reason::Several);
     }
     if ask.options.len() < 2 {
         return Err(Reason::NoOptions);
@@ -245,6 +251,7 @@ mod tests {
             options: options.iter().map(|(l, e)| Choice { label: l.to_string(), effect: e.to_string() }).collect(),
             recommend: recommend.map(|r| (r.to_string(), "it matches the rest of the code".to_string())),
             hard_line: false,
+            questions: Vec::new(),
         }
     }
 
@@ -280,6 +287,7 @@ mod tests {
             ],
             recommend: Some(("Smaller steps".into(), "The same work failed 3 times, so a smaller step is more likely to pass.".into())),
             hard_line: false,
+            questions: Vec::new(),
         };
         assert_eq!(check(input(&a)), Verdict::Answer("Smaller steps".into()), "the question's words don't count, only what the chosen option does");
     }
@@ -339,6 +347,13 @@ mod tests {
         let a = ask("Which name for the helper module?", &[("utils", "short")], Some("utils"));
         assert_eq!(check(input(&a)), Verdict::Founder(Reason::NoOptions));
         assert_eq!(check(Input { enabled: true, ask: None, approval: false, answered: 0 }), Verdict::Founder(Reason::NoQuestion));
+    }
+
+    #[test]
+    fn several_questions_at_once_go_to_the_founder() {
+        let mut a = routine();
+        a.questions = vec!["Which provider?".into(), "Which countries?".into()];
+        assert_eq!(check(input(&a)), Verdict::Founder(Reason::Several));
     }
 
     #[test]
@@ -431,7 +446,7 @@ mod tests {
     #[test]
     fn every_reason_has_text() {
         let all = [
-            Reason::Off, Reason::Approval, Reason::HardLine, Reason::NoQuestion, Reason::NoOptions, Reason::NoRecommendation, Reason::TooMany,
+            Reason::Off, Reason::Approval, Reason::HardLine, Reason::NoQuestion, Reason::NoOptions, Reason::Several, Reason::NoRecommendation, Reason::TooMany,
             Reason::Unsure("x"), Reason::Risk { word: "key", field: "chosen option" },
         ];
         assert!(all.iter().all(|r| !r.text().is_empty()));
