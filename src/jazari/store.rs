@@ -761,14 +761,38 @@ pub struct Store {
 
 /// Whether a reply picks the recommended option of a stored question: its label, or its number
 /// ("option 2", "2").
-fn follows_recommendation(question: &str, reply: &str) -> bool {
-    let Some(rec) = question.lines().find_map(|l| l.strip_prefix("Recommended: ")) else { return false };
-    let reply = reply.trim().to_lowercase();
+/// The recommended option of a stored question: its number and its label.
+fn recommended_option(question: &str) -> Option<(String, String)> {
+    let rec = question.lines().find_map(|l| l.strip_prefix("Recommended: "))?.trim().to_string();
     let number = question.lines().find_map(|l| {
-        let (n, rest) = l.split_once(". ")?;
-        (n.chars().all(|c| c.is_ascii_digit()) && rest.split(": ").next()? == rec).then(|| n.to_string())
-    });
-    reply == rec.to_lowercase() || number.is_some_and(|n| reply == n || reply == format!("option {n}"))
+        let (n, rest) = l.trim().split_once(". ")?;
+        (!n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) && rest.split(": ").next()?.trim() == rec).then(|| n.to_string())
+    })?;
+    Some((number, rec))
+}
+
+/// Whether a reply picks the worker's own recommended option: labelled `rec.1` when the question
+/// was made. A number or "option <n>" is read against the question as it is now. The label may be
+/// the full form of a label that was cut short ("Keep the list…" made whole). A recommendation
+/// that jazari or its model wrote later never counts: only the worker's, kept when the question
+/// was made ([`Store::wait_for_founder_on`]).
+fn follows_recommendation(question: &str, rec: &(String, String), reply: &str) -> bool {
+    let want = rec.1.trim().to_lowercase();
+    let same = |label: &str| {
+        let label = label.trim().to_lowercase();
+        label == want || want.strip_suffix('…').is_some_and(|start| !start.is_empty() && label.starts_with(start.trim_end()))
+    };
+    let picked = picked_option(question, reply).map(|(_, label)| label);
+    match picked {
+        Some(label) => same(&label),
+        None => same(reply),
+    }
+}
+
+/// The store key of the worker's own recommended option of a hard-line question: its number and
+/// label, one on each line.
+fn hard_rec_key(task: i64) -> String {
+    format!("hard_rec:{task}")
 }
 
 /// The option of a stored question that a reply picks: its number and label, when the reply is
@@ -1066,7 +1090,16 @@ impl Store {
             "UPDATE tasks SET status = 'blocked', question = ?2, approval = ?3, hard_line = ?4, updated = ?5 WHERE id = ?1",
             params![id, question, approval, hard_line, now],
         )?;
-        Ok(())
+        // The worker's own recommendation, which the override check compares with later, whatever
+        // jazari writes into the question after this.
+        let rec = question.filter(|_| hard_line).and_then(recommended_option).map(|(n, l)| format!("{n}\n{l}")).unwrap_or_default();
+        self.put(&hard_rec_key(id), &rec)
+    }
+
+    /// Whether the task's latest question is a hard line. No automatic path answers, folds or
+    /// requeues such a task: only the founder decides it.
+    pub fn is_hard_line(&self, id: i64) -> anyhow::Result<bool> {
+        Ok(self.conn.query_row("SELECT hard_line FROM tasks WHERE id = ?1", [id], |r| r.get::<_, bool>(0)).optional()?.unwrap_or(false))
     }
 
     /// Replaces the question of a blocked task with a fuller form of the same question, such as
@@ -1080,10 +1113,11 @@ impl Store {
     /// Queues a blocked task again without an answer from the founder, because what it waited
     /// for may have changed: its question ends, `note` is added to its brief, and `summary` says
     /// why it runs again. False when the task no longer asks `question`.
+    /// Never for a hard-line question: only the founder decides it.
     pub fn requeue_blocked(&self, id: i64, question: &str, note: &str, summary: &str, now: f64) -> anyhow::Result<bool> {
         let n = self.conn.execute(
             "UPDATE tasks SET status = 'queued', question = NULL, brief = TRIM(brief || char(10) || char(10) || ?3), summary = ?4, updated = ?5
-             WHERE id = ?1 AND status = 'blocked' AND approval IS NULL AND question IS ?2",
+             WHERE id = ?1 AND status = 'blocked' AND approval IS NULL AND hard_line = 0 AND question IS ?2",
             params![id, question, note, summary, now],
         )?;
         Ok(n == 1)
@@ -1092,10 +1126,11 @@ impl Store {
     /// Queues a blocked task again to start only after the task `after` has landed, through the
     /// queue's own order (`after_task`), instead of a wait for the founder. `note` is added to its
     /// brief. False when the task no longer asks `question`.
+    /// Never for a hard-line question.
     pub fn queue_after(&self, id: i64, after: i64, question: &str, note: &str, now: f64) -> anyhow::Result<bool> {
         let n = self.conn.execute(
             "UPDATE tasks SET status = 'queued', after_task = ?2, question = NULL, brief = TRIM(brief || char(10) || char(10) || ?4), summary = ?5, updated = ?6
-             WHERE id = ?1 AND status = 'blocked' AND approval IS NULL AND question IS ?3",
+             WHERE id = ?1 AND status = 'blocked' AND approval IS NULL AND hard_line = 0 AND question IS ?3",
             params![id, after, question, note, format!("Waits until #{after} is merged."), now],
         )?;
         Ok(n == 1)
@@ -1126,9 +1161,13 @@ impl Store {
         }
         let hard: bool = self.conn.query_row("SELECT hard_line FROM tasks WHERE id = ?1", [id], |r| r.get(0))?;
         let question = t.question.as_deref().unwrap_or("");
+        // The worker's own recommendation, kept when the question was made. A task from before
+        // that was kept falls back to the question's recommendation.
+        let rec = self.get(&hard_rec_key(id))?.and_then(|r| r.split_once('\n').map(|(n, l)| (n.to_string(), l.to_string()))).or_else(|| recommended_option(question));
         // A hard line needs a recommended option; without one it can't be followed, so it is ignored.
-        let hard = hard && question.lines().any(|l| l.starts_with("Recommended: "));
-        if hard && !follows_recommendation(question, reply) {
+        if let Some(rec) = rec.filter(|_| hard)
+            && !follows_recommendation(question, &rec, reply)
+        {
             let given = reply.trim().to_ascii_lowercase();
             anyhow::ensure!(
                 given.starts_with("override:") && given.len() > "override:".len() + 10,
@@ -1240,6 +1279,7 @@ impl Store {
     pub fn team_decides(&self, id: i64, label: &str, by: &str, why: &str, record: &str, now: f64) -> anyhow::Result<()> {
         let t = self.task(id)?.ok_or_else(|| anyhow::anyhow!("no task #{id}"))?;
         anyhow::ensure!(t.status == "blocked" && t.question.is_some(), "task #{id} has no question waiting");
+        anyhow::ensure!(!self.is_hard_line(id)?, "task #{id} asks a hard-line question, which only the founder decides");
         let question = t.question.as_deref().unwrap_or("");
         let n = picked_option(question, label).map_or_else(|| "?".to_string(), |(n, _)| n);
         let record = if record.trim().is_empty() { String::new() } else { format!("\n\n{}", record.trim()) };
@@ -2275,6 +2315,28 @@ mod tests {
         s.set_auto_answers("shop", true).unwrap();
         assert!(s.auto_answers_on("shop").unwrap());
         assert!(s.set_auto_answers("nope", false).is_err());
+    }
+
+    #[test]
+    fn the_override_check_compares_with_the_worker_s_own_recommendation_and_no_automatic_write_answers_a_hard_line() {
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        let id = s.add_task(&NewTask { product: "shop", role: "engineer", title: "Ship", ..Default::default() }, 0.0).unwrap();
+        let q = "Ship with the CVE?\n1. Patch first: safe\n2. Ship now: risky\nRecommended: Patch first";
+        s.wait_for_founder_on(id, Some(q), None, true, 1.0).unwrap();
+        // Something later writes another recommendation into the question: it does not count.
+        let changed = "Ship with the CVE?\n1. Ship now: risky\n2. Patch first: safe\nRecommended: Ship now";
+        assert!(s.replace_question(id, q, changed).unwrap());
+        assert!(s.reply(id, "Ship now", 2.0).unwrap_err().to_string().contains("override:"), "the moved recommendation is not the worker's");
+        assert!(s.reply(id, "1", 2.0).is_err(), "option 1 is now \"Ship now\"");
+        // No automatic write answers or requeues it.
+        assert!(s.team_decides(id, "Patch first", "jazari", "x", "", 3.0).is_err());
+        assert!(!s.requeue_blocked(id, changed, "n", "s", 3.0).unwrap());
+        assert!(!s.queue_after(id, 9, changed, "n", 3.0).unwrap());
+        assert!(s.is_hard_line(id).unwrap());
+        // The worker's option, by label or by its place in the question as it was made.
+        s.reply(id, "Patch first", 4.0).unwrap();
+        assert_eq!(s.task(id).unwrap().unwrap().status, "queued");
     }
 
     #[test]

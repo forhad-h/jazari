@@ -403,6 +403,12 @@ Anything else reaches you as a question, with the engine's proposal as the recom
 - a chat that may not run now. Then `chat_auto` is off, or the usage limit refuses the call, or the chat's
   budget has no room for it. A call needs room for 60,000 tokens, and 100,000 tokens stay for your own questions.
 
+**A hard line stays the founder's.** No automatic path answers a task whose question is a hard line: not the
+engine, not "Smaller steps" by itself, and not the requeue of a wait for other work. A diagnosis adds only its
+cause to such a question. It never changes the options or the recommendation. The override check compares your
+answer with the worker's own recommendation, which jazari keeps when the question is made. So a recommendation
+that jazari or its model writes later never counts as the worker's.
+
 Each engine call counts against the chat's budget. A task gets at most one engine call in each state. jazari
 never retries a call in a loop. A message to a linked session about the question names the chat question's id,
 such as `(question q1796717254607)`, so the session can pass on your short answer with `--question`.

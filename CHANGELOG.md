@@ -7,6 +7,7 @@ GitHub release. Keep each bullet to one short line.
 
 - jazari's chat engine decides routine build questions as the product's role and records an ADR; only hard lines reach you
 - A session message about a build question names the chat question's id, for `--question`
+- A hard-line question keeps the worker's options and recommendation, and no automatic path answers it
 - The routine check judges what the chosen option does, not the words of the question
 - The first time a task fails 3 times, the team takes smaller steps by itself; you are asked only if that fails too
 - A run that runs out of turns moves the next run down a model step and gives it one step to do

@@ -2721,7 +2721,8 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
             let why = o.summary.clone();
             let attempts = s.bump_attempts(task.id)?;
             let auto = s.get(&auto_smaller_key(task.id))?.unwrap_or_default();
-            if attempts >= MAX_ATTEMPTS && auto.is_empty() {
+            // A task whose last question was a hard line gets no decision of the team's.
+            if attempts >= MAX_ATTEMPTS && auto.is_empty() && !s.is_hard_line(task.id)? {
                 // The first time a task fails 3 times, the team takes smaller steps by itself.
                 // The dashboard shows the decision; nothing is pushed.
                 let ask = failed_ask(task.id, attempts, &why);
@@ -2875,6 +2876,9 @@ fn resolved(s: &Store, id: i64) -> bool {
 /// still holds it up.
 fn queue_after_work(d: &Deps, task: &Task, what: &str, stored: &str, now: f64) -> anyhow::Result<bool> {
     let s = d.store;
+    if s.is_hard_line(task.id)? {
+        return Ok(false);
+    }
     let open: Vec<i64> = asks::work_refs(what)
         .into_iter()
         .filter(|n| *n != task.id)
@@ -2934,7 +2938,7 @@ fn wakes(s: &Store, task: i64) -> u32 {
 fn wake_waiting(d: &Deps, merged: Option<&str>) {
     let now = (d.now)();
     let Ok(tasks) = d.store.tasks(None, 10_000) else { return };
-    for t in tasks.iter().filter(|t| t.status == "blocked" && t.approval.is_none()) {
+    for t in tasks.iter().filter(|t| t.status == "blocked" && t.approval.is_none() && !d.store.is_hard_line(t.id).unwrap_or(true)) {
         let Some(question) = t.question.as_deref() else { continue };
         let Some(w) = asks::Wait::of(t.id, Some(question), None, &t.summary).filter(|w| w.kind == asks::Kind::Dependency) else { continue };
         let woken = wakes(d.store, t.id);
@@ -3026,6 +3030,7 @@ fn engine_may_decide(s: &Store, task: &Task, asked: &worker::Ask, no_repeats: bo
     no_repeats
         && s.auto_answers_on(&task.product).unwrap_or(false)
         && !asked.hard_line
+        && !s.is_hard_line(task.id).unwrap_or(true)
         && asked.options.len() >= 2
         && asked.questions.is_empty()
         && task.auto_answers < routine::MAX_PER_TASK
@@ -3033,8 +3038,8 @@ fn engine_may_decide(s: &Store, task: &Task, asked: &worker::Ask, no_repeats: bo
 
 /// The worker's question that the engine decides, as the routine check reads it, with the
 /// engine's choice and why as the recommendation.
-fn engine_ask(q: &asks::Question, label: &str, why: &str) -> worker::Ask {
-    worker::Ask { question: q.decision.clone(), why: q.why.clone(), options: q.choices.clone(), recommend: Some((label.to_string(), why.to_string())), hard_line: false, questions: Vec::new() }
+fn engine_ask(q: &asks::Question, label: &str, why: &str, hard_line: bool) -> worker::Ask {
+    worker::Ask { question: q.decision.clone(), why: q.why.clone(), options: q.choices.clone(), recommend: Some((label.to_string(), why.to_string())), hard_line, questions: Vec::new() }
 }
 
 /// The option that a proposed answer names: its label, "option 2", "2", or a text that starts
@@ -3093,6 +3098,11 @@ fn engine_decisions(d: &Deps, settings: &crate::control::ChatSettings) {
             done("");
             continue;
         }
+        if s.is_hard_line(t.id).unwrap_or(true) {
+            done("a hard-line question");
+            ask_founder_now(d, t, "a hard-line question, which only the founder decides");
+            continue;
+        }
         let state = stuck_state(t);
         let event = super::feed::of_task(s, t.id).ok().and_then(|es| es.into_iter().rev().find(|e| e.kind == notes::DIAGNOSIS && e.data["decide"] == true && e.data["state"].as_str() == Some(state.as_str())));
         if let Some(e) = event {
@@ -3115,7 +3125,7 @@ fn engine_decisions(d: &Deps, settings: &crate::control::ChatSettings) {
             None => match diagnose::decide_due(s, settings, t.id, &state, now) {
                 Ok(true) => {
                     let q = asks::Question::parse(t.question.as_deref().unwrap_or(""));
-                    let p = personas::find(decider(t, &engine_ask(&q, "", "")));
+                    let p = personas::find(decider(t, &engine_ask(&q, "", "", false)));
                     start.push((t.clone(), state, diagnose::Decider { key: p.key.clone(), title: p.title.clone(), mandate: p.mandate.clone() }));
                 }
                 _ => {
@@ -3144,9 +3154,11 @@ fn apply_engine(d: &Deps, t: &Task, e: &super::feed::Event, state: &str, now: f6
         [one] => named_option(&q, one["args"]["text"].as_str().unwrap_or("")).map(|label| (label, one["why"].as_str().unwrap_or("").trim().to_string())),
         _ => None,
     };
-    if let Some((label, why)) = &chosen {
+    // A hard-line question is never answered by the engine, whatever it proposes.
+    let hard = s.is_hard_line(t.id).unwrap_or(true);
+    if let Some((label, why)) = chosen.as_ref().filter(|_| !hard) {
         let why = if why.is_empty() { "jazari's chat engine chose it for the team." } else { why.as_str() };
-        let asked = engine_ask(&q, label, why);
+        let asked = engine_ask(&q, label, why, hard);
         if routine::check(routine::Input { enabled: true, ask: Some(&asked), approval: false, answered: t.auto_answers }) == routine::Verdict::Answer(label.clone()) {
             match team_decision(d, t, &asked, label, now) {
                 Ok(()) => {
@@ -5055,6 +5067,40 @@ mod tests {
         w.with_deps(&w.runner, |d| engine_decisions(d, &on()));
         assert!(w.last().contains(&format!("Task #{c}")), "{}", w.last());
         assert_eq!(w.store.get(&engine_wait_key(c)).unwrap().as_deref(), Some(""));
+    }
+
+    #[test]
+    fn no_automatic_path_answers_a_hard_line_task() {
+        // The engine: a worker's hard-line question goes to the founder at once.
+        let hard = result_line(json!({"status": "blocked", "summary": "Need a choice.", "needs_founder": {
+            "question": "Ship with the known critical CVE?", "why": "The patch is not out yet.",
+            "options": [{"label": "Patch first", "effect": "the team patches the dependency"}, {"label": "Ship now", "effect": "the release goes out with the CVE"}],
+            "recommend": "Patch first", "recommend_why": "a critical CVE", "hard_line": true}}));
+        let w = World::new(vec![vec![hard], vec![], vec![], vec![]]);
+        let id = w.add("Release");
+        w.tick();
+        assert!(!w.audit.borrow().contains(&"task.to_engine".to_string()) && w.last().contains("Ship with the known critical CVE?"), "{}", w.last());
+        // Even when the engine holds it and proposes the routine option, code does not apply it.
+        w.store.put(&engine_wait_key(id), ENGINE_DUE).unwrap();
+        engine_says(&w, id, "Patch first", "it is safe");
+        assert_eq!(w.store.task(id).unwrap().unwrap().status, "blocked");
+        assert!(w.records.borrow().iter().any(|(k, v)| k == "task.engine_done" && v["why"] == "a hard-line question"));
+        // "Smaller steps" by itself: not after a hard-line question.
+        w.store.reply(id, "Patch first", 5.0).unwrap();
+        for _ in 0..3 {
+            w.tick();
+        }
+        let t = w.store.task(id).unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.answered_by), ("blocked", None), "the founder decides");
+        assert!(!w.audit.borrow().contains(&"task.auto_smaller_steps".to_string()));
+        // A dependency wait of a hard-line task is not requeued.
+        let dep = w.add("Report");
+        let report = "I made no changes, because M1 tasks 3, 5 and 7 are not on main yet.";
+        w.store.wait_for_founder_on(dep, Some(report), None, true, 6.0).unwrap();
+        w.with_deps(&w.runner, |d| wake_waiting(d, Some("shop")));
+        assert_eq!(w.store.task(dep).unwrap().unwrap().status, "blocked");
+        let t = w.store.task(dep).unwrap().unwrap();
+        assert!(!w.with_deps(&w.runner, |d| queue_after_work(d, &t, "#1 is not merged", report, 7.0)).unwrap());
     }
 
     #[test]

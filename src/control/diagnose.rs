@@ -140,7 +140,8 @@ fn open_asks(store: &Store, t: &Task, a: &Answer, state: &str, now: f64) -> anyh
     let new: Vec<memory::NewAsk> = a
         .asks
         .iter()
-        .filter(|k| askable(&k.propose.action) && !answers_question(t, &k.propose.action, &k.propose.args))
+        // A hard-line question keeps its proposals as numbered asks: they never join it.
+        .filter(|k| askable(&k.propose.action) && !(answers_question(t, &k.propose.action, &k.propose.args) && !store.is_hard_line(t.id).unwrap_or(true)))
         .map(|k| memory::NewAsk { question: k.question.clone(), action: k.propose.action.clone(), args: k.propose.args.clone(), held: None })
         .collect();
     if new.is_empty() || !memory::open_asks(store, now)?.is_empty() {
@@ -190,6 +191,8 @@ pub const PROPOSED: &str = "jazari's answer";
 ///   what it will do in the answer's words, and keeps its label, so jazari still acts on it. Any
 ///   other answer is a new first option, [`PROPOSED`].
 ///
+/// A hard-line question never changes its options or its recommendation: only the cause joins it.
+///
 /// `state` is the task's state as the diagnosis saw it: only a diagnosis of the state the task is
 /// in now is used, and only once. The task's `updated` time stays, so the task is not diagnosed
 /// again. Returns the new question, for a new card. A card of the old question then answers
@@ -210,6 +213,9 @@ pub fn fold(store: &Store, t: &Task, state: &str) -> anyhow::Result<Option<crate
     let answer = proposal.map(|k| text(&k["args"]["text"])).filter(|a| !a.is_empty());
     let causes: Vec<String> = e.data["cause"].as_array().into_iter().flatten().map(text).filter(|c| !c.is_empty()).take(2).collect();
     let mut q = Question::parse(stored);
+    // A hard-line question keeps the worker's options and recommendation: only the cause joins it.
+    let hard = store.is_hard_line(t.id)?;
+    let answer = answer.filter(|_| !hard);
     if q.waits_for.is_some() || q.file.is_some() || (answer.is_none() && causes.is_empty()) {
         return Ok(None);
     }
@@ -544,6 +550,24 @@ mod tests {
         assert_eq!(now.question.as_deref(), Some(q.stored().as_str()));
         assert_eq!((now.status.as_str(), now.updated), ("blocked", t.updated), "the state stays, so no new diagnosis runs");
         assert_eq!(fold(&store, &now, "blocked:2").unwrap(), None, "one time per state");
+    }
+
+    #[test]
+    fn a_hard_line_question_keeps_the_worker_s_options_and_recommendation_and_only_gets_the_cause() {
+        let store = Store::memory();
+        store.add_product("shop", "/tmp/shop", 0.0).unwrap();
+        let id = store.add_task(&NewTask { product: "shop", role: "builder", title: "Add the cart", ..Default::default() }, 1.0).unwrap();
+        let hard = "Ship with the known critical CVE?\n1. Patch first: the team patches the dependency\n2. Ship now: the release goes out with the CVE\nRecommended: Patch first";
+        store.wait_for_founder_on(id, Some(hard), None, true, 2.0).unwrap();
+        let t = store.task(id).unwrap().unwrap();
+        run(&fake(&t, answer_reply("Ship now: the deadline matters more.")), &store, &t, "blocked:2").unwrap();
+        assert_eq!(memory::open_asks(&store, 1_000.0).unwrap().len(), 1, "the proposal stays a numbered ask of its own");
+        let q = fold(&store, &t, "blocked:2").unwrap().expect("the cause joins");
+        assert_eq!(q.why, "Each run reaches its turn limit. The task asks for the whole cart at once.");
+        assert_eq!(q.choices.iter().map(|c| (c.label.as_str(), c.effect.as_str())).collect::<Vec<_>>(), [("Patch first", "the team patches the dependency"), ("Ship now", "the release goes out with the CVE")]);
+        assert_eq!(q.recommend.map(|r| r.0).as_deref(), Some("Patch first"), "the worker's recommendation stays");
+        // And the override check still needs a reason for "Ship now".
+        assert!(store.reply(id, "Ship now", 3.0).unwrap_err().to_string().contains("override:"));
     }
 
     #[test]
