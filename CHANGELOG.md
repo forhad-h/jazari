@@ -12,6 +12,8 @@ GitHub release. Keep each bullet to one short line.
 - The `attention` setting chooses the signals: `tint` (default), `frame` or `off`
 - The mouse is captured by default, so that a click selects a row
 - The usage line sits under the input field: the selected session's context, and the account's newest 5h and 7d usage
+- New setting `weekly_pace`: turn it off and jazari can use the 7-day window up to the 7-day cap or the plan's reserve. It is a Settings row and a request, with temporary forms such as "until Friday"
+- Turning the weekly pace off asks for Touch ID. `jazari build limits` shows `weekly pace: off until …`
 
 ## 1.2.0 - 2026-12-08
 
