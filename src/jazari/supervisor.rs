@@ -2619,7 +2619,6 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
                     enabled: s.auto_answers_on(&task.product)? && answers.is_empty(),
                     ask: o.needs_founder.as_ref(),
                     approval: false,
-                    summary: &o.summary,
                     answered: task.auto_answers,
                 });
                 // A report with no question is read for what the task waits for.
@@ -4573,10 +4572,11 @@ mod tests {
         assert_eq!(w.audit.borrow().iter().filter(|k| *k == "egress.denied").count(), 2);
     }
 
+    /// A blocked result with a naming question. `effect` is what the recommended option does.
     fn naming_question(effect: &str) -> String {
         result_line(json!({"status": "blocked", "summary": "Need a name.", "needs_founder": {
             "question": "Which name for the helper module?", "why": "The spec leaves it open.",
-            "options": [{"label": "utils", "effect": "short, like the other modules"}, {"label": "helpers", "effect": effect}],
+            "options": [{"label": "utils", "effect": effect}, {"label": "helpers", "effect": "a longer name"}],
             "recommend": "utils", "recommend_why": "it matches the code"}}))
     }
 

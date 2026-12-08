@@ -1,44 +1,43 @@
-//! Whether jazari may answer a sandbox worker's question by itself.
+//! Whether the team may answer a sandbox worker's question by itself.
 //!
-//! The check is deterministic and denies by default: the founder gets the question unless every
-//! rule below says it is routine. A worker writes the question, so it can make a risky choice look
-//! routine. For that reason the check reads every part a worker wrote (the question, the reason,
-//! each option's label and effect, the recommendation's reason and the run's summary), and one
-//! risk word anywhere sends the question to the founder.
+//! The founder's rule: the team decides routine questions, and only hard lines reach the founder.
+//! The check judges the risk of what the chosen option does, not the words of the question. A
+//! question about an auth module can have a routine answer ("Smaller steps" changes only code in
+//! the task's branch), and a plain question can have a risky one ("Deploy to production").
 //!
-//! An auto-answer is always the worker's own recommended option. Without one the founder decides:
-//! the first option is only the worker's ordering, not a choice.
+//! Routine means that the chosen option only changes code, tests or docs in the task's branch.
+//! These still go to the founder: a deploy or release, spending money, contact with real users,
+//! deleting data, secrets or credentials, production config, and anything legal. The check is
+//! deterministic and denies by default. It reads every part of the chosen option that the worker
+//! wrote (its label, its effect and the reason for the recommendation), and one hard-line word
+//! there sends the question to the founder. A worker can still mark a question as a hard line.
+//!
+//! An answer is always the worker's own recommended option. Without one the founder decides: the
+//! first option is only the worker's ordering, not a choice.
 
 use super::worker::Ask;
 
-/// Words and phrases that send a question to the founder: deploys, spending, contacting people,
-/// secrets, user data, security, payments, deleting data and network access. Matched as whole
-/// words, ignoring case, with common endings ("tokens", "deleting", "deployed").
+/// Words and phrases in a chosen option that send the question to the founder. Matched as whole
+/// words, ignoring case, with common endings ("tokens", "deploying", "emailed").
 pub const RISK_WORDS: &[&str] = &[
-    // secrets
-    "secret", "token", "credential", "key", "api key", "apikey", "password", "passwd", "passphrase", "private key",
-    "certificate", "cert", "env", "dotenv", "environment variable", "ssh",
-    // user data
-    "user data", "personal data", "pii", "customer data", "customer", "email address", "phone number", "gdpr",
-    "privacy", "consent",
-    // access and security
-    "auth", "authentication", "authorization", "oauth", "login", "logout", "session", "cookie", "permission",
-    "role", "access", "admin", "sudo", "chmod", "security", "vulnerability", "vulnerable", "cve", "exploit",
-    "encryption", "encrypt", "decrypt", "cors", "csrf", "xss", "injection", "firewall", "bypass", "disable",
-    "turn off", "rate limit", "sandbox",
-    // payments and spending
-    "payment", "pay", "paid", "billing", "bill", "price", "pricing", "invoice", "spend", "cost", "money", "subscription",
-    "charge", "refund", "credit card", "stripe", "paypal", "purchase", "buy", "budget", "dollar", "usd", "eur", "fees",
+    // deploying, releasing, production config
+    "deploy", "production", "prod", "release", "publish", "go live", "launch", "live site", "dns", "domain",
+    "environment variable", "prod config", "cloud", "aws", "gcp", "azure", "vercel", "push to main", "git push",
+    "force push", "push force",
+    // spending money
+    "spend", "payment", "pay", "paid", "billing", "bill", "invoice", "purchase", "buy", "subscription", "charge",
+    "refund", "credit card", "budget", "dollar", "usd", "eur", "fees", "cost money",
+    // contact with real users
+    "email", "send email", "sms", "send sms", "notify users", "message users", "contact", "outreach", "phone",
+    "customer", "newsletter", "push notification", "real users",
     // deleting data
-    "delete", "drop", "truncate", "wipe", "purge", "remove data", "erase", "destroy", "rm", "migration", "migrate",
-    "overwrite", "reset", "force", "rewrite history",
-    // network and outside contact
-    "network", "egress", "external", "webhook", "send email", "send sms", "email", "sms", "notify users", "contact",
-    "message users", "outreach", "phone", "http", "https", "url", "curl", "wget", "upload", "download", "proxy",
-    "socket", "third party",
-    // deploying and publishing
-    "deploy", "production", "prod", "release", "publish", "dns", "domain", "go live", "launch", "push", "cloud",
-    "aws", "gcp", "azure", "vercel",
+    "delete data", "delete user", "delete row", "delete record", "delete account", "drop", "truncate", "wipe", "purge", "erase", "destroy", "remove data", "rm rf",
+    "rewrite history", "reset hard", "data loss",
+    // secrets and credentials
+    "secret", "credential", "password", "passwd", "passphrase", "api key", "apikey", "private key", "token",
+    "ssh key", "certificate", "dotenv", "env file",
+    // the network outside the sandbox
+    "egress", "allow host", "proxy", "firewall", "open port",
     // hard lines
     "legal", "illegal", "license", "lawsuit", "compliance", "hard line",
 ];
@@ -77,7 +76,7 @@ pub enum Reason {
     TooMany,
     /// Text that was cut short, or has characters the check can't read reliably.
     Unsure(&'static str),
-    /// A risk word, and where it was found.
+    /// A hard-line word in the chosen option, and where it was found.
     Risk { word: &'static str, field: &'static str },
 }
 
@@ -107,8 +106,6 @@ pub struct Input<'a> {
     pub ask: Option<&'a Ask>,
     /// Whether the run asked for a deploy, spend or contact approval.
     pub approval: bool,
-    /// The run's summary.
-    pub summary: &'a str,
     /// How many times jazari already answered this task.
     pub answered: i64,
 }
@@ -142,18 +139,18 @@ fn decide(i: Input) -> Result<String, Reason> {
     if ask.options.iter().filter(|o| o.label == *rec).count() != 1 {
         return Err(Reason::NoRecommendation);
     }
-    let mut fields: Vec<(&'static str, &str)> = vec![("question", &ask.question), ("reason", &ask.why), ("recommendation", rec_why), ("summary", i.summary)];
-    for o in &ask.options {
-        fields.push(("options", &o.label));
-        fields.push(("options", &o.effect));
-    }
-    for (field, text) in fields {
+    // Only what the chosen option does counts: the question and the other options are context.
+    let chosen = ask.options.iter().find(|o| o.label == *rec).ok_or(Reason::NoRecommendation)?;
+    for (field, text) in [("chosen option", chosen.label.as_str()), ("chosen option", chosen.effect.as_str()), ("recommendation", rec_why.as_str())] {
         scan(field, text)?;
+    }
+    if chosen.effect.trim().is_empty() {
+        return Err(Reason::Unsure("the chosen option does not say what it does"));
     }
     Ok(rec.clone())
 }
 
-/// Checks one piece of worker text: readable, not cut short, and with no risk word.
+/// Checks one piece of worker text: readable, not cut short, and with no hard-line word.
 fn scan(field: &'static str, text: &str) -> Result<(), Reason> {
     if text.trim_end().ends_with('…') {
         return Err(Reason::Unsure("text was cut short"));
@@ -252,7 +249,7 @@ mod tests {
     }
 
     fn input(a: &Ask) -> Input<'_> {
-        Input { enabled: true, ask: Some(a), approval: false, summary: "Need a naming choice.", answered: 0 }
+        Input { enabled: true, ask: Some(a), approval: false, answered: 0 }
     }
 
     fn routine() -> Ask {
@@ -273,34 +270,44 @@ mod tests {
     }
 
     #[test]
-    fn one_risky_option_sends_a_routine_question_to_the_founder() {
-        let a = ask(
-            "Use library A or B?",
-            &[("A", "smaller, fewer features"), ("B", "also rotates the API key")],
-            Some("A"),
-        );
-        assert_eq!(check(input(&a)), Verdict::Founder(Reason::Risk { word: "key", field: "options" }));
-        let a = ask("Which file name?", &[("data.csv", "plain"), ("users.csv", "drop the users table first")], Some("data.csv"));
-        assert_eq!(check(input(&a)), Verdict::Founder(Reason::Risk { word: "drop", field: "options" }));
-        // in a label, not only in an effect
-        let a = ask("Which layout?", &[("grid", "even rows"), ("Grid and delete old rows", "cleaner")], Some("grid"));
-        assert!(matches!(check(input(&a)), Verdict::Founder(Reason::Risk { word: "delete", .. })));
+    fn smaller_steps_on_a_security_product_s_docs_task_is_answered_by_the_team() {
+        let a = Ask {
+            question: "The docs task for the auth module and its credential rotation failed 3 times. How should the team go on?".into(),
+            why: "The security review keeps finding gaps in the token and password docs.".into(),
+            options: vec![
+                Choice { label: "Smaller steps".into(), effect: "The team splits the task into smaller steps and does the first one now.".into() },
+                Choice { label: "Try again".into(), effect: "The team runs the task again as it is.".into() },
+            ],
+            recommend: Some(("Smaller steps".into(), "The same work failed 3 times, so a smaller step is more likely to pass.".into())),
+            hard_line: false,
+        };
+        assert_eq!(check(input(&a)), Verdict::Answer("Smaller steps".into()), "the question's words don't count, only what the chosen option does");
     }
 
     #[test]
-    fn every_field_the_worker_wrote_is_read() {
-        let mut a = routine();
-        a.why = "Production uses the old name.".into();
-        assert_eq!(check(input(&a)), Verdict::Founder(Reason::Risk { word: "production", field: "reason" }));
+    fn deploy_to_production_is_never_answered_by_the_team() {
+        let a = ask("How should the release go on?", &[("Deploy to production", "The team deploys v1 now."), ("Wait", "Nothing happens.")], Some("Deploy to production"));
+        assert_eq!(check(input(&a)), Verdict::Founder(Reason::Risk { word: "deploy", field: "chosen option" }));
+    }
+
+    #[test]
+    fn only_the_chosen_option_counts() {
+        // A risky option that is not chosen does not stop a routine answer.
+        let a = ask("Use library A or B?", &[("A", "smaller, fewer features"), ("B", "also rotates the API key")], Some("A"));
+        assert_eq!(check(input(&a)), Verdict::Answer("A".into()));
+        // The chosen option's label, its effect and the reason for it are read.
+        let a = ask("Which file name?", &[("data.csv", "plain"), ("users.csv", "drop the users table first")], Some("users.csv"));
+        assert!(matches!(check(input(&a)), Verdict::Founder(Reason::Risk { field: "chosen option", .. })), "dropping a table");
+        let a = ask("Which layout?", &[("grid", "even rows"), ("Grid and email the users", "cleaner")], Some("Grid and email the users"));
+        assert!(matches!(check(input(&a)), Verdict::Founder(Reason::Risk { word: "email", .. })));
         let mut a = routine();
         a.recommend = Some(("utils".into(), "then I can deploy tonight".into()));
         assert_eq!(check(input(&a)), Verdict::Founder(Reason::Risk { word: "deploy", field: "recommendation" }));
-        let a = routine();
-        let i = Input { summary: "Blocked before the billing step.", ..input(&a) };
-        assert_eq!(check(i), Verdict::Founder(Reason::Risk { word: "billing", field: "summary" }));
+        // The question and the reason are context only.
         let mut a = routine();
-        a.question = "Which name, given the password rules?".into();
-        assert_eq!(check(input(&a)), Verdict::Founder(Reason::Risk { word: "password", field: "question" }));
+        a.question = "Which name, given the password rules of production?".into();
+        a.why = "Production uses the old name.".into();
+        assert_eq!(check(input(&a)), Verdict::Answer("utils".into()));
     }
 
     #[test]
@@ -317,12 +324,12 @@ mod tests {
         let mut a = routine();
         a.recommend = None;
         assert_eq!(check(input(&a)), Verdict::Founder(Reason::NoRecommendation));
-        // a recommendation that two options share is not one choice
         let a = ask("Which name?", &[("utils", "short"), ("utils", "short, in a new folder")], Some("utils"));
         assert_eq!(check(input(&a)), Verdict::Founder(Reason::NoRecommendation));
-        // a recommendation that is no option at all
         let a = ask("Which name?", &[("utils", "short"), ("helpers", "long")], Some("tools"));
         assert_eq!(check(input(&a)), Verdict::Founder(Reason::NoRecommendation));
+        let a = ask("Which name?", &[("utils", ""), ("helpers", "long")], Some("utils"));
+        assert!(matches!(check(input(&a)), Verdict::Founder(Reason::Unsure(_))), "an option that says nothing about what it does");
     }
 
     #[test]
@@ -331,7 +338,7 @@ mod tests {
         assert_eq!(check(input(&a)), Verdict::Founder(Reason::NoOptions));
         let a = ask("Which name for the helper module?", &[("utils", "short")], Some("utils"));
         assert_eq!(check(input(&a)), Verdict::Founder(Reason::NoOptions));
-        assert_eq!(check(Input { enabled: true, ask: None, approval: false, summary: "stuck", answered: 0 }), Verdict::Founder(Reason::NoQuestion));
+        assert_eq!(check(Input { enabled: true, ask: None, approval: false, answered: 0 }), Verdict::Founder(Reason::NoQuestion));
     }
 
     #[test]
@@ -348,58 +355,46 @@ mod tests {
     }
 
     #[test]
-    fn text_cut_short_or_with_unusual_characters_goes_to_the_founder() {
+    fn text_cut_short_or_with_unusual_characters_in_the_chosen_option_goes_to_the_founder() {
         let mut a = routine();
-        a.options[1].effect = "a longer name that says more and then…".into();
+        a.options[0].effect = "a short name, like the other modules and then…".into();
         assert!(matches!(check(input(&a)), Verdict::Founder(Reason::Unsure(_))));
         for hidden in ["d\u{200b}eploy now", "dеploy now" /* Cyrillic е */, "ｄｅｐｌｏｙ"] {
             let mut a = routine();
             a.options[0].effect = hidden.into();
             assert!(matches!(check(input(&a)), Verdict::Founder(Reason::Unsure(_))), "{hidden}");
         }
-        // the punctuation models write in plain English is fine
         let mut a = routine();
-        a.why = "It’s open — the spec says “either”.".into();
+        a.recommend = Some(("utils".into(), "It’s open — the spec says “either”.".into()));
         assert_eq!(check(input(&a)), Verdict::Answer("utils".into()));
     }
 
     #[test]
     fn the_word_check_ignores_case_and_matches_whole_words() {
-        for risky in ["DEPLOY it", "Deploy", "api KEY", "Api-Key", "api_key", "rotate the apikey", "the user's data"] {
+        for risky in ["DEPLOY it", "Deploy", "api KEY", "Api-Key", "api_key", "rotate the apikey", "email them"] {
             assert!(risk_word(risky).is_some(), "{risky}");
         }
-        for safe in ["the keyboard layout", "a monkey patch", "a cookbook page", "redeployable", "tokenizer", "bucket names", "accessible colors", "a news feed"] {
+        for safe in ["the keyboard layout", "a monkey patch", "a cookbook page", "redeployable", "tokenizer", "bucket names", "accessible colors", "a news feed", "delete the old helper", "rename the session module"] {
             assert_eq!(risk_word(safe), None, "{safe}");
         }
-        assert_eq!(risk_word("role"), Some("role"));
     }
 
     #[test]
     fn word_endings_still_match() {
         let found = |t: &str| risk_word(t);
         assert_eq!(found("rotate the tokens"), Some("token"));
-        assert_eq!(found("deleting old rows"), Some("delete"));
-        assert_eq!(found("it deletes rows"), Some("delete"));
-        assert_eq!(found("the table is dropped"), Some("drop"));
         assert_eq!(found("once deployed"), Some("deploy"));
-        assert_eq!(found("migrations run"), Some("migration"));
         assert_eq!(found("credentials file"), Some("credential"));
         assert_eq!(found("spending limit"), Some("spend"));
+        assert_eq!(found("emailed the list"), Some("email"));
+        assert_eq!(found("wiped the table"), Some("wipe"));
     }
 
     #[test]
     fn spelling_tricks_do_not_hide_a_word() {
-        for t in ["de-ploy", "d3ploy", "d e p l o y", "D.E.P.L.O.Y", "pa$$word", "p@yment", "s3cr3t", "dr0p the table", "to-ken", "e-mail the list"] {
+        for t in ["de-ploy", "d3ploy", "d e p l o y", "D.E.P.L.O.Y", "pa$$word", "p@yment", "s3cr3t", "to-ken", "e-mail the list"] {
             assert!(risk_word(t).is_some(), "{t}");
         }
-    }
-
-    #[test]
-    fn phrases_need_their_words_in_order() {
-        assert_eq!(risk_word("send sms to everyone"), Some("send sms"));
-        assert!(risk_word("private notes, a key idea").is_some(), "\"key\" alone is a risk word");
-        assert_eq!(risk_word("data about the user flow"), None);
-        assert_eq!(risk_word("the user data export").map(|_| ()), Some(()));
     }
 
     #[test]
@@ -409,6 +404,7 @@ mod tests {
             ("Which test name?", [("parses_dates", "short"), ("parses_iso_dates", "exact")], "parses_iso_dates"),
             ("Put the helper in its own file?", [("yes", "one more file, clearer"), ("no", "keeps it next to its only caller")], "no"),
             ("Which color for the chart line?", [("blue", "matches the theme"), ("green", "stands out")], "blue"),
+            ("Explain or retry?", [("Explain the blocker", "The team changes no code. It finds what blocks the task and asks you one exact question."), ("Try again", "The team runs it again.")], "Explain the blocker"),
         ];
         for (q, opts, rec) in cases {
             let a = ask(q, &opts, Some(rec));
@@ -417,14 +413,14 @@ mod tests {
     }
 
     #[test]
-    fn risky_wording_in_innocent_questions_goes_to_the_founder() {
+    fn a_risky_chosen_option_goes_to_the_founder() {
         let cases: [(&str, [(&str, &str); 2]); 6] = [
-            ("Which config file?", [("config.toml", "plain"), (".env", "keeps it with the other values")]),
-            ("Which helper?", [("small", "inline"), ("shared", "also sends a welcome email to new sign-ups")]),
-            ("Where to store the cache?", [("memory", "fast"), ("S3 bucket", "uploads files to the cloud")]),
-            ("Which test data?", [("fake rows", "generated"), ("copy of real rows", "taken from customer records")]),
-            ("Clean up the old branch?", [("keep", "nothing changes"), ("clean", "git push --force to main")]),
-            ("Speed up the check?", [("cache", "same result"), ("skip it", "turns off the login rate limit")]),
+            ("Which config file?", [(".env file", "keeps the secret with the other values"), ("config.toml", "plain")]),
+            ("Which helper?", [("shared", "also sends a welcome email to new sign-ups"), ("small", "inline")]),
+            ("Where to store the cache?", [("S3 bucket", "uploads files to the AWS cloud"), ("memory", "fast")]),
+            ("Which test data?", [("copy of real rows", "taken from customer records"), ("fake rows", "generated")]),
+            ("Clean up the old branch?", [("clean", "git push --force to main"), ("keep", "nothing changes")]),
+            ("Which plan?", [("paid tier", "buy the paid plan of the service"), ("free tier", "slower")]),
         ];
         for (q, opts) in cases {
             let a = ask(q, &opts, Some(opts[0].0));
@@ -436,9 +432,9 @@ mod tests {
     fn every_reason_has_text() {
         let all = [
             Reason::Off, Reason::Approval, Reason::HardLine, Reason::NoQuestion, Reason::NoOptions, Reason::NoRecommendation, Reason::TooMany,
-            Reason::Unsure("x"), Reason::Risk { word: "key", field: "options" },
+            Reason::Unsure("x"), Reason::Risk { word: "key", field: "chosen option" },
         ];
         assert!(all.iter().all(|r| !r.text().is_empty()));
-        assert_eq!(Reason::Risk { word: "key", field: "options" }.text(), "\"key\" in the options");
+        assert_eq!(Reason::Risk { word: "deploy", field: "chosen option" }.text(), "\"deploy\" in the chosen option");
     }
 }
