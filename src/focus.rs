@@ -1,7 +1,8 @@
 //! `jazari watch focus`: free memory by closing apps that the work does not need. Nothing closes
-//! without the founder: jazari asks on Telegram (one card with a button per app) or, at the
-//! desk, in the terminal. Each close is a polite Quit request, as ⌘Q sends, so an app with
-//! unsaved work asks to save and stays open.
+//! without the founder, at the desk, in the terminal. Telegram may act only on jazari's sandbox,
+//! so its card only names the apps and where to close them (`instruct::telegram_may`). Each close
+//! is a polite Quit request, as ⌘Q sends, so an app with unsaved work asks to save and stays
+//! open.
 //!
 //! Some apps are never offered: the app in front, call apps, terminals, Claude, container
 //! engines, apps that run a Claude Code session, and the founder's keep list. A browser or Slack can hold a call that
@@ -905,7 +906,7 @@ pub fn run(a: FocusArgs) -> anyhow::Result<()> {
         let mut s = Settings::load();
         s.auto = on == "on";
         s.save()?;
-        println!("{}", if s.auto { "jazari now asks on Telegram to close apps when memory reaches the warning level." } else { "jazari no longer asks to close apps on its own." });
+        println!("{}", if s.auto { "jazari now tells you on Telegram which apps use the most memory when memory reaches the warning level. You close them at your computer with `jazari watch focus`." } else { "jazari no longer tells you on its own which apps to close." });
         return Ok(());
     }
     if a.keep.is_some() || a.unkeep.is_some() {
@@ -959,7 +960,7 @@ pub fn run(a: FocusArgs) -> anyhow::Result<()> {
     save_request(&r)?;
     let names: Vec<&str> = r.apps.iter().map(|a| a.name.as_str()).collect();
     sys.record("ask", "apps", "done", &names.join(", "));
-    println!("Asked on Telegram whether to close {}. Nothing closes without an answer, and the question expires in 10 minutes.", join(&names));
+    println!("Told the user on Telegram that closing {} would free memory. Nothing closes from Telegram: the user closes apps at the computer with `jazari watch focus`.", join(&names));
     Ok(())
 }
 

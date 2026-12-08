@@ -443,7 +443,10 @@ pub fn hook() -> Option<String> {
     // prompt that mentions a command can't stop an unattended handoff with a question.
     let handoff = raw["tool_name"] == "Bash" && raw["tool_input"]["command"].as_str().is_some_and(|c| crate::context::is_handoff(c, raw["cwd"].as_str().map(Path::new)));
     // A jazari command that acts, or an edit to jazari's own files, waits for the user's yes first.
-    let ask = if event == "PreToolUse" && !handoff { crate::act::hook_check(&raw) } else { None };
+    // A build command in a mode that shows no question is refused instead.
+    let refusal = if event == "PreToolUse" && !handoff { crate::act::hook_refusal(&raw) } else { None };
+    let ask = if event == "PreToolUse" && !handoff && refusal.is_none() { crate::act::hook_check(&raw) } else { None };
+    let refuse = refusal.or(refuse);
     respond(event, verdict, refuse, skill, |note| match ask {
         Some(reason) => Some(crate::act::ask_json(&reason, note)),
         None if handoff => None,

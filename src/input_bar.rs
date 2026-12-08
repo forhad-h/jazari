@@ -1,0 +1,784 @@
+//! The input field at the bottom of every dashboard window, and the strip over it that shows
+//! jazari's last reply. The founder types a request in plain English; the request layer
+//! (`crate::request`) finds the action.
+//!
+//! There are two focus states:
+//! - Typing focus, the default: every letter, digit and mark goes into the field. Keys that type
+//!   nothing still act on the window: ↑↓ move the selection, enter on an empty field opens the
+//!   selected session, → on an empty field opens its details, and ctrl+o, ctrl+y and ctrl+x read
+//!   the last reply, copy the name and id, and stop the session.
+//! - Window focus, after esc on an empty field: a few single keys work (j k i o y x X r t q),
+//!   and any other letter goes back to typing focus and types itself.
+//!
+//! Every key exists on a laptop keyboard. The Ctrl keys need Ctrl without Alt, because Ctrl+Alt
+//! (AltGr) types characters such as `@` on many keyboards.
+//!
+//! ctrl+v pastes an image from the clipboard, and a pasted or dragged image path attaches that
+//! file (`crate::attach`). Each image shows in the text as its chip, `[Image #1]`, and Backspace
+//! after a chip removes the chip and its image.
+
+use crate::attach::{self, Clip, ReadFn};
+use crate::prompt_view::TextBox;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+use crate::request::gate;
+use ratatui::Frame;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Paragraph, Wrap};
+use std::time::Instant;
+
+const ACCENT: Color = Color::Cyan;
+const MUTED: Color = Color::Indexed(247);
+
+/// The most rows that the reply strip takes.
+pub const STRIP_MAX: u16 = 8;
+
+/// The single keys that went away from the session list, and the request that does the same now.
+/// For one release, the key types its letter and the field shows this note.
+pub const OLD_KEYS: &[(char, &str)] = &[
+    ('u', "usage"),
+    ('D', "disk"),
+    (',', "settings"),
+    ('B', "build"),
+    ('p', "share"),
+    ('b', "board"),
+    ('c', "launch command"),
+    ('n', "new prompt"),
+    ('C', "cancel the resume"),
+    ('m', "alerts off"),
+    ('M', "mouse wheel"),
+    ('P', "pin on top"),
+    ('a', "show ended"),
+    ('w', "hide jazari"),
+    ('s', "sort by tokens"),
+    ('S', "reverse the sort"),
+    ('?', "help, or your question"),
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Focus {
+    #[default]
+    Typing,
+    Window,
+}
+
+/// A confirmation that waits in the field.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Waiting {
+    pub key: String,
+    pub ask: gate::Ask,
+}
+
+/// What a key asks the dashboard to do.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Key {
+    /// The field used the key: it typed or edited text, or changed the focus.
+    None,
+    /// The text to send as a request. A typed choice number is already its value.
+    Send(String),
+    /// The answer to the waiting confirmation with this key: yes or no.
+    Confirm(String, bool),
+    /// The authenticator code for the waiting confirmation with this key.
+    Code(String, String),
+    Up,
+    Down,
+    Top,
+    Bottom,
+    /// Enter on an empty field, or `l`: open the selected session.
+    Open,
+    /// → on an empty field, or `i`: the selected session's details.
+    Details,
+    /// ← on an empty field, `h` or esc in window focus: back to the list.
+    Back,
+    /// ctrl+o or `o`: the selected session's last reply.
+    Reply,
+    /// ctrl+y or `y`: copy the selected session's name and id.
+    Copy,
+    /// ctrl+x or `x`: stop the selected session (it asks first).
+    Stop,
+    /// `X`: interrupt the selected session (it asks first).
+    Interrupt,
+    /// `r`: answer the selected session's prompt.
+    Answer,
+    /// `t`: write the selected session a message.
+    Message,
+    /// `q` in window focus.
+    Quit,
+    /// A key for the open window's own handler, in window focus.
+    Window(KeyEvent),
+}
+
+/// The images pasted into the field.
+pub struct Images {
+    /// Each image's number, as its chip in the text, and its saved file.
+    pub list: Vec<(usize, PathBuf)>,
+    next: usize,
+    /// The clipboard read that ctrl+v started, on a thread.
+    reading: Option<Receiver<Clip>>,
+    /// Reads the clipboard; tests give their own.
+    pub read: Arc<ReadFn>,
+    /// Where pasted images are saved.
+    pub dir: PathBuf,
+}
+
+impl Default for Images {
+    fn default() -> Self {
+        Images { list: Vec::new(), next: 1, reading: None, read: Arc::new(attach::read_clipboard), dir: attach::dir() }
+    }
+}
+
+/// The folder under [`attach::dir`] for images pasted into the field.
+const FOLDER: &str = "input";
+
+#[derive(Default)]
+pub struct InputBar {
+    pub text: TextBox,
+    pub focus: Focus,
+    /// The choices of the last reply: a typed number sends the value of that choice.
+    pub choices: Vec<(String, String)>,
+    pub waiting: Option<Waiting>,
+    /// The request that waits for the model.
+    pub thinking: Option<Instant>,
+    /// What the chat engine does now for that request, such as "reading the report of #119…".
+    pub step: Option<String>,
+    /// The reply strip shows the last exchange until esc closes it.
+    pub strip: bool,
+    /// A one-line note in the field, such as the new way to do what an old key did.
+    pub note: Option<String>,
+    history: Vec<String>,
+    recall: Option<usize>,
+    pub images: Images,
+}
+
+fn ctrl(key: &KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT)
+}
+
+impl InputBar {
+    pub fn is_empty(&self) -> bool {
+        self.text.chars.is_empty()
+    }
+
+    /// The field takes an authenticator code, so it hides the digits.
+    pub fn code(&self) -> bool {
+        self.waiting.as_ref().is_some_and(|w| w.ask == gate::Ask::Code)
+    }
+
+    /// Shows a reply: the strip opens, and its choices can be picked by number.
+    pub fn replied(&mut self, choices: Vec<(String, String)>) {
+        self.choices = choices;
+        self.thinking = None;
+        self.step = None;
+        self.strip = true;
+    }
+
+    /// A confirmation waits: 1 or y runs it, 2 or n drops it.
+    pub fn confirm(&mut self, key: String, ask: gate::Ask) {
+        let choices = if ask == gate::Ask::Code { Vec::new() } else { vec![("Run it".into(), "1".into()), ("No".into(), "2".into())] };
+        self.replied(choices);
+        self.waiting = Some(Waiting { key, ask });
+    }
+
+    fn take_text(&mut self) -> String {
+        let t = self.text.text();
+        self.text = TextBox::default();
+        self.recall = None;
+        t
+    }
+
+    fn remember(&mut self, text: &str) {
+        if !text.trim().is_empty() && self.history.last().is_none_or(|l| l != text) {
+            self.history.push(text.to_string());
+        }
+    }
+
+    /// The text that enter sends: the answer to a waiting confirmation, a picked choice, or the
+    /// typed request.
+    fn submit(&mut self) -> Key {
+        let typed = self.take_text();
+        let t = typed.trim();
+        if let Some(w) = self.waiting.clone() {
+            if w.ask == gate::Ask::Code {
+                self.waiting = None;
+                return Key::Code(w.key, t.to_string());
+            }
+            match t.to_ascii_lowercase().as_str() {
+                "1" | "y" | "yes" | "run it" | "run" => {
+                    self.waiting = None;
+                    self.choices.clear();
+                    return Key::Confirm(w.key, true);
+                }
+                "2" | "n" | "no" => {
+                    self.waiting = None;
+                    self.choices.clear();
+                    return Key::Confirm(w.key, false);
+                }
+                // Any other text is a new request, and the confirmation is dropped.
+                _ => {
+                    self.waiting = None;
+                    self.remember(t);
+                    return Key::Send(t.to_string());
+                }
+            }
+        }
+        let picked = t.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| self.choices.get(i)).map(|c| c.1.clone());
+        self.remember(t);
+        self.choices.clear();
+        Key::Send(picked.unwrap_or_else(|| t.to_string()))
+    }
+
+    /// Steps through the earlier requests: ctrl+p back, ctrl+n forward.
+    fn recall_step(&mut self, back: bool) {
+        if self.history.is_empty() {
+            return;
+        }
+        let last = self.history.len() - 1;
+        let next = match (self.recall, back) {
+            (None, true) => Some(last),
+            (None, false) => None,
+            (Some(i), true) => Some(i.saturating_sub(1)),
+            (Some(i), false) if i >= last => None,
+            (Some(i), false) => Some(i + 1),
+        };
+        self.recall = next;
+        self.text = TextBox::of(next.map_or("", |i| self.history[i].as_str()));
+    }
+
+    /// Deletes the word before the cursor, as ctrl+w does in a shell.
+    fn delete_word(&mut self) {
+        let mut at = self.text.cursor;
+        while at > 0 && self.text.chars[at - 1].is_whitespace() {
+            at -= 1;
+        }
+        while at > 0 && !self.text.chars[at - 1].is_whitespace() {
+            at -= 1;
+        }
+        self.text.chars.drain(at..self.text.cursor);
+        self.text.cursor = at;
+    }
+
+    /// Text pasted into the field, on one line. A pasted or dragged image path attaches the image.
+    pub fn paste(&mut self, pasted: &str) {
+        self.focus = Focus::Typing;
+        if !self.code()
+            && let Some(path) = attach::pasted_path(pasted)
+        {
+            self.attach(attach::read_image(&path));
+            return;
+        }
+        self.type_text(pasted);
+    }
+
+    fn type_text(&mut self, pasted: &str) {
+        for c in pasted.chars() {
+            self.text.on_key(KeyEvent::from(KeyCode::Char(if c == '\n' || c == '\r' { ' ' } else { c })));
+        }
+    }
+
+    /// Starts reading the clipboard on a thread; [`InputBar::poll`] takes the result.
+    fn paste_clipboard(&mut self) {
+        if self.images.reading.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let read = self.images.read.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read());
+        });
+        self.images.reading = Some(rx);
+        self.note = Some("reading the clipboard…".into());
+    }
+
+    /// Takes in a finished clipboard read: an image attaches, text is typed.
+    pub fn poll(&mut self) {
+        let Some(rx) = &self.images.reading else { return };
+        let clip = match rx.try_recv() {
+            Ok(clip) => clip,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Clip::Empty("couldn't read the clipboard"),
+        };
+        self.images.reading = None;
+        self.note = None;
+        match clip {
+            Clip::Image(bytes) => self.attach(Ok(bytes)),
+            Clip::Text(text) => self.paste(&text),
+            Clip::Empty(why) => self.note = Some(why.into()),
+        }
+    }
+
+    /// Saves an image and puts its chip at the cursor, or notes why it can't.
+    fn attach(&mut self, bytes: Result<Vec<u8>, String>) {
+        if self.images.list.len() >= attach::MAX_IMAGES {
+            self.note = Some(format!("a request takes at most {} images", attach::MAX_IMAGES));
+            return;
+        }
+        match bytes.and_then(|b| attach::save(&self.images.dir, FOLDER, &b).map_err(|e| format!("{e:#}"))) {
+            Ok(path) => {
+                let id = self.images.next;
+                self.images.next += 1;
+                let before = self.text.cursor.checked_sub(1).and_then(|i| self.text.chars.get(i));
+                let lead = if before.is_some_and(|c| !c.is_whitespace()) { " " } else { "" };
+                self.type_text(&format!("{lead}{} ", attach::chip(id)));
+                self.images.list.push((id, path));
+            }
+            Err(why) => self.note = Some(format!("couldn't attach the image: {why}")),
+        }
+    }
+
+    /// Backspace right after a chip (and its space) removes the chip and its image. False when no
+    /// chip ends there.
+    fn remove_chip(&mut self) -> bool {
+        let before: String = self.text.chars[..self.text.cursor].iter().collect();
+        let trimmed = before.strip_suffix(' ').unwrap_or(&before);
+        let Some(i) = self.images.list.iter().position(|(id, _)| trimmed.ends_with(&attach::chip(*id))) else { return false };
+        let (id, path) = self.images.list.remove(i);
+        let start = trimmed.chars().count() - attach::chip(id).chars().count();
+        self.text.chars.drain(start..self.text.cursor);
+        self.text.cursor = start;
+        let _ = std::fs::remove_file(path);
+        true
+    }
+
+    /// The images of a request that is sent: those whose chip is still in `text`. The others'
+    /// files are removed.
+    pub fn take_images(&mut self, text: &str) -> Vec<(usize, PathBuf)> {
+        let (kept, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.images.list).into_iter().partition(|(id, _)| text.contains(&attach::chip(*id)));
+        for (_, path) in gone {
+            let _ = std::fs::remove_file(path);
+        }
+        self.images.next = 1;
+        kept
+    }
+
+    /// Removes the images of text that is cleared without being sent.
+    fn discard_images(&mut self) {
+        for (_, path) in self.images.list.drain(..) {
+            let _ = std::fs::remove_file(path);
+        }
+        self.images.next = 1;
+    }
+
+    /// Handles a key. `list` says that the session list is open, where window focus has its
+    /// own single keys; in another window, those keys go to the window.
+    pub fn on_key(&mut self, key: KeyEvent, list: bool) -> Key {
+        self.note = None;
+        match self.focus {
+            Focus::Typing => self.typing_key(key),
+            Focus::Window => self.window_key(key, list),
+        }
+    }
+
+    fn typing_key(&mut self, key: KeyEvent) -> Key {
+        let empty = self.is_empty();
+        match key.code {
+            KeyCode::Enter if empty && self.waiting.is_none() => Key::Open,
+            KeyCode::Enter => self.submit(),
+            KeyCode::Up => Key::Up,
+            KeyCode::Down => Key::Down,
+            KeyCode::Right if empty => Key::Details,
+            KeyCode::Left if empty => Key::Back,
+            KeyCode::Esc if !empty => {
+                self.take_text();
+                self.discard_images();
+                Key::None
+            }
+            KeyCode::Char('v') if ctrl(&key) && !self.code() => {
+                self.paste_clipboard();
+                Key::None
+            }
+            KeyCode::Backspace if self.remove_chip() => Key::None,
+            KeyCode::Esc if self.waiting.is_some() => {
+                let w = self.waiting.take().map(|w| w.key).unwrap_or_default();
+                self.choices.clear();
+                Key::Confirm(w, false)
+            }
+            KeyCode::Esc if self.strip => {
+                self.strip = false;
+                Key::None
+            }
+            KeyCode::Esc => {
+                self.focus = Focus::Window;
+                Key::None
+            }
+            KeyCode::Char('o') if ctrl(&key) => Key::Reply,
+            KeyCode::Char('y') if ctrl(&key) => Key::Copy,
+            KeyCode::Char('x') if ctrl(&key) => Key::Stop,
+            KeyCode::Char('p') if ctrl(&key) => {
+                self.recall_step(true);
+                Key::None
+            }
+            KeyCode::Char('n') if ctrl(&key) => {
+                self.recall_step(false);
+                Key::None
+            }
+            KeyCode::Char('u') if ctrl(&key) => {
+                self.take_text();
+                self.discard_images();
+                Key::None
+            }
+            KeyCode::Char('w') if ctrl(&key) => {
+                self.delete_word();
+                Key::None
+            }
+            // A code is digits only.
+            KeyCode::Char(c) if self.code() && !c.is_ascii_digit() => Key::None,
+            _ => {
+                self.text.on_key(key);
+                Key::None
+            }
+        }
+    }
+
+    fn window_key(&mut self, key: KeyEvent, list: bool) -> Key {
+        if ctrl(&key) {
+            return match key.code {
+                KeyCode::Char('o') => Key::Reply,
+                KeyCode::Char('y') => Key::Copy,
+                KeyCode::Char('x') => Key::Stop,
+                _ => Key::Window(key),
+            };
+        }
+        let plain = !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if !list {
+            return match key.code {
+                KeyCode::Char(':') if plain => {
+                    self.focus = Focus::Typing;
+                    Key::None
+                }
+                _ => Key::Window(key),
+            };
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => Key::Up,
+            KeyCode::Down | KeyCode::Char('j') => Key::Down,
+            KeyCode::Char('g') => Key::Top,
+            KeyCode::Char('G') => Key::Bottom,
+            KeyCode::Enter | KeyCode::Char('l') => Key::Open,
+            KeyCode::Right | KeyCode::Char('i') => Key::Details,
+            KeyCode::Char('o') => Key::Reply,
+            KeyCode::Char('y') => Key::Copy,
+            KeyCode::Char('x') => Key::Stop,
+            KeyCode::Char('X') => Key::Interrupt,
+            KeyCode::Char('r') => Key::Answer,
+            KeyCode::Char('t') => Key::Message,
+            KeyCode::Char('q') => Key::Quit,
+            // On the list, esc, h and ← go back to typing.
+            KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => {
+                self.focus = Focus::Typing;
+                Key::None
+            }
+            KeyCode::Char(':') => {
+                self.focus = Focus::Typing;
+                Key::None
+            }
+            KeyCode::Char(c) if plain || key.modifiers == KeyModifiers::SHIFT => {
+                self.focus = Focus::Typing;
+                if let Some((_, request)) = OLD_KEYS.iter().find(|(k, _)| *k == c) {
+                    self.note = Some(format!("{c} is now: type {request}"));
+                }
+                self.text.on_key(key);
+                Key::None
+            }
+            _ => Key::None,
+        }
+    }
+
+    /// The footer keys for the field's focus.
+    pub fn keys(&self, list: bool) -> Vec<(&'static str, &'static str)> {
+        match (self.focus, list) {
+            (Focus::Typing, true) => {
+                vec![("enter", "send"), ("↑↓", "select"), ("enter on empty", "open"), ("→", "details"), ("ctrl+o", "reply"), ("ctrl+v", "image"), ("ctrl+x", "stop"), ("ctrl+y", "copy"), ("esc", "keys")]
+            }
+            (Focus::Typing, false) => vec![("enter", "send"), ("↑↓", "move"), ("ctrl+p/n", "earlier"), ("ctrl+v", "image"), ("esc", "keys"), ("← on empty", "back")],
+            (Focus::Window, true) => {
+                vec![("↑↓", "select"), ("enter", "open"), ("i", "details"), ("o", "reply"), ("y", "copy"), ("x", "stop"), ("r", "answer"), ("t", "message"), (":", "write"), ("q", "quit")]
+            }
+            (Focus::Window, false) => vec![(":", "write"), ("q/esc", "back")],
+        }
+    }
+}
+
+/// The field: its label, the text with a cursor in typing focus, or a dim note in window focus.
+pub fn draw_field(f: &mut Frame, area: Rect, bar: &InputBar, label: &str) {
+    let label_style = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
+    let label = if bar.code() { "code" } else { label };
+    let mut spans = vec![Span::raw(" "), Span::styled(format!("{label} › "), label_style)];
+    match bar.focus {
+        Focus::Window => spans.push(Span::styled("type : to write", Style::new().fg(MUTED))),
+        Focus::Typing => {
+            let text: String = if bar.code() { "•".repeat(bar.text.chars.len()) } else { bar.text.text() };
+            let cursor = bar.text.cursor.min(text.chars().count());
+            let (before, after): (String, String) = (text.chars().take(cursor).collect(), text.chars().skip(cursor).collect());
+            spans.push(Span::raw(before));
+            spans.push(Span::styled("█", Style::new().fg(ACCENT)));
+            spans.push(Span::raw(after));
+            if bar.thinking.is_some() && bar.is_empty() {
+                spans.push(Span::styled("reading your request…", Style::new().fg(MUTED)));
+            }
+        }
+    }
+    if let Some(note) = &bar.note {
+        spans.push(Span::styled(format!("   {note}"), Style::new().fg(Color::Yellow)));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// The lines of the reply strip: the last request and jazari's reply, with numbered choices.
+/// Until the reply comes, `step` says what the chat engine does now.
+pub fn strip_lines(question: &str, answer: Option<&str>, step: Option<&str>, choices: &[(String, String)]) -> Vec<Line<'static>> {
+    let who = |w: &str| Span::styled(format!("{w:<7}"), Style::new().fg(MUTED));
+    // A note that jazari shows on its own has no request.
+    let mut lines = if question.is_empty() { Vec::new() } else { vec![Line::from(vec![who("you"), Span::raw(question.to_string())])] };
+    match answer {
+        Some(a) => {
+            for (i, l) in a.lines().enumerate() {
+                lines.push(Line::from(vec![if i == 0 { who("jazari") } else { Span::raw(" ".repeat(7)) }, Span::raw(l.to_string())]));
+            }
+        }
+        None => lines.push(Line::from(vec![who("jazari"), Span::styled(step.unwrap_or("reading your request…").to_string(), Style::new().fg(MUTED))])),
+    }
+    if !choices.is_empty() {
+        let mut spans = vec![Span::raw(" ".repeat(7))];
+        for (i, (label, _)) in choices.iter().enumerate() {
+            spans.push(Span::styled(format!("{} ", i + 1), Style::new().fg(ACCENT).bold()));
+            spans.push(Span::raw(format!("{label}   ")));
+        }
+        lines.push(Line::from(spans));
+    }
+    lines
+}
+
+/// The rows that the strip needs at this width, with its border, at most [`STRIP_MAX`].
+pub fn strip_height(lines: &[Line], width: u16) -> u16 {
+    let inner = width.saturating_sub(2).max(1) as usize;
+    let rows: usize = lines.iter().map(|l| l.width().max(1).div_ceil(inner)).sum();
+    (rows as u16 + 2).min(STRIP_MAX)
+}
+
+pub fn draw_strip(f: &mut Frame, area: Rect, lines: Vec<Line<'static>>) {
+    let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(Color::Indexed(240))).title(Span::styled(" jazari ", Style::new().fg(ACCENT).bold()));
+    // The newest lines stay in view when the reply is longer than the strip.
+    let inner = block.inner(area);
+    let total: u16 = lines.iter().map(|l| (l.width().max(1).div_ceil(inner.width.max(1) as usize)) as u16).sum();
+    let scroll = total.saturating_sub(inner.height);
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((scroll, 0)).block(block), area);
+    crate::ui::scrollbar(f, area, total.into(), scroll.into(), inner.height.into());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_strip_shows_the_engine_step_until_the_reply_and_replied_clears_it() {
+        let text = |lines: Vec<Line>| lines.iter().map(|l| l.spans.iter().map(|s| s.content.to_string()).collect::<String>()).collect::<Vec<_>>();
+        assert_eq!(text(strip_lines("why?", None, Some("reading the queue…"), &[]))[1], "jazari reading the queue…");
+        assert_eq!(text(strip_lines("why?", None, None, &[]))[1], "jazari reading your request…");
+        assert_eq!(text(strip_lines("why?", Some("It waits."), Some("reading the queue…"), &[]))[1], "jazari It waits.");
+        assert_eq!(text(strip_lines("", Some("14:02 #104 may repeat #97"), None, &[])), ["jazari 14:02 #104 may repeat #97"], "a note has no request line");
+        let mut bar = InputBar { step: Some("reading the queue…".into()), ..Default::default() };
+        bar.replied(Vec::new());
+        assert_eq!(bar.step, None);
+    }
+
+    fn key(c: KeyCode) -> KeyEvent {
+        KeyEvent::from(c)
+    }
+
+    fn typed(b: &mut InputBar, text: &str) {
+        for c in text.chars() {
+            assert_eq!(b.on_key(KeyEvent::from(KeyCode::Char(c)), true), Key::None);
+        }
+    }
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+
+    /// A field whose clipboard holds `clip` and whose images go to a fresh folder.
+    fn with_clipboard(name: &str, clip: fn() -> Clip) -> InputBar {
+        let dir = std::env::temp_dir().join(format!("jazari-bar-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut b = InputBar::default();
+        b.images.read = Arc::new(clip);
+        b.images.dir = dir;
+        b
+    }
+
+    fn ctrl_v(b: &mut InputBar) {
+        assert_eq!(b.on_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL), true), Key::None);
+        for _ in 0..200 {
+            b.poll();
+            if b.images.reading.is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the clipboard read never ended");
+    }
+
+    #[test]
+    fn ctrl_v_pastes_an_image_as_a_chip_and_backspace_removes_it() {
+        let mut b = with_clipboard("chip", || Clip::Image(PNG.to_vec()));
+        typed(&mut b, "what is this");
+        ctrl_v(&mut b);
+        assert_eq!(b.text.text(), "what is this [Image #1] ");
+        let (_, path) = b.images.list[0].clone();
+        assert!(path.is_file());
+        // Backspace after the chip removes the chip and its file.
+        assert_eq!(b.on_key(key(KeyCode::Backspace), true), Key::None);
+        assert_eq!(b.text.text(), "what is this ");
+        assert!(b.images.list.is_empty() && !path.exists());
+        // Sent: the image goes with the text.
+        ctrl_v(&mut b);
+        assert_eq!(b.on_key(key(KeyCode::Enter), true), Key::Send("what is this [Image #2]".into()));
+        let images = b.take_images("what is this [Image #2]");
+        assert_eq!(images.iter().map(|i| i.0).collect::<Vec<_>>(), [2]);
+        assert!(b.images.list.is_empty());
+        // Esc on the text drops the text and removes its images.
+        ctrl_v(&mut b);
+        let (_, path) = b.images.list[0].clone();
+        b.on_key(key(KeyCode::Esc), true);
+        assert!(b.is_empty() && b.images.list.is_empty() && !path.exists());
+        let _ = std::fs::remove_dir_all(&b.images.dir);
+    }
+
+    #[test]
+    fn a_pasted_image_path_attaches_the_file_and_other_text_is_typed() {
+        let mut b = with_clipboard("path", || Clip::Empty("unused"));
+        let file = b.images.dir.with_extension("png");
+        std::fs::write(&file, PNG).unwrap();
+        b.paste(&format!("'{}'", file.display()));
+        assert_eq!(b.text.text(), "[Image #1] ");
+        b.paste("and this");
+        assert_eq!(b.text.text(), "[Image #1] and this");
+        // A clipboard without an image says why.
+        let mut e = with_clipboard("empty", || Clip::Empty("the clipboard has no image or text"));
+        ctrl_v(&mut e);
+        assert_eq!(e.note.as_deref(), Some("the clipboard has no image or text"));
+        // An authenticator code takes no image.
+        e.confirm("k".into(), gate::Ask::Code);
+        assert_eq!(e.on_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL), true), Key::None);
+        assert!(e.images.reading.is_none());
+        let _ = std::fs::remove_file(file);
+        let _ = std::fs::remove_dir_all(&b.images.dir);
+    }
+
+    #[test]
+    fn letters_type_in_typing_focus_and_enter_sends() {
+        let mut b = InputBar::default();
+        typed(&mut b, "stop this");
+        assert_eq!(b.text.text(), "stop this", "s, t, o and p are letters here");
+        assert_eq!(b.on_key(key(KeyCode::Enter), true), Key::Send("stop this".into()));
+        assert!(b.is_empty());
+        assert_eq!(b.on_key(key(KeyCode::Enter), true), Key::Open, "enter on an empty field opens the session");
+        assert_eq!(b.on_key(key(KeyCode::Right), true), Key::Details);
+        assert_eq!(b.on_key(key(KeyCode::Up), true), Key::Up);
+        typed(&mut b, "ab");
+        assert_eq!(b.on_key(key(KeyCode::Right), true), Key::None, "→ moves the cursor in text");
+    }
+
+    #[test]
+    fn esc_on_an_empty_field_gives_window_focus_with_single_keys() {
+        let mut b = InputBar::default();
+        typed(&mut b, "x");
+        assert_eq!(b.on_key(key(KeyCode::Esc), true), Key::None);
+        assert!(b.is_empty() && b.focus == Focus::Typing, "the first esc clears the text");
+        b.on_key(key(KeyCode::Esc), true);
+        assert_eq!(b.focus, Focus::Window);
+        for (c, want) in [('j', Key::Down), ('k', Key::Up), ('i', Key::Details), ('o', Key::Reply), ('y', Key::Copy), ('x', Key::Stop), ('X', Key::Interrupt), ('r', Key::Answer), ('t', Key::Message), ('q', Key::Quit)] {
+            assert_eq!(b.on_key(KeyEvent::from(KeyCode::Char(c)), true), want, "{c}");
+            assert_eq!(b.focus, Focus::Window);
+        }
+        // `:` goes back to typing and types nothing.
+        b.on_key(KeyEvent::from(KeyCode::Char(':')), true);
+        assert_eq!((b.focus, b.text.text()), (Focus::Typing, String::new()));
+    }
+
+    #[test]
+    fn an_old_key_types_its_letter_and_shows_its_note() {
+        let mut b = InputBar { focus: Focus::Window, ..Default::default() };
+        assert_eq!(b.on_key(KeyEvent::from(KeyCode::Char('u')), true), Key::None);
+        assert_eq!((b.focus, b.text.text()), (Focus::Typing, "u".to_string()));
+        assert_eq!(b.note.as_deref(), Some("u is now: type usage"));
+        b.on_key(KeyEvent::from(KeyCode::Char('s')), true);
+        assert_eq!(b.note, None, "the note goes with the next key");
+        let mut b = InputBar { focus: Focus::Window, ..Default::default() };
+        b.on_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT), true);
+        assert_eq!((b.text.text().as_str(), b.note.as_deref()), ("D", Some("D is now: type disk")));
+    }
+
+    #[test]
+    fn the_ctrl_keys_act_in_both_focus_states_and_altgr_types() {
+        let mut b = InputBar::default();
+        let c = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
+        assert_eq!(b.on_key(c('o'), true), Key::Reply);
+        assert_eq!(b.on_key(c('y'), true), Key::Copy);
+        assert_eq!(b.on_key(c('x'), true), Key::Stop);
+        b.focus = Focus::Window;
+        assert_eq!(b.on_key(c('x'), true), Key::Stop);
+        b.focus = Focus::Typing;
+        // Ctrl+Alt is AltGr: it types `@` on many keyboards.
+        b.on_key(KeyEvent::new(KeyCode::Char('@'), KeyModifiers::CONTROL | KeyModifiers::ALT), true);
+        assert_eq!(b.text.text(), "@");
+    }
+
+    #[test]
+    fn ctrl_u_ctrl_w_and_the_request_history() {
+        let mut b = InputBar::default();
+        let c = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
+        typed(&mut b, "pause the work");
+        b.on_key(c('w'), true);
+        assert_eq!(b.text.text(), "pause the ");
+        b.on_key(c('u'), true);
+        assert!(b.is_empty());
+        typed(&mut b, "usage");
+        b.on_key(key(KeyCode::Enter), true);
+        typed(&mut b, "status");
+        b.on_key(key(KeyCode::Enter), true);
+        b.on_key(c('p'), true);
+        assert_eq!(b.text.text(), "status");
+        b.on_key(c('p'), true);
+        assert_eq!(b.text.text(), "usage");
+        b.on_key(c('n'), true);
+        b.on_key(c('n'), true);
+        assert!(b.is_empty());
+    }
+
+    #[test]
+    fn a_choice_number_sends_its_value_and_a_confirmation_takes_y_or_n() {
+        let mut b = InputBar::default();
+        b.replied(vec![("shop".into(), "shop".into()), ("notes".into(), "notes".into())]);
+        typed(&mut b, "2");
+        assert_eq!(b.on_key(key(KeyCode::Enter), true), Key::Send("notes".into()));
+        b.confirm("r1".into(), gate::Ask::Button);
+        typed(&mut b, "1");
+        assert_eq!(b.on_key(key(KeyCode::Enter), true), Key::Confirm("r1".into(), true));
+        b.confirm("r2".into(), gate::Ask::Button);
+        typed(&mut b, "n");
+        assert_eq!(b.on_key(key(KeyCode::Enter), true), Key::Confirm("r2".into(), false));
+        b.confirm("r3".into(), gate::Ask::Button);
+        assert_eq!(b.on_key(key(KeyCode::Esc), true), Key::Confirm("r3".into(), false), "esc drops a waiting confirmation");
+    }
+
+    #[test]
+    fn a_code_takes_only_digits_and_hides_them() {
+        let mut b = InputBar::default();
+        b.confirm("r1".into(), gate::Ask::Code);
+        typed(&mut b, "12a3456");
+        assert_eq!(b.text.text(), "123456");
+        assert_eq!(b.on_key(key(KeyCode::Enter), true), Key::Code("r1".into(), "123456".into()));
+    }
+
+    #[test]
+    fn outside_the_list_window_focus_gives_the_keys_to_the_window() {
+        let mut b = InputBar { focus: Focus::Window, ..Default::default() };
+        let k = KeyEvent::from(KeyCode::Char('u'));
+        assert_eq!(b.on_key(k, false), Key::Window(k));
+        assert_eq!(b.focus, Focus::Window);
+        b.on_key(KeyEvent::from(KeyCode::Char(':')), false);
+        assert_eq!(b.focus, Focus::Typing);
+    }
+}

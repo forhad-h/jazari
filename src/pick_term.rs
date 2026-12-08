@@ -121,7 +121,9 @@ impl Picker {
         let height = body.height.saturating_sub(2) as usize;
         let scroll = (cursor_line + 2).saturating_sub(height) as u16;
         let block = Block::bordered().title(format!(" {} ", self.title));
+        let total = lines.len();
         f.render_widget(Paragraph::new(lines).block(block).scroll((scroll, 0)), body);
+        crate::ui::scrollbar(f, body, total, scroll.into(), height);
         f.render_widget(Paragraph::new(footer), foot);
     }
 }

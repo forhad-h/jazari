@@ -27,8 +27,10 @@
 //! Every judgment is recorded per role and prompt version. A role that keeps failing evaluation
 //! moves up to the plan's lead model.
 
+use super::asks;
 use super::card::Card;
 use super::ci::{self, GitHub};
+use super::desk;
 use super::git::{Stage, Staged};
 use super::limits::{self, Profile};
 use super::model_choice::{self, Choice};
@@ -36,6 +38,7 @@ use super::personas::{self, Tier};
 use super::routine;
 use super::schedule;
 use super::ledger;
+use crate::control::notes;
 use super::store::{NewTask, Run, Store, Task};
 use super::worker::{self, Kind, Outcome, Runner, Setup};
 use serde_json::json;
@@ -72,6 +75,24 @@ pub trait Repo {
     fn clone_for_task(&self, repo: &Path, dest: &Path, branch: &str, base: &str) -> anyhow::Result<()>;
     fn clone_at(&self, repo: &Path, dest: &Path, commit: &str) -> anyhow::Result<()>;
     fn import_bundle(&self, repo: &Path, bundle: &Path, branch: &str) -> anyhow::Result<()>;
+    /// Fetches a worker's branch from its bundle without moving any branch, and returns the
+    /// fetched commit. See [`super::git::fetch_bundle`].
+    fn fetch_bundle(&self, _repo: &Path, _bundle: &Path, branch: &str) -> anyhow::Result<String> {
+        anyhow::bail!("this repo can't fetch {branch} apart from its branch")
+    }
+    /// Drops what [`Repo::fetch_bundle`] fetched.
+    fn forget_fetched(&self, _repo: &Path, _branch: &str) {}
+    /// The first-parent commits from `base` to `rev`, oldest first, one `<sha> <subject>` line each.
+    fn chain(&self, _repo: &Path, _base: &str, _rev: &str) -> Vec<String> {
+        Vec::new()
+    }
+    fn is_ancestor(&self, _repo: &Path, _ancestor: &str, _rev: &str) -> bool {
+        false
+    }
+    /// Points a task branch at `new` only while it points at `old` (None: while it doesn't exist).
+    fn set_branch(&self, _repo: &Path, branch: &str, _new: &str, _old: Option<&str>) -> anyhow::Result<()> {
+        anyhow::bail!("this repo can't move {branch}")
+    }
     fn commits_ahead(&self, repo: &Path, base: &str, rev: &str) -> usize;
     fn changed_files(&self, repo: &Path, base: &str, rev: &str) -> Vec<String>;
     /// The lines added and removed from `base` to `rev`.
@@ -83,6 +104,10 @@ pub trait Repo {
         Vec::new()
     }
     fn secrets(&self, repo: &Path, base: &str, rev: &str) -> Vec<String>;
+    /// The files that conflict when `base` is merged into `rev`; empty when none do.
+    fn conflicts(&self, _repo: &Path, _base: &str, _rev: &str) -> Vec<String> {
+        Vec::new()
+    }
     fn show(&self, repo: &Path, rev: &str, path: &str) -> Option<String>;
     fn stage(&self, repo: &Path, base: &str, commit: &str, message: &str) -> anyhow::Result<Stage>;
     fn advance(&self, repo: &Path, base: &str, staged: &Staged) -> anyhow::Result<String>;
@@ -107,6 +132,21 @@ impl Repo for Git {
     fn import_bundle(&self, repo: &Path, bundle: &Path, branch: &str) -> anyhow::Result<()> {
         super::git::import_bundle(repo, bundle, branch)
     }
+    fn fetch_bundle(&self, repo: &Path, bundle: &Path, branch: &str) -> anyhow::Result<String> {
+        super::git::fetch_bundle(repo, bundle, branch)
+    }
+    fn forget_fetched(&self, repo: &Path, branch: &str) {
+        super::git::forget_fetched(repo, branch)
+    }
+    fn chain(&self, repo: &Path, base: &str, rev: &str) -> Vec<String> {
+        super::git::chain(repo, base, rev)
+    }
+    fn is_ancestor(&self, repo: &Path, ancestor: &str, rev: &str) -> bool {
+        super::git::is_ancestor(repo, ancestor, rev)
+    }
+    fn set_branch(&self, repo: &Path, branch: &str, new: &str, old: Option<&str>) -> anyhow::Result<()> {
+        super::git::set_branch(repo, branch, new, old, "jazari: keep the commits of a run that did not finish")
+    }
     fn commits_ahead(&self, repo: &Path, base: &str, rev: &str) -> usize {
         super::git::commits_ahead(repo, base, rev)
     }
@@ -121,6 +161,15 @@ impl Repo for Git {
     }
     fn secrets(&self, repo: &Path, base: &str, rev: &str) -> Vec<String> {
         super::git::secrets(repo, base, rev)
+    }
+    fn conflicts(&self, repo: &Path, base: &str, rev: &str) -> Vec<String> {
+        match (super::git::head(repo, rev), super::git::head(repo, base)) {
+            (Some(head), Some(base_head)) => match super::git::merge_tree(repo, &head, &base_head) {
+                Ok(super::git::MergeTree::Conflict { files }) => files,
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
     }
     fn show(&self, repo: &Path, rev: &str, path: &str) -> Option<String> {
         super::git::show(repo, rev, path)
@@ -301,11 +350,23 @@ fn deliver(d: &Deps, id: i64) {
 /// longer waits for the founder is closed instead, because its question was answered some other
 /// way in the meantime.
 fn flush_outbox(d: &Deps) -> anyhow::Result<()> {
+    flush_outbox_with(d, &|c, now| notes::pushes(&notes::Note::card(c.task, now)))
+}
+
+/// [`flush_outbox`], with `pushes` deciding whether Telegram may get a card, as the bridge does
+/// with [`notes::pushes`]. A card that it refuses is dropped.
+fn flush_outbox_with(d: &Deps, pushes: &dyn Fn(&ledger::Outgoing, f64) -> bool) -> anyhow::Result<()> {
     ledger::close_answered(d.store)?;
-    for c in ledger::outbox(d.store, (d.now)())? {
+    let now = (d.now)();
+    for c in ledger::outbox(d.store, now)? {
         if c.task.is_some() && !c.open {
-            ledger::card_dropped(d.store, c.id, (d.now)())?;
+            ledger::card_dropped(d.store, c.id, now)?;
             (d.audit)("card.dropped", json!({ "card": c.id, "task": c.task, "why": "closed before Telegram took it" }));
+            continue;
+        }
+        if !pushes(&c, now) {
+            ledger::card_dropped(d.store, c.id, now)?;
+            (d.audit)("card.dropped", json!({ "card": c.id, "task": c.task, "why": "it does not need the founder's decision" }));
             continue;
         }
         deliver(d, c.id);
@@ -320,6 +381,17 @@ fn announce_sleep(d: &Deps, until: f64, reason: &str, key: &str) {
     if d.store.get(&format!("told:sleep:{key}")).ok().flatten().is_none() {
         let _ = d.store.put(&format!("told:sleep:{key}"), "1");
         note(&Card::new("😴", "jazari is paused for usage", format!("It starts again at {}.", clock(until))).why(format!("{}.", capital(reason))));
+        let line = format!("jazari is paused: {reason}. It starts again at {}.", clock(until));
+        note_paused(d, key, &line, limits::is_token_cap_key(key));
+    }
+}
+
+/// Writes the note that the supervisor waits. `state` names the cause and the window, so one
+/// cause gives one note. `cap_only`: only a change of jazari's token cap ends the wait early.
+fn note_paused(d: &Deps, state: &str, line: &str, cap_only: bool) {
+    let data = json!({ "reason": state, "cap_only": cap_only });
+    if let Err(e) = ledger::note_event(d.store, notes::PAUSED, "supervisor", state, None, None, line, data, (d.now)()) {
+        eprintln!("jazari: can't write the note that jazari waits: {e:#}");
     }
 }
 
@@ -331,6 +403,9 @@ fn announce_wait(d: &Deps, until: f64, reason: &str) {
         let _ = d.store.put(&key, "1");
         (d.audit)("budget.wait", json!({ "until": until, "reason": reason }));
         note(&Card::new("⏳", "The next task waits for jazari's budget", format!("It can start at {}.", clock(until))).why(format!("{}.", capital(reason))));
+        let line = format!("The next task waits: {reason}. It can start at {}.", clock(until));
+        let cap_only = schedule::is_budget_wait(reason);
+        note_paused(d, &format!("budget:{until:.0}{}", if cap_only { ":cap" } else { "" }), &line, cap_only);
     }
 }
 
@@ -382,12 +457,31 @@ fn allowed(d: &Deps, repo: &Path, base: &str) -> Vec<String> {
 /// Records each host the proxy refused during the run, and asks the founder once per product and
 /// host whether to allow it.
 fn refused_hosts(d: &Deps, task: &Task, since: f64) {
-    for host in (d.denied)(&task.product, since) {
+    let hosts = (d.denied)(&task.product, since);
+    for host in &hosts {
         (d.audit)("egress.denied", json!({ "task": task.id, "product": task.product, "role": task.role, "host": host }));
-        let card = Card::new("🌐", format!("Task #{} tried to reach {host}", task.id), format!("The proxy refused it. To allow it for {}, add `{host}` to `{}`.", task.product, super::egress::FILE))
-            .why("Each allowed host is a way for code and data to leave the container, so only you add one.");
+        let card = Card::new("🌐", format!("Allow `{host}` for {}?", task.product), format!("Task #{} tried to reach it, and the proxy refused it.", task.id))
+            .why("Each allowed host is a way for code and data to leave the container, so only you add one.")
+            .detail(format!("To allow it, add `{host}` to `{}` on the base branch. Until then it stays blocked, and the task can fail again.", super::egress::FILE));
         once(d, &format!("egress:{}:{host}", task.product), &card); // push: a worker needs a host that only the founder can allow
     }
+    if !hosts.is_empty() {
+        // A fix that keeps failing offers to allow these hosts.
+        let _ = d.store.put(&refused_key(&task.product, &worker::branch(task)), &hosts.join("\n"));
+    }
+}
+
+fn refused_key(product: &str, branch: &str) -> String {
+    format!("refused-hosts:{product}:{branch}")
+}
+
+/// The hosts that the proxy refused during the runs of a branch and that are still not allowed.
+fn refused_now(d: &Deps, task: &Task, branch: &str) -> Vec<String> {
+    let Some(list) = d.store.get(&refused_key(&task.product, branch)).ok().flatten() else { return Vec::new() };
+    let Some(repo) = d.store.product(&task.product).ok().flatten().map(|p| PathBuf::from(p.repo)) else { return Vec::new() };
+    let Ok(base) = d.repo.default_branch(&repo) else { return Vec::new() };
+    let allowed = allowed(d, &repo, &base);
+    list.lines().filter(|h| !h.is_empty() && !allowed.iter().any(|a| a == h)).map(String::from).collect()
 }
 
 // ---------- the harness's own checks ----------
@@ -405,7 +499,7 @@ pub struct Checks {
 /// The checks script to run for a change: the base branch's, so the change can't weaken the gate
 /// it is judged by. While the base has none, the change's own copy is used once; such a change
 /// always gets full review. Returns the script and whether it is that first copy.
-fn checks_script(d: &Deps, repo: &Path, base: &str, rev: &str) -> (Option<String>, bool) {
+pub(crate) fn checks_script(d: &Deps, repo: &Path, base: &str, rev: &str) -> (Option<String>, bool) {
     match d.repo.show(repo, base, CHECKS) {
         Some(s) => (Some(s), false),
         None => (d.repo.show(repo, rev, CHECKS), true),
@@ -456,7 +550,7 @@ pub fn run_checks(d: &Deps, container: &str, dir: &str, script: Option<&str>) ->
 }
 
 /// Clones `rev` into a scratch folder of the work area, runs the checks there, and removes it.
-fn checks_on(d: &Deps, container: &str, work: &Path, name: &str, clone: impl FnOnce(&Path) -> anyhow::Result<()>, script: Option<&str>, docs: &[String]) -> (Checks, String) {
+pub(crate) fn checks_on(d: &Deps, container: &str, work: &Path, name: &str, clone: impl FnOnce(&Path) -> anyhow::Result<()>, script: Option<&str>, docs: &[String]) -> (Checks, String) {
     let dir = work.join(name);
     let result = match clone(&dir) {
         Ok(()) => {
@@ -879,6 +973,9 @@ fn merge(d: &Deps, task: &Task, branch: &str, head: &str, title: &str) -> anyhow
             Ok(Merged::Done)
         }
         Stage::Conflict => {
+            if let Some(base_head) = d.repo.head(&repo, &base) {
+                note_main_moved(d, task, &base_head, &[], (d.now)());
+            }
             let findings = format!("`{branch}` no longer merges cleanly into `{base}`. Merge `{base}` into the branch, resolve the conflicts keeping both sides' intent, and make the checks pass.");
             fix(d, task, branch, title, &findings)?;
             Ok(Merged::Handled)
@@ -1034,10 +1131,200 @@ pub fn hold_lines(store: &super::store::Store, now: f64) -> anyhow::Result<Vec<S
     Ok(holds(store, now)?.into_iter().map(|h| format!("{} can't start work (next try {}): {}", h.product, clock(h.until), h.why)).collect())
 }
 
+/// Gives the desk-hours tracker the 7-day reading of the founder's own account: the newer of
+/// jazari's last run there and the status line of the founder's newest session, when that report
+/// is from the same account ([`schedule::reading`]). From these readings the tracker learns how
+/// much of the 7-day window one office day uses.
+/// Writes the note that a window of a token is on its way to the stop, once for each window.
+fn note_rising(d: &Deps, on: &[schedule::OnToken], named: bool, now: f64) {
+    for o in on {
+        for r in limits::rising(&o.reading, &o.token.profile, &o.token.caps, o.desk.as_ref(), now) {
+            let state = format!("{}:{}:{:.0}", o.token.id, r.name, r.resets_at);
+            let who = if named { format!(" on {}", o.token.name) } else { String::new() };
+            let line = format!("The {} usage{who} is {:.0}%. Work stops at {:.0}%, and the window resets {}.", r.name, r.used, r.stop, clock(r.resets_at));
+            let subject = format!("{}:{}", o.token.id, r.name);
+            if let Err(e) = ledger::note_event(d.store, notes::USAGE_RISING, &subject, &state, None, None, &line, json!({ "window": state }), now) {
+                eprintln!("jazari: can't write the note about the rising usage: {e:#}");
+            }
+        }
+    }
+}
+
+/// Writes the note that a follow-up starts while a milestone task of its product still waits in
+/// the queue. A follow-up is a work task that a worker queued below a milestone task.
+fn note_order(store: &Store, ready: &[Task], id: i64, now: f64) {
+    let milestone = |t: &Task| t.kind == "work" && t.branch.is_none() && t.parent.is_some() && store.milestone_of(t.id).ok().flatten().is_some_and(|m| m.id == t.id);
+    let Some(task) = ready.iter().find(|t| t.id == id) else { return };
+    let (Some(parent), "work", None) = (task.parent, task.kind.as_str(), &task.branch) else { return };
+    if !store.milestone_of(parent).ok().flatten().is_some_and(|m| m.id != task.id) {
+        return;
+    }
+    let Some(first) = ready.iter().filter(|t| t.product == task.product && t.id != id && milestone(t)).min_by_key(|t| t.id) else { return };
+    let line = format!("#{id} {} starts before the milestone task #{} {}.", crate::hook::truncate(&task.title, 50), first.id, crate::hook::truncate(&first.title, 50));
+    if let Err(e) = ledger::note_event(store, notes::ORDER, &id.to_string(), &format!("before:{}", first.id), Some(&task.product), Some(id), &line, json!({ "milestone": first.id }), now) {
+        eprintln!("jazari: can't write the note about the order of tasks: {e:#}");
+    }
+}
+
+/// Writes the note that main moved and a branch that waits now conflicts with it. A task waits
+/// when it is blocked, queued or paused and has a branch. Git is asked only after main moved.
+/// The first look at a product only remembers main's commit.
+fn watch_main(d: &Deps, now: f64) {
+    let Ok(products) = d.store.products() else { return };
+    for p in products {
+        let Ok(tasks) = d.store.tasks(Some(&p.name), 1000) else { continue };
+        let waiting: Vec<&Task> = tasks.iter().filter(|t| matches!(t.status.as_str(), "blocked" | "queued" | "paused")).collect();
+        if waiting.is_empty() {
+            continue;
+        }
+        let repo = PathBuf::from(&p.repo);
+        let Ok(base) = d.repo.default_branch(&repo) else { continue };
+        let Some(base_head) = d.repo.head(&repo, &base) else { continue };
+        let key = format!("main_head:{}", p.name);
+        let seen = d.store.get(&key).ok().flatten();
+        if seen.as_deref() == Some(base_head.as_str()) {
+            continue;
+        }
+        if d.store.put(&key, &base_head).is_err() || seen.is_none() {
+            continue;
+        }
+        for t in waiting {
+            let branch = worker::branch(t);
+            if d.repo.head(&repo, &format!("refs/heads/{branch}")).is_none() {
+                continue;
+            }
+            let files = d.repo.conflicts(&repo, &base, &format!("refs/heads/{branch}"));
+            if !files.is_empty() {
+                note_main_moved(d, t, &base_head, &files, now);
+            }
+        }
+    }
+}
+
+/// The key that keeps the last state of a blocked or failed task that jazari handled on its own.
+fn handled_key(task: i64) -> String {
+    format!("proactive:{task}")
+}
+
+/// A task's state as the proactive work sees it: a new status or a new question is a new state.
+fn stuck_state(t: &Task) -> String {
+    format!("{}:{:.3}", t.status, t.updated)
+}
+
+/// The auto list's steps through the supervisor's own dependencies. `on`: the setting
+/// `chat_auto`.
+struct Hands<'a, 'b> {
+    d: &'a Deps<'b>,
+    on: bool,
+}
+
+impl crate::control::auto::Hands for Hands<'_, '_> {
+    fn store(&self) -> &Store {
+        self.d.store
+    }
+    fn now(&self) -> f64 {
+        (self.d.now)()
+    }
+    fn on(&self) -> bool {
+        self.on
+    }
+    fn update(&self, ticket: &crate::request::gate::Ticket, task: i64, expected: &str) -> anyhow::Result<super::branch::Update> {
+        crate::control::auto::ticket_for(ticket, "branch.update")?;
+        super::branch::update(self.d, task, expected)
+    }
+    fn check(&self, ticket: &crate::request::gate::Ticket, task: i64, merged: bool) -> anyhow::Result<super::branch::Checked> {
+        crate::control::auto::ticket_for(ticket, "checks")?;
+        super::branch::check_branch(self.d, task, merged)
+    }
+}
+
+/// Gives each task that became blocked or failed jazari's own help, one time per state, while
+/// the setting `chat_auto` is on:
+/// 1. When its branch is behind main, the auto list updates the branch and queues the task again
+///    (`control::auto::on_event`).
+/// 2. When that fix does not apply or did not help, the chat diagnoses the task on a thread
+///    (`control::diagnose`), within the chat's budget.
+fn help_stuck(d: &Deps, settings: &crate::control::ChatSettings) {
+    use crate::control::{auto, diagnose};
+    if !settings.auto {
+        return;
+    }
+    let Ok(tasks) = d.store.tasks(None, 10_000) else { return };
+    let now = (d.now)();
+    let mut diagnose_now = Vec::new();
+    // A task stopped for a conflicting branch already asks the founder with the full facts.
+    let conflicts: Vec<i64> = stopped(d.store).iter().map(|s| s.task).collect();
+    for t in tasks.iter().filter(|t| matches!(t.status.as_str(), "blocked" | "failed") && !conflicts.contains(&t.id)) {
+        let (key, state) = (handled_key(t.id), stuck_state(t));
+        if d.store.get(&key).ok().flatten().as_deref() != Some(state.as_str()) {
+            let hands = Hands { d, on: settings.auto };
+            let outcome = match auto::on_event(&hands, t) {
+                Ok(auto::FromEvent::Later) => continue,
+                Ok(o) => o,
+                Err(e) => {
+                    eprintln!("jazari: can't check the branch of #{}: {e:#}", t.id);
+                    auto::FromEvent::Skip
+                }
+            };
+            if let auto::FromEvent::Ran(r) = &outcome {
+                for line in &r.notes {
+                    eprintln!("jazari: #{}: {line}", t.id);
+                }
+            }
+            if let Err(e) = d.store.put(&key, &state) {
+                eprintln!("jazari: can't keep the state of #{}: {e:#}", t.id);
+            }
+            if outcome.helped() {
+                continue;
+            }
+        }
+        match diagnose::due(d.store, settings, t.id, &state, now) {
+            Ok(true) => diagnose_now.push((t.clone(), state)),
+            Ok(false) => {}
+            Err(e) => eprintln!("jazari: can't check the diagnosis of #{}: {e:#}", t.id),
+        }
+    }
+    diagnose::start(d.store, diagnose_now);
+}
+
+/// Writes the note that main moved and the branch of a task now conflicts with it. One main
+/// commit gives one note for a task. `files`: the conflicting files, when they are known.
+fn note_main_moved(d: &Deps, task: &Task, base_head: &str, files: &[String], now: f64) {
+    let what = if files.is_empty() { String::new() } else { format!(" in {}", crate::hook::truncate(&files.join(", "), 80)) };
+    let line = format!("Main moved, and the branch of #{} {} now conflicts with it{what}.", task.id, crate::hook::truncate(&task.title, 50));
+    if let Err(e) = ledger::note_event(d.store, notes::MAIN_MOVED, &task.id.to_string(), &format!("conflict:{base_head}"), Some(&task.product), Some(task.id), &line, json!({ "files": files }), now) {
+        eprintln!("jazari: can't write the note that main moved: {e:#}");
+    }
+}
+
+fn measure_desk_use(d: &Deps, tokens: &schedule::Tokens, now: f64) {
+    let setting = desk::settings();
+    if !setting.on {
+        return;
+    }
+    let readings: Vec<limits::Window> = tokens.list.iter().filter(|t| t.mine()).filter_map(|t| schedule::reading(d.store, t, &setting, now).seven_day).collect();
+    if let Err(e) = desk::observe(d.store, &setting, &readings, now) {
+        eprintln!("jazari: can't record the use in desk hours: {e:#}");
+    }
+}
+
+/// One pass of the supervisor. It keeps what it decided, so the check for an out-of-date decision
+/// ([`schedule::note_stale`]) can compare it with the settings.
 pub fn tick(d: &Deps) -> anyhow::Result<Tick> {
+    let tick = decide_tick(d)?;
+    schedule::record_decision(d.store, matches!(tick, Tick::Sleeping { .. }), (d.now)());
+    Ok(tick)
+}
+
+fn decide_tick(d: &Deps) -> anyhow::Result<Tick> {
     audit_replies(d)?;
+    audit_events(d)?;
     audit_messages(d)?;
     flush_outbox(d)?;
+    // A temporary change of a setting ends on time, even while jazari is paused.
+    for line in crate::request::settings::restore_machine((d.now)()) {
+        eprintln!("jazari: {line}");
+    }
     if (d.paused)() {
         return Ok(Tick::Paused);
     }
@@ -1045,12 +1332,17 @@ pub fn tick(d: &Deps) -> anyhow::Result<Tick> {
     retry_merges(d)?;
     poll_ci(d)?;
     let now = (d.now)();
+    watch_main(d, now);
+    settle_conflicts(d, now);
+    help_stuck(d, &crate::control::chat_settings());
     // Each saved token's own stop (Claude's usage windows, a refusal, a full token cap) and
     // budget. A stopped token starts only work that needs no tokens.
     let tokens = (d.tokens)();
     let named = tokens.named();
+    measure_desk_use(d, &tokens, now);
     model_choice::migrate(d.store)?;
     let mut on: Vec<schedule::OnToken> = tokens.list.iter().map(|t| schedule::on_token(d.store, t, named, tokens.pace(), now)).collect();
+    note_rising(d, &on, named, now);
     // jazari's own calls on the host use the token in use, so they wait while it is stopped.
     let host = schedule::choose(&[], &on, tokens.auto_switch, named, now).token.map(|i| &on[i]);
     if let Some(t) = host.filter(|t| t.gate.is_none()) {
@@ -1085,7 +1377,10 @@ pub fn tick(d: &Deps) -> anyhow::Result<Tick> {
             None => Some((now + HOLD_SECS, schedule::NO_TOKEN.to_string(), format!("no-token:{:.0}", (now / 3600.0).floor()))),
         };
         let (task, estimate) = match chosen.plan.choice {
-            schedule::Choice::Run { id, estimate } => (ready.into_iter().find(|t| t.id == id).expect("the picked task is ready"), estimate),
+            schedule::Choice::Run { id, estimate } => {
+                note_order(d.store, &ready, id, now);
+                (ready.into_iter().find(|t| t.id == id).expect("the picked task is ready"), estimate)
+            }
             schedule::Choice::Wait { until, reason } => {
                 return Ok(match &gate {
                     Some((until, reason, key)) => {
@@ -1112,6 +1407,13 @@ pub fn tick(d: &Deps) -> anyhow::Result<Tick> {
                 return Ok(Tick::Idle);
             }
         };
+        // A worker can't merge, rebase or switch branches. So a branch that conflicts with the
+        // base branch never passes the merge check. The founder chooses how to go on.
+        match stop_on_conflict(d, &task, now) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(e) => eprintln!("jazari: can't compare the branch of #{} with main: {e:#}", task.id),
+        }
         // The token's secret, read just before the run. A token whose secret is gone is left
         // out, and the choice is made again.
         let run_on = match chosen.token {
@@ -1275,8 +1577,17 @@ fn run_task(d: &Deps, task: &Task, now: f64, estimate: Option<u64>, on: Option<&
     let earlier = d.repo.head(&repo, &format!("refs/heads/{branch}"));
     let since = earlier.clone().or_else(|| d.repo.head(&repo, &base)).unwrap_or_default();
     d.store.set_status(task.id, "running", None, Some(&branch), now)?;
+    // The founder's notes for this task go into this run's prompt, and the ledger marks them in_run.
+    let notes = notes_for_run(d.store, task.id)?;
     ledger::used(d.store, task.id, now)?;
-    (d.audit)("task.start", json!({ "task": task.id, "product": task.product, "role": task.role, "kind": task.kind, "title": task.title, "branch": branch, "estimate": estimate }));
+    // The one retry after a run that reached its turn limit gets more turns.
+    let usual = d.profile.max_turns;
+    let more = d.store.get(&more_turns_key(task.id))?.as_deref() == Some(MORE_DUE);
+    let max_turns = if more { limits::retry_turns(usual) } else { usual };
+    (d.audit)("task.start", json!({ "task": task.id, "product": task.product, "role": task.role, "kind": task.kind, "title": task.title, "branch": branch, "estimate": estimate, "max_turns": max_turns }));
+    if more {
+        (d.audit)("task.more_turns", json!({ "task": task.id, "turns": max_turns, "usual": usual }));
+    }
     let persona = personas::find(&task.role);
     let system_prompt = if task.kind == "eval" {
         let builder = personas::find(&owner(task));
@@ -1298,7 +1609,7 @@ fn run_task(d: &Deps, task: &Task, now: f64, estimate: Option<u64>, on: Option<&
         base: &base,
         model: choice.model,
         effort: choice.effort,
-        max_turns: d.profile.max_turns,
+        max_turns,
         system_prompt: &system_prompt,
         max_follow_ups: persona.max_follow_ups(),
         read_only: judge,
@@ -1306,10 +1617,13 @@ fn run_task(d: &Deps, task: &Task, now: f64, estimate: Option<u64>, on: Option<&
     let started = (d.now)();
     note_token(d, on, task.id);
     // The run keeps this token to its end, whatever changes in the saved tokens meanwhile.
-    let outcome = worker::run_with(d.runner, task, &setup, &on.secret);
+    let (restarted, smaller, explain) = if judge { Default::default() } else { (restart_section(d.store, task.id), smaller_steps_section(task), explain_section(task)) };
+    let with_notes = Task { brief: format!("{}{restarted}{notes}{}{smaller}{explain}", task.brief, kept_section(d.store, task.id)), ..task.clone() };
+    let outcome = worker::run_with(d.runner, &with_notes, &setup, &on.secret);
     refused_hosts(d, task, started);
-    // Cancelled while it ran: the run counts toward the usage, and nothing of it is merged.
-    if d.store.task(task.id)?.is_some_and(|t| t.status == super::store::CANCELLED) {
+    // Cancelled or paused while it ran: the run counts toward the usage, and nothing of it is
+    // merged. The task keeps the status that the founder gave it.
+    if d.store.task(task.id)?.is_some_and(|t| t.status == super::store::CANCELLED || t.status == super::store::PAUSED) {
         let _ = std::fs::remove_dir_all(&clone);
         d.store.add_run(&Run {
             task: task.id,
@@ -1332,21 +1646,25 @@ fn run_task(d: &Deps, task: &Task, now: f64, estimate: Option<u64>, on: Option<&
         (d.audit)("task.cancelled", json!({ "task": task.id, "branch": branch }));
         return Ok(Tick::Ran { task: task.id, kind: Kind::Failed });
     }
+    // A run that did no work (refused by a usage window or for its model) uses up no extra turns.
+    let worked = outcome.kind != Kind::Limited && outcome.rejected.is_none();
+    if more && worked {
+        d.store.put(&more_turns_key(task.id), MORE_USED)?;
+    } else if !more && outcome.turn_limit && d.store.get(&more_turns_key(task.id))?.unwrap_or_default().is_empty() {
+        d.store.put(&more_turns_key(task.id), MORE_DUE)?;
+    }
     // The worker's commits come back as a bundle the container writes; judges change nothing.
-    // A failed run's commits stay on the task branch too, so that the next run goes on from them.
-    // Without this, a run that stops at the turn limit loses its work, and every retry starts over.
+    // An unfinished run's commits stay on the task branch, so that the next run goes on from them.
     // They pass no gate here: only a run that ends done sends the branch to the gates.
     let mut built = false;
-    if !judge && outcome.kind == Kind::Failed && !since.is_empty() {
-        let command: Vec<String> = ["git", "bundle", "create", &format!("{workdir}/{BUNDLE}"), &branch, &format!("^{since}")].map(String::from).to_vec();
-        if d.runner.run(&container, &workdir, &command, false, &mut |_| {}).is_ok_and(|code| code == 0) {
-            d.repo.import_bundle(&repo, &clone.join(BUNDLE), &branch)?;
-            (d.audit)("task.partial_kept", json!({ "task": task.id, "branch": branch }));
+    if !judge && outcome.kind != Kind::Done && outcome.kind != Kind::Blocked && outcome.rejected.is_none() && !since.is_empty() {
+        // The run is still recorded when its commits can't be kept.
+        if let Err(e) = keep_unfinished(d, task, &outcome, &container, &workdir, &repo, &clone, &branch, earlier.as_deref(), &since) {
+            (d.audit)("task.kept_refused", json!({ "task": task.id, "branch": branch, "why": e.to_string() }));
         }
     }
     if !judge && outcome.kind == Kind::Done && !since.is_empty() {
-        let command: Vec<String> = ["git", "bundle", "create", &format!("{workdir}/{BUNDLE}"), &branch, &format!("^{since}")].map(String::from).to_vec();
-        if d.runner.run(&container, &workdir, &command, false, &mut |_| {}).is_ok_and(|code| code == 0) {
+        if d.runner.run(&container, &workdir, &bundle_command(&workdir, &branch, &since), false, &mut |_| {}).is_ok_and(|code| code == 0) {
             d.repo.import_bundle(&repo, &clone.join(BUNDLE), &branch)?;
             built = d.repo.commits_ahead(&repo, &base, &branch) > 0;
         } else if earlier.is_some() {
@@ -1363,6 +1681,456 @@ fn run_task(d: &Deps, task: &Task, now: f64, estimate: Option<u64>, on: Option<&
     let docs = super::git::docs_only(&d.repo.changed_files(&repo, &base, &rev));
     record(d, task, &outcome, gates, docs, &branch, now, (estimate, token, &choice))?;
     Ok(Tick::Ran { task: task.id, kind: if hollow(&outcome) { Kind::Failed } else { outcome.kind } })
+}
+
+/// The container command that writes the worker's new commits on `branch`, after `since`, to a
+/// bundle in its clone. Git makes no bundle, and exits with an error, when there are none.
+fn bundle_command(workdir: &str, branch: &str, since: &str) -> Vec<String> {
+    ["git", "bundle", "create", &format!("{workdir}/{BUNDLE}"), branch, &format!("^{since}")].map(String::from).to_vec()
+}
+
+/// The kv key that tells whether a task's next run gets more turns: [`MORE_DUE`], [`MORE_USED`],
+/// or empty while no run of the task reached its turn limit.
+fn more_turns_key(task: i64) -> String {
+    format!("more_turns:{task}")
+}
+const MORE_DUE: &str = "due";
+const MORE_USED: &str = "used";
+
+/// The kv key of what a task's unfinished runs left on its branch ([`Kept`]).
+fn kept_key(task: i64) -> String {
+    format!("kept:{task}")
+}
+
+/// What the earlier runs of a task that did not finish left for its next run.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq)]
+struct Kept {
+    /// The commits that jazari kept on the branch, oldest first: `<sha> <subject>`.
+    commits: Vec<String>,
+    /// How the last of those runs ended.
+    why: String,
+    /// What it had not done yet, from [`Outcome::left`].
+    left: Option<String>,
+    /// Why jazari did not keep some of its commits.
+    refused: Option<String>,
+    /// The protected files (`team/checks.sh`, `team/EGRESS`) that the kept commits change.
+    #[serde(default)]
+    protected: Vec<String>,
+}
+
+fn kept(store: &Store, task: i64) -> Option<Kept> {
+    store.get(&kept_key(task)).ok().flatten().and_then(|t| serde_json::from_str(&t).ok())
+}
+
+/// The part of a run's prompt that tells it what the earlier runs of the task finished, so that
+/// it goes on from there instead of reading the whole project again. Empty when there is none.
+fn kept_section(store: &Store, task: i64) -> String {
+    let Some(k) = kept(store, task) else { return String::new() };
+    let mut out = format!("\n\n# Work from an earlier run\n\nAn earlier run of this task stopped before it finished: {}.", k.why);
+    if !k.commits.is_empty() {
+        out += "\nThe branch already has its commits, and this run starts on top of them:";
+        for c in &k.commits {
+            let (sha, subject) = c.split_once(' ').unwrap_or((c, ""));
+            out += &format!("\n- {} {}", &sha[..sha.len().min(10)], crate::hook::truncate(subject, 120));
+        }
+    }
+    if !k.protected.is_empty() {
+        out += &format!(
+            "\nThese commits change {}. That change gets the full code review and security review before it merges. Don't change {} again unless the task needs it.",
+            k.protected.join(" and "),
+            if k.protected.len() == 1 { "that file" } else { "those files" }
+        );
+    }
+    if let Some(why) = &k.refused {
+        out += &format!("\njazari did not keep its other commits: {why}. Do that part again.");
+    }
+    if let Some(left) = &k.left {
+        out += &format!("\nWhat it had not done yet. {left}");
+    }
+    out + "\nDon't read the whole project again, and don't redo the work above. Check what the task still needs, do only that, and end with the structured result."
+}
+
+/// The part of a run's prompt for a task whose last answer from the founder was "Smaller steps":
+/// one step only, and no reading of the whole project again. Empty for any other task. The
+/// answer is in the task's brief, so a later answer with another option ends the section.
+fn smaller_steps_section(task: &Task) -> String {
+    let chose = task.brief.lines().rev().find(|l| l.starts_with("The founder chose option "));
+    if !chose.is_some_and(|l| l.contains("\"Smaller steps\"")) {
+        return String::new();
+    }
+    format!(
+        "\n\n# Smaller steps\n\nThe founder chose \"Smaller steps\" for this task, so this run does one step only.\n\
+         - Pick the one smallest part of the task that can pass `{CHECKS}` on its own. Take it from the open items of the evaluator or the reviewer in this brief. If there are none, take the first open item of the task. Name that step in your first message.\n\
+         - Don't read the whole project again. Use the \"Work from an earlier run\" section, if there is one, and the files of this step only.\n\
+         - Skip docs and README changes in this step.\n\
+         - As soon as that step passes the checks, commit it and write the structured result. Don't start a second step.\n\
+         - In the result, use the status \"done\" and name the step in the summary. Put what is left in one follow-up for your own role, with a title that names the remaining work. The rest of the task stays open for the next run."
+    )
+}
+
+/// The labels of the options that jazari's own questions offer and that jazari acts on.
+const START_AGAIN: &str = "Start again from main";
+const CANCEL_TASK: &str = "Cancel the task";
+const KEEP_BRANCH: &str = "Keep the branch";
+const EXPLAIN: &str = "Explain the blocker";
+
+/// The option that the founder's last answer in a task's brief picked. None when the last answer
+/// was written, not picked, or when there is no answer.
+fn last_choice(task: &Task) -> Option<String> {
+    let last = task.brief.lines().rev().find(|l| ["The founder chose option ", "The founder replied: ", "The founder changed that answer to: "].iter().any(|p| l.starts_with(p)))?;
+    let (_, label) = last.strip_prefix("The founder chose option ")?.split_once(": \"")?;
+    Some(label.split("\". ").next()?.trim_end_matches('"').to_string())
+}
+
+/// The part of a run's prompt after the founder's last answer "Explain the blocker". The run finds
+/// the cause, reports it at once and writes nothing else. Empty for any other task.
+fn explain_section(task: &Task) -> String {
+    if last_choice(task).as_deref() != Some(EXPLAIN) {
+        return String::new();
+    }
+    format!(
+        "\n\n# Explain the blocker\n\nThe founder chose \"{EXPLAIN}\" for this task, so this run changes no code. The structured result is the only thing it delivers.\n\
+         - Find why the task keeps failing. Start from the failure in this brief, and check the facts with git, the logs and `{CHECKS}`.\n\
+         - As soon as you know the cause, stop and write the structured result with the status \"blocked\". Put the cause in the summary, and one exact question in needs_founder, with its options and the one you recommend.\n\
+         - Don't write or polish notes, docs, LEARNINGS or ROADMAP files, and don't run text checkers. jazari keeps your result and shows it to the founder.\n\
+         - If you can't find the cause, write the structured result anyway: what you checked, and the one fact you would need."
+    )
+}
+
+/// What a run found before it stopped without its report: its last words.
+fn finding(o: &Outcome) -> Option<String> {
+    o.last_words.as_deref().map(str::trim).filter(|w| !w.is_empty()).map(String::from)
+}
+
+/// The question for a task whose "Explain the blocker" run reached its turn limit before its
+/// report. Its last words are the finding.
+fn blocker_ask(id: i64, words: &str) -> asks::Question {
+    let choice = |label: &str, effect: &str| super::card::Choice { label: label.into(), effect: effect.into() };
+    asks::Question {
+        decision: format!("Task #{id}: the run that looked for the blocker reached its turn limit before its report. How should the team go on?"),
+        why: format!("Its last words: {}", crate::hook::truncate(words, 400)),
+        failed: Vec::new(),
+        choices: vec![
+            choice("Try again", "The team runs the task again as it is. To give it what it needs, answer with it instead."),
+            choice("Smaller steps", "The team splits the task into smaller steps and does the first one now."),
+        ],
+        recommend: None,
+    }
+}
+
+/// The kv key of the tasks that jazari did not start because of a branch conflict ([`Stopped`]).
+/// They wait for the founder's choice.
+const STOPPED: &str = "branch_conflicts";
+
+/// The question about the conflict waits for the founder.
+const ASKED: &str = "asked";
+/// The founder chose "Keep the branch" and resolves the conflict.
+const KEPT: &str = "kept";
+
+/// A task that jazari did not start because its branch conflicts with the base branch. A worker
+/// can't merge, rebase or switch branches, so no run on such a branch passes the merge check.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq)]
+struct Stopped {
+    task: i64,
+    /// [`ASKED`] or [`KEPT`].
+    state: String,
+    branch: String,
+    base: String,
+    /// The branch's and the base branch's commits when jazari last looked.
+    head: String,
+    base_head: String,
+    behind: usize,
+    files: Vec<String>,
+    /// The newer commits of the base branch that change a conflicting file, newest first.
+    touching: Vec<String>,
+    /// The branch's own commits, newest first.
+    tried: Vec<String>,
+    /// The files that the branch changes.
+    changed: Vec<String>,
+    /// After "Start again from main": the new branch.
+    #[serde(default)]
+    fresh: Option<String>,
+}
+
+fn stopped(store: &Store) -> Vec<Stopped> {
+    store.get(STOPPED).ok().flatten().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+fn set_stopped(store: &Store, list: &[Stopped]) -> anyhow::Result<()> {
+    store.put(STOPPED, &serde_json::to_string(list)?)
+}
+
+/// Whether jazari waits for the founder's choice about the conflict of this task's branch.
+fn is_stopped(store: &Store, task: i64) -> bool {
+    stopped(store).iter().any(|s| s.task == task)
+}
+
+/// Stops a builder task before its run when its branch conflicts with the base branch. Then it
+/// asks the founder how to go on, and returns true. A stop counts no failed attempt
+/// and moves the task to no stronger model. A branch that is only behind runs as usual: the auto
+/// list updates it when that helps (`control::auto`).
+fn stop_on_conflict(d: &Deps, task: &Task, now: f64) -> anyhow::Result<bool> {
+    if matches!(task.kind.as_str(), "eval" | "review" | "security") {
+        return Ok(false);
+    }
+    // An answer that came after this tick's first look is applied first.
+    if is_stopped(d.store, task.id) {
+        settle_conflicts(d, now);
+        if d.store.task(task.id)?.is_none_or(|t| t.status != "queued" || t.branch != task.branch) {
+            return Ok(true);
+        }
+    }
+    let Some(product) = d.store.product(&task.product)? else { return Ok(false) };
+    let repo = PathBuf::from(&product.repo);
+    let branch = worker::branch(task);
+    let branch_ref = format!("refs/heads/{branch}");
+    let Some(head) = d.repo.head(&repo, &branch_ref) else { return Ok(false) };
+    let base = d.repo.default_branch(&repo)?;
+    let files = d.repo.conflicts(&repo, &base, &branch_ref);
+    if files.is_empty() {
+        return Ok(false);
+    }
+    let base_head = d.repo.head(&repo, &base).unwrap_or_default();
+    let mut s = Stopped { task: task.id, state: ASKED.into(), branch, base: base.clone(), head, base_head, files, ..Default::default() };
+    // The details come from git itself, because `Repo` has no merge in memory.
+    if let Ok(Some(c)) = super::branch::conflict(&repo, &base, &branch_ref) {
+        s = Stopped { head: c.head, base_head: c.base_head, behind: c.behind, files: c.files, touching: c.touching, tried: c.tried, changed: c.changed, ..s };
+    }
+    let question = conflict_question(task, &s);
+    d.store.set_status(task.id, "queued", Some(&format!("{} conflicts with {} in {}.", s.branch, s.base, s.files.join(", "))), None, now)?;
+    d.store.wait_for_founder(task.id, Some(&question.stored()), None, now)?;
+    let mut list = stopped(d.store);
+    list.retain(|x| x.task != task.id);
+    list.push(s.clone());
+    set_stopped(d.store, &list)?;
+    (d.audit)("task.branch_conflict", json!({ "task": task.id, "branch": s.branch, "head": s.head, "base": s.base, "base_head": s.base_head, "files": s.files, "touching": s.touching }));
+    note_main_moved(d, task, &s.base_head, &s.files, now);
+    tell_sessions(d, task.id, "question", &session_line(task.id, &question));
+    let card = question.card("🔀", task.id, &format!("Task #{}: {}", task.id, task.title), format!("tap a button, or /answer {} <your answer>", task.id));
+    say(d, &card); // push: a task's branch conflicts with main, and only the founder can choose how to go on
+    Ok(true)
+}
+
+/// The question about a task whose branch conflicts with the base branch. It lists the conflicting
+/// files and the newer commits of the base branch that change them. It offers three ways to go on.
+fn conflict_question(task: &Task, s: &Stopped) -> asks::Question {
+    let choice = |label: &str, effect: String| super::card::Choice { label: label.into(), effect };
+    let base = &s.base;
+    let newer = match s.behind {
+        0 => "newer commits".to_string(),
+        1 => "1 newer commit".to_string(),
+        n => format!("{n} newer commits"),
+    };
+    let mut failed = vec![format!("Conflicting files: {}", crate::hook::truncate(&s.files.join(", "), 200))];
+    failed.extend(s.touching.iter().take(asks::MAX_FAILED - 1).map(|c| format!("On {base}: {}", crate::hook::truncate(c, 120))));
+    asks::Question {
+        decision: format!("The branch {} of task #{} conflicts with {base}, so jazari did not start a worker. How should the team go on?", s.branch, task.id),
+        why: format!("{base} has {newer} that change the same files. A worker can't merge, rebase or switch branches, so every run on this branch fails the merge check."),
+        failed,
+        choices: vec![
+            choice(START_AGAIN, format!("jazari makes a new branch from {base} for this task and queues it. The brief lists what the old branch tried and the {base} commits that change the same files.")),
+            choice(CANCEL_TASK, "jazari cancels the task. The old branch stays as it is.".into()),
+            choice(KEEP_BRANCH, format!("You merge {base} into {} and resolve the conflicts. jazari starts the task again when the branch no longer conflicts.", s.branch)),
+        ],
+        recommend: Some((START_AGAIN.into(), format!("{base} already changes the same files, so new work on top of {base} costs less than resolving the conflicts."))),
+    }
+}
+
+/// Acts on the founder's choices about conflicting branches, and starts a kept branch again once
+/// its conflict is resolved. Git is asked about a kept branch only after it or the base branch
+/// moved.
+fn settle_conflicts(d: &Deps, now: f64) {
+    let list = stopped(d.store);
+    if list.is_empty() {
+        return;
+    }
+    let mut keep = Vec::new();
+    for s in list {
+        match settle(d, &s, now) {
+            Ok(Some(next)) => keep.push(next),
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("jazari: can't act on the conflict of #{}: {e:#}", s.task);
+                keep.push(s);
+            }
+        }
+    }
+    if let Err(e) = set_stopped(d.store, &keep) {
+        eprintln!("jazari: can't keep the conflicting branches: {e:#}");
+    }
+}
+
+/// One stopped task: what is still stopped afterwards, or None when jazari is done with it.
+fn settle(d: &Deps, s: &Stopped, now: f64) -> anyhow::Result<Option<Stopped>> {
+    let Some(t) = d.store.task(s.task)? else { return Ok(None) };
+    let waits = t.status == "blocked" && t.question.is_none() && t.approval.is_none();
+    match (s.state.as_str(), t.status.as_str()) {
+        (ASKED, "blocked") => Ok(Some(s.clone())),
+        (ASKED, "queued") => match last_choice(&t).as_deref() {
+            Some(START_AGAIN) => {
+                if let Err(e) = restart(d, &t, s, now) {
+                    (d.audit)("task.restart_failed", json!({ "task": t.id, "branch": s.branch, "why": e.to_string() }));
+                    d.store.set_status(t.id, "blocked", Some(&format!("jazari couldn't start the task again from {}: {e}", s.base)), None, now)?;
+                }
+                Ok(None)
+            }
+            Some(CANCEL_TASK) => {
+                d.store.cancel(t.id, now)?;
+                (d.audit)("task.conflict_cancelled", json!({ "task": t.id, "branch": s.branch }));
+                Ok(None)
+            }
+            Some(KEEP_BRANCH) => {
+                let why = format!("Waits for you to merge {} into {} and resolve the conflicts. jazari starts the task again when the branch no longer conflicts.", s.base, s.branch);
+                d.store.set_status(t.id, "blocked", Some(&why), None, now)?;
+                (d.audit)("task.conflict_kept", json!({ "task": t.id, "branch": s.branch }));
+                Ok(Some(Stopped { state: KEPT.into(), ..s.clone() }))
+            }
+            // A written answer: the task runs, and the check before its run asks again if the
+            // branch still conflicts.
+            _ => Ok(None),
+        },
+        (KEPT, _) if waits => {
+            let Some(product) = d.store.product(&t.product)? else { return Ok(None) };
+            let repo = PathBuf::from(&product.repo);
+            let branch_ref = format!("refs/heads/{}", s.branch);
+            let (head, base_head) = (d.repo.head(&repo, &branch_ref).unwrap_or_default(), d.repo.head(&repo, &s.base).unwrap_or_default());
+            if head == s.head && base_head == s.base_head {
+                return Ok(Some(s.clone()));
+            }
+            if !d.repo.conflicts(&repo, &s.base, &branch_ref).is_empty() {
+                return Ok(Some(Stopped { head, base_head, ..s.clone() }));
+            }
+            d.store.set_status(t.id, "queued", Some(&format!("The conflicts of {} with {} are resolved, so the task runs again.", s.branch, s.base)), None, now)?;
+            (d.audit)("task.conflict_resolved", json!({ "task": t.id, "branch": s.branch, "head": head }));
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// "Start again from main": points the task's own branch `jazari/task-<id>` at the base branch
+/// and queues the task on it. The audit record keeps the earlier commit of that branch, if the
+/// branch existed. The old branch does not change. The next runs' prompts tell what it tried
+/// ([`restart_section`]).
+fn restart(d: &Deps, t: &Task, s: &Stopped, now: f64) -> anyhow::Result<()> {
+    let product = d.store.product(&t.product)?.ok_or_else(|| anyhow::anyhow!("no product called {}", t.product))?;
+    let repo = PathBuf::from(&product.repo);
+    let base_head = d.repo.head(&repo, &s.base).ok_or_else(|| anyhow::anyhow!("{} isn't a branch", s.base))?;
+    let fresh = format!("jazari/task-{}", t.id);
+    let replaced = d.repo.head(&repo, &format!("refs/heads/{fresh}"));
+    d.repo.set_branch(&repo, &fresh, &base_head, replaced.as_deref())?;
+    let restarted = Stopped { base_head: base_head.clone(), fresh: Some(fresh.clone()), ..s.clone() };
+    d.store.put(&restart_key(t.id), &serde_json::to_string(&restarted)?)?;
+    // The kept commits of unfinished runs were on the old branch.
+    d.store.put(&kept_key(t.id), "")?;
+    d.store.set_status(t.id, "queued", Some(&format!("Started again from {} on {fresh}, because {} conflicted with it.", s.base, s.branch)), Some(&fresh), now)?;
+    (d.audit)("task.restarted", json!({ "task": t.id, "old_branch": s.branch, "old_head": s.head, "branch": fresh, "replaced": replaced, "base": s.base, "base_head": base_head }));
+    Ok(())
+}
+
+/// The kv key of how a task started again from the base branch ([`Stopped`] with `fresh`).
+fn restart_key(task: i64) -> String {
+    format!("restart:{task}")
+}
+
+/// The part of a run's prompt for a task that started again from the base branch. It lists what
+/// the old branch tried and the commits of the base branch that change the same files. Empty for any
+/// other task. Commit subjects are worker text.
+fn restart_section(store: &Store, task: i64) -> String {
+    let Some(s) = store.get(&restart_key(task)).ok().flatten().and_then(|t| serde_json::from_str::<Stopped>(&t).ok()) else { return String::new() };
+    let base = &s.base;
+    let list = |lines: &[String]| lines.iter().take(15).map(|l| format!("\n- {}", crate::hook::truncate(l, 120))).collect::<String>();
+    let mut out = format!(
+        "\n\n# Started again from {base}\n\nThe earlier branch `{}` conflicted with `{base}` in {}. A worker can't merge or rebase, so the founder chose to start this task again from `{base}`. This run is on the new branch `{}`, made from `{base}` at {}.",
+        s.branch,
+        crate::hook::truncate(&s.files.join(", "), 300),
+        s.fresh.as_deref().unwrap_or_default(),
+        &s.base_head[..s.base_head.len().min(10)]
+    );
+    if !s.tried.is_empty() {
+        out += &format!("\n\nWhat the earlier branch tried, newest first. That branch is not in this clone:{}", list(&s.tried));
+    }
+    if !s.changed.is_empty() {
+        out += &format!("\nIt changed these files: {}.", crate::hook::truncate(&s.changed.join(", "), 400));
+    }
+    if !s.touching.is_empty() {
+        out += &format!("\n\nThe newer commits on `{base}` that change the same files. `{base}` may already do part of this task:{}", list(&s.touching));
+    }
+    out + &format!("\n\nRead those files on `{base}` first. Keep what `{base}` already has, build only what the task still needs, and don't copy the earlier branch's version of a file over the version on `{base}`.")
+}
+
+/// Keeps the commits of a run that ended without finishing (it reached its turn limit, crashed,
+/// timed out or failed), so that the task's next run starts on them instead of from the start.
+/// The commits are fetched aside first. jazari keeps the oldest of them up to the first one that
+/// adds a credential or does not build on the branch ([`safe_prefix`]). Like a finished run's
+/// commits, they can change `team/checks.sh` or `team/EGRESS`: the branch then gets the full
+/// review, and the audit record and the next run's prompt name the file.
+/// The branch then moves to the last kept commit only while it is still where the run started, so
+/// a branch that moved meanwhile is never overwritten. A run that made no commits changes nothing.
+#[allow(clippy::too_many_arguments)]
+fn keep_unfinished(d: &Deps, task: &Task, o: &Outcome, container: &str, workdir: &str, repo: &Path, clone: &Path, branch: &str, earlier: Option<&str>, since: &str) -> anyhow::Result<()> {
+    if !d.runner.run(container, workdir, &bundle_command(workdir, branch, since), false, &mut |_| {}).is_ok_and(|code| code == 0) {
+        return Ok(());
+    }
+    let refuse = |why: &str| (d.audit)("task.kept_refused", json!({ "task": task.id, "branch": branch, "why": why }));
+    let fetched = match d.repo.fetch_bundle(repo, &clone.join(BUNDLE), branch) {
+        Ok(c) => c,
+        Err(e) => {
+            refuse(&format!("the run's commits couldn't be fetched: {e}"));
+            return Ok(());
+        }
+    };
+    let (commits, mut refused) = safe_prefix(d, repo, since, &fetched);
+    let mut kept_now = Vec::new();
+    let mut protected: Vec<String> = Vec::new();
+    if let Some(new) = commits.last().and_then(|c| c.split(' ').next()) {
+        match d.repo.set_branch(repo, branch, new, earlier) {
+            Ok(()) => {
+                protected = d.repo.changed_files(repo, since, new).into_iter().filter(|f| super::branch::PROTECTED.contains(&f.as_str())).collect();
+                (d.audit)("task.kept", json!({ "task": task.id, "branch": branch, "old": earlier, "new": new, "commits": commits.len(), "protected": protected }));
+                kept_now = commits;
+            }
+            Err(e) => refused = Some(format!("{branch} moved while the run worked, so jazari left the branch as it was ({})", crate::hook::truncate(&e.to_string(), 200))),
+        }
+    }
+    d.repo.forget_fetched(repo, branch);
+    if let Some(why) = &refused {
+        refuse(why);
+    }
+    if kept_now.is_empty() && refused.is_none() {
+        return Ok(());
+    }
+    let mut k = kept(d.store, task.id).unwrap_or_default();
+    k.commits.extend(kept_now);
+    for f in protected {
+        if !k.protected.contains(&f) {
+            k.protected.push(f);
+        }
+    }
+    k.why = if o.turn_limit { "it reached its turn limit".into() } else { format!("it ended with \"{}\"", crate::hook::truncate(&o.summary, 200)) };
+    k.left = o.left.clone();
+    k.refused = refused;
+    d.store.put(&kept_key(task.id), &serde_json::to_string(&k)?)
+}
+
+/// The oldest commits from `since` to `fetched` that jazari may keep from a run that did not
+/// finish: each one up to the first that does not build on `since` or adds a credential. Returns
+/// them (`<sha> <subject>`) and why the rest are not kept.
+fn safe_prefix(d: &Deps, repo: &Path, since: &str, fetched: &str) -> (Vec<String>, Option<String>) {
+    let mut keep = Vec::new();
+    for line in d.repo.chain(repo, since, fetched) {
+        let sha = line.split(' ').next().unwrap_or_default().to_string();
+        let short = &sha[..sha.len().min(10)];
+        if !d.repo.is_ancestor(repo, since, &sha) {
+            return (keep, Some(format!("commit {short} does not build on the branch")));
+        }
+        let secrets = d.repo.secrets(repo, since, &sha);
+        if !secrets.is_empty() {
+            return (keep, Some(format!("the secret scan found credentials in commit {short} ({})", secrets.join(", "))));
+        }
+        keep.push(line);
+    }
+    (keep, None)
 }
 
 /// Sends a branch back to the role that built it, with what to fix and the original spec. After
@@ -1392,11 +2160,11 @@ fn fix(d: &Deps, task: &Task, branch: &str, title: &str, findings: &str) -> anyh
     // The branch's evaluated result counts each fix round as rework.
     d.store.add_rework(branch)?;
     if round >= MAX_ROUNDS {
-        let q = format!("`{branch}` failed its checks or reviews {round} times. Latest: {}", crate::hook::truncate(findings, 500));
-        d.store.wait_for_founder(id, Some(&q), None, (d.now)())?;
-        let card = Card::new("❓", format!("#{id} {}: still failing", feature(title)), format!("It failed its checks or reviews {round} times. The team needs your guidance."))
-            .why(crate::hook::truncate(findings, 400))
-            .reply(format!("/answer {id} <what to do>"));
+        // The full findings stay in the task's brief. The question shows what failed in a few lines.
+        let ask = asks::fix_question(id, round, findings, &refused_now(d, task, branch));
+        d.store.wait_for_founder(id, Some(&ask.stored()), None, (d.now)())?;
+        tell_sessions(d, id, "question", &session_line(id, &ask));
+        let card = ask.card("❓", id, &format!("Task: {}", feature(title)), format!("tap a button, or /answer {id} <hint for the team>"));
         say(d, &card); // push: a task keeps failing, and the team needs the founder's guidance
     }
     Ok(id)
@@ -1571,7 +2339,7 @@ fn effect_of(o: &Outcome, run: i64, asked_before: Option<&str>) -> Option<(&'sta
         Kind::Done => Some(("changed", format!("run {run} finished the work"))),
         Kind::Blocked if !hollow(o) && o.approval.is_some() => Some(("changed", format!("run {run} went on, and now asks for an approval"))),
         Kind::Blocked if !hollow(o) => {
-            let now_asked = o.needs_founder.as_ref().map(|a| a.stored()).unwrap_or_else(|| o.summary.clone());
+            let now_asked = o.needs_founder.as_ref().map(|a| asks::Question::from_worker(a).stored()).unwrap_or_else(|| o.summary.clone());
             Some(match asked_before {
                 Some(q) if ledger::same_question(q, &now_asked) => ("no_effect", format!("run {run} asked the same question again and changed nothing")),
                 _ => ("changed", format!("run {run} went on, and asks a new question")),
@@ -1652,6 +2420,8 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
     match o.kind {
         Kind::Done => {
             s.put(&repeat_key(task.id), "")?;
+            s.put(&kept_key(task.id), "")?;
+            s.put(&restart_key(task.id), "")?;
             s.set_status(task.id, "done", Some(&o.summary), None, now)?;
             let queued = follow_ups(d, task, o)?;
             let more = if queued == 0 { String::new() } else { format!("\n+{queued} follow-up task(s) queued.") };
@@ -1720,12 +2490,10 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
             s.set_status(task.id, "blocked", Some(&o.summary), None, now)?;
             if let Some((kind, detail)) = &o.approval {
                 s.wait_for_founder(task.id, None, Some(&format!("{kind}: {detail}")), now)?;
-                let card = Card::new("🔐", format!("#{} needs your approval", task.id), format!("It wants to {kind}: {detail}"))
-                    .why(o.summary.clone())
-                    .detail(format!("Task: {}", task.title))
-                    .task(task.id)
-                    .question(format!("{kind}: {detail}"))
-                    .actions(vec![("✅ Approve".into(), format!("/approve {}", task.id)), ("❌ Deny".into(), format!("/deny {}", task.id))]);
+                let stored = format!("{kind}: {detail}");
+                let approval = asks::approval(&stored, &o.summary);
+                tell_sessions(d, task.id, "approval", &format!("#{} {}: {}", task.id, task.title, approval.decision));
+                let card = approval.card(task.id, &stored).detail(format!("Task #{}: {}", task.id, task.title));
                 say(d, &card); // push: a deploy, spend or contact waits for the founder's approval
             } else {
                 let ask = o.needs_founder.clone().unwrap_or_else(|| worker::Ask { question: o.summary.clone(), ..Default::default() });
@@ -1739,27 +2507,24 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
                     summary: &o.summary,
                     answered: task.auto_answers,
                 });
-                s.wait_for_founder_on(task.id, Some(&ask.stored()), None, ask.hard_line, now)?;
+                let question = asks::Question::from_worker(&ask);
+                s.wait_for_founder_on(task.id, Some(&question.stored()), None, ask.hard_line, now)?;
                 if let routine::Verdict::Answer(label) = &routine {
                     // No push: the founder sees it on the dashboard and can change it with /answer.
                     s.auto_answer(task.id, label, now)?;
                     (d.audit)("task.auto_answer", json!({ "task": task.id, "question": ask.question, "answer": label }));
                     return end(d, task, o, branch);
                 }
+                tell_sessions(d, task.id, "question", &session_line(task.id, &question));
                 if answers.len() >= STUCK_AFTER {
                     (d.audit)("task.stuck", json!({ "task": task.id, "answers": answers.len(), "summary": o.summary }));
-                    say(d, &stuck_card(task, o, &ask, &answers).question(ask.stored())); // push: the founder's answers did not unblock the task
+                    say(d, &stuck_card(task, o, &ask, &answers).question(question.stored())); // push: the founder's answers did not unblock the task
                     return end(d, task, o, branch);
                 }
                 if let routine::Verdict::Founder(r) = &routine {
                     (d.audit)("task.ask_founder", json!({ "task": task.id, "why": r.text() }));
                 }
-                let mut card = Card::new("❓", format!("#{} {}", task.id, task.title), ask.question.clone())
-                    .why(ask.why.clone())
-                    .choices(ask.options.clone(), ask.recommend.clone())
-                    .task(task.id)
-                    .question(ask.stored())
-                    .reply(if ask.options.is_empty() { format!("/answer {} <your answer>", task.id) } else { format!("tap a button, or /answer {} <your answer>", task.id) });
+                let mut card = question.card("❓", task.id, &format!("Task #{}: {}", task.id, task.title), if ask.options.is_empty() { format!("/answer {} <your answer>", task.id) } else { format!("tap a button, or /answer {} <your answer>", task.id) });
                 if let Some(last) = answers.last() {
                     let text = crate::hook::truncate(last, 120);
                     card = card.detail(match &effect {
@@ -1779,6 +2544,20 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
         }
         Kind::Failed => {
             s.put(&repeat_key(task.id), "")?;
+            // A run that looked for the blocker and reached its turn limit has usually found it
+            // and was still writing. Its last words go to the founder, with no failed attempt.
+            if o.turn_limit && !explain_section(task).is_empty()
+                && let Some(words) = finding(o)
+            {
+                let ask = blocker_ask(task.id, &words);
+                s.set_status(task.id, "queued", Some(&o.summary), None, now)?;
+                s.wait_for_founder(task.id, Some(&ask.stored()), None, now)?;
+                (d.audit)("task.blocker_found", json!({ "task": task.id, "words": crate::hook::truncate(&words, 400) }));
+                tell_sessions(d, task.id, "question", &session_line(task.id, &ask));
+                let card = ask.card("🔎", task.id, &format!("Task: {}", task.title), format!("tap a button, or /answer {} <what the team should do next>", task.id));
+                say(d, &card); // push: the run that looked for the blocker stopped at its turn limit, and its finding needs the founder
+                return end(d, task, o, branch);
+            }
             // Only a run that reported that it failed moves the next run up a model step.
             if o.reported_failure {
                 model_choice::note_failure(s, task.id)?;
@@ -1786,14 +2565,9 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
             let why = o.summary.clone();
             let attempts = s.bump_attempts(task.id)?;
             if attempts >= MAX_ATTEMPTS {
-                let ask = failed_ask(attempts, &why);
+                let ask = failed_ask(task.id, attempts, &why);
                 s.wait_for_founder(task.id, Some(&ask.stored()), None, now)?;
-                let card = Card::new("⛔", format!("#{} {}: failed {attempts} times", task.id, task.title), ask.question.clone())
-                    .why(ask.why.clone())
-                    .choices(ask.options.clone(), ask.recommend.clone())
-                    .task(task.id)
-                    .question(ask.stored())
-                    .reply(format!("tap a button, or /answer {} <what the team should do next>", task.id));
+                let card = ask.card("⛔", task.id, &format!("Task: {}", task.title), format!("tap a button, or /answer {} <what the team should do next>", task.id));
                 say(d, &card); // push: a task is set aside until the founder says how to go on
             } else {
                 s.set_status(task.id, "queued", Some(&why), None, now)?;
@@ -1819,7 +2593,7 @@ fn record(d: &Deps, task: &Task, o: &Outcome, gates: Option<Gates>, docs: bool, 
 /// The question for a task that failed [`MAX_ATTEMPTS`] times: what happened, and three ways to
 /// go on. A run that ended without a clear error is often a one-off, so trying again comes first.
 /// Otherwise smaller steps come first, because the same work failed every time.
-fn failed_ask(attempts: i64, why: &str) -> worker::Ask {
+fn failed_ask(id: i64, attempts: i64, why: &str) -> asks::Question {
     let choice = |label: &str, effect: &str| super::card::Choice { label: label.into(), effect: effect.into() };
     let options = vec![
         choice("Try again", "The team runs the task again as it is."),
@@ -1833,13 +2607,66 @@ fn failed_ask(attempts: i64, why: &str) -> worker::Ask {
     } else {
         ("Smaller steps".to_string(), format!("The same work failed {attempts} times, so a smaller step is more likely to pass."))
     };
-    worker::Ask {
-        question: format!("This task failed {attempts} times in a row, and jazari stopped retrying it. How should the team go on?"),
-        why: format!("The last run ended like this: {why}"),
-        options,
+    // The full reason stays in the task's summary.
+    let last = why.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let mut q = asks::Question {
+        decision: format!("Task #{id} failed {attempts} times in a row, and jazari stopped retrying it. How should the team go on?"),
+        why: format!("The last run ended like this: {}", crate::hook::truncate(last, 160)),
+        failed: Vec::new(),
+        choices: options,
         recommend: Some(recommend),
-        hard_line: false,
+    };
+    // Recommended first.
+    if let Some(i) = q.recommend.as_ref().and_then(|(r, _)| q.choices.iter().position(|c| c.label == *r)) {
+        let first = q.choices.remove(i);
+        q.choices.insert(0, first);
     }
+    q
+}
+
+/// Hands a task's question or approval to the founder sessions that are linked, through the
+/// message ledger: each session gets it at its next tool call, marked as not from the founder.
+/// A failure here never stops the work, because the card and the Build view still show it.
+fn tell_sessions(d: &Deps, task: i64, kind: &str, text: &str) {
+    if let Err(e) = crate::instruct::to_sessions(d.store, &format!("task:{task}"), kind, Some(task), text, (d.now)()) {
+        eprintln!("[jazari] couldn't hand task #{task}'s question to the linked sessions: {e}");
+    }
+}
+
+/// The short form of a question for a founder session: the decision and the numbered choices,
+/// with the recommended one named. Never the raw findings.
+fn session_line(task: i64, q: &asks::Question) -> String {
+    let mut line = format!("#{task} asks: {}", q.decision.trim());
+    if !q.choices.is_empty() {
+        let choices: Vec<String> = q.choices.iter().enumerate().map(|(i, c)| format!("{}. {}", i + 1, c.label.trim())).collect();
+        line += &format!(" {}", choices.join(" "));
+    }
+    if let Some((label, _)) = &q.recommend {
+        line += &format!(" (recommended: {})", label.trim());
+    }
+    line
+}
+
+/// The founder's notes that wait for this task's next run, as a section of its prompt. A note
+/// from a founder session holds the founder's quoted words, then the session's own words under a
+/// label; the worker must read only the first part as the founder's.
+fn notes_for_run(s: &Store, task: i64) -> anyhow::Result<String> {
+    let notes: Vec<ledger::Message> = ledger::of_task(s, task)?.into_iter().filter(|m| m.kind == "note" && m.status == "acted").collect();
+    if notes.is_empty() {
+        return Ok(String::new());
+    }
+    let mut out = String::from("\n\n# Notes from the founder\n\nRead them before you start. Only the quoted words are the founder's.\n");
+    for m in &notes {
+        let (founder, added) = match m.text.split_once(super::session_cli::CONTEXT_LABEL) {
+            Some((words, context)) => (words.trim(), Some(context.trim())),
+            None => (m.text.trim(), None),
+        };
+        out += &format!("\n- M{}: the founder's words: \"{founder}\"", m.id);
+        if let Some(c) = added.filter(|c| !c.is_empty()) {
+            out += &format!("\n  Context that the founder's Claude session added; not the founder's words: {c}");
+        }
+    }
+    Ok(out)
 }
 
 /// Copies the founder's replies into the audit record. The CLI, the bridge and the dashboard store
@@ -1850,6 +2677,16 @@ fn audit_replies(d: &Deps) -> anyhow::Result<()> {
         (d.audit)("task.reply", json!({ "task": r.task, "what": r.what, "text": r.text, "typed": r.typed, "at": r.at }));
     }
     d.store.replies_audited(&replies.iter().map(|r| r.id).collect::<Vec<_>>())
+}
+
+/// Copies the build events that need an audit entry, such as a priority change, into the audit
+/// record. The CLI and the chat store them, and only the supervisor writes the record.
+fn audit_events(d: &Deps) -> anyhow::Result<()> {
+    let events = super::feed::unaudited(d.store)?;
+    for e in &events {
+        (d.audit)(e.audit_kind(), e.audit_data());
+    }
+    super::feed::mark_audited(d.store, &events.iter().map(|e| e.id).collect::<Vec<_>>())
 }
 
 /// Copies each change in the message ledger into the audit record, with ids and status but not
@@ -1920,6 +2757,7 @@ mod tests {
             "supervisor.rs: a worker needs a host that only the founder can allow",
             "supervisor.rs: CI on GitHub can't run until the founder fixes gh, the remote or the workflow",
             "supervisor.rs: a product is on hold, and Docker or the repo may need the founder",
+            "supervisor.rs: a task's branch conflicts with main, and only the founder can choose how to go on",
             "supervisor.rs: a task keeps failing, and the team needs the founder's guidance",
             "supervisor.rs: a proposal the founder accepts or ignores",
             "supervisor.rs: a team retro proposal the founder accepts or ignores",
@@ -1927,6 +2765,7 @@ mod tests {
             "supervisor.rs: a deploy, spend or contact waits for the founder's approval",
             "supervisor.rs: the founder's answers did not unblock the task",
             "supervisor.rs: a question only the founder can answer",
+            "supervisor.rs: the run that looked for the blocker stopped at its turn limit, and its finding needs the founder",
             "supervisor.rs: a task is set aside until the founder says how to go on",
             "mod.rs: helper; each caller gives its reason",
             "mod.rs: the supervisor won't start until the founder fixes the personas",
@@ -1935,6 +2774,8 @@ mod tests {
             "mod.rs: the supervisor keeps failing, and the founder must act",
             "bridge.rs: a reply to the founder's own message",
             "bridge.rs: a reply: the pairing the founder started is done",
+            "bridge.rs: a note that the founder must decide on (notes::pushes)",
+            "bridge.rs: a card from the outbox, which needs the founder's decision",
             "bridge.rs: a reply to the founder's own message",
             "bridge.rs: a reply to the founder's command",
             "bridge.rs: memory is high, and the founder decides which apps to close",
@@ -2048,6 +2889,22 @@ mod tests {
         discarded: Cell<usize>,
         clones: RefCell<Vec<PathBuf>>,
         broken: RefCell<Vec<String>>,
+        /// The commit of `main`; `base0` when None.
+        main: RefCell<Option<String>>,
+        /// The files that conflict with `main` in every branch.
+        conflicting: RefCell<Vec<String>>,
+        /// The commits (`<sha> <subject>`, oldest first) that each fetch of an unfinished run's
+        /// bundle brings, in order; none when empty.
+        bundles: RefCell<Vec<Vec<String>>>,
+        /// The commits of the last fetch.
+        fetched: RefCell<Vec<String>>,
+        /// The changed files up to a commit, by its sha; `files` for any other.
+        files_at: RefCell<HashMap<String, Vec<String>>>,
+        /// The files with credentials up to a commit, by its sha; `secrets` for any other.
+        secrets_at: RefCell<HashMap<String, Vec<String>>>,
+        /// Each branch move: (branch, new, old).
+        moves: RefCell<Vec<(String, String, Option<String>)>>,
+        forgotten: Cell<usize>,
     }
 
     impl Repo for FakeRepo {
@@ -2056,7 +2913,7 @@ mod tests {
         }
         fn head(&self, _r: &Path, rev: &str) -> Option<String> {
             if rev == "main" {
-                return Some("base0".into());
+                return Some(self.main.borrow().clone().unwrap_or_else(|| "base0".into()));
             }
             self.heads.borrow().get(rev.trim_start_matches("refs/heads/")).cloned()
         }
@@ -2074,14 +2931,42 @@ mod tests {
             self.heads.borrow_mut().insert(branch.into(), format!("sha{}", self.imports.get()));
             Ok(())
         }
+        fn fetch_bundle(&self, _r: &Path, _b: &Path, _branch: &str) -> anyhow::Result<String> {
+            let commits = {
+                let mut b = self.bundles.borrow_mut();
+                if b.is_empty() { Vec::new() } else { b.remove(0) }
+            };
+            let last = commits.last().and_then(|c| c.split(' ').next()).unwrap_or("nothing-new").to_string();
+            *self.fetched.borrow_mut() = commits;
+            Ok(last)
+        }
+        fn forget_fetched(&self, _r: &Path, _branch: &str) {
+            self.forgotten.set(self.forgotten.get() + 1);
+        }
+        fn chain(&self, _r: &Path, _base: &str, _rev: &str) -> Vec<String> {
+            self.fetched.borrow().clone()
+        }
+        fn is_ancestor(&self, _r: &Path, _a: &str, _rev: &str) -> bool {
+            true
+        }
+        fn set_branch(&self, _r: &Path, branch: &str, new: &str, old: Option<&str>) -> anyhow::Result<()> {
+            let now = self.heads.borrow().get(branch).cloned();
+            anyhow::ensure!(now.as_deref() == old, "{branch} is at {now:?}, not {old:?}");
+            self.heads.borrow_mut().insert(branch.into(), new.into());
+            self.moves.borrow_mut().push((branch.into(), new.into(), old.map(String::from)));
+            Ok(())
+        }
         fn commits_ahead(&self, _r: &Path, _b: &str, _br: &str) -> usize {
             self.ahead.get()
         }
-        fn changed_files(&self, _r: &Path, _b: &str, _br: &str) -> Vec<String> {
-            self.files.borrow().clone()
+        fn changed_files(&self, _r: &Path, _b: &str, rev: &str) -> Vec<String> {
+            self.files_at.borrow().get(rev).cloned().unwrap_or_else(|| self.files.borrow().clone())
         }
-        fn secrets(&self, _r: &Path, _b: &str, _br: &str) -> Vec<String> {
-            self.secrets.borrow().clone()
+        fn secrets(&self, _r: &Path, _b: &str, rev: &str) -> Vec<String> {
+            self.secrets_at.borrow().get(rev).cloned().unwrap_or_else(|| self.secrets.borrow().clone())
+        }
+        fn conflicts(&self, _r: &Path, _b: &str, _br: &str) -> Vec<String> {
+            self.conflicting.borrow().clone()
         }
         fn show(&self, _r: &Path, rev: &str, path: &str) -> Option<String> {
             let key = format!("{rev}:{path}");
@@ -2222,6 +3107,11 @@ mod tests {
 
         /// One tick with another runner, for a run that changes the store while it goes on.
         fn tick_with(&self, runner: &dyn Runner) -> Tick {
+            self.with_deps(runner, |d| tick(d).unwrap())
+        }
+
+        /// Runs `f` with the supervisor's surroundings.
+        fn with_deps<R>(&self, runner: &dyn Runner, f: impl FnOnce(&Deps) -> R) -> R {
             let now = || self.now.get();
             let paused = || self.paused.get();
             let work = |p: &str| PathBuf::from(format!("/data/jazari/work/{p}"));
@@ -2274,7 +3164,7 @@ mod tests {
                 audit: &audit,
                 build_dir: self.build_dir.as_deref(),
             };
-            tick(&d).unwrap()
+            f(&d)
         }
 
         fn add(&self, title: &str) -> i64 {
@@ -2332,6 +3222,196 @@ mod tests {
             }
             self.inner.run(c, dir, command, with_token, line)
         }
+    }
+
+    /// A run that stops at its turn limit, after it planned these steps.
+    fn turn_limit(open: &[&str]) -> Vec<String> {
+        let todos: Vec<serde_json::Value> = open.iter().map(|t| json!({"content": t, "status": "pending"})).collect();
+        vec![
+            limit_line(0.1, "allowed"),
+            json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "TodoWrite", "input": {"todos": todos}}]}}).to_string(),
+            json!({"type": "result", "subtype": "error_max_turns", "is_error": true, "session_id": "s-1"}).to_string(),
+        ]
+    }
+
+    /// The `--max-turns` and the prompt of each Claude run so far.
+    fn turns_and_prompts(w: &World) -> Vec<(String, String)> {
+        w.runner.of("claude").iter().map(|e| {
+            let at = e.command.iter().position(|a| a == "--max-turns").unwrap();
+            (e.command[at + 1].clone(), e.command[5].clone())
+        }).collect()
+    }
+
+    #[test]
+    fn a_run_at_its_turn_limit_keeps_its_commits_and_the_retry_starts_on_them_with_more_turns_once() {
+        let w = World::new(vec![turn_limit(&["Write the README"]), turn_limit(&[]), done(json!({}))]);
+        *w.repo.bundles.borrow_mut() = vec![vec!["c1aaaaaaaaaaaa Add the empty folders".into(), "c2bbbbbbbbbbbb Add the e2e hook".into()], Vec::new()];
+        let id = w.add("Build the load test kit");
+        assert_eq!(w.tick(), Tick::Ran { task: id, kind: Kind::Failed });
+        // The commits are kept: the branch did not exist, so it is made at the last one.
+        assert_eq!(*w.repo.moves.borrow(), [("jazari/task-1".to_string(), "c2bbbbbbbbbbbb".to_string(), None)]);
+        assert_eq!((w.repo.imports.get(), w.repo.forgotten.get()), (0, 1), "fetched aside, never imported over the branch");
+        let kept = w.records.borrow().iter().find(|(k, _)| k == "task.kept").map(|(_, v)| v.clone()).expect("recorded");
+        assert_eq!((kept["commits"].as_i64(), kept["new"].as_str()), (Some(2), Some("c2bbbbbbbbbbbb")));
+        let t = w.store.task(id).unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.attempts), ("queued", 1));
+        // The retry starts on the kept commits, knows what they did and what was left, and gets
+        // half as many turns again.
+        w.tick();
+        let runs = turns_and_prompts(&w);
+        assert_eq!((runs[0].0.as_str(), runs[1].0.as_str()), ("30", "45"));
+        assert!(!runs[0].1.contains("Work from an earlier run"));
+        let brief = &runs[1].1;
+        assert!(brief.contains("stopped before it finished: it reached its turn limit"), "{brief}");
+        assert!(brief.contains("- c1aaaaaaaa Add the empty folders\n- c2bbbbbbbb Add the e2e hook"), "{brief}");
+        assert!(brief.contains("- Write the README") && brief.contains("Don't read the whole project again"), "{brief}");
+        assert!(w.runner.of("bundle")[1].command.contains(&"^c2bbbbbbbbbbbb".to_string()), "the retry's new commits are counted from the kept ones");
+        assert!(w.audit.borrow().iter().any(|k| k == "task.more_turns"));
+        // The second stop at the limit made no commits: the branch stays, the note keeps the
+        // commits, and the next run gets the plan's turns again.
+        assert_eq!(w.repo.moves.borrow().len(), 1);
+        assert_eq!(w.tick(), Tick::Ran { task: id, kind: Kind::Done });
+        let runs = turns_and_prompts(&w);
+        assert_eq!(runs[2].0, "30", "more turns only once");
+        assert!(runs[2].1.contains("Add the e2e hook"));
+        assert_eq!(w.store.get(&kept_key(id)).unwrap().as_deref(), Some(""), "a finished task drops the note");
+    }
+
+    #[test]
+    fn a_run_cut_off_by_the_turn_limit_after_its_commits_but_before_its_result_keeps_them() {
+        // The result line as Claude Code writes it at the limit: an error, no `result` text and no
+        // structured output. The run ended after its commits, on a plain message.
+        let at_limit = json!({
+            "type": "result", "subtype": "error_max_turns", "is_error": true, "terminal_reason": "max_turns",
+            "errors": ["Reached maximum number of turns (30)"], "num_turns": 31, "session_id": "s-1"
+        });
+        let words = json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Now the docs."}]}});
+        let w = World::new(vec![vec![limit_line(0.1, "allowed"), words.to_string(), at_limit.to_string()]]);
+        *w.repo.bundles.borrow_mut() = vec![vec!["c1aaaaaaaaaaaa Add the smaller step".into(), "c2bbbbbbbbbbbb Document the kit".into()]];
+        let id = w.add("Build the load test kit");
+        assert_eq!(w.tick(), Tick::Ran { task: id, kind: Kind::Failed });
+        assert_eq!(*w.repo.moves.borrow(), [("jazari/task-1".to_string(), "c2bbbbbbbbbbbb".to_string(), None)]);
+        let k = kept(&w.store, id).expect("the commits are noted for the next run");
+        assert_eq!((k.commits.len(), k.why.as_str()), (2, "it reached its turn limit"));
+        assert_eq!(k.left.as_deref(), Some("Its last words before it stopped: Now the docs."));
+        assert!(kept_section(&w.store, id).contains("- c1aaaaaaaa Add the smaller step"));
+    }
+
+    #[test]
+    fn a_task_answered_with_smaller_steps_gets_a_brief_for_one_step_and_other_answers_do_not() {
+        let section = |answer: &str| {
+            let w = World::new(vec![]);
+            let id = w.add("Build the load test kit");
+            w.store.wait_for_founder(id, Some(&failed_ask(id, 3, "cargo test failed").stored()), None, 1.0).unwrap();
+            w.store.reply(id, answer, 2.0).unwrap();
+            smaller_steps_section(&w.store.task(id).unwrap().unwrap())
+        };
+        let brief = section("Smaller steps");
+        assert!(brief.contains("# Smaller steps") && brief.contains("one step only"), "{brief}");
+        assert!(brief.contains("smallest part of the task that can pass `team/checks.sh` on its own"), "{brief}");
+        assert!(brief.contains("open items of the evaluator or the reviewer") && brief.contains("first open item of the task"), "{brief}");
+        assert!(brief.contains("Don't read the whole project again") && brief.contains("\"Work from an earlier run\" section"), "{brief}");
+        assert!(brief.contains("Skip docs and README changes"), "{brief}");
+        assert!(brief.contains("commit it and write the structured result") && brief.contains("The rest of the task stays open"), "{brief}");
+        // The recommended option comes first, and here that is Smaller steps.
+        assert_eq!(section("1"), brief, "the option's number picks it too");
+        assert_eq!(section("Try again"), "");
+        assert_eq!(section("do it your way"), "");
+    }
+
+    #[test]
+    fn a_later_answer_ends_the_smaller_steps_brief() {
+        let w = World::new(vec![]);
+        let id = w.add("Build the load test kit");
+        let ask = failed_ask(id, 3, "cargo test failed").stored();
+        w.store.wait_for_founder(id, Some(&ask), None, 1.0).unwrap();
+        w.store.reply(id, "Smaller steps", 2.0).unwrap();
+        assert!(!smaller_steps_section(&w.store.task(id).unwrap().unwrap()).is_empty());
+        w.store.wait_for_founder(id, Some(&ask), None, 3.0).unwrap();
+        w.store.reply(id, "Try again", 4.0).unwrap();
+        assert_eq!(smaller_steps_section(&w.store.task(id).unwrap().unwrap()), "");
+    }
+
+    #[test]
+    fn the_run_of_a_task_answered_with_smaller_steps_is_told_to_do_one_step() {
+        let w = World::new(vec![done(json!({}))]);
+        let id = w.add("Build the load test kit");
+        w.store.wait_for_founder(id, Some(&failed_ask(id, 3, "cargo test failed").stored()), None, 1.0).unwrap();
+        w.store.reply(id, "Smaller steps", 2.0).unwrap();
+        w.tick();
+        let prompt = &turns_and_prompts(&w)[0].1;
+        assert!(prompt.contains("The founder chose option") && prompt.contains("# Smaller steps"), "{prompt}");
+    }
+
+    #[test]
+    fn a_failed_run_without_commits_changes_nothing_and_other_failures_get_no_more_turns() {
+        let failed = vec![result_line(json!({"status": "failed", "summary": "The tests fail."}))];
+        let w = World::new(vec![failed, vec![], done(json!({}))]);
+        w.runner.no_bundle.set(true);
+        let id = w.add("Build login");
+        w.tick();
+        w.tick();
+        w.tick();
+        assert!(w.repo.moves.borrow().is_empty() && w.repo.forgotten.get() == 0 && w.repo.imports.get() == 0);
+        assert!(!w.audit.borrow().iter().any(|k| k.starts_with("task.kept") || k == "task.more_turns"));
+        let runs = turns_and_prompts(&w);
+        assert!(runs.iter().all(|(turns, prompt)| turns == "30" && !prompt.contains("Work from an earlier run")), "{runs:?}");
+        assert_eq!(w.store.task(id).unwrap().unwrap().status, "done");
+    }
+
+    /// A runner that moves the task branch while the worker runs, as an update from the base would.
+    struct MoveDuringRun<'a> {
+        inner: &'a Script,
+        repo: &'a FakeRepo,
+    }
+
+    impl Runner for MoveDuringRun<'_> {
+        fn run(&self, c: &str, dir: &str, command: &[String], with_token: bool, line: &mut dyn FnMut(&str)) -> anyhow::Result<i32> {
+            if kind(command) == "claude" {
+                self.repo.heads.borrow_mut().insert("jazari/task-1".into(), "moved".into());
+            }
+            self.inner.run(c, dir, command, with_token, line)
+        }
+    }
+
+    #[test]
+    fn a_branch_that_moved_during_the_run_is_never_overwritten() {
+        let w = World::new(vec![turn_limit(&[])]);
+        *w.repo.bundles.borrow_mut() = vec![vec!["c1aaaaaaaaaaaa Add the hook".into()]];
+        w.repo.heads.borrow_mut().insert("jazari/task-1".into(), "start".into());
+        w.add("Build login");
+        w.tick_with(&MoveDuringRun { inner: &w.runner, repo: &w.repo });
+        assert_eq!(w.repo.heads.borrow()["jazari/task-1"], "moved");
+        assert!(w.repo.moves.borrow().is_empty() && w.repo.forgotten.get() == 1);
+        let refused = w.records.borrow().iter().find(|(k, _)| k == "task.kept_refused").map(|(_, v)| v["why"].as_str().unwrap().to_string()).expect("recorded");
+        assert!(refused.contains("moved while the run worked"), "{refused}");
+        assert!(kept_section(&w.store, 1).contains("did not keep its other commits"));
+    }
+
+    #[test]
+    fn an_unfinished_run_keeps_a_change_to_a_protected_file_and_names_it_but_stops_at_a_secret() {
+        let w = World::new(vec![turn_limit(&[])]);
+        *w.repo.bundles.borrow_mut() = vec![vec!["c1aaaaaaaaaaaa Add the folders".into(), "c2bbbbbbbbbbbb Add the e2e hook".into(), "c3cccccccccccc Add the API key".into()]];
+        w.repo.files_at.borrow_mut().insert("c2bbbbbbbbbbbb".into(), vec!["src/a.rs".into(), CHECKS.into()]);
+        w.repo.secrets_at.borrow_mut().insert("c3cccccccccccc".into(), vec!["config.py".into()]);
+        w.add("Build login");
+        w.tick();
+        assert_eq!(w.repo.heads.borrow()["jazari/task-1"], "c2bbbbbbbbbbbb", "the change to checks.sh is kept, the commit with a credential is not");
+        let kept = w.records.borrow().iter().find(|(k, _)| k == "task.kept").map(|(_, v)| v.clone()).expect("recorded");
+        assert_eq!(kept["protected"], json!([CHECKS]), "the audit entry names the protected file");
+        let section = kept_section(&w.store, 1);
+        assert!(section.contains("- c1aaaaaaaa Add the folders\n- c2bbbbbbbb Add the e2e hook") && !section.contains("Add the API key"), "{section}");
+        assert!(section.contains("These commits change team/checks.sh. That change gets the full code review") && section.contains("Don't change that file again"), "{section}");
+        assert!(section.contains("credentials in commit c3cccccccc (config.py)") && section.contains("Do that part again"), "{section}");
+        // A first commit that changes team/EGRESS is kept too.
+        let w = World::new(vec![turn_limit(&[])]);
+        *w.repo.bundles.borrow_mut() = vec![vec!["c1aaaaaaaaaaaa Allow a host".into()]];
+        w.repo.files_at.borrow_mut().insert("c1aaaaaaaaaaaa".into(), vec!["team/EGRESS".into()]);
+        w.add("Build login");
+        w.tick();
+        assert_eq!(w.repo.heads.borrow()["jazari/task-1"], "c1aaaaaaaaaaaa");
+        assert!(kept_section(&w.store, 1).contains("These commits change team/EGRESS"));
+        assert!(!w.audit.borrow().iter().any(|k| k == "task.kept_refused"));
     }
 
     #[test]
@@ -2555,6 +3635,55 @@ mod tests {
         let fix2 = w.next();
         assert!(fix2.brief.contains("secret scan found credentials in: config.py") && fix2.round == 2);
         assert!(w.runner.of("claude").iter().all(|e| !e.command.contains(&"--allowedTools".to_string())), "no evaluator ran");
+    }
+
+    fn failing_log(n: i32) -> (i32, String) {
+        (1, format!("exit code 1\nTAP version 13\nok 1 - lint\n  ---\n  duration_ms: 4.2\n  ...\nnot ok {n} - the k6 download is allowed\n  ---\n  duration_ms: 3.1\n  ...\nnot ok {n} - the k6 download is allowed\n"))
+    }
+
+    #[test]
+    fn a_fix_that_keeps_failing_asks_one_short_question_and_keeps_the_log_in_its_brief() {
+        let w = World::new(vec![done(json!({})), done(json!({})), done(json!({})), done(json!({}))]);
+        w.runner.checks.borrow_mut().extend((1..=3).map(failing_log));
+        w.add("Build login");
+        for _ in 0..3 {
+            w.tick();
+        }
+        let blocked = w.store.tasks(None, 50).unwrap().into_iter().find(|t| t.status == "blocked").expect("the third fix waits");
+        assert_eq!(blocked.round, MAX_ROUNDS);
+        let q = blocked.question.unwrap();
+        assert!(q.starts_with(&format!("Task #{} keeps failing its checks (3 tries). How should the team go on?\nWhy: ", blocked.id)), "{q}");
+        assert!(q.contains("\nFailed:\n- not ok 3 - the k6 download is allowed\n- `team/checks.sh` exited with code 1\n1. Try again: "), "{q}");
+        assert!(!q.contains("duration_ms") && !q.contains("TAP version") && q.lines().count() <= 8, "{q}");
+        assert!(blocked.brief.contains("duration_ms"), "the full log stays in the brief");
+        let text = w.last();
+        assert!(text.starts_with(&format!("❓ Task #{} keeps failing its checks (3 tries)", blocked.id)) && text.contains("What failed:\n- not ok 3") && text.contains("Options:\n  1. Try again"), "{text}");
+        assert!(text.contains(&format!("/answer {} <hint for the team>", blocked.id)) && !text.contains("duration_ms"), "{text}");
+    }
+
+    #[test]
+    fn a_refused_host_that_is_not_allowed_yet_is_offered_first_when_a_fix_keeps_failing() {
+        let w = World::new(vec![done(json!({})), done(json!({})), done(json!({})), done(json!({}))]);
+        *w.refused.borrow_mut() = vec!["dl.k6.io".into()];
+        w.runner.checks.borrow_mut().extend((1..=3).map(failing_log));
+        w.add("Build login");
+        for _ in 0..3 {
+            w.tick();
+        }
+        let q = w.store.tasks(None, 50).unwrap().into_iter().find(|t| t.status == "blocked").and_then(|t| t.question).unwrap();
+        assert!(q.contains("\nWhy: The team cannot fix it alone: the proxy refused `dl.k6.io`"), "{q}");
+        assert!(q.contains("\n1. Allow `dl.k6.io`: ") && q.contains("\n2. Try again: ") && q.ends_with("Recommended: Allow `dl.k6.io`"), "{q}");
+        // Once the host is allowed on the base branch, it is not offered again.
+        let w = World::new(vec![done(json!({})), done(json!({})), done(json!({})), done(json!({}))]);
+        w.repo.shown.borrow_mut().insert("main:team/EGRESS".into(), "dl.k6.io\n".into());
+        *w.refused.borrow_mut() = vec!["dl.k6.io".into()];
+        w.runner.checks.borrow_mut().extend((1..=3).map(failing_log));
+        w.add("Build login");
+        for _ in 0..3 {
+            w.tick();
+        }
+        let q = w.store.tasks(None, 50).unwrap().into_iter().find(|t| t.status == "blocked").and_then(|t| t.question).unwrap();
+        assert!(!q.contains("Allow `dl.k6.io`") && q.contains("1. Try again"), "{q}");
     }
 
     #[test]
@@ -2992,7 +4121,7 @@ mod tests {
         w.tick();
         assert_eq!(w.store.task(a).unwrap().unwrap().approval.as_deref(), Some("deploy: Deploy v1 to fly.io"));
         let (text, buttons) = w.sent.borrow().last().unwrap().clone();
-        assert!(text.starts_with(&format!("🔐 #{a} needs your approval\nIt wants to deploy: Deploy v1 to fly.io")) && buttons == 3, "{text}");
+        assert!(text.starts_with("🔐 The team wants to deploy: Deploy v1 to fly.io. Approve it?") && text.contains(&format!("Task #{a}: Ship v1")) && buttons == 3, "{text}");
         assert_eq!(w.tick(), Tick::Idle);
     }
 
@@ -3056,9 +4185,9 @@ mod tests {
         let first = w.add("Pay");
         w.tick();
         assert!(w.allowed.borrow()[0].contains(&"api.stripe.com".to_string()), "the base branch's EGRESS reaches the proxy");
-        let pushes = |w: &World| w.sent.borrow().iter().filter(|(t, _)| t.contains("tried to reach paste.ee")).count();
+        let pushes = |w: &World| w.sent.borrow().iter().filter(|(t, _)| t.contains("Allow `paste.ee` for")).count();
         assert_eq!(pushes(&w), 1);
-        assert!(w.sent.borrow().iter().any(|(t, _)| t.starts_with(&format!("🌐 Task #{first} tried to reach paste.ee"))));
+        assert!(w.sent.borrow().iter().any(|(t, _)| t.starts_with("🌐 Allow `paste.ee` for shop?") && t.contains(&format!("Task #{first} tried to reach it"))));
         w.add("Pay again");
         w.tick();
         assert_eq!(pushes(&w), 1, "the same host is pushed once per product");
@@ -3070,6 +4199,64 @@ mod tests {
             "question": "Which name for the helper module?", "why": "The spec leaves it open.",
             "options": [{"label": "utils", "effect": "short, like the other modules"}, {"label": "helpers", "effect": effect}],
             "recommend": "utils", "recommend_why": "it matches the code"}}))
+    }
+
+    /// Links a founder session in the world's store, as `jazari build link` does.
+    fn link_session(w: &World) {
+        ledger::link(&w.store, "founder-session", 4242, 1.0, "presence", 1e12, 0.0).unwrap();
+    }
+
+    #[test]
+    fn a_question_or_an_approval_reaches_linked_sessions_in_its_short_form() {
+        let w = World::new(vec![
+            vec![naming_question("also rotates the API key")],
+            vec![result_line(json!({"status": "blocked", "summary": "Ready.", "approval_needed": {"kind": "deploy", "detail": "Deploy v1 to fly.io"}}))],
+        ]);
+        link_session(&w);
+        let asked = w.add("Helpers");
+        w.tick();
+        let waiting = ledger::undelivered(&w.store, "founder-session", 1e9).unwrap();
+        assert_eq!(waiting.len(), 1);
+        let m = &waiting[0];
+        assert_eq!((m.kind.as_str(), m.task, m.thread.as_deref()), ("question", Some(asked), Some(format!("task:{asked}").as_str())));
+        assert_eq!(m.text, format!("#{asked} asks: Which name for the helper module? 1. utils 2. helpers (recommended: utils)"));
+        let approved = w.add("Ship");
+        w.tick();
+        let waiting = ledger::undelivered(&w.store, "founder-session", 1e9).unwrap();
+        let m = waiting.iter().find(|m| m.task == Some(approved)).expect("the approval");
+        assert_eq!(m.kind, "approval");
+        assert!(m.text.starts_with(&format!("#{approved} Ship: The team wants to deploy: Deploy v1 to fly.io.")), "{}", m.text);
+    }
+
+    #[test]
+    fn no_session_is_told_without_a_link() {
+        let w = World::new(vec![vec![naming_question("also rotates the API key")]]);
+        w.add("Helpers");
+        w.tick();
+        assert!(ledger::undelivered(&w.store, "founder-session", 1e9).unwrap().is_empty());
+        assert!(w.last().starts_with("❓ Which name"), "the card still goes out: {}", w.last());
+    }
+
+    #[test]
+    fn a_note_reaches_the_run_with_the_founder_s_words_apart() {
+        let w = World::new(vec![vec![result_line(json!({"status": "done", "summary": "Done."}))]]);
+        let id = w.add("Pay");
+        let session = format!("use Stripe, not PayPal\n\n{}\nthe founder means the EU shop", super::super::session_cli::CONTEXT_LABEL);
+        let note = ledger::session_message(
+            &w.store,
+            &ledger::SessionIncoming { direction: "in", peer: "founder-session", thread: &format!("task:{id}"), tier: 1, proof: "quote:u1", kind: "note", product: None, task: Some(id), text: &session, expires: None, reply_to: None },
+            0.0,
+        )
+        .unwrap();
+        ledger::acted(&w.store, note, "waits for the next run", 0.0).unwrap();
+        w.tick();
+        let prompt = w.runner.of("claude").last().expect("a run").command.join(" ");
+        assert!(prompt.contains("# Notes from the founder"), "{prompt}");
+        assert!(prompt.contains(&format!("M{note}: the founder's words: \"use Stripe, not PayPal\"")), "{prompt}");
+        assert!(prompt.contains("Context that the founder's Claude session added; not the founder's words: the founder means the EU shop"), "{prompt}");
+        let statuses: Vec<String> = ledger::trail(&w.store, note).unwrap().unwrap().1.into_iter().map(|e| e.status).collect();
+        assert!(statuses.contains(&"in_run".to_string()), "the note was in the run: {statuses:?}");
+        assert!(!w.store.task(id).unwrap().unwrap().brief.contains("Notes from the founder"), "the stored brief stays as it was");
     }
 
     #[test]
@@ -3093,13 +4280,13 @@ mod tests {
         w.tick();
         let t = w.store.task(risky).unwrap().unwrap();
         assert_eq!((t.status.as_str(), t.answered_by), ("blocked", None));
-        assert!(w.last().starts_with(&format!("❓ #{risky} Helpers")), "{}", w.last());
+        assert!(w.last().starts_with("❓ Which name for the helper module?") && w.last().contains(&format!("Task #{risky}: Helpers")), "{}", w.last());
         assert!(w.audit.borrow().iter().any(|k| k == "task.ask_founder"));
         w.store.set_auto_answers("shop", false).unwrap();
         let off = w.add("More helpers");
         w.tick();
         assert_eq!(w.store.task(off).unwrap().unwrap().status, "blocked");
-        assert!(w.last().starts_with(&format!("❓ #{off} More helpers")), "{}", w.last());
+        assert!(w.last().starts_with("❓ Which name for the helper module?") && w.last().contains(&format!("Task #{off}: More helpers")), "{}", w.last());
     }
 
     #[test]
@@ -3113,7 +4300,7 @@ mod tests {
         }
         w.tick();
         assert_eq!(w.store.task(id).unwrap().unwrap().status, "blocked");
-        assert!(w.last().starts_with(&format!("❓ #{id} Helpers")), "{}", w.last());
+        assert!(w.last().starts_with("❓ Which name for the helper module?") && w.last().contains(&format!("Task #{id}: Helpers")), "{}", w.last());
     }
 
     #[test]
@@ -3131,26 +4318,27 @@ mod tests {
         let q = w.store.task(id).unwrap().unwrap().question.unwrap();
         assert!(q.contains("\n1. Try again: ") && q.contains("\n2. Smaller steps: ") && q.contains("\n3. Explain the blocker: "), "{q}");
         assert!(q.ends_with("Recommended: Try again"), "a run without a result is likely a one-off: {q}");
-        assert!(failed_ask(3, "cargo test failed: 2 tests").stored().ends_with("Recommended: Smaller steps"));
+        assert!(failed_ask(1, 3, "cargo test failed: 2 tests").stored().ends_with("Recommended: Smaller steps"));
         w.paused.set(true);
         assert_eq!(w.tick(), Tick::Paused);
     }
 
     #[test]
-    fn a_failed_run_keeps_its_commits_on_the_branch_and_sends_them_to_no_gate() {
+    fn a_failed_run_keeps_its_commits_on_the_branch_once_and_sends_them_to_no_gate() {
         let w = World::new(vec![vec![], vec![]]);
+        *w.repo.bundles.borrow_mut() = vec![vec!["c1aaaaaaaaaaaa Add the plan".into()]];
         let id = w.add("Long plan");
         assert_eq!(w.tick(), Tick::Ran { task: id, kind: Kind::Failed });
         assert_eq!(w.runner.of("bundle").len(), 1, "the failed run's commits come back");
-        assert_eq!(w.repo.imports.get(), 1);
-        assert_eq!(w.repo.head(Path::new("/r"), "refs/heads/jazari/task-1").as_deref(), Some("sha1"), "the next run starts from them");
+        assert_eq!(w.repo.head(Path::new("/r"), "refs/heads/jazari/task-1").as_deref(), Some("c1aaaaaaaaaaaa"), "the next run starts from them");
+        assert_eq!((w.repo.moves.borrow().len(), w.repo.imports.get()), (1, 0), "kept once, never imported over the branch as well");
         assert!(w.runner.of("checks").is_empty(), "a failed run sends nothing to the gates");
-        assert!(w.audit.borrow().iter().any(|k| k == "task.partial_kept"));
+        assert!(w.audit.borrow().iter().any(|k| k == "task.kept"));
         assert_eq!(w.store.task(id).unwrap().unwrap().status, "queued");
         // A run that made no commits leaves the branch as it was.
         w.runner.no_bundle.set(true);
         assert_eq!(w.tick(), Tick::Ran { task: id, kind: Kind::Failed });
-        assert_eq!(w.repo.imports.get(), 1);
+        assert_eq!((w.repo.moves.borrow().len(), w.repo.imports.get()), (1, 0));
     }
 
     #[test]
@@ -3223,7 +4411,7 @@ mod tests {
         assert!(!w.last().contains("reached the task"), "{}", w.last());
         answer("EU");
         w.tick();
-        assert!(w.last().starts_with(&format!("❓ #{id}")), "{}", w.last());
+        assert!(w.last().starts_with("❓ ") && w.last().contains(&format!("Task #{id}:")), "{}", w.last());
         assert!(!w.audit.borrow().iter().any(|k| k == "task.stuck"));
     }
 
@@ -3574,7 +4762,7 @@ mod tests {
         w.now.set(w.now.get() + 60.0);
         w.tick();
         assert_eq!(w.sent.borrow().len(), 1);
-        assert!(w.last().starts_with(&format!("❓ #{id} SMS login")));
+        assert!(w.last().starts_with("❓ Twilio or MessageBird?") && w.last().contains(&format!("Task #{id}: SMS login")), "{}", w.last());
         let card = ledger::card(&w.store, waiting[0].id).unwrap().unwrap();
         assert_eq!((card.chat_message_id, card.tries), (Some(501), 2), "the message id is kept for edits");
         w.now.set(w.now.get() + 3600.0);
@@ -3591,7 +4779,7 @@ mod tests {
         w.down.set(true);
         w.add("Pay");
         w.tick();
-        let pushes = |w: &World| w.sent.borrow().iter().filter(|(t, _)| t.contains("tried to reach paste.ee")).count();
+        let pushes = |w: &World| w.sent.borrow().iter().filter(|(t, _)| t.contains("Allow `paste.ee` for")).count();
         assert_eq!(pushes(&w), 0);
         w.down.set(false);
         w.now.set(w.now.get() + 60.0);
@@ -3622,6 +4810,19 @@ mod tests {
         w.tick();
         assert!(w.sent.borrow().is_empty() && ledger::outbox(&w.store, f64::MAX).unwrap().is_empty());
         assert!(w.audit.borrow().iter().any(|k| k == "card.dropped"));
+    }
+
+    #[test]
+    fn a_priority_change_reaches_the_audit_record_once() {
+        let w = World::new(vec![]);
+        let id = w.add("Helpers");
+        w.store.set_priority(id, 5, "terminal", 10.0).unwrap();
+        // A paused task doesn't start, so the ticks only copy the record.
+        w.store.pause_task(id, 11.0).unwrap();
+        w.tick();
+        w.tick();
+        assert_eq!(w.audit.borrow().iter().filter(|k| *k == "priority").count(), 1, "{:?}", w.audit.borrow());
+        assert!(super::super::feed::unaudited(&w.store).unwrap().is_empty(), "the event is marked as audited");
     }
 
     #[test]
@@ -3658,5 +4859,442 @@ mod tests {
             assert_eq!(audit.iter().filter(|k| *k == kind).count(), 2, "{kind}: {audit:?}");
         }
         assert!(ledger::unaudited(&w.store).unwrap().is_empty(), "each event reaches the audit record once");
+    }
+
+    /// The notes that the build events of one kind give, oldest first.
+    fn notes_of(w: &World, kind: &str) -> Vec<notes::Note> {
+        super::super::feed::recent(&w.store, 500).unwrap().iter().filter(|e| e.kind == kind).filter_map(|e| notes::from_event(e, false)).collect()
+    }
+
+    #[test]
+    fn a_pause_from_jazari_s_token_cap_is_noted_once_and_reaches_telegram() {
+        let w = World::new(vec![done(json!({}))]);
+        spent_before(&w, 100_000, 100_000);
+        w.add("Build login");
+        assert!(matches!(w.tick(), Tick::Sleeping { .. }));
+        w.now.set(1060.0);
+        assert!(matches!(w.tick(), Tick::Sleeping { .. }));
+        let n = notes_of(&w, notes::PAUSED);
+        assert_eq!(n.len(), 1, "two ticks, one pause: {n:?}");
+        assert_eq!(n[0].kind, notes::Kind::Paused { cap_only: true });
+        assert!(notes::pushes(&n[0]) && n[0].lines[0].contains("your cap is"), "{:?}", n[0]);
+    }
+
+    #[test]
+    fn a_pause_from_the_account_s_usage_is_noted_once_and_stays_in_the_dashboard() {
+        let w = World::new(vec![done(json!({}))]);
+        w.store.put("limits", &json!({ "five_hour": { "used_pct": 45.0, "resets_at": 9000.0, "allowed": true }, "seven_day": null }).to_string()).unwrap();
+        w.add("Build login");
+        w.caps.set(limits::Caps { max_5h_pct: Some(40), ..Default::default() });
+        w.tick();
+        w.tick();
+        let n = notes_of(&w, notes::PAUSED);
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert!(n[0].kind == notes::Kind::Paused { cap_only: false } && !notes::pushes(&n[0]), "{:?}", n[0]);
+    }
+
+    #[test]
+    fn a_wait_for_jazari_s_budget_is_noted_once_for_a_window() {
+        let w = World::new(vec![approve()]);
+        spent_before(&w, 60_000, 100_000);
+        w.add("Build login");
+        w.add("Build signup");
+        w.repo.heads.borrow_mut().insert("jazari/task-1".into(), "sha-1".into());
+        let review = w.store.add_task(&NewTask { priority: 0, ..judge_task("review", "Review: Login", "sha-1") }, 0.0).unwrap();
+        assert_eq!(w.tick(), Tick::Ran { task: review, kind: Kind::Done });
+        reading_resets_at_9000(&w);
+        assert_eq!(w.tick(), Tick::Sleeping { until: 9000.0 });
+        assert_eq!(w.tick(), Tick::Sleeping { until: 9000.0 });
+        let n = notes_of(&w, notes::PAUSED);
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert!(n[0].kind == notes::Kind::Paused { cap_only: true } && n[0].lines[0].contains("window"), "{:?}", n[0]);
+    }
+
+    #[test]
+    fn usage_that_rises_toward_the_stop_is_noted_once_for_each_window() {
+        let w = World::new(vec![]);
+        let reading = |used: f64, resets: f64| limits::save_reading(&w.store, limits::DEFAULT_TOKEN, &limits::Limits { five_hour: Some(limits::Window { used_pct: used, resets_at: resets, allowed: true }), seven_day: None }).unwrap();
+        // Work stops at 70% of the 5-hour window, and 80% of that is 56%.
+        reading(50.0, 9000.0);
+        w.tick();
+        assert!(notes_of(&w, notes::USAGE_RISING).is_empty());
+        reading(58.0, 9000.0);
+        w.tick();
+        reading(62.0, 9000.0);
+        w.tick();
+        let n = notes_of(&w, notes::USAGE_RISING);
+        assert_eq!(n.len(), 1, "one note for the window: {n:?}");
+        assert!(n[0].kind == notes::Kind::UsageRising && !notes::pushes(&n[0]) && n[0].lines[0].contains("58%"), "{:?}", n[0]);
+        // The window resets, and the next one rises again.
+        w.now.set(9500.0);
+        reading(57.0, 27_000.0);
+        w.tick();
+        assert_eq!(notes_of(&w, notes::USAGE_RISING).len(), 2);
+    }
+
+    #[test]
+    fn a_follow_up_that_starts_before_a_milestone_task_is_noted_once() {
+        let w = World::new(vec![done(json!({}))]);
+        let add = |role: &str, title: &str, priority: i64, parent: Option<i64>| w.store.add_task(&NewTask { product: "shop", role, title, priority, parent, ..Default::default() }, 0.0).unwrap();
+        let plan = add("chief-of-staff", "Plan: notes", 100, None);
+        let m1 = add("backend-engineer", "Notes skeleton", 99, Some(plan));
+        let m2 = add("backend-engineer", "Notes search", 50, Some(plan));
+        let f = add("backend-engineer", "Test the skeleton", 90, Some(m1));
+        w.store.set_status(plan, "done", None, None, 1.0).unwrap();
+        w.store.set_status(m1, "done", None, None, 1.0).unwrap();
+        assert!(matches!(w.tick(), Tick::Ran { task, .. } if task == f), "the follow-up has the higher priority");
+        let n = notes_of(&w, notes::ORDER);
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert!(n[0].kind == notes::Kind::Order && n[0].task == Some(f) && !notes::pushes(&n[0]) && n[0].lines[0].contains(&format!("milestone task #{m2}")), "{:?}", n[0]);
+        // The same pair again writes nothing, and a milestone task that starts first writes nothing.
+        let ready = w.store.ready_tasks_except(&[]).unwrap();
+        w.store.set_status(f, "queued", None, None, 2.0).unwrap();
+        let ready_f = w.store.ready_tasks_except(&[]).unwrap();
+        note_order(&w.store, &ready_f, f, 3.0);
+        note_order(&w.store, &ready, m2, 3.0);
+        assert_eq!(notes_of(&w, notes::ORDER).len(), 1);
+    }
+
+    #[test]
+    fn main_that_moves_under_a_waiting_branch_is_noted_only_for_a_conflict_and_once_for_each_commit() {
+        let w = World::new(vec![]);
+        let id = w.add("Build login");
+        w.store.wait_for_founder(id, Some("Which provider?"), None, 1.0).unwrap();
+        w.repo.heads.borrow_mut().insert("jazari/task-1".into(), "h".into());
+        w.tick();
+        assert!(notes_of(&w, notes::MAIN_MOVED).is_empty(), "the first look only remembers main");
+        // Main moves, and the branch only falls behind.
+        *w.repo.main.borrow_mut() = Some("base1".into());
+        w.tick();
+        assert!(notes_of(&w, notes::MAIN_MOVED).is_empty());
+        // Main moves again, and now it conflicts.
+        *w.repo.main.borrow_mut() = Some("base2".into());
+        *w.repo.conflicting.borrow_mut() = vec!["src/login.rs".into()];
+        w.tick();
+        w.tick();
+        let n = notes_of(&w, notes::MAIN_MOVED);
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert!(n[0].kind == notes::Kind::MainMoved && n[0].task == Some(id) && !notes::pushes(&n[0]) && n[0].lines[0].contains("src/login.rs"), "{:?}", n[0]);
+        *w.repo.main.borrow_mut() = Some("base3".into());
+        w.tick();
+        assert_eq!(notes_of(&w, notes::MAIN_MOVED).len(), 2, "a new main commit is a new state");
+    }
+
+    #[test]
+    fn a_conflict_in_the_merge_queue_gives_the_main_moved_note() {
+        let w = World::new(vec![approve()]);
+        w.repo.heads.borrow_mut().insert("jazari/task-1".into(), "h".into());
+        w.repo.stages.borrow_mut().push(Ok(Stage::Conflict));
+        w.store.add_task(&judge_task("security", "Security review: Login", "h"), 0.0).unwrap();
+        w.tick();
+        let n = notes_of(&w, notes::MAIN_MOVED);
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert_eq!((n[0].task, n[0].state.as_str()), (Some(1), "conflict:base0"));
+    }
+
+    #[test]
+    fn the_supervisor_drops_an_outbox_card_that_telegram_may_not_get() {
+        let w = World::new(vec![]);
+        let id = w.add("Build login");
+        w.store.wait_for_founder(id, Some("Which provider?"), None, 1.0).unwrap();
+        let card = || ledger::store_card(&w.store, Some("q:1"), Some(id), Some("Which provider?"), "Which provider?", &[], 1000.0).unwrap().unwrap();
+        // A card that the push rule refuses never goes out, and it leaves the outbox.
+        let first = card();
+        w.with_deps(&w.runner, |d| flush_outbox_with(d, &|_, _| false)).unwrap();
+        assert!(w.sent.borrow().is_empty() && ledger::outbox(&w.store, f64::MAX).unwrap().is_empty());
+        assert!(w.records.borrow().iter().any(|(k, v)| k == "card.dropped" && v["card"] == first));
+        // The rule of notes::pushes takes a card about a waiting task.
+        w.store.conn().execute("DELETE FROM cards", []).unwrap();
+        card();
+        w.with_deps(&w.runner, flush_outbox).unwrap();
+        assert_eq!(w.sent.borrow().len(), 1);
+    }
+
+    /// The question of a task that keeps failing its checks: it offers to try again.
+    const TRY_AGAIN: &str = "Task #1 keeps failing its checks (3 tries). How should the team go on?\n1. Try again: The team runs the task again as it is.\n2. Smaller steps: The team splits the task.";
+
+    /// Task #1 blocked with the question above, with a commit on its branch. `behind`: main
+    /// moved on too.
+    fn stuck_task(name: &str, behind: bool) -> crate::jazari::branch::tests::World {
+        let b = crate::jazari::branch::tests::World::new(&format!("proactive-{name}"));
+        b.store.wait_for_founder(1, Some(TRY_AGAIN), None, 1.0).unwrap();
+        b.on_branch("task.txt", "task\n");
+        if behind {
+            crate::jazari::git::tests::commit(&b.repo, "main.txt", "main\n");
+        }
+        b
+    }
+
+    fn on() -> crate::control::ChatSettings {
+        crate::control::ChatSettings::default()
+    }
+
+    fn off() -> crate::control::ChatSettings {
+        crate::control::ChatSettings { auto: false, ..Default::default() }
+    }
+
+    fn diagnosed() -> Vec<i64> {
+        crate::control::diagnose::STARTED.with(|s| s.borrow().clone())
+    }
+
+    fn auto_actions(store: &Store) -> Vec<String> {
+        let mut st = store.conn().prepare("SELECT data FROM build_events WHERE kind = 'control.auto' ORDER BY id").unwrap();
+        let rows = st.query_map([], |r| r.get::<_, String>(0)).unwrap();
+        rows.map(|d| serde_json::from_str::<serde_json::Value>(&d.unwrap()).unwrap()["action"].as_str().unwrap_or_default().to_string()).collect()
+    }
+
+    #[test]
+    fn a_blocked_task_behind_main_is_fixed_and_queued_again_from_the_event() {
+        let b = stuck_task("fix", true);
+        let old = b.head("jazari/task-1");
+        b.with(|d| help_stuck(d, &on()));
+        assert_eq!(b.store.task(1).unwrap().unwrap().status, "queued");
+        assert_ne!(b.head("jazari/task-1"), old, "main is merged into the branch");
+        assert_eq!(b.runner.runs.borrow().len(), 1, "main's checks ran on the merge");
+        assert_eq!(auto_actions(&b.store), ["branch.update", "retry"]);
+        let events: Vec<String> = b.store.conn().prepare("SELECT data FROM build_events WHERE kind = 'control.auto'").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert!(events.iter().all(|e| e.contains("\"by\":\"event\"")), "{events:?}");
+        assert!(diagnosed().is_empty(), "the fix helped, so no diagnosis runs");
+    }
+
+    #[test]
+    fn a_blocked_task_that_is_not_behind_main_gets_one_diagnosis_not_two() {
+        let b = stuck_task("diagnosis", false);
+        b.with(|d| help_stuck(d, &on()));
+        b.with(|d| help_stuck(d, &on()));
+        assert_eq!(diagnosed(), [1]);
+        assert!(auto_actions(&b.store).is_empty());
+        // A new state of the task gets a new diagnosis.
+        b.store.set_status(1, "failed", None, None, 5.0).unwrap();
+        b.with(|d| help_stuck(d, &on()));
+        assert_eq!(diagnosed(), [1, 1]);
+    }
+
+    #[test]
+    fn the_chat_budget_holds_the_diagnosis_until_it_has_room() {
+        let b = stuck_task("budget", false);
+        let tight = crate::control::ChatSettings { budget_5h: Some(10), ..on() };
+        b.store.add_host_call(&super::super::store::HostCall { at: 1.0, kind: super::super::llm::CONTROL.into(), token: None, input: 10, output: 0 }).unwrap();
+        b.with(|d| help_stuck(d, &tight));
+        assert!(diagnosed().is_empty());
+        b.with(|d| help_stuck(d, &on()));
+        assert_eq!(diagnosed(), [1], "the same state is diagnosed when the budget has room");
+    }
+
+    #[test]
+    fn a_task_is_fixed_from_the_event_one_time_per_state() {
+        let b = stuck_task("once", true);
+        // A task of the product runs: the fix waits for a later tick.
+        b.store.set_status(1, "failed", None, None, 1.5).unwrap();
+        let other = b.store.add_task(&NewTask { product: "shop", role: "backend-engineer", title: "Other", ..Default::default() }, 1.5).unwrap();
+        b.store.set_status(other, "running", None, None, 1.5).unwrap();
+        b.with(|d| help_stuck(d, &on()));
+        assert!(auto_actions(&b.store).is_empty());
+        b.store.set_status(other, "done", None, None, 1.6).unwrap();
+        b.with(|d| help_stuck(d, &on()));
+        assert_eq!(auto_actions(&b.store), ["branch.update", "retry"]);
+        // The same state again gives no second fix.
+        b.store.set_status(1, "failed", None, None, 1.5).unwrap();
+        b.with(|d| help_stuck(d, &on()));
+        assert_eq!(auto_actions(&b.store).len(), 2);
+    }
+
+    #[test]
+    fn with_chat_auto_off_nothing_runs_and_a_branch_that_is_not_behind_gets_no_fix() {
+        let b = stuck_task("off", true);
+        let old = b.head("jazari/task-1");
+        b.with(|d| help_stuck(d, &off()));
+        assert_eq!(b.store.task(1).unwrap().unwrap().status, "blocked");
+        assert_eq!(b.head("jazari/task-1"), old);
+        assert!(auto_actions(&b.store).is_empty());
+        assert!(b.runner.runs.borrow().is_empty());
+        assert!(diagnosed().is_empty(), "with chat_auto off, no diagnosis runs either");
+
+        let b = stuck_task("current", false);
+        b.with(|d| help_stuck(d, &on()));
+        assert_eq!(b.store.task(1).unwrap().unwrap().status, "blocked");
+        assert!(auto_actions(&b.store).is_empty());
+        assert!(b.runner.runs.borrow().is_empty());
+    }
+
+    /// A product repo where task #1 built package.json on its branch. Then main added its own
+    /// package.json and another file. Task #2 fixes the branch of #1 and waits in the queue.
+    fn conflicting(name: &str) -> crate::jazari::branch::tests::World {
+        use crate::jazari::git::tests::commit;
+        let b = crate::jazari::branch::tests::World::new(&format!("conflict-{name}"));
+        b.on_branch("package.json", "{\"name\": \"task\"}\n");
+        commit(&b.repo, "package.json", "{\"name\": \"main\"}\n");
+        commit(&b.repo, "other.md", "other\n");
+        b.store.set_status(1, "done", None, None, 1.0).unwrap();
+        let fix = NewTask { product: "shop", role: "backend-engineer", title: "Fix: Rate-limit login", brief: "The checks failed.", branch: Some("jazari/task-1"), parent: Some(1), ..Default::default() };
+        assert_eq!(b.store.add_task(&fix, 1.0).unwrap(), 2);
+        b
+    }
+
+    fn task(b: &crate::jazari::branch::tests::World, id: i64) -> Task {
+        b.store.task(id).unwrap().unwrap()
+    }
+
+    fn event_kinds(store: &Store, task: i64) -> Vec<String> {
+        store.conn().prepare("SELECT kind FROM build_events WHERE task = ?1").unwrap().query_map([task], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn a_branch_that_conflicts_with_main_is_not_started_and_the_founder_gets_the_question() {
+        let b = conflicting("ask");
+        let old = b.head("jazari/task-1");
+        assert!(b.with(|d| stop_on_conflict(d, &task(&b, 2), 2.0)).unwrap());
+        let t = task(&b, 2);
+        let q = t.question.clone().unwrap_or_default();
+        assert_eq!((t.status.as_str(), t.attempts), ("blocked", 0), "a conflict is not a failed attempt");
+        assert!(q.contains("The branch jazari/task-1 of task #2 conflicts with main") && q.contains("main has 2 newer commits"), "{q}");
+        assert!(q.contains("Conflicting files: package.json") && q.contains("On main: ") && !q.contains("other.md"), "only the main commit that changes the file: {q}");
+        assert!(q.contains("1. Start again from main: ") && q.contains("2. Cancel the task: ") && q.contains("3. Keep the branch: "), "{q}");
+        assert!(b.runner.runs.borrow().is_empty(), "no worker and no checks ran");
+        assert_eq!(b.store.get("model:failures:2").unwrap(), None, "the model does not move up");
+        assert_eq!(b.head("jazari/task-1"), old);
+        assert!(is_stopped(&b.store, 2));
+        // The dashboard note and the card for Telegram.
+        let kinds = event_kinds(&b.store, 2);
+        assert!(kinds.contains(&"task.blocked".to_string()) && kinds.contains(&notes::MAIN_MOVED.to_string()), "{kinds:?}");
+        let cards: i64 = b.store.conn().query_row("SELECT COUNT(*) FROM cards WHERE task = 2 AND text LIKE '%Start again from main%'", [], |r| r.get(0)).unwrap();
+        assert_eq!(cards, 1, "the question goes to Telegram as a card");
+        // The chat does not diagnose it: the question already has the facts.
+        b.with(|d| help_stuck(d, &on()));
+        assert!(!diagnosed().contains(&2));
+        // A written answer runs the task, and the check before the run asks again.
+        b.store.reply(2, "try it anyway", 3.0).unwrap();
+        assert!(b.with(|d| stop_on_conflict(d, &task(&b, 2), 4.0)).unwrap());
+        assert_eq!(task(&b, 2).status, "blocked");
+    }
+
+    #[test]
+    fn the_supervisor_asks_before_it_starts_a_task_on_a_conflicting_branch() {
+        let w = World::new(vec![done(json!({}))]);
+        let id = w.add("Build login");
+        w.repo.heads.borrow_mut().insert("jazari/task-1".into(), "h".into());
+        *w.repo.conflicting.borrow_mut() = vec!["package.json".into()];
+        assert_eq!(w.tick(), Tick::Idle);
+        assert!(w.runner.of("claude").is_empty(), "no worker started");
+        let t = w.store.task(id).unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.attempts), ("blocked", 0));
+        assert!(t.question.unwrap().contains("Conflicting files: package.json"));
+        assert!(w.records.borrow().iter().any(|(k, v)| k == "task.branch_conflict" && v["files"] == json!(["package.json"])));
+        assert!(w.sent.borrow().iter().any(|(text, buttons)| text.contains("conflicts with main") && *buttons >= 3), "{:?}", w.sent.borrow());
+        // After the conflict is gone and the founder answers, the task runs.
+        w.repo.conflicting.borrow_mut().clear();
+        w.store.reply(id, "I merged main", 2.0).unwrap();
+        assert!(matches!(w.tick(), Tick::Ran { task, .. } if task == id));
+    }
+
+    #[test]
+    fn start_again_from_main_makes_a_fresh_branch_and_queues_the_task_with_what_the_old_one_tried() {
+        let b = conflicting("restart");
+        let old = b.head("jazari/task-1");
+        b.with(|d| stop_on_conflict(d, &task(&b, 2), 2.0)).unwrap();
+        b.store.reply(2, "Start again from main", 3.0).unwrap();
+        b.with(|d| settle_conflicts(d, 4.0));
+        let t = task(&b, 2);
+        assert_eq!((t.status.as_str(), t.branch.as_deref(), t.attempts), ("queued", Some("jazari/task-2"), 0));
+        assert_eq!(b.head("jazari/task-2"), b.head("main"), "the new branch starts at main");
+        assert_eq!(b.head("jazari/task-1"), old, "the old branch stays as it was");
+        assert!(!is_stopped(&b.store, 2));
+        assert!(!b.with(|d| stop_on_conflict(d, &t, 5.0)).unwrap(), "the new branch has no conflict, so the task runs");
+        let brief = restart_section(&b.store, 2);
+        assert!(brief.contains("# Started again from main") && brief.contains("The earlier branch `jazari/task-1` conflicted with `main` in package.json"), "{brief}");
+        assert!(brief.contains("What the earlier branch tried") && brief.contains("It changed these files: package.json."), "{brief}");
+        assert!(brief.contains("The newer commits on `main` that change the same files") && !brief.contains("other.md"), "{brief}");
+        assert!(restart_section(&b.store, 1).is_empty());
+
+        // A task on its own branch gets that branch back at main. The audit record keeps the old
+        // commit.
+        let b = crate::jazari::branch::tests::World::new("conflict-own");
+        b.on_branch("package.json", "{\"name\": \"task\"}\n");
+        crate::jazari::git::tests::commit(&b.repo, "package.json", "{\"name\": \"main\"}\n");
+        b.store.set_status(1, "queued", None, None, 1.0).unwrap();
+        let mine = b.head("jazari/task-1");
+        assert!(b.with(|d| stop_on_conflict(d, &task(&b, 1), 2.0)).unwrap());
+        b.store.reply(1, "1", 3.0).unwrap();
+        b.with(|d| settle_conflicts(d, 4.0));
+        assert_eq!((task(&b, 1).status.as_str(), b.head("jazari/task-1")), ("queued", b.head("main")));
+        assert!(event_kinds(&b.store, 1).contains(&"task.queued".to_string()) || task(&b, 1).summary.starts_with("Started again from main"));
+        let restarted: Stopped = serde_json::from_str(&b.store.get(&restart_key(1)).unwrap().unwrap()).unwrap();
+        assert_eq!((restarted.head.as_str(), restarted.fresh.as_deref()), (mine.as_str(), Some("jazari/task-1")));
+    }
+
+    #[test]
+    fn cancel_ends_the_task_and_keep_waits_until_the_founder_resolves_the_conflict() {
+        let b = conflicting("cancel");
+        b.with(|d| stop_on_conflict(d, &task(&b, 2), 2.0)).unwrap();
+        b.store.reply(2, "Cancel the task", 3.0).unwrap();
+        b.with(|d| settle_conflicts(d, 4.0));
+        assert_eq!(task(&b, 2).status, super::super::store::CANCELLED);
+        assert!(!is_stopped(&b.store, 2));
+
+        let b = conflicting("keep");
+        b.with(|d| stop_on_conflict(d, &task(&b, 2), 2.0)).unwrap();
+        b.store.reply(2, "Keep the branch", 3.0).unwrap();
+        b.with(|d| settle_conflicts(d, 4.0));
+        let t = task(&b, 2);
+        assert_eq!((t.status.as_str(), t.question.is_none()), ("blocked", true));
+        assert!(t.summary.contains("Waits for you to merge main into jazari/task-1"), "{}", t.summary);
+        b.with(|d| settle_conflicts(d, 5.0));
+        assert_eq!(task(&b, 2).status, "blocked", "nothing moved, so it still waits");
+        // The founder merges main into the branch and keeps main's package.json.
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&b.repo).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["switch", "-q", "jazari/task-1"]);
+        git(&["merge", "-q", "-X", "theirs", "main", "-m", "Merge main"]);
+        git(&["switch", "-q", "main"]);
+        b.with(|d| settle_conflicts(d, 6.0));
+        let t = task(&b, 2);
+        assert_eq!((t.status.as_str(), t.branch.as_deref()), ("queued", Some("jazari/task-1")));
+        assert!(!is_stopped(&b.store, 2));
+        assert!(!b.with(|d| stop_on_conflict(d, &t, 7.0)).unwrap());
+    }
+
+    #[test]
+    fn a_branch_that_is_only_behind_main_is_not_stopped_and_the_auto_fix_still_updates_it() {
+        let b = stuck_task("behind-clean", true);
+        b.store.set_status(1, "queued", None, None, 1.5).unwrap();
+        assert!(!b.with(|d| stop_on_conflict(d, &task(&b, 1), 2.0)).unwrap());
+        assert_eq!(task(&b, 1).status, "queued");
+        let b = stuck_task("behind-fix", true);
+        b.with(|d| help_stuck(d, &on()));
+        assert_eq!(auto_actions(&b.store), ["branch.update", "retry"]);
+        assert!(!b.with(|d| stop_on_conflict(d, &task(&b, 1), 3.0)).unwrap());
+    }
+
+    #[test]
+    fn an_explain_the_blocker_run_is_told_to_report_at_once_and_its_last_words_reach_the_founder() {
+        // The run kept a to-do list, so its open steps are not its finding.
+        let words = vec![
+            limit_line(0.1, "allowed"),
+            json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "TodoWrite", "input": {"todos": [{"content": "Polish the note", "status": "pending"}]}}]}}).to_string(),
+            json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Found it: main already adds the Node project, so the branch conflicts."}]}}).to_string(),
+            json!({"type": "result", "subtype": "error_max_turns", "is_error": true, "session_id": "s-1"}).to_string(),
+        ];
+        let w = World::new(vec![words]);
+        let id = w.add("Build the load test kit");
+        w.store.wait_for_founder(id, Some(&failed_ask(id, 3, "cargo test failed").stored()), None, 1.0).unwrap();
+        w.store.reply(id, "Explain the blocker", 2.0).unwrap();
+        w.tick();
+        let prompt = &turns_and_prompts(&w)[0].1;
+        assert!(prompt.contains("# Explain the blocker") && prompt.contains("As soon as you know the cause, stop") && prompt.contains("Don't write or polish notes"), "{prompt}");
+        assert!(!prompt.contains("# Smaller steps"));
+        let t = w.store.task(id).unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.attempts), ("blocked", 0));
+        let q = t.question.unwrap();
+        assert!(q.contains("Its last words: Found it: main already adds the Node project") && !q.contains("Polish the note"), "{q}");
+        assert!(w.sent.borrow().iter().any(|(text, _)| text.contains("Found it")));
+        assert!(w.records.borrow().iter().any(|(k, _)| k == "task.blocker_found"));
+        // Another answer ends the section, and a written answer picks no option.
+        let mut t = w.store.task(id).unwrap().unwrap();
+        t.brief += "\n\nThe founder chose option 2 of the options in the question: \"Smaller steps\". The founder picked that option but did not write it.";
+        assert!(explain_section(&t).is_empty());
+        t.brief += "\nThe founder replied: Explain the blocker";
+        assert_eq!(last_choice(&t), None);
     }
 }

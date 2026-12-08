@@ -3,6 +3,127 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- The next run's prompt lists the commits that an unfinished run kept, and what that run had not done yet
+- After a run that reached its turn limit, the next run gets half as many turns again (at most 75), once
+- After you answer "Smaller steps", the next run does one small step, skips the docs and does not read the whole project again
+- jazari no longer starts a worker on a task branch that conflicts with main. It asks you: start again from main, cancel the task, or keep the branch
+- "Start again from main" makes a new branch from main. The next run's prompt lists what the old branch tried and the main commits that change the same files
+- A task that waits for this choice counts no failed attempt and does not move to a stronger model
+- After you answer "Explain the blocker", the next run reports the cause at once. It writes no notes or docs
+- If that run reaches its turn limit before its report, its last words go to you in the question
+- A temporary setting can end `until 6pm`, `until tomorrow` or `until Friday`, in plain English and in `/setting`
+- The chat is now told the details that each action needs, so a question such as "is the queue in the right order?" gives a priority change that a yes can run
+- Ask a question in any window, such as "why is #119 blocked?". The chat reads jazari's state and answers with the cause and numbered questions
+- While the chat reads, the strip over the input field shows each step, such as "reading the report of #119…"
+- Answer the numbered questions with "1 yes 2 no" or "yes to both". A yes runs the action with the same checks as a typed request, and in Telegram it runs only that action with its own details
+- Each numbered question shows the line "A yes runs: …", which code writes from the action
+- The chat is told the details that each action needs, so "is the queue in the right order?" gives a priority change that a yes can run
+- "standing rules" lists the chat's rules, and "remove rule 2" removes one
+- The Build chat reads jazari's state in the same way. Its proposals are buttons that you pick with alt+1-3
+- A blocked or failed task whose branch is behind main gets main merged in, checked and run again, with no tap and with the dashboard closed. `chat_auto` turns this off
+- A branch that renames `team/checks.sh` or `team/EGRESS` is not updated on its own
+- When that fix does not apply, the chat finds out on its own why the task is stuck. Its answer shows as a note in the dashboard
+- The chat can wake the supervisor so that it decides again at once, and restart the background services on this version. The auto list runs both with no tap
+- In the dashboard, "run the checks on #119" and "update the branch of #119" run on their own and report when done
+- The strip over the input field shows a short note when something needs you: a blocked or failed task, a wait of the supervisor, or a session that waits 2 minutes. "what happened?" lists all notes
+- Notes also tell you when usage nears its stop, a follow-up starts before a milestone task, main moves under a waiting branch, a session request waits, or the supervisor's decision is out of date
+- A note about a duplicate task asks "Cancel #104?". A note about the queue order asks to move the task to the top
+- Telegram gets a message only when you must decide: a question, a task that waits for you, a fix that failed twice, or a wait that only a higher cap ends
+- A plain message in Telegram goes to jazari's chat, which reads jazari's state and answers; reply "1 yes" or "1 no" to its numbered questions
+- `/setting chat_budget_5h` and `chat_budget_7d` cap the chat's own tokens (400k per 5 hours, 1.5M per 7 days); `chat_auto` turns its own fixes on or off
+- `jazari build evals --chat` runs 4 scenarios of the chat on Sonnet and Opus and prints a score for each
+- At the computer, jazari's chat can message, wake and stop your sessions: one `y` on a card acts on each session that the card lists, and the card shows the full text and marks text that came from a log or a report
+- Requests from your sessions that wait for you show as numbered questions in the chat
+- The request `wake` tells an idle session to go on with its work
+- Every dashboard window has an input field at the bottom: type what you want in your own words, such as "stop this" or "usage"
+- jazari matches most requests with no model call, asks for each missing detail, and asks before it changes anything
+- At your computer, a request that you typed exactly, such as `stop this` or `cancel task 12`, runs without a second y/n; `ctrl+x` and `S` still ask
+- Change a setting or a cap in your own words, such as "set the usage block to 95%"; a looser change asks for Touch ID
+- A change can be temporary (`/setting usage_block 95% until 13:00`, `for 2h`, `until reset`, `until 6pm`, `until tomorrow` or `until Friday`); jazari puts the old value back on time
+- The Build chat offers a setting change as a card with Run it, and never tells you to run a command
+- The Settings view has rows for the 5-hour and 7-day caps and the token caps in the Build area. They show the plan default, take a value or `off`, and ask for Touch ID for a higher cap
+- Each session that does not work shows why it stopped: the reason, 5 lines of where the work stands, what waits for you and how to go on
+- The reason shows on the session screen, in the details, above the last reply and as a few words in the list row
+- The Build view shows the same summary in the details of a done, failed, blocked or paused task
+- Near the usage limit, sessions keep working; the note no longer makes every session stop and write a handoff
+- jazari asks for a handoff only when a session's context has 200,000 tokens left or fewer and heavy work is left
+- `jazari watch usage-guard --handoff-left <tokens>` sets that level
+- A session that the usage limit stopped is woken after the reset and goes on in the same session, also after the real limit
+- A session that got the usage note and then finished its work is not woken after the reset
+- A background watcher from an older jazari now restarts by itself after an update, so the wake after the reset works
+- `jazari handoff` saves a handoff and `jazari resume [<id>]` starts it, for sessions and builder tasks
+- `jazari resume` with no id starts the newest handoff of this folder, or shows a short list
+- "resume my last handoff" starts the newest handoff in a new terminal, at the computer
+- A handoff records its session, its folder and its builder task
+- A session can no longer save a handoff in another session's name through `CLAUDE_CODE_SESSION_ID`
+- `jazari build handoff` still works for one release
+- The usage limit notes now say `jazari handoff` and `jazari resume`
+- A waiting supervisor decides again within 5 seconds when you change a cap, the plan, a saved token or a product's mode, instead of sleeping until its old wake time
+- `jazari build service install supervisor` on a loaded service waits until the old one has exited, then loads the new one, instead of failing with "Bootstrap failed: 5"; a failed load leaves no service file behind; the restart after `jazari update` uses the same steps
+- `jazari build limits` shows the share of the 5-hour window of each model (Haiku, Sonnet, Opus, Fable): what one run takes, whether it fits, and when the window resets; the JSON has a `models` list
+- The limits text in the Build view wraps to the box width, so the reason jazari would wait is no longer cut off
+- `jazari build events [--since <id>] [--follow]` prints what changed in the team's work
+- `jazari build checks <task> [--merged]` runs main's checks on a task's branch; `priority <task> <n>` reorders the queue with an audit entry
+- A follow-up task that a worker queues never gets a higher priority than its milestone task
+- `task` and `idea` say when an open task of the same product looks the same
+- A task report says when the task's branch is behind the base branch by N commits, and which files conflict with it
+- `jazari build tasks` shows when a waiting or queued task's branch is behind main or conflicts with it
+- A question or approval from the team now opens with the decision, one line of why, the 5 lines that failed and numbered choices; the log, summary and brief show only on request
+- A task that keeps failing offers to allow a host that the proxy refused, and its Telegram card has no raw log
+- Desk hours (`jazari build desk`, Settings): on your own account, jazari starts only urgent work while you work at the desk
+- Outside desk hours, jazari works up to 95% of each usage window, and it times its night work so that a fresh 5-hour window starts at desk start
+- jazari keeps 7-day room for the office days left before the window resets, from your own measured use per office day (15% until it knows)
+- `--override today|on` lets jazari work in desk hours too; `/limits` says when the override is on
+- `jazari build desk` with an option asks for Touch ID, and a session can't change the desk hours
+- Telegram acts only on jazari's sandbox work: never on a session that you started, and never on your computer outside the sandbox
+- The Telegram message about closing apps now only lists them: close them at your computer with `jazari watch focus`
+- Telegram refuses a request that names `team/checks.sh` or `team/EGRESS`
+- Settle buttons of a discussion run only commands that Telegram is allowed to run, never an approve or a deny
+- `/lock` in Telegram (now in its "/" menu) locks Telegram control at once; only the computer can unlock it
+- Telegram's menu shows only /status, /tasks, /help and /lock; plain messages such as "pause task 4" match with no model call
+- `/pause_task 4` holds one task until `/resume_task 4`, and `/close <product>` hides a product and stops its tasks; its repo and data stay
+- jazari deletes a code and PIN that you send to Telegram when no request waits, and never keeps them
+- A request from a session can be confirmed in Telegram only in away mode, with the authenticator code and your PIN in one message
+- While the supervisor is stopped, the Telegram bridge sends the waiting cards itself
+- Your Claude Code sessions can send the builder instructions: `jazari build link`, then `note`, `answer`, `stop` and more with `--quote` and your own words
+- A high-risk build command from a session (approve, retry, new work, settings) needs your Touch ID, or your authenticator code at the computer
+- A second high-risk request from a session within 2 minutes waits in the Build view, where `y` confirms it, instead of being refused
+- `jazari build confirm|refuse <id>` and `jazari build inbox` handle the requests from sessions that wait for you
+- A linked session gets a blocked task's short question or approval; a task's next run reads its notes, with your words kept apart from the session's
+- `jazari build totp setup` shows an authenticator key as a QR code; `jazari build pin` sets the PIN for Telegram confirmations
+- `jazari build away [12h]`, `lock`, `unlock` and `lock --rotate` control what Telegram may confirm
+- Without Touch ID, stopping the supervisor while tasks wait, closing a product and an autonomous run ask for your authenticator code, in the dashboard and in the build shell
+- The Touch ID text of a session's `limits`, `new` or `task` shows every option, and what runs is exactly that text
+- A session's `usage-guard --handoff-left`, `--cancel` or `--resume` asks for your yes first
+- `pause-task`, `resume-task` and `close` from a session go through the same checks as the other build commands
+- In the `bypassPermissions` and `dontAsk` modes, jazari refuses the build shell from a session
+- `jazari ask` and the build shell from a Claude session only read, also when the session gives them a terminal
+- Messages (`jazari watch tell|say`, and `jazari build answer`, `approve`, `deny`, `cancel`, `pause`, `messages`) still run at the usage limit and past the context block
+- `jazari watch tell` between sessions: the same text once an hour, at most 30 messages an hour from a session and 10 to a session
+- The `watch tell` limits count every caller, not only a known session
+- A session asks you before it writes Claude Code's transcripts or session files
+- Host git commands run no git-lfs filter, so a worker's `.lfsconfig` can't make the host fetch
+- The Build view lists the requests from sessions that wait for you: `y` confirms one, `n` refuses it; halted threads and Telegram confirmations show there too
+- The header says when away mode is on or Telegram control is locked, and how many session requests wait
+- Enter on a session opens its screen: its conversation, what waits for you, and a field that talks to the session
+- `→` on an empty field opens a session's details; `ctrl+o`, `ctrl+y` and `ctrl+x` read the last reply, copy, and stop
+- `o` and `ctrl+o` show the last reply in the session box, grown upward, and no longer draw over the session list's header
+- `esc` on an empty field gives single keys (`j k i o y x X r t q`); the old keys such as `u` and `B` are now requests and show a note
+- `ctrl+v` in the input field pastes an image (or drag an image file); `backspace` removes its chip
+- On a session's screen the image goes to the session; elsewhere it goes to Claude in the conversation
+- The request "show the chat" opens the whole conversation with jazari; it replaces the Help window (`?`)
+- Every key works on a laptop keyboard without PgUp, PgDn, Home, End, Delete or F keys: `J`/`K` scroll boxes, `g`/`G` jump to the top or the bottom, `shift+↑↓` scrolls while you type, and `ctrl+a`, `ctrl+e` and `ctrl+d` edit a text box
+- Every box that scrolls shows a scrollbar on its right edge when its content doesn't fit
+- `jazari ask "<request>"` does what you ask in plain English, such as `jazari ask "pause the build work for 2h"`; a change asks y/N first
+- Most `jazari build` commands and some `jazari watch` commands are hidden from `--help`; they still work for one release
+- A settle button of a discussion runs only an answer, idea, task, feedback or preference, and shows "A yes runs: …"
+- Making a looser temporary setting permanent or longer, or a temporary change of more than 7 days, asks for Touch ID
+- An end time more than 6 days away shows its date
+- A session can name only itself with `--session` in `jazari handoff` and `jazari handoff close`
+- `jazari resume --account` from a session asks first, and uses only the account that jazari would pick itself
+
 ## 1.1.23 - 2026-12-07
 
 - A failed task run keeps its commits, so the next run continues from them

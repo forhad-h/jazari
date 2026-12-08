@@ -1,4 +1,5 @@
-//! The selected session's last reply on the whole screen (`o`): what it wrote when its last turn
+//! The selected session's last reply (`o`), in the session box of the list grown upward, or on the
+//! whole screen from a session's own screens: what it wrote when its last turn
 //! ended, usually its report. It scrolls, `y` copies it and `t` opens the message box, so the next
 //! step can be sent from here. The text is taken when the view opens, so a newer reply doesn't
 //! move the page while it is read.
@@ -8,7 +9,7 @@ use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Padding, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap};
+use ratatui::widgets::{Block, BorderType, Padding, Paragraph, Wrap};
 use std::cell::Cell;
 
 const ACCENT: Color = Color::Cyan;
@@ -61,6 +62,8 @@ impl ReplyView {
             KeyCode::Char('t') => return Key::Message,
             KeyCode::Down | KeyCode::Char('j') => self.scroll_by(1),
             KeyCode::Up | KeyCode::Char('k') => self.scroll_by(-1),
+            KeyCode::Char('J') => self.scroll_by(crate::keys::SCROLL_STEP),
+            KeyCode::Char('K') => self.scroll_by(-crate::keys::SCROLL_STEP),
             KeyCode::PageDown | KeyCode::Char(' ') => self.scroll_by(20),
             KeyCode::PageUp => self.scroll_by(-20),
             KeyCode::Home | KeyCode::Char('g') => self.scroll = 0,
@@ -77,7 +80,7 @@ impl ReplyView {
     pub fn keys(&self) -> Vec<(&'static str, String)> {
         let t = if self.ended { "session ended" } else { "message this session" };
         vec![
-            ("↑↓", "scroll".into()),
+            ("↑↓ J/K", "scroll".into()),
             ("g/G", "top/bottom".into()),
             ("y", "copy reply".into()),
             ("t", t.into()),
@@ -93,25 +96,35 @@ fn wrapped_rows(lines: &[Line], width: u16) -> usize {
     lines.iter().map(|l| l.width().div_ceil(room).max(1)).sum()
 }
 
-pub fn draw(f: &mut Frame, area: Rect, v: &ReplyView) {
+/// Draws the reply in `area`, a bordered box: the whole body of a screen, or the session box of
+/// the list grown upward. `why` is an optional block of lines above the reply, such as a note on
+/// why the session stopped; it scrolls with the reply.
+pub fn draw(f: &mut Frame, area: Rect, v: &ReplyView, why: Option<Vec<Line<'static>>>) {
     let when = v.at.as_deref().and_then(crate::ui::ago).map(|a| format!("· {a} ")).unwrap_or_default();
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(Color::Indexed(240)))
         .padding(Padding::horizontal(1))
-        .title(Line::from(vec![Span::raw(" Last reply ").fg(ACCENT).bold(), Span::styled(format!("· {} {when}", v.name), Style::new().fg(MUTED))]))
-        .title_bottom(Line::from(Span::styled(" y copy · t message · esc back ", Style::new().fg(MUTED))).alignment(Alignment::Right));
+        .title(Line::from(vec![
+            Span::raw(" Last reply ").fg(ACCENT).bold(),
+            Span::styled(format!("· {} {when}", v.name), Style::new().fg(MUTED)),
+            Span::styled("· J/K scroll · ", Style::new().fg(MUTED)),
+            Span::raw("esc").bold(),
+            Span::styled(" close ", Style::new().fg(MUTED)),
+        ]))
+        .title_bottom(Line::from(Span::styled(" y copy · t message ", Style::new().fg(MUTED))).alignment(Alignment::Right));
     let inner = block.inner(area);
-    let lines = crate::ui::markdown_lines(&v.text);
+    let mut lines = why.unwrap_or_default();
+    if !lines.is_empty() {
+        lines.push(Line::default());
+    }
+    lines.extend(crate::ui::markdown_lines(&v.text));
     let rows = wrapped_rows(&lines, inner.width);
     let max = rows.saturating_sub(inner.height as usize).min(u16::MAX as usize) as u16;
     v.max_scroll.set(max);
     let scroll = v.scroll.min(max);
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((scroll, 0)).block(block), area);
-    if max > 0 {
-        let mut sb = ScrollbarState::new(max as usize + 1).position(scroll as usize);
-        f.render_stateful_widget(Scrollbar::new(ScrollbarOrientation::VerticalRight).style(Style::new().fg(MUTED)), area.inner(ratatui::layout::Margin { vertical: 1, horizontal: 0 }), &mut sb);
-    }
+    crate::ui::scrollbar(f, area, rows, scroll.into(), inner.height.into());
 }
 
 #[cfg(test)]
@@ -171,5 +184,23 @@ mod tests {
         assert_eq!(v.keys()[3], ("t", "message this session".to_string()));
         s.status = Status::Ended;
         assert_eq!(ReplyView::open(&s).unwrap().keys()[3], ("t", "session ended".to_string()));
+    }
+
+    #[test]
+    fn capital_j_and_k_scroll_three_lines_without_the_page_keys() {
+        let mut v = ReplyView::open(&session()).unwrap();
+        v.max_scroll.set(30);
+        v.on_key(KeyCode::Char('J'));
+        assert_eq!(v.scroll, 3);
+        v.on_key(KeyCode::Char('K'));
+        v.on_key(KeyCode::Char('K'));
+        assert_eq!(v.scroll, 0, "stops at the top");
+        v.on_key(KeyCode::Char('G'));
+        assert_eq!(v.scroll, 30);
+        v.on_key(KeyCode::Char('J'));
+        assert_eq!(v.scroll, 30, "stops at the bottom");
+        v.on_key(KeyCode::Char('g'));
+        assert_eq!(v.scroll, 0);
+        assert!(v.keys().iter().any(|(k, _)| k.contains("J/K")), "the footer names them");
     }
 }

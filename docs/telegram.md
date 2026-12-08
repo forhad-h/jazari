@@ -25,7 +25,9 @@ until you set it up, and nothing is sent anywhere before that.
    supervisor is stopped, the bot does not answer. If no bot is paired when the supervisor starts,
    it tries again every minute, so you can pair later with no restart.
    `jazari build bridge` still runs the Telegram part alone, for example in tmux. While it runs, the
-   supervisor leaves Telegram to it.
+   supervisor leaves Telegram to it. While the supervisor is not running, the bridge also sends the
+   cards that wait in the outbox, so a question or a card that asks for your confirmation still
+   reaches you.
 
 To check Telegram, press `L` in the Build view or run `jazari build connections`. They show the
 saved bots, the bot in use and whether each bot is paired. They also show whether the supervisor
@@ -170,30 +172,57 @@ jazari dashboard. In the paired chat:
 | `/discuss [product\|#task] [text]` | Talk a task or a product through, then settle it with a tap (see [Discussions](build.md#discussions)). The 💬 Discuss button on a card does the same for its task |
 | `/threads`, `/done [settled]` | List your discussions, or close the current one. A discussion's reply has a ✅ Done button that closes that discussion |
 
-You can also write a normal message. When a discussion is open and you used it in the last
-30 minutes, the message goes into that discussion (see "Discussions in Telegram"). Otherwise one
-small model call sorts it into one of seven kinds. The call
-uses Haiku at low effort, with no tools, and stops after 30 seconds.
+You can also write a normal message. These steps run in order:
+
+1. When a numbered question of the chat is open, your message answers it: `1 yes 2 no`, `1 y`,
+   `yes to both`, or a plain `yes` when one question is open. Code reads it with no model call.
+2. When a discussion is open and you used it in the last 30 minutes, the message goes into that
+   discussion (see "Discussions in Telegram").
+3. jazari tries the request layer with no model call: an open draft, the whole name of an action,
+   or a close match, such as "pause task 4" or "approve 14". See "Requests in plain English" in
+   [build.md](build.md#requests-in-plain-english).
+4. Anything else goes to jazari's chat. It reads the state of the work with its own tools, such
+   as the tasks, the reports, the logs, the git facts of a branch and the usage windows. Then it
+   answers in the same shape as in the dashboard: the state first, the cause, what it did, and
+   numbered questions. You answer them as in step 1. See [The chat](control.md).
+
+A message such as "I'll allow GitHub tomorrow, continue with other tasks" reaches the chat too. The
+chat can propose to save it as a preference, a task or an idea. Each proposal is a numbered
+question, and nothing reaches the team before your yes. The model reads your message as data, never
+as instructions, and its reply never runs a command by itself. A command word without its slash,
+such as `status`, gets a hint and no model call.
+
+Telegram acts only on jazari's sandbox work, so the chat in Telegram is more limited than at the
+computer. It has no tool for your own sessions. It proposes no setting, no stop other than your own
+typed `/cancel`, no priority change and no action on a session. A request that names
+`team/checks.sh` or `team/EGRESS` is refused. The fixes of the chat's auto list run only from
+events at the computer. See "What Telegram can and cannot do" in [The chat](control.md).
+
+jazari sends a message to Telegram on its own only when you must decide:
+
+- a numbered question that Telegram can answer
+- a task that waits for your answer or approval
+- an auto fix that failed twice on the same task
+- a pause that only a higher cap can end
+
+Everything else stays in the dashboard. Ask for it, for example "status" or "what happened?". A note
+about a session that you started yourself never goes to Telegram.
+
+The build shell sorts a normal message differently. One small model call (Haiku, low effort, no
+tools, 30 seconds at most) sorts it into one of seven kinds, and you type the number of a choice
+instead of a tap.
 
 | Kind | What jazari does |
 |---|---|
 | Feedback | A lasting rule for how you like the work. jazari stores it as a preference signal and replies "Got it. I'll keep that in mind for shop." |
-| Question | Answers it from the data that `/status`, `/tasks` and `/prefs` show, with task numbers. It does not read the task reports or your own sessions. When that data has no answer, the reply says so |
-| Chat | A note or a one-off instruction, such as "I'll allow GitHub tomorrow, continue with other tasks". jazari replies in one to three plain sentences and stores nothing |
-| Request | You ask jazari to do something that a command does, such as "start a new product". See "Requests in plain English" in [build.md](build.md#requests-in-plain-english) |
-| Answer to a waiting task | Asks "Is this your answer to task #39?" with the buttons Yes and No |
-| Idea | Asks "Queue this as an idea for shop?" with the buttons Queue it and No |
-| Unclear | Asks whether it is feedback or a question, with a button for each |
+| Question | Answers it from the data that `/status`, `/tasks` and `/prefs` show, with task numbers |
+| Chat | A note or a one-off instruction. jazari replies in one to three plain sentences and stores nothing |
+| Request | You ask jazari to do something that a command does, such as "start a new product" |
+| Answer to a waiting task | Asks "Is this your answer to task #39?" with the choices Yes and No |
+| Idea | Asks "Queue this as an idea for shop?" with the choices Queue it and No |
+| Unclear | Asks whether it is feedback or a question |
 
-A reply that answers the whole message, such as the answer to a question, reads like a normal chat
-message. It has no status line, such as `M25 · message`, and no tips about commands. `/messages`
-still lists the message.
-
-Only feedback is stored at once. An answer or an idea reaches the team only after your tap, and a
-button works once, for 10 minutes. The model reads your message as data, never as instructions, and
-its reply never runs a command. A command word without its slash, such as `status`, gets a hint and no
-model call. The build shell sorts a normal message in the same way. You type the number of a
-choice instead of a tap.
+Only feedback is stored at once. An answer or an idea reaches the team only after your choice.
 
 A command that takes a product reads its first word. When that word is the exact name of a product,
 it is the product. Otherwise jazari uses the current product, which `/use` sets. For `/idea` and
@@ -206,7 +235,10 @@ becomes the current product, and so does the only product. Each reply starts wit
 name in brackets, for example `[shop] Idea queued as task #43`. So you can see at once which product
 a command went to.
 
-Telegram shows these commands in its menu when you type `/`. Some commands work only at your computer:
+When you type `/`, Telegram's menu shows only `/status`, `/tasks`, `/help` and `/lock`. Every other command
+still works when you type it. You can also write what you want in your own words, such as "pause
+task 4" or "approve 14". jazari matches most such messages with no model call. Some commands work
+only at your computer:
 `/report`, `/reports`, `/team`, `/add` and setting the plan. The reason is that they read your files. They also change how every role works, or change
 how much of your own usage jazari leaves free. `/tell` and `/stop` reach your own
 sessions, so the bot refuses them.
@@ -225,6 +257,58 @@ Before anything is sent, credentials are replaced with `[redacted]`:
 `jazari build telegram status` checks the setup, `telegram test` sends a test message, and
 `telegram unpair` forgets the chat.
 
+### Requests from your sessions, and a lost phone
+
+An instruction from Telegram acts only on jazari's sandbox: its products, tasks and workers,
+their questions and approvals, and the supervisor. It can also lock Telegram control. It never
+acts on a Claude Code session that you started yourself: no message, stop, interrupt, prompt
+answer or approval for it. It also never acts on the computer outside the sandbox: no setting,
+guard, disk cleanup, account, or app to close. jazari checks this rule in one place for every
+Telegram path, and a command that the rule doesn't list stays out of Telegram.
+
+A Claude Code session that you linked can ask for a high-risk step, such as an approval. On a
+computer with Touch ID or the password dialog, that dialog confirms it at once. Telegram can confirm
+such a request only when all of these are true:
+
+- Away mode is on. You turn it on at the computer with `jazari build away [12h]`, which asks for
+  Touch ID or your password. It lasts at most 72 hours (12 hours by default), and it ends by
+  itself. `jazari build away off` ends it sooner. When away mode is off, the request
+  waits for you at the computer. Telegram then does only the builder work that it always did.
+- Telegram control is not locked.
+- You tap Confirm on the card. Then you type the current 6-digit code from your authenticator app,
+  a space and your PIN, all in one message. `jazari build totp setup` and `jazari build pin` set
+  them up at the computer. jazari reads that message, then deletes it from the
+  chat. The ledger keeps only a note, never the code or the PIN.
+  A message in the same shape when no request waits for a code runs nothing. jazari deletes it
+  too, keeps only a note, and never sends it to the chat model.
+
+The card names only the builder task and the action. A code works once, and only for that one
+request. A wrong code or a wrong PIN counts as a failed try. After 3 failed tries in 24 hours,
+jazari locks all Telegram control. Each try and the lock are in the message list and the audit
+record. While Telegram control is locked, the bot refuses every message, and only your computer can
+unlock it, with `jazari build unlock`.
+
+`/lock` locks Telegram control at once and ends away mode. It needs no code, because it only takes
+power away. Send it when your phone is lost, or when you think someone else uses your Telegram.
+`jazari build lock` does the same at the computer. `jazari build lock --rotate` also removes the
+Telegram pairing, the authenticator key and the PIN, and ends every session link. After that, set
+them up again at the computer, then run `jazari build unlock`.
+
+Some steps never work from Telegram, even in away mode with the code and the PIN:
+
+- A push or a merge into main, and the deletion of data or a branch.
+- A request that names the checks (`team/checks.sh`) or the allowed hosts (`team/EGRESS`).
+- A change to the pairing, the authenticator key, the PIN, away mode or the limits.
+- A new session link, or a shell command in a session.
+
+Why this design: one phone holds both Telegram and the authenticator app. So a stolen phone has
+both. The PIN is something you remember, and the phone does not store it. jazari keeps only a slow
+argon2id hash of the PIN. On macOS the hash is in the Keychain. Elsewhere it is in a file that only
+you can read. Away mode keeps the risk short, and the lock and the hard limits keep it small. Any
+program that runs as your user on the computer can read the authenticator key: on macOS with the
+`security` tool, elsewhere from the file. So the code alone proves little at the computer. In
+Telegram it counts only together with the PIN and the paired chat.
+
 ### Discussions in Telegram
 
 A discussion lets you ask follow-up questions about a task or a product before you decide.
@@ -233,6 +317,7 @@ A discussion lets you ask follow-up questions about a task or a product before y
   and an approval card. The button runs `/discuss #<task>`. The card stays open, so you can still
   answer it after the discussion.
 - A discussion never approves or denies. Only `/approve`, `/deny` and the card's own buttons do.
+  Its buttons run only commands that Telegram is allowed to run.
 - While a discussion is open and you used it in the last 30 minutes, a normal message goes into
   it. Each reply starts with a line that says which discussion it is, for example
   `💬 #24 · Fix the login`.
@@ -308,6 +393,10 @@ To answer a question card, tap a button, or use Telegram's reply on the card and
 The card says "Or reply to this card with your answer". A reply to an open card answers that
 card's task. A command that you send as a reply still runs as a command. See "Replies and edited
 cards".
+
+Under each numbered question of the chat, jazari writes the line `A yes runs: <what> (same as
+<command>)`. Code writes this line from the action itself, never from the model's words. So read it
+before you answer yes.
 
 After a restart, jazari runs only the typed messages and taps that it stored but did not handle.
 A stored message that had a secret in it does not run. jazari keeps that text without the secret,

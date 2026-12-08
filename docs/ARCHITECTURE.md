@@ -99,6 +99,49 @@ The gates run in this order (the header of `jazari/supervisor.rs`):
 A failed gate sends a fix task back. The founder decides after `MAX_ROUNDS` (3) rounds. The
 queue, runs and judgments are in SQLite, in `~/.jazari/build/jazari.db` (`jazari/store.rs`).
 
+## The chat and the request layer
+
+Text that you type goes through the request layer (`src/request/`) and, when needed, the chat
+engine (`src/control/`). Both serve the dashboard's input field, the Build chat, Telegram and
+`jazari ask`.
+
+```
+text  ->  matcher  ->  found: draft, gate, run
+(request/matcher.rs)   |
+                       v  not found, or a question
+                  engine (control/mod.rs): rounds of tool calls
+                       |
+                       v  proposals, as data
+                  gate (request/gate.rs, instruct.rs)  ->  registry action runs
+```
+
+1. **Matcher.** `request::quick` tries code only: a slash command, the name of an action, the
+   details in the text (`request/matcher.rs`), and the answer to an open draft
+   (`request/draft.rs`). This step makes no model call.
+2. **Engine.** Text that the matcher cannot place, and every question, goes to `control::ask`.
+   The engine makes one `claude -p` call for each round, with no tools of Claude Code
+   (`control/brain.rs`). The model answers with JSON: tool calls or the final answer. jazari runs each
+   tool call as Rust code (`control/tools.rs`, `control/sessions.rs`) and adds the result to the next round as
+   marked, untrusted data. `control/snapshot.rs` writes the state that opens each question.
+   `control/shape.rs` renders the answer, so the model cannot change its shape.
+3. **Gate.** A proposal never runs inside the engine. It becomes an ask that waits for your yes.
+   The gate (`request/gate.rs`, and `instruct.rs` for sessions) decides what the action needs: a tap,
+   Touch ID, the authenticator code, or nothing for the small auto list. A proposal from the model
+   is never "sure", and the gate can raise a tier but never lower it. Only the gate makes the ticket
+   that a change needs.
+4. **Registry.** `request/registry.rs` holds the actions. An action that passes the gate runs
+   through its registry row, the same way as the typed command.
+
+Around the engine:
+
+- `control/memory.rs` keeps the chat's thread, the numbered asks and the standing rules in the
+  build database, and reads your answer to the asks with no model call.
+- `control/auto.rs` runs the auto list, and `control/diagnose.rs` starts a diagnosis of a stuck
+  task. `control/notes.rs` turns build events into notes (`pushes` decides what Telegram gets).
+- `control/eval.rs` scores the chat in fake worlds (`jazari build evals --chat`).
+
+The user view of all this is [The chat](control.md).
+
 ## Where each feature lives
 
 Every file in `src/` is named once in these tables.
@@ -111,6 +154,8 @@ Every file in `src/` is named once in these tables.
 | `install.rs` | Adds and removes hooks in `~/.claude/settings.json` |
 | `update.rs` | Self-update from GitHub releases |
 | `settings.rs`, `settings_view.rs` | Settings file and the settings view (`,`) |
+| `keys.rs` | The keys of each dashboard view, one table per view; the footer and the key list read it |
+| `account.rs` | Which Claude account is signed in |
 
 ### Hooks and status
 
@@ -130,6 +175,9 @@ Every file in `src/` is named once in these tables.
 |---|---|
 | `store.rs` | The usage database |
 | `usage.rs` | Usage view and background sync |
+| `usage_guard.rs`, `after_reset.rs` | The usage limit guard, and what happens to a stopped session after the reset |
+| `why.rs` | Why a session or a task stopped: the reason, where the work stands and how to go on |
+| `carry.rs` | `jazari watch carry`: copy a session after a switch of Claude account |
 | `report.rs` | `watch report` and `watch sql` |
 | `portable.rs` | Export and import |
 | `context.rs` | `watch context`: how full a session's context is |
@@ -140,22 +188,44 @@ Every file in `src/` is named once in these tables.
 | Files | What they do |
 |---|---|
 | `app.rs` | Dashboard state and the `tick()` loop |
+| `app/requests.rs` | The input field's keys, requests from the dashboard, and the actions that only a window runs |
+| `input_bar.rs` | The input field at the bottom of every window, its two focus states, and the reply strip |
+| `help_view.rs`, `help_ui.rs`, `help_chat.rs` | The conversation with jazari (the request "show the chat"), and answers from jazari's docs |
+| `help_eval.rs` | Checks of the answers from the docs, for developers |
+| `chat_view.rs`, `chat_ui.rs` | The Build view's chat: one discussion as a transcript, and its drawing |
+| `session_view.rs` | A session's screen (enter on a session): its conversation, what waits, and where typed text goes |
 | `app/workers.rs` | The workers of `jazari build supervisor` as dashboard rows |
 | `ui.rs` | Draws the screens, and holds the footer key hints |
 | `term.rs`, `terminal.rs` | Keeps complex text aligned, and opens a new terminal |
 | `watch.rs` | `jazari guard`: the background disk watcher |
-| `reply_view.rs` | The last reply of a session (`o`) |
+| `reply_view.rs` | The last reply of a session (`ctrl+o`) |
 | `pin.rs` | A window that lists sessions and stays on top |
 | `clipboard.rs` | Copy text to the clipboard |
+
+### Requests in plain English and the chat
+
+| Files | What they do |
+|---|---|
+| `request/mod.rs` | The request layer: one request from the dashboard, `jazari ask`, the build shell or Telegram, to a question, a confirmation or a run |
+| `request/registry.rs` | The action table: phrases, details, risk and the input paths of each action; the build rows come from the build command table |
+| `request/matcher.rs`, `request/draft.rs` | The fast matcher (code only), and the questions for each missing detail |
+| `request/model.rs` | The model step when the matcher finds nothing, and the phrases that the founder confirmed |
+| `request/gate.rs` | The rules for each input path, and the gate that every change passes; only it makes the ticket that a change needs |
+| `request/settings.rs` | The settings that a request can change, their temporary values and the Touch ID rule for a looser change |
+| `request/cli.rs`, `request/paths.rs` | `jazari ask` and the dashboard's place for requests; Telegram and the build shell |
+| `control/mod.rs`, `control/brain.rs`, `control/shape.rs` | The chat engine, the model call of one round, and the answer shape |
+| `control/tools.rs`, `control/snapshot.rs`, `control/sessions.rs` | The read tools, the state at the start of each question, and the tools and cards for your sessions |
+| `control/memory.rs`, `control/auto.rs`, `control/diagnose.rs`, `control/notes.rs`, `control/eval.rs` | The thread, asks and rules; the auto list; the diagnosis of a stuck task; notes; the chat's own check |
 
 ### Talk to sessions
 
 | Files | What they do |
 |---|---|
 | `channel.rs` | Messages to and from running sessions |
-| `answer.rs`, `answer_view.rs` | Answer a prompt or question (`r`) |
+| `answer.rs`, `answer_view.rs` | Answer a prompt or question (`r`, or a short answer on the session's screen) |
 | `attach.rs` | Images attached to a message |
 | `act.rs` | The gate that every outside action passes |
+| `instruct.rs`, `totp.rs` | The gate for instructions from your sessions, its tiers and proofs, and authenticator codes |
 | `peer.rs`, `presence.rs` | Who is on a local socket, and whether the user is present |
 | `alerts.rs` | Sounds and desktop notifications |
 
@@ -192,7 +262,7 @@ Every file in `src/` is named once in these tables.
 
 | Files | What they do |
 |---|---|
-| `build_view.rs`, `build_ui.rs` | The Build view (`B`) and its drawing |
+| `build_view.rs`, `build_ui.rs` | The Build view (the request `build`) and its drawing |
 | `jazari/mod.rs` | Module list and the build command table |
 | `jazari/supervisor.rs` | Runs tasks and the gates |
 | `jazari/ci.rs` | CI on GitHub: pushes a task branch, reads its runs, deletes it after the merge |
@@ -201,6 +271,11 @@ Every file in `src/` is named once in these tables.
 | `jazari/git.rs`, `jazari/manifest.rs`, `jazari/report.rs` | Git on the host, the manifest, task reports |
 | `jazari/limits.rs`, `jazari/cadence.rs`, `jazari/routine.rs` | Usage windows, autonomous mode, and answers to worker questions |
 | `jazari/personas.rs`, `jazari/profile.rs`, `jazari/evals.rs`, `jazari/retro.rs` | Roles, the founder profile, regression checks, the team retro |
+| `jazari/branch.rs`, `jazari/dupes.rs`, `jazari/feed.rs` | A task branch compared with main and updated from main, duplicate tasks, and the build events |
+| `jazari/desk.rs`, `jazari/schedule.rs`, `jazari/model_choice.rs` | Desk hours, which task runs next under the token caps, and the model and effort of a task |
+| `jazari/asks.rs`, `jazari/discuss.rs`, `jazari/intent.rs` | A question to you, discussions, and plain-English requests in the form of build commands |
+| `jazari/session_cli.rs` | The build commands for instructions from sessions, and for Telegram control |
+| `jazari/connections.rs`, `jazari/accounts.rs` | What the build work connects to, and the saved Claude tokens and Telegram bots |
 | `jazari/commands.rs`, `jazari/shell.rs`, `jazari/spinner.rs`, `jazari/classify.rs`, `jazari/llm.rs` | Shared commands, the build shell, its status line, message sorting and small model calls |
 | `jazari/telegram.rs`, `jazari/bridge.rs`, `jazari/card.rs`, `jazari/service.rs`, `jazari/secrets.rs`, `jazari/audit.rs` | Telegram API, the bridge, message shape, background services, secrets, the audit log |
 

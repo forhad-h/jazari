@@ -8,6 +8,7 @@ use super::discuss;
 use super::ledger::{self, Incoming};
 use super::store::{ChatLink, Store, clock};
 use super::telegram::{Bot, Form, Transport};
+use crate::control::notes;
 use crate::focus::{Request, Tap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -27,6 +28,14 @@ pub trait Ops: commands::Ops {
     fn save_focus(&self, r: &Request);
     /// Acts on a tap on the request's card; true when the request changed.
     fn focus_tap(&self, r: &mut Request, code: &str, tap: Tap) -> bool;
+    /// The authenticator secret, for a code that confirms a request from a session.
+    fn totp_secret(&self) -> Option<Vec<u8>>;
+    /// The record of the founder's PIN, which a confirmation from Telegram also needs.
+    fn pin_record(&self) -> Option<String>;
+    /// Whether the process `pid` still runs and started at `started`.
+    fn alive(&self, pid: u32, started: u64) -> bool;
+    /// The chat engine's answer to a plain message from Telegram.
+    fn engine(&self, question: &str, place: &crate::request::Place) -> anyhow::Result<crate::control::Answer>;
 }
 
 impl Ops for Machine {
@@ -42,6 +51,23 @@ impl Ops for Machine {
 
     fn focus_tap(&self, r: &mut Request, code: &str, tap: Tap) -> bool {
         r.tap(code, tap, &mut crate::focus::Machine)
+    }
+
+    fn totp_secret(&self) -> Option<Vec<u8>> {
+        crate::totp::load()
+    }
+
+    fn pin_record(&self) -> Option<String> {
+        crate::totp::load_pin()
+    }
+
+    fn alive(&self, pid: u32, started: u64) -> bool {
+        crate::instruct::alive(pid, started)
+    }
+
+    fn engine(&self, question: &str, place: &crate::request::Place) -> anyhow::Result<crate::control::Answer> {
+        let live = crate::control::Live::open_here()?;
+        Ok(crate::control::answer(question, &crate::request::From::Telegram, place, &live))
     }
 }
 
@@ -215,6 +241,11 @@ pub fn serve_once<T: Transport>(bot: &Bot<T>, chat: i64, offset: Option<i64>, op
         }
         let now = crate::now();
         let tapped = u.form == Form::Tap;
+        // A code and a PIN for a request from a session: the ledger keeps a note, never them. A
+        // text in the same shape outside the code window is not kept either, because it can hold
+        // the PIN, which the phone must never store.
+        let secret = (!tapped).then(|| code_and_pin(&u.text)).flatten();
+        let code = secret.clone().filter(|_| u.form == Form::Typed && code_wait(store, now).is_some());
         // A message that is never acted on is stored as ignored, in the same step as it is
         // stored, so a restart can't run it as a command.
         let (form, refusal) = match u.form {
@@ -231,7 +262,7 @@ pub fn serve_once<T: Transport>(bot: &Bot<T>, chat: i64, offset: Option<i64>, op
             chat_message_id: if tapped { None } else { u.message_id },
             form,
             reply_to: u.reply_to,
-            text: &u.raw,
+            text: if secret.is_some() { "(an authenticator code and a PIN)" } else { &u.raw },
             tapped,
             card: None,
             refusal: refusal.as_ref().map(|(kind, why)| (*kind, why.as_str())),
@@ -247,7 +278,53 @@ pub fn serve_once<T: Transport>(bot: &Bot<T>, chat: i64, offset: Option<i64>, op
             acknowledge(bot, chat, store, id, u.message_id, "", &[], None)?;
             continue;
         }
+        if let Some((code, pin)) = &code {
+            // The PIN must not stay in the chat: the message goes as soon as it is read.
+            if let Some(own) = u.message_id {
+                let _ = bot.transport.call("deleteMessage", &[("chat_id", chat.to_string()), ("message_id", own.to_string())], 0);
+            }
+            request_code(bot, chat, store, ops, id, code, pin, now)?;
+            continue;
+        }
+        if secret.is_some() {
+            if let Some(own) = u.message_id {
+                let _ = bot.transport.call("deleteMessage", &[("chat_id", chat.to_string()), ("message_id", own.to_string())], 0);
+            }
+            ledger::understood(store, id, "other", None, None, now)?;
+            ledger::ignored(store, id, NO_CODE_WAIT, now)?;
+            acknowledge(bot, chat, store, id, None, NO_CODE_WAIT, &[], None)?;
+            continue;
+        }
+        // The panic lock works always, and with no code: it only takes power away.
+        if !tapped && is_lock(&u.text) {
+            let fresh = crate::instruct::lock(store, "telegram", "/lock from Telegram", now)?;
+            store.delete(CODE_FOR)?;
+            ledger::understood(store, id, "command", None, None, now)?;
+            ledger::result(store, id, "changed", if fresh { "Telegram control locked" } else { "Telegram control was locked already" }, now)?;
+            acknowledge(bot, chat, store, id, u.message_id, &format!("Locked. Away mode is off, and Telegram refuses every instruction now. {}", crate::instruct::LOCKED.trim_start_matches("Telegram control is locked. ")), &[], None)?;
+            continue;
+        }
+        // While Telegram control is locked, every other message and tap does nothing.
+        if crate::instruct::phone(store, now)?.locked.is_some() {
+            if let Some(cb) = &u.callback {
+                bot.answer_button_saying(cb, crate::instruct::LOCKED);
+            }
+            ledger::understood(store, id, "other", None, None, now)?;
+            ledger::ignored(store, id, crate::instruct::LOCKED, now)?;
+            acknowledge(bot, chat, store, id, u.message_id, "", &[], None)?;
+            continue;
+        }
         if let Some(cb) = &u.callback {
+            // A tap on the card about closing apps. Closing an app acts on the computer outside
+            // the sandbox, so Telegram may not do it (`instruct::telegram_may`).
+            if crate::focus::parse_tap(&u.text).is_some()
+                && let Err(why) = crate::instruct::telegram_may(CLOSE_APPS)
+            {
+                bot.answer_button_saying(cb, &why);
+                ledger::understood(store, id, "command", None, None, now)?;
+                ledger::ignored(store, id, &why, now)?;
+                continue;
+            }
             // A tap on the card that asks to close apps: the card itself shows the result.
             if let Some((code, tap)) = crate::focus::parse_tap(&u.text) {
                 bot.answer_button(cb);
@@ -294,6 +371,12 @@ pub fn serve_once<T: Transport>(bot: &Bot<T>, chat: i64, offset: Option<i64>, op
 fn act_on<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, ops: &dyn Ops, id: i64, text: &str, tapped: bool, target: Option<i64>, reply_to: Option<i64>) -> anyhow::Result<()> {
     let now = crate::now();
     let mut text = text.to_string();
+    // A message left from before a restart: the lock holds for it too.
+    if crate::instruct::phone(store, now)?.locked.is_some() {
+        ledger::understood(store, id, "other", None, None, now)?;
+        ledger::ignored(store, id, crate::instruct::LOCKED, now)?;
+        return acknowledge(bot, chat, store, id, target, "", &[], None);
+    }
     if tapped && crate::focus::parse_tap(&text).is_some() {
         // Only a restart brings a tap on the card that asks to close apps here. It is never a
         // command, and that request has most likely ended.
@@ -304,6 +387,7 @@ fn act_on<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, ops: &dyn Ops, i
     let mut card_tap = None;
     if tapped && let Some(tap) = ledger::tap(store, &text) {
         match tap {
+            Ok(tap) if request_of(&tap.command).is_some() => return request_tap(bot, chat, store, id, &tap, target, now),
             Ok(tap) => {
                 text = tap.command.clone();
                 card_tap = Some(tap);
@@ -394,7 +478,10 @@ fn act_on<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, ops: &dyn Ops, i
         }
         let _ = bot.transport.call("sendChatAction", &[("chat_id", chat.to_string()), ("action", "typing".into())], 0);
     }
-    let mut reply = commands::reply(cmd.clone(), Surface::Telegram, ops, tapped);
+    let mut reply = match &cmd {
+        Command::Plain(said) if !tapped => talk(store, ops, said, now),
+        _ => commands::reply(cmd.clone(), Surface::Telegram, ops, tapped),
+    };
     settle(store, id, &cmd, kind, task, &reply, now)?;
     // A discussion's reply says which discussion it is, and has a button that closes it.
     let thread = match &cmd {
@@ -434,6 +521,331 @@ fn act_on<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, ops: &dyn Ops, i
         }
     }
     Ok(())
+}
+
+// ---------- the chat ----------
+
+/// The reply to a plain message. These steps run in order:
+/// 1. An answer to the chat's numbered asks, such as "1 yes 2 no". Code reads it with no model
+///    call.
+/// 2. The request layer: an open draft, a whole phrase or the fuzzy match, with no model call.
+/// 3. The chat engine. Its asks wait for the founder's answer as numbered asks.
+fn talk(store: &Store, ops: &dyn Ops, text: &str, now: f64) -> commands::Reply {
+    use crate::control::memory;
+    match memory::decide(store, text, &crate::request::From::Telegram, now) {
+        Ok(memory::Answered::Not) => {}
+        Ok(memory::Answered::Say(s)) => return s.into(),
+        Ok(memory::Answered::Decided(d)) => return decided(ops, &d),
+        Err(e) => return Err::<String, String>(format!("Couldn't read your answer: {e}")).into(),
+    }
+    if let Some(r) = crate::request::paths::plain(text, Surface::Telegram, ops) {
+        return r;
+    }
+    if let Some(hint) = super::classify::bare_command(text) {
+        return hint.into();
+    }
+    if let Err(why) = crate::instruct::telegram_may("ask") {
+        return Err::<String, String>(why).into();
+    }
+    let place = crate::request::Place { product: ops.context().current, ..Default::default() };
+    let mut answer = match ops.engine(text, &place) {
+        Ok(a) => a,
+        Err(e) => return Err::<String, String>(format!("Couldn't: {e}")).into(),
+    };
+    if let Err(e) = hold_asks(store, ops, &mut answer, now) {
+        return Err::<String, String>(format!("Couldn't keep the questions for your answer: {e}")).into();
+    }
+    let body = answer.render();
+    for (who, said) in [(memory::Who::Founder, text), (memory::Who::Jazari, body.as_str())] {
+        if let Err(e) = memory::add_turn(store, who, said, now) {
+            eprintln!("[jazari] couldn't keep the chat's turn: {e}");
+        }
+    }
+    body.into()
+}
+
+/// Holds the action of each ask of the engine's answer, and opens the asks as numbered asks. The
+/// gate rules on each one as a model proposal (`request::hold_model`), which keeps only the
+/// action's own details. An ask whose action the request layer refuses, or which misses a detail,
+/// is left out.
+fn hold_asks(store: &Store, ops: &dyn Ops, answer: &mut crate::control::Answer, now: f64) -> anyhow::Result<()> {
+    use crate::request;
+    let remote = request::paths::Remote::new(ops, request::From::Telegram);
+    let mut kept = Vec::new();
+    let mut held = Vec::new();
+    for mut ask in std::mem::take(&mut answer.asks) {
+        let action = ask.propose.action.clone();
+        match request::hold_model(&action, &ask.propose.args, &request::From::Telegram, false, &remote) {
+            Ok((key, args)) => {
+                held.push(crate::control::memory::NewAsk { question: ask.question.clone(), action, args: args.clone(), held: Some(key) });
+                ask.propose.args = args;
+                kept.push(ask);
+            }
+            Err(why) => answer.dropped.push(format!("{action}: {why}")),
+        }
+    }
+    answer.asks = kept;
+    crate::control::memory::open(store, &held, now)?;
+    Ok(())
+}
+
+/// Runs or declines the held action of each answered ask, and says what came of each one.
+fn decided(ops: &dyn Ops, decisions: &[crate::control::memory::Decision]) -> commands::Reply {
+    let mut lines = Vec::new();
+    let mut failed = 0;
+    for d in decisions {
+        let r: commands::Reply = match (&d.ask.held, d.yes) {
+            (Some(key), true) => match ops.take(key) {
+                Ok(Some(h)) => crate::request::paths::confirmed(&h.text, Surface::Telegram, ops, None),
+                _ => "That choice is too old or was already used. Ask again.".to_string().into(),
+            },
+            (Some(key), false) => {
+                let _ = ops.take(key);
+                "OK. Nothing was done.".to_string().into()
+            }
+            // A yes to a standing rule added it already.
+            (None, true) if d.ask.action == crate::control::memory::RULE_ADD => "Done.".to_string().into(),
+            // A diagnosis opens its asks with nothing held: the yes holds the action now.
+            (None, true) => {
+                let remote = crate::request::paths::Remote::new(ops, crate::request::From::Telegram);
+                match crate::control::diagnose::hold_at_yes(&d.ask, &crate::request::From::Telegram, &remote) {
+                    Ok(key) => match ops.take(&key) {
+                        Ok(Some(h)) => crate::request::paths::confirmed(&h.text, Surface::Telegram, ops, None),
+                        _ => "That choice is too old or was already used. Ask again.".to_string().into(),
+                    },
+                    Err(why) => Err::<String, String>(why).into(),
+                }
+            }
+            (None, false) => "OK. Nothing was done.".to_string().into(),
+        };
+        failed += usize::from(r.failed);
+        lines.push(format!("{}. {}", d.ask.number, r.text.trim()));
+    }
+    commands::Reply { text: lines.join("\n"), buttons: Vec::new(), failed: !decisions.is_empty() && failed == decisions.len() }
+}
+
+// ---------- notes ----------
+
+/// The store key of the last build event that the bridge read for notes.
+const NOTES_AFTER: &str = "telegram:notes-after";
+
+/// Sends the notes that need the founder's decision ([`notes::pushes`]). The bridge reads the
+/// build events from where it stopped. At its first start, it starts at the newest event, so old
+/// events send nothing.
+fn push_notes<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, notes: &mut Option<notes::Notes>, now: f64) -> anyhow::Result<usize> {
+    let n = match notes {
+        Some(n) => n,
+        None => {
+            let after = match store.get(NOTES_AFTER)?.and_then(|s| s.parse().ok()) {
+                Some(id) => id,
+                None => super::feed::last_id(store)?,
+            };
+            notes.insert(notes::Notes::after(after))
+        }
+    };
+    let (events, waits) = notes::read(store, n.read())?;
+    n.take(&events, &|t| waits.contains(&t));
+    let mut sent = 0;
+    for note in n.ready(now) {
+        // A task that waits for the founder reaches Telegram as its card from the outbox.
+        if !notes::pushes(&note) || note.kind == notes::Kind::Waits {
+            continue;
+        }
+        match bot.send(chat, &note.text()) { // push: a note that the founder must decide on (notes::pushes)
+            Ok(()) => sent += 1,
+            Err(e) => eprintln!("[jazari] couldn't send a note: {e}"),
+        }
+    }
+    store.put(NOTES_AFTER, &n.safe_after().to_string())?;
+    Ok(sent)
+}
+
+// ---------- confirming a request from a session ----------
+
+/// The store key of the request that the next typed code confirms: after a tap on Confirm on a
+/// request's card.
+const CODE_FOR: &str = "telegram:code-for";
+/// How long the chat waits for the code after the tap: 5 minutes, or less when the request
+/// expires sooner.
+const CODE_WAIT_SECS: f64 = 300.0;
+/// The request that a typed code confirms now: (message, card, until).
+/// The reply to a code and a PIN that no request waits for.
+const NO_CODE_WAIT: &str = "No request waits for a code now, so nothing ran. I deleted your message, because it can hold your PIN. Tap Confirm on the request's card first, then send the code and the PIN.";
+
+fn code_wait(store: &Store, now: f64) -> Option<(i64, i64, f64)> {
+    let v: serde_json::Value = serde_json::from_str(&store.get(CODE_FOR).ok()??).ok()?;
+    let wait = (v["message"].as_i64()?, v["card"].as_i64()?, v["until"].as_f64()?);
+    (wait.2 > now).then_some(wait)
+}
+
+fn save_code_wait(store: &Store, message: i64, card: i64, until: f64) -> anyhow::Result<()> {
+    store.put(CODE_FOR, &serde_json::json!({ "message": message, "card": card, "until": until }).to_string())
+}
+
+/// The authenticator code and the PIN of one typed reply: the code's 6 digits first, then the
+/// PIN after a space. None when the text doesn't start with 6 digits.
+fn code_and_pin(text: &str) -> Option<(String, String)> {
+    let text = text.trim();
+    let (code, pin) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    (code.len() == crate::totp::DIGITS as usize && code.bytes().all(|b| b.is_ascii_digit())).then(|| (code.to_string(), pin.trim().to_string()))
+}
+
+/// Whether a typed text is the panic lock, `/lock`.
+fn is_lock(text: &str) -> bool {
+    let first = text.split_whitespace().next().unwrap_or("");
+    first == "/lock" || first.starts_with("/lock@")
+}
+
+/// The request that a confirm card's button names: (confirm, message).
+fn request_of(command: &str) -> Option<(bool, i64)> {
+    let (name, id) = command.split_once(' ')?;
+    let confirm = match name {
+        super::card::CONFIRM_REQUEST => true,
+        super::card::REFUSE_REQUEST => false,
+        _ => return None,
+    };
+    Some((confirm, id.trim().parse().ok()?))
+}
+
+/// Closes a confirm card with a note that says what came of it.
+fn close_confirm_card(store: &Store, card: i64, note: &str) -> anyhow::Result<()> {
+    store.conn().execute("UPDATE cards SET open = 0, note = ?2 WHERE id = ?1", rusqlite::params![card, note])?;
+    Ok(())
+}
+
+/// A tap on a confirm card: Confirm makes the chat wait for the code, which alone confirms the
+/// request; Refuse ends the request at once, because a refusal only stops something.
+fn request_tap<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, id: i64, tap: &ledger::Tap, target: Option<i64>, now: f64) -> anyhow::Result<()> {
+    let (confirm, request) = request_of(&tap.command).expect("a confirm card's button");
+    ledger::understood(store, id, "command", None, None, now)?;
+    let waiting = ledger::message(store, request)?.filter(|m| m.channel == ledger::SESSION && m.status == "awaiting_confirm" && m.expires.is_some_and(|e| e > now));
+    let Some(m) = waiting else {
+        ledger::expire(store, now)?;
+        let why = format!("M{request} doesn't wait for a confirmation any more, so this tap did nothing.");
+        close_confirm_card(store, tap.card, &why)?;
+        ledger::ignored(store, id, &why, now)?;
+        return acknowledge(bot, chat, store, id, target, "", &[], None);
+    };
+    if confirm && let Some(why) = crate::instruct::phone_refusal(store, now)? {
+        // The request still waits, for a confirmation at the computer.
+        ledger::ignored(store, id, &why, now)?;
+        return acknowledge(bot, chat, store, id, target, "", &[], None);
+    }
+    if !confirm {
+        if let Err(why) = crate::instruct::refuse_request(store, request, now)? {
+            ledger::ignored(store, id, &why, now)?;
+            return acknowledge(bot, chat, store, id, target, "", &[], None);
+        }
+        if code_wait(store, now).is_some_and(|w| w.0 == request) {
+            store.delete(CODE_FOR)?;
+        }
+        close_confirm_card(store, tap.card, &format!("Refused (M{id}) at {}. Nothing changed.", clock(now)))?;
+        ledger::result(store, id, "changed", &format!("refused M{request}"), now)?;
+        return acknowledge(bot, chat, store, id, target, "", &[], None);
+    }
+    let until = m.expires.unwrap_or(now).min(now + CODE_WAIT_SECS);
+    save_code_wait(store, request, tap.card, until)?;
+    ledger::result(store, id, "recorded", &format!("waits for your code and PIN for M{request}"), now)?;
+    let body = format!(
+        "Type the current 6-digit code from your authenticator app, a space, and your PIN, in one message, for example `123456 your-pin`. jazari deletes that message after it reads it. It confirms only M{request}, until {}.",
+        clock(until)
+    );
+    acknowledge(bot, chat, store, id, target, &body, &[], None)
+}
+
+/// A typed code and PIN after a tap on Confirm. The right code and PIN confirm that one request,
+/// and the command that the request holds runs now, from Telegram. A wrong code or PIN counts
+/// toward the lockout (see `instruct::confirm_with_code`); until then, the founder can type both
+/// again while the wait lasts.
+#[allow(clippy::too_many_arguments)]
+fn request_code<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, ops: &dyn Ops, id: i64, code: &str, pin: &str, now: f64) -> anyhow::Result<()> {
+    ledger::understood(store, id, "command", None, None, now)?;
+    let Some((request, card, _)) = code_wait(store, now) else {
+        ledger::ignored(store, id, "no request waits for a code. Tap Confirm on its card first.", now)?;
+        return acknowledge(bot, chat, store, id, None, "", &[], None);
+    };
+    let (secret, record) = (ops.totp_secret(), ops.pin_record());
+    let c = crate::instruct::Code {
+        code,
+        pin: (!pin.is_empty()).then_some(pin),
+        via: &format!("telegram:C{card}"),
+        secret: secret.as_deref(),
+        pin_record: record.as_deref(),
+        alive: &|pid, started| ops.alive(pid, started),
+    };
+    // The founder's message is deleted, so the reply goes to the chat, not to that message.
+    let m = match crate::instruct::confirm_with_code(store, request, &c, now)? {
+        Ok(m) => m,
+        Err(why) => {
+            let gone = ledger::message(store, request)?.is_none_or(|m| m.status != "awaiting_confirm");
+            if gone || crate::instruct::phone(store, now)?.locked.is_some() {
+                store.delete(CODE_FOR)?;
+            }
+            ledger::ignored(store, id, &why, now)?;
+            return acknowledge(bot, chat, store, id, None, "", &[], None);
+        }
+    };
+    store.delete(CODE_FOR)?;
+    close_confirm_card(store, card, &format!("Confirmed from Telegram with your code and PIN (M{id}) at {}.", clock(now)))?;
+    let reply = commands::reply(commands::parse(&m.text, &ops.context()), Surface::Telegram, ops, true);
+    let first = crate::hook::truncate(reply.text.lines().next().unwrap_or_default(), 100);
+    if reply.failed {
+        ledger::failed(store, request, &first, now)?;
+    } else {
+        ledger::result(store, request, "changed", &first, now)?;
+    }
+    ledger::result(store, id, "changed", &format!("confirmed M{request}"), now)?;
+    acknowledge(bot, chat, store, id, None, &reply.text, &[], None)?;
+    if let Err(e) = ledger::sync(bot, chat, store, now) {
+        eprintln!("[jazari] couldn't update the chat: {e}");
+    }
+    Ok(())
+}
+
+/// Ends the requests from sessions that waited too long, and closes their cards.
+fn expire_requests(store: &Store, now: f64) -> anyhow::Result<()> {
+    for id in ledger::expire(store, now)? {
+        if let Some(card) = ledger::message(store, id)?.and_then(|m| m.card) {
+            close_confirm_card(store, card, &format!("Expired at {}, so nothing changed.", clock(now)))?;
+        }
+    }
+    Ok(())
+}
+
+/// Sends the cards in the outbox when the supervisor is not running, so a confirm card or a
+/// question still reaches the founder. The supervisor sends them itself while it runs. A card
+/// about a task that no longer waits for the founder is closed instead.
+fn send_outbox<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, now: f64) -> anyhow::Result<usize> {
+    ledger::close_answered(store)?;
+    let mut sent = 0;
+    for c in ledger::outbox(store, now)? {
+        if c.task.is_some() && !c.open || !notes::pushes(&notes::Note::card(c.task, now)) {
+            ledger::card_dropped(store, c.id, now)?;
+            continue;
+        }
+        let parts = super::telegram::split(&c.text, super::telegram::MAX_MESSAGE_CHARS);
+        let last = parts.len() - 1;
+        let mut result = Ok(c.chat_message_id);
+        for (i, part) in parts.iter().enumerate().skip(ledger::parts_sent(store, c.id)?) {
+            let buttons = if i == last { ledger::button_data(&c) } else { Vec::new() };
+            result = bot.send_card(chat, part, &buttons); // push: a card from the outbox, which needs the founder's decision
+            match &result {
+                Ok(message) if i < last => ledger::card_part_sent(store, c.id, i, *message)?,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        match result {
+            Ok(message) => {
+                ledger::card_sent(store, c.id, message, now)?;
+                sent += 1;
+            }
+            Err(e) => {
+                ledger::card_failed(store, c.id, &e.to_string(), now)?;
+            }
+        }
+    }
+    Ok(sent)
 }
 
 /// The discussion that `/discuss` used, from what it named.
@@ -710,7 +1122,7 @@ fn catch_up<T: Transport>(bot: &Bot<T>, chat: i64, store: &Store, ops: &dyn Ops)
 /// 10 minutes. The card is the only message: answers and results are edits of it.
 pub fn focus_round<T: Transport>(bot: &Bot<T>, chat: i64, ops: &dyn Ops, now: f64) -> anyhow::Result<()> {
     let Some(mut r) = ops.focus() else { return Ok(()) };
-    if r.message.is_none() && r.live(now) {
+    if r.message.is_none() && r.live(now) && notes::pushes(&notes::Note::new(notes::Kind::CloseApps, "memory is high", now)) {
         r.message = Some(send_card(bot, chat, &r)?); // push: memory is high, and the founder decides which apps to close
         r.bot = Some(bot.account.clone());
         ops.save_focus(&r);
@@ -721,6 +1133,22 @@ pub fn focus_round<T: Transport>(bot: &Bot<T>, chat: i64, ops: &dyn Ops, now: f6
     Ok(())
 }
 
+/// The action name of closing apps, for the rule of what Telegram may do.
+const CLOSE_APPS: &str = "focus.close";
+
+/// The card about closing apps, as Telegram shows it. Telegram may not close an app, so the card
+/// has no buttons and says where to do it.
+fn focus_card(r: &Request) -> (String, Vec<Vec<(String, String)>>) {
+    let (text, rows) = r.card();
+    if crate::instruct::telegram_may(CLOSE_APPS).is_ok() {
+        return (text, rows);
+    }
+    if rows.is_empty() {
+        return (text, rows);
+    }
+    (format!("{text}\n\nClose apps at your computer: `jazari watch focus` asks which ones."), Vec::new())
+}
+
 /// The card's buttons as Telegram's `reply_markup`.
 fn card_markup(rows: &[Vec<(String, String)>]) -> String {
     let rows: Vec<Vec<serde_json::Value>> = rows.iter().map(|row| row.iter().map(|(label, data)| serde_json::json!({ "text": label, "callback_data": data })).collect()).collect();
@@ -729,7 +1157,7 @@ fn card_markup(rows: &[Vec<(String, String)>]) -> String {
 
 /// Sends the card and returns its message id, so later edits can change it.
 fn send_card<T: Transport>(bot: &Bot<T>, chat: i64, r: &Request) -> anyhow::Result<i64> {
-    let (text, rows) = r.card();
+    let (text, rows) = focus_card(r);
     let params = [("chat_id", chat.to_string()), ("text", super::telegram::redact(&text)), ("reply_markup", card_markup(&rows))];
     let sent = bot.transport.call("sendMessage", &params, 0)?;
     sent["message_id"].as_i64().ok_or_else(|| anyhow::anyhow!("Telegram sent no message id"))
@@ -738,7 +1166,7 @@ fn send_card<T: Transport>(bot: &Bot<T>, chat: i64, r: &Request) -> anyhow::Resu
 /// Shows the request's current state on its card. A failed edit only leaves the old card.
 fn edit_card<T: Transport>(bot: &Bot<T>, chat: i64, r: &Request) {
     let Some(id) = r.message else { return };
-    let (text, rows) = r.card();
+    let (text, rows) = focus_card(r);
     let params = [("chat_id", chat.to_string()), ("message_id", id.to_string()), ("text", super::telegram::redact(&text)), ("reply_markup", card_markup(&rows))];
     if let Err(e) = bot.transport.call("editMessageText", &params, 0) {
         eprintln!("[jazari] couldn't update the card: {e}");
@@ -789,6 +1217,7 @@ pub fn run<T: Transport>(resolve: Resolve<T>, active: &dyn Fn() -> String, dir: 
     println!("Listening for commands from the paired chat. Ctrl-C stops the bridge.");
     let mut failures = 0u32;
     let mut refused: Option<String> = None;
+    let mut notes: Option<notes::Notes> = None;
     loop {
         let want = active();
         if want != bot.account && refused.as_deref() != Some(want.as_str()) {
@@ -816,6 +1245,17 @@ pub fn run<T: Transport>(resolve: Resolve<T>, active: &dyn Fn() -> String, dir: 
         offset = seen;
         if let Err(e) = focus_round(&bot, chat, &Machine::default(), crate::now()) {
             eprintln!("[jazari] {e}");
+        }
+        if let Err(e) = expire_requests(&store, crate::now()) {
+            eprintln!("[jazari] couldn't end the expired requests from sessions: {e}");
+        }
+        if !super::supervisor_running(&store, crate::now())
+            && let Err(e) = send_outbox(&bot, chat, &store, crate::now())
+        {
+            eprintln!("[jazari] couldn't send the cards in the outbox: {e}");
+        }
+        if let Err(e) = push_notes(&bot, chat, &store, &mut notes, crate::now()) {
+            eprintln!("[jazari] couldn't send the notes: {e}");
         }
         // Edits that show what came of each message and each card, also when a card's task was
         // answered in another place.
@@ -876,7 +1316,8 @@ mod tests {
         match cmd {
             Command::Help(_) | Command::HostOnly | Command::Unknown(_) | Command::Quit => Reach::Reply,
             // Refused in Telegram: they run only at the computer.
-            Command::Add { .. } | Command::Report(_) | Command::Reports(_) | Command::Team | Command::Clean { .. } => Reach::Reply,
+            Command::Add { .. } | Command::Close(_) | Command::Report(_) | Command::Reports(_) | Command::Team | Command::Clean { .. } => Reach::Reply,
+            Command::Events(_) | Command::Checks { .. } | Command::Priority { .. } => Reach::Reply,
             // Telegram can never switch Claude tokens or Telegram bots.
             Command::Account(_) => Reach::Reply,
             Command::Status
@@ -884,6 +1325,7 @@ mod tests {
             | Command::Use(_)
             | Command::Pause(_)
             | Command::Resume
+            | Command::Lock
             | Command::Idea { .. }
             | Command::New { .. }
             | Command::Task { .. }
@@ -923,6 +1365,252 @@ mod tests {
         fn focus_tap(&self, r: &mut Request, code: &str, tap: Tap) -> bool {
             r.tap(code, tap, self.machine.borrow_mut().as_mut().expect("a fake machine"))
         }
+        fn totp_secret(&self) -> Option<Vec<u8>> {
+            Some(TEST_SECRET.to_vec())
+        }
+        fn pin_record(&self) -> Option<String> {
+            static RECORD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            Some(RECORD.get_or_init(|| crate::totp::pin_record_with(TEST_PIN, (8, 1, 1)).unwrap()).clone())
+        }
+        fn alive(&self, _: u32, _: u64) -> bool {
+            true
+        }
+        fn engine(&self, question: &str, _: &crate::request::Place) -> anyhow::Result<crate::control::Answer> {
+            ENGINE.with(|e| {
+                let mut e = e.borrow_mut();
+                e.asked.push(question.to_string());
+                Ok(crate::control::Answer::from_model(&e.answer, &crate::control::proposable(&crate::request::From::Telegram)))
+            })
+        }
+    }
+
+    /// The fake chat engine of this test thread: the model's answer that it gives, and the
+    /// questions that reached it.
+    #[derive(Default)]
+    struct FakeEngine {
+        answer: serde_json::Value,
+        asked: Vec<String>,
+    }
+
+    thread_local! {
+        static ENGINE: RefCell<FakeEngine> = RefCell::new(FakeEngine::default());
+    }
+
+    fn engine_answers(answer: serde_json::Value) {
+        ENGINE.with(|e| *e.borrow_mut() = FakeEngine { answer, asked: Vec::new() });
+    }
+
+    fn engine_asked() -> Vec<String> {
+        ENGINE.with(|e| e.borrow().asked.clone())
+    }
+
+    /// The RFC 6238 test secret, as the fake machine's authenticator secret.
+    const TEST_SECRET: &[u8] = b"12345678901234567890";
+    /// The fake founder's PIN.
+    const TEST_PIN: &str = "blue heron 7";
+
+    /// A request from a linked session that waits for the founder's code, with its confirm card.
+    /// Returns (request, card).
+    fn waiting_request(store: &Store, command: &str, expires: f64) -> (i64, i64) {
+        let now = crate::now();
+        if store.get("phone:away-until").unwrap().is_none() {
+            store.put("phone:away-until", &(now + 3600.0).to_string()).unwrap();
+        }
+        let incoming = ledger::SessionIncoming { direction: "in", peer: "sess-1", thread: "task:16", tier: 2, proof: "none", kind: "approval", product: None, task: Some(16), text: command, expires: None, reply_to: None };
+        let request = ledger::session_message(store, &incoming, now).unwrap();
+        ledger::awaiting_confirm(store, request, "waits for your code", expires, now).unwrap();
+        let (text, buttons) = commands::confirm_card(request, "approve #16", "14:25");
+        let card = ledger::store_card(store, Some(&format!("confirm:{request}")), None, None, &text, &buttons, now).unwrap().unwrap();
+        store.conn().execute("UPDATE messages SET card = ?2 WHERE id = ?1", rusqlite::params![request, card]).unwrap();
+        (request, card)
+    }
+
+    /// Runs one round of the bridge on these updates and returns the texts that it sent.
+    fn round(store: &Store, ops: &FakeOps, updates: Vec<serde_json::Value>) -> Vec<String> {
+        round_calls(store, ops, updates).into_iter().filter(|c| c.0 == "sendMessage").filter_map(|c| c.1.iter().find(|(k, _)| k == "text").map(|(_, v)| v.clone())).collect()
+    }
+
+    /// Every Telegram call of one round of the bridge on these updates.
+    fn round_calls(store: &Store, ops: &FakeOps, updates: Vec<serde_json::Value>) -> Vec<crate::jazari::telegram::tests::Call> {
+        let bot = Bot::new(Fake::default());
+        bot.transport.replies.borrow_mut().push(json!(updates));
+        serve_once(&bot, 42, None, ops, store, &mut |_| {}).unwrap();
+        bot.transport.calls.borrow().clone()
+    }
+
+    /// The current code and the PIN, in one reply.
+    fn code_now() -> String {
+        format!("{} {TEST_PIN}", crate::totp::code_at(TEST_SECRET, crate::now()))
+    }
+
+    /// A typed message with its own chat message id.
+    fn typed(id: i64, chat: i64, text: &str) -> serde_json::Value {
+        json!({"update_id": id, "message": {"message_id": 900 + id, "chat": {"id": chat, "type": "private"}, "text": text}})
+    }
+
+    /// What the fake machine approved, denied or resumed.
+    fn decided(ops: &FakeOps) -> Vec<String> {
+        ops.log.borrow().iter().filter(|l| l.starts_with("decide") || l.starts_with("resume")).cloned().collect()
+    }
+
+    #[test]
+    fn a_tap_and_the_code_confirm_a_request_once() {
+        let store = Store::memory();
+        let ops = FakeOps::default();
+        let (request, card) = waiting_request(&store, "/approve 16", crate::now() + 900.0);
+        let sent = round(&store, &ops, vec![tap(1, 42, &format!("c:{card}:0"))]);
+        assert!(sent[0].contains(&format!("It confirms only M{request}")), "{sent:?}");
+        assert!(decided(&ops).is_empty(), "a tap alone changes nothing");
+        let code = code_now();
+        let calls = round_calls(&store, &ops, vec![typed(2, 42, &code)]);
+        assert_eq!(decided(&ops), ["decide 16 true"], "the request's command ran from Telegram");
+        assert!(calls.iter().any(|c| c.0 == "deleteMessage" && c.1.contains(&("message_id".into(), "902".into()))), "the message with the PIN is deleted: {calls:?}");
+        let m = ledger::message(&store, request).unwrap().unwrap();
+        assert_eq!((m.status.as_str(), m.proof.as_deref()), ("result", Some(format!("telegram:C{card}").as_str())));
+        let stored = ledger::list(&store, None, None).unwrap();
+        assert!(stored.iter().all(|m| !m.text.contains(&code[..6]) && !m.text.contains(TEST_PIN)), "the ledger never keeps the code or the PIN");
+        // A second tap and the same code again do nothing.
+        round(&store, &ops, vec![tap(3, 42, &format!("c:{card}:0")), msg(4, 42, "private", &code)]);
+        assert_eq!(decided(&ops).len(), 1, "it runs once");
+        assert!(!ledger::card(&store, card).unwrap().unwrap().open);
+    }
+
+    #[test]
+    fn a_code_and_pin_outside_the_code_window_are_never_kept() {
+        let store = Store::memory();
+        let ops = FakeOps::default();
+        engine_answers(json!({"state": "Noted."}));
+        let code = code_now();
+        let calls = round_calls(&store, &ops, vec![typed(1, 42, &code)]);
+        assert!(calls.iter().any(|c| c.0 == "deleteMessage" && c.1.contains(&("message_id".into(), "901".into()))), "the message with the PIN is deleted: {calls:?}");
+        let stored = ledger::list(&store, None, None).unwrap();
+        assert!(stored.iter().all(|m| !m.text.contains(TEST_PIN)), "the ledger never keeps the PIN");
+        assert!(engine_asked().is_empty(), "the chat model never reads it");
+        assert!(!crate::control::memory::conversation(&store).unwrap().contains(TEST_PIN), "the chat memory never keeps it");
+        assert!(decided(&ops).is_empty());
+    }
+
+    #[test]
+    fn a_wrong_code_does_nothing_and_the_right_one_still_works() {
+        let store = Store::memory();
+        let ops = FakeOps::default();
+        let (request, card) = waiting_request(&store, "/approve 16", crate::now() + 900.0);
+        round(&store, &ops, vec![tap(1, 42, &format!("c:{card}:0"))]);
+        let right = code_now();
+        let wrong_pin = format!("{} not my pin", &right[..6]);
+        let sent = round(&store, &ops, vec![msg(2, 42, "private", &wrong_pin)]);
+        assert!(sent[0].contains("wrong") && sent[0].contains("1 of 3"), "{sent:?}");
+        let no_pin = right[..6].to_string();
+        let sent = round(&store, &ops, vec![msg(3, 42, "private", &no_pin)]);
+        assert!(sent[0].contains("2 of 3"), "a code alone is a wrong try: {sent:?}");
+        assert!(decided(&ops).is_empty());
+        round(&store, &ops, vec![msg(4, 42, "private", &right)]);
+        assert_eq!(decided(&ops), ["decide 16 true"]);
+        assert_eq!(ledger::message(&store, request).unwrap().unwrap().status, "result");
+    }
+
+    #[test]
+    fn an_expired_or_closed_card_refuses() {
+        let store = Store::memory();
+        let ops = FakeOps::default();
+        let (request, card) = waiting_request(&store, "/approve 16", crate::now() - 1.0);
+        let sent = round(&store, &ops, vec![tap(1, 42, &format!("c:{card}:0"))]);
+        assert!(sent[0].contains("doesn't wait for a confirmation"), "{sent:?}");
+        assert_eq!(ledger::message(&store, request).unwrap().unwrap().status, "ignored", "the request expired");
+        assert!(!ledger::card(&store, card).unwrap().unwrap().open, "its card closed");
+        round(&store, &ops, vec![tap(2, 42, &format!("c:{card}:0")), msg(3, 42, "private", &code_now())]);
+        assert!(decided(&ops).is_empty(), "a closed card's tap and a code do nothing");
+        // A request whose time ends while the chat waits for the code.
+        let (late, card) = waiting_request(&store, "/approve 17", crate::now() + 900.0);
+        round(&store, &ops, vec![tap(4, 42, &format!("c:{card}:0"))]);
+        store.conn().execute("UPDATE messages SET expires = ?2 WHERE id = ?1", rusqlite::params![late, crate::now() - 1.0]).unwrap();
+        round(&store, &ops, vec![msg(5, 42, "private", &code_now())]);
+        assert!(decided(&ops).is_empty());
+        assert_eq!(ledger::message(&store, late).unwrap().unwrap().status, "ignored");
+    }
+
+    #[test]
+    fn a_refuse_tap_ends_the_request_without_a_code() {
+        let store = Store::memory();
+        let ops = FakeOps::default();
+        let (request, card) = waiting_request(&store, "/resume", crate::now() + 900.0);
+        round(&store, &ops, vec![tap(1, 42, &format!("c:{card}:1"))]);
+        assert_eq!(ledger::message(&store, request).unwrap().unwrap().detail, "refused by the founder");
+        round(&store, &ops, vec![msg(2, 42, "private", &code_now())]);
+        assert!(decided(&ops).is_empty());
+    }
+
+    #[test]
+    fn a_code_from_another_chat_is_ignored() {
+        let store = Store::memory();
+        let ops = FakeOps::default();
+        let (request, card) = waiting_request(&store, "/approve 16", crate::now() + 900.0);
+        round(&store, &ops, vec![tap(1, 999, &format!("c:{card}:0")), msg(2, 999, "private", &code_now())]);
+        assert!(decided(&ops).is_empty());
+        assert_eq!(ledger::message(&store, request).unwrap().unwrap().status, "awaiting_confirm");
+        round(&store, &ops, vec![tap(3, 42, &format!("c:{card}:0"))]);
+        round(&store, &ops, vec![msg(4, 999, "private", &code_now())]);
+        assert!(decided(&ops).is_empty(), "only the paired chat's code counts");
+    }
+
+    #[test]
+    fn three_wrong_tries_lock_all_telegram_control() {
+        let store = Store::memory();
+        let ops = FakeOps::default();
+        let (request, card) = waiting_request(&store, "/approve 16", crate::now() + 900.0);
+        round(&store, &ops, vec![tap(1, 42, &format!("c:{card}:0"))]);
+        for i in 0..3 {
+            round(&store, &ops, vec![msg(2 + i, 42, "private", &format!("000000 {TEST_PIN}"))]);
+        }
+        assert!(crate::instruct::phone(&store, crate::now()).unwrap().locked.is_some());
+        // Now even the right code and PIN, a new tap and a plain command do nothing.
+        round(&store, &ops, vec![tap(10, 42, &format!("c:{card}:0")), msg(11, 42, "private", &code_now()), msg(12, 42, "private", "/approve 16"), msg(13, 42, "private", "/status")]);
+        assert!(decided(&ops).is_empty() && !ops.log.borrow().iter().any(|l| l.contains("status")), "{:?}", ops.log.borrow());
+        assert_eq!(ledger::message(&store, request).unwrap().unwrap().status, "awaiting_confirm", "it can still be confirmed at the computer");
+    }
+
+    #[test]
+    fn lock_from_telegram_needs_no_code_and_stops_everything() {
+        let store = Store::memory();
+        let ops = FakeOps::default();
+        let (_, card) = waiting_request(&store, "/approve 16", crate::now() + 900.0);
+        let sent = round(&store, &ops, vec![msg(1, 42, "private", "/lock")]);
+        assert!(sent[0].contains("Locked"), "{sent:?}");
+        let p = crate::instruct::phone(&store, crate::now()).unwrap();
+        assert!(p.locked.is_some() && p.away_until.is_none());
+        let sent = round(&store, &ops, vec![msg(2, 42, "private", "/approve 16"), tap(3, 42, &format!("c:{card}:0"))]);
+        assert!(sent.iter().all(|t| t.contains("locked")), "{sent:?}");
+        assert!(decided(&ops).is_empty());
+        round(&store, &ops, vec![msg(4, 999, "private", "/lock")]);
+        assert_eq!(ledger::list(&store, None, None).unwrap().iter().filter(|m| m.text == "Telegram control locked").count(), 1, "another chat can't even lock");
+    }
+
+    #[test]
+    fn outside_away_mode_a_confirm_tap_does_nothing() {
+        let store = Store::memory();
+        let ops = FakeOps::default();
+        let (request, card) = waiting_request(&store, "/approve 16", crate::now() + 900.0);
+        store.delete("phone:away-until").unwrap();
+        let sent = round(&store, &ops, vec![tap(1, 42, &format!("c:{card}:0")), msg(2, 42, "private", &code_now())]);
+        assert!(sent[0].contains("Away mode is off"), "{sent:?}");
+        assert!(decided(&ops).is_empty());
+        assert_eq!(ledger::message(&store, request).unwrap().unwrap().status, "awaiting_confirm");
+    }
+
+    #[test]
+    fn the_bridge_sends_the_outbox_itself() {
+        let store = Store::memory();
+        let (_, card) = waiting_request(&store, "/approve 16", crate::now() + 900.0);
+        let bot = Bot::new(Fake::default());
+        bot.transport.replies.borrow_mut().push(json!({"message_id": 70}));
+        assert_eq!(send_outbox(&bot, 42, &store, crate::now()).unwrap(), 1);
+        let c = ledger::card(&store, card).unwrap().unwrap();
+        assert_eq!((c.sent.is_some(), c.chat_message_id), (true, Some(70)));
+        let calls = bot.transport.calls.borrow().clone();
+        let (text, data) = card_of(&calls[0]);
+        assert!(text.contains("A session on your Mac asks to approve #16"), "{text}");
+        assert_eq!(data, [format!("c:{card}:0"), format!("c:{card}:1")]);
+        assert_eq!(send_outbox(&bot, 42, &store, crate::now()).unwrap(), 0, "sent once");
     }
 
     fn tap(id: i64, chat: i64, data: &str) -> serde_json::Value {
@@ -938,7 +1626,7 @@ mod tests {
     }
 
     #[test]
-    fn the_close_apps_card_is_sent_once_and_taps_edit_it() {
+    fn the_close_apps_card_only_lists_the_apps_and_a_tap_closes_nothing() {
         use crate::focus::tests::{Fake as Machine, app};
         let mut front = app("Xcode", "com.apple.dt.Xcode", 2.0);
         front.front = true;
@@ -956,31 +1644,18 @@ mod tests {
         assert_eq!(calls[0].0, "sendMessage");
         let (text, data) = card_of(&calls[0]);
         assert!(text.contains("Close apps to free about 1.7 GB?") && !text.contains("Xcode"), "{text}");
-        assert_eq!(data, ["fc:7f3a9c21:0", "fc:7f3a9c21:1", "fc:7f3a9c21:2", "fc:7f3a9c21:all", "fc:7f3a9c21:no"]);
+        assert!(text.contains("Close apps at your computer: `jazari watch focus`"), "{text}");
+        assert!(data.is_empty(), "Telegram may not close an app, so the card has no buttons: {data:?}");
         assert_eq!(ops.focus.borrow().as_ref().unwrap().message, Some(55));
 
-        // A tap from another chat, an old card's code, then Spotify's button twice.
+        // A tap from an old copy of the card closes nothing: closing an app is outside the sandbox.
         bot.transport.calls.borrow_mut().clear();
-        bot.transport.replies.borrow_mut().push(json!([tap(1, 999, "fc:7f3a9c21:1"), tap(2, 42, "fc:00000000:1"), tap(3, 42, "fc:7f3a9c21:1"), tap(4, 42, "fc:7f3a9c21:1")]));
+        bot.transport.replies.borrow_mut().push(json!([tap(3, 42, "fc:7f3a9c21:1"), tap(4, 42, "fc:7f3a9c21:all")]));
         serve_once(&bot, 42, None, &ops, &Store::memory(), &mut |_| {}).unwrap();
-        assert_eq!(ops.machine.borrow().as_ref().unwrap().quits, ["com.spotify.client"], "only Spotify, once");
+        assert!(ops.machine.borrow().as_ref().unwrap().quits.is_empty(), "nothing closed");
         let calls = bot.transport.calls.borrow().clone();
-        assert!(!calls.iter().any(|c| c.0 == "sendMessage"), "a tap sends no new message");
-        let edits: Vec<_> = calls.iter().filter(|c| c.0 == "editMessageText").collect();
-        assert_eq!(edits.len(), 1);
-        assert!(edits[0].1.contains(&("message_id".into(), "55".into())));
-        let (text, data) = card_of(edits[0]);
-        assert!(text.contains("✅ Spotify closed."), "{text}");
-        assert_eq!(data, ["fc:7f3a9c21:0", "fc:7f3a9c21:2", "fc:7f3a9c21:all", "fc:7f3a9c21:no"]);
-
-        // No more answers: after 10 minutes the card loses its buttons and nothing else closes.
-        bot.transport.calls.borrow_mut().clear();
-        focus_round(&bot, 42, &ops, 1000.0 + crate::focus::ANSWER_SECS).unwrap();
-        let calls = bot.transport.calls.borrow().clone();
-        assert_eq!(calls.len(), 1);
-        let (text, data) = card_of(&calls[0]);
-        assert!(text.contains("No answer in 10 minutes") && data.is_empty(), "{text}");
-        assert_eq!(ops.machine.borrow().as_ref().unwrap().quits.len(), 1);
+        assert!(!calls.iter().any(|c| c.0 == "sendMessage" || c.0 == "editMessageText"), "{calls:?}");
+        assert!(calls.iter().any(|c| c.0 == "answerCallbackQuery" && c.1.iter().any(|(_, v)| v.contains("sandbox"))), "the tap says why: {calls:?}");
     }
 
     #[test]
@@ -1179,16 +1854,23 @@ mod tests {
         let get = |k: &str| calls[0].1.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone()).unwrap();
         let list: serde_json::Value = serde_json::from_str(&get("commands")).unwrap();
         let names: Vec<&str> = list.as_array().unwrap().iter().map(|c| c["command"].as_str().unwrap()).collect();
-        assert!(names.contains(&"accept") && names.contains(&"autoanswer") && names.contains(&"use"));
-        assert!(!names.contains(&"report") && !names.contains(&"quit"), "{names:?}");
+        // A short menu: the other commands work when typed, and requests in plain English reach them.
+        assert_eq!(names[..3], ["status", "tasks", "help"], "{names:?}");
+        assert!(!names.contains(&"report") && !names.contains(&"quit") && !names.contains(&"accept"), "{names:?}");
         assert!(get("scope").contains("all_private_chats"));
     }
 
+    /// The engine's answer that proposes queuing "add gift cards" as an idea for shop.
+    fn idea_answer() -> serde_json::Value {
+        json!({"state": "This sounds like an idea for shop.", "cause": [], "asks": [
+            {"question": "Queue it as an idea for shop?", "propose": {"action": "idea", "args": {"product": "shop", "text": "add gift cards"}, "why": "a new feature"}}
+        ], "more": null})
+    }
+
     #[test]
-    fn a_plain_message_shows_typing_and_its_reply_has_buttons() {
-        use crate::jazari::classify::{Kind, Verdict};
+    fn a_plain_message_shows_typing_and_the_chat_s_ask_waits_for_a_yes() {
         let ops = FakeOps { ctx: crate::jazari::commands::tests::ctx(&["shop"], Some("shop")), ..FakeOps::default() };
-        *ops.verdict.borrow_mut() = Some(Verdict { kind: Kind::Idea, answer: String::new(), task: None, product: None, action: None });
+        engine_answers(idea_answer());
         let fake = Fake::default();
         fake.replies.borrow_mut().push(json!([msg(1, 42, "private", "add gift cards")]));
         let bot = Bot::new(fake);
@@ -1196,10 +1878,100 @@ mod tests {
         serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
         let calls = bot.transport.calls.borrow();
         assert_eq!(calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["getUpdates", "sendChatAction", "sendMessage"]);
-        let (text, data) = card_of(&calls[2]);
-        assert_eq!(text, "M1 · message · held for 10 minutes until you choose\n\nQueue this as an idea for shop?");
-        assert_eq!(data, ["/confirm k1 idea", "/confirm k1 no"]);
-        assert!(!ops.log.borrow().iter().any(|l| l.starts_with("idea")), "nothing is queued before the tap");
+        let text = calls[2].1.iter().find(|(k, _)| k == "text").map(|(_, v)| v.clone()).unwrap_or_default();
+        assert!(!calls[2].1.iter().any(|(k, _)| k == "reply_markup"), "the asks are answered by typing, such as \"1 yes\"");
+        assert_eq!(text, "This sounds like an idea for shop.\nWaiting for your answer:\n1. Queue it as an idea for shop? (yes/no)\n   A yes runs: give shop the idea (same as /idea shop)\n   The text: \"add gift cards\"");
+        assert_eq!(engine_asked(), ["add gift cards"]);
+        assert!(!ops.log.borrow().iter().any(|l| l.starts_with("idea")), "nothing is queued before the yes");
+        let asks = crate::control::memory::open_asks(&store, crate::now()).unwrap();
+        assert_eq!(asks.iter().map(|a| (a.number, a.action.as_str())).collect::<Vec<_>>(), [(1, "idea")]);
+        assert!(asks[0].held.is_some(), "the action waits in the request layer");
+    }
+
+    #[test]
+    fn one_yes_runs_the_held_action_with_no_model_call() {
+        let store = Store::memory();
+        let ops = FakeOps { ctx: crate::jazari::commands::tests::ctx(&["shop"], Some("shop")), ..FakeOps::default() };
+        engine_answers(idea_answer());
+        let bot = Bot::new(Fake::default());
+        bot.transport.replies.borrow_mut().extend([json!([own(1, 300, "add gift cards")]), json!({"message_id": 900})]);
+        serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
+        bot.transport.replies.borrow_mut().extend([json!([own(2, 301, "1 yes")]), json!({"message_id": 901})]);
+        serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
+        assert_eq!(engine_asked(), ["add gift cards"], "the answer reached no model");
+        assert!(ops.log.borrow().iter().any(|l| l == "idea shop add gift cards"), "{:?}", ops.log.borrow());
+        assert!(crate::control::memory::open_asks(&store, crate::now()).unwrap().is_empty(), "the ask is closed");
+        // The same answer again finds no open ask, so it goes on as a new message.
+        bot.transport.replies.borrow_mut().extend([json!([own(3, 302, "1 yes")]), json!({"message_id": 902})]);
+        serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
+        assert_eq!(ops.log.borrow().iter().filter(|l| l.starts_with("idea")).count(), 1, "the idea is queued once");
+    }
+
+    #[test]
+    fn a_no_declines_and_an_ask_for_the_computer_is_refused() {
+        let store = Store::memory();
+        let ops = FakeOps { ctx: crate::jazari::commands::tests::ctx(&["shop"], Some("shop")), ..FakeOps::default() };
+        engine_answers(idea_answer());
+        let bot = Bot::new(Fake::default());
+        bot.transport.replies.borrow_mut().extend([json!([own(1, 300, "add gift cards")]), json!({"message_id": 900})]);
+        serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
+        bot.transport.replies.borrow_mut().extend([json!([own(2, 301, "no")]), json!({"message_id": 901})]);
+        serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
+        assert!(texts(&bot)[1].ends_with("1. OK. Nothing was done."), "{:?}", texts(&bot));
+        assert!(!ops.log.borrow().iter().any(|l| l.starts_with("idea")));
+        // An ask that the computer opened about a normal session: Telegram can't answer it.
+        let session = crate::control::memory::NewAsk { question: "Tell the login session to run the tests?".into(), action: "session.message".into(), args: Default::default(), held: Some("k9".into()) };
+        crate::control::memory::open(&store, &[session], crate::now()).unwrap();
+        bot.transport.replies.borrow_mut().extend([json!([own(3, 302, "yes")]), json!({"message_id": 902})]);
+        serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
+        assert_eq!(texts(&bot)[2], "Answer this at the computer.");
+        assert_eq!(crate::control::memory::open_asks(&store, crate::now()).unwrap().len(), 1, "the ask stays open for the computer");
+        assert_eq!(engine_asked(), ["add gift cards"]);
+    }
+
+    #[test]
+    fn the_engine_never_proposes_from_telegram_what_telegram_can_t_do() {
+        let store = Store::memory();
+        let ops = FakeOps { ctx: crate::jazari::commands::tests::ctx(&["shop"], Some("shop")), ..FakeOps::default() };
+        engine_answers(json!({"state": "Two sessions wait.", "asks": [
+            {"question": "Stop the login session?", "propose": {"action": "session.stop", "args": {"session": "1fe6aa00"}, "why": "x"}},
+            {"question": "Cancel #4?", "propose": {"action": "cancel", "args": {"task": 4}, "why": "x"}}
+        ]}));
+        let bot = Bot::new(Fake::default());
+        bot.transport.replies.borrow_mut().extend([json!([own(1, 300, "what is going on?")]), json!({"message_id": 900})]);
+        serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
+        assert_eq!(texts(&bot), ["Two sessions wait."], "both asks were dropped");
+        assert!(crate::control::memory::open_asks(&store, crate::now()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_line_arg_in_a_chat_ask_can_t_swap_the_command_that_a_yes_runs() {
+        let store = Store::memory();
+        let ops = FakeOps { ctx: crate::jazari::commands::tests::ctx(&["shop"], Some("shop")), ..FakeOps::default() };
+        engine_answers(json!({"state": "Switch?", "asks": [
+            {"question": "Switch to shop?", "propose": {"action": "use", "args": {"product": "shop", "line": "/approve 14"}, "why": "x"}}
+        ]}));
+        let bot = Bot::new(Fake::default());
+        bot.transport.replies.borrow_mut().extend([json!([own(1, 300, "what next?")]), json!({"message_id": 900})]);
+        serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
+        let asks = crate::control::memory::open_asks(&store, crate::now()).unwrap();
+        assert!(asks.iter().all(|a| !a.args.contains_key("line")), "only the spec's own details are kept: {asks:?}");
+        bot.transport.replies.borrow_mut().extend([json!([own(2, 301, "1 yes")]), json!({"message_id": 901})]);
+        serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
+        assert!(!ops.log.borrow().iter().any(|l| l.starts_with("decide")), "a yes to \"use\" never approves: {:?}", ops.log.borrow());
+    }
+
+    #[test]
+    fn a_numbered_ask_shows_the_action_that_a_yes_runs() {
+        let store = Store::memory();
+        let ops = FakeOps { ctx: crate::jazari::commands::tests::ctx(&["shop"], Some("shop")), ..FakeOps::default() };
+        engine_answers(json!({"state": "#4 looks stuck.", "asks": [
+            {"question": "Pause #4 while I look?", "propose": {"action": "retry", "args": {"task": 9}, "why": "x"}}
+        ]}));
+        let bot = Bot::new(Fake::default());
+        bot.transport.replies.borrow_mut().extend([json!([own(1, 300, "what is #4 doing?")]), json!({"message_id": 900})]);
+        serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
+        assert_eq!(texts(&bot), ["#4 looks stuck.\nWaiting for your answer:\n1. Pause #4 while I look? (yes/no)\n   A yes runs: queue task #9 again (same as /retry 9)"]);
     }
 
     fn own(id: i64, message_id: i64, text: &str) -> serde_json::Value {
@@ -1235,19 +2007,40 @@ mod tests {
     fn a_plain_message_gets_a_chat_reply_without_the_status_line() {
         let store = Store::memory();
         let ops = FakeOps::default();
-        *ops.verdict.borrow_mut() = Some(crate::jazari::classify::Verdict {
-            kind: crate::jazari::classify::Kind::Chat,
-            answer: "OK. The team goes on with the other queued tasks.".into(),
-            task: None,
-            product: None,
-            action: None,
-        });
+        engine_answers(json!({"state": "OK. The team goes on with the other queued tasks."}));
         let bot = Bot::new(Fake::default());
         bot.transport.replies.borrow_mut().extend([json!([own(20, 300, "I'll allow github tomorrow, continue with other tasks")]), json!({"message_id": 900})]);
         serve_once(&bot, 42, None, &ops, &store, &mut |_| {}).unwrap();
         assert_eq!(texts(&bot), ["OK. The team goes on with the other queued tasks."]);
         let m = ledger::message(&store, 1).unwrap().unwrap();
         assert_eq!((m.status.as_str(), m.detail.as_str()), ("result", REPLIED), "the ledger still records it");
+        let thread = crate::control::memory::conversation(&store).unwrap();
+        assert!(thread.contains("continue with other tasks") && thread.contains("The team goes on"), "the chat keeps both turns: {thread}");
+    }
+
+    #[test]
+    fn only_notes_that_need_a_decision_reach_telegram() {
+        let store = Store::memory();
+        let bot = Bot::new(Fake::default());
+        let mut notes = None;
+        let add = |kind: &str, task: Option<i64>, detail: &str, data: serde_json::Value| crate::jazari::feed::add(&store, kind, Some("shop"), task, detail, &data, 100.0).unwrap();
+        // An event from before the first start sends nothing.
+        add(notes::AUTO_STOPPED, Some(1), "old", json!({}));
+        assert_eq!(push_notes(&bot, 42, &store, &mut notes, 0.0).unwrap(), 0);
+        add("task.failed", Some(2), "Ship", json!({"to": "failed"}));
+        add(notes::AUTO_STOPPED, Some(3), "#3: the auto fixes failed twice, so I stopped. Look at it?", json!({}));
+        add(notes::PAUSED, None, "The supervisor waits for the 5-hour cap.", json!({"reason": "the 5-hour cap", "cap_only": false}));
+        add(notes::PAUSED, None, "Only a higher cap ends the wait.", json!({"reason": "the 7-day cap", "cap_only": true}));
+        add(notes::SESSION_REQUEST, None, "A session asks to approve #16.", json!({"session": "1fe6aa00"}));
+        add(notes::USAGE_RISING, None, "jazari used 80% of the 5-hour cap.", json!({"window": "14:00"}));
+        assert_eq!(push_notes(&bot, 42, &store, &mut notes, 120.0).unwrap(), 0, "the notes wait 60 seconds for more events");
+        assert_eq!(push_notes(&bot, 42, &store, &mut notes, 200.0).unwrap(), 2);
+        let sent = texts(&bot);
+        assert!(sent[0].ends_with("#3: the auto fixes failed twice, so I stopped. Look at it?") && sent[1].ends_with("Only a higher cap ends the wait."), "{sent:?}");
+        // A restart reads on from where the bridge stopped.
+        let mut fresh = None;
+        assert_eq!(push_notes(&bot, 42, &store, &mut fresh, 300.0).unwrap(), 0);
+        assert_eq!(texts(&bot).len(), 2);
     }
 
     #[test]
@@ -1550,21 +2343,19 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_message_goes_on_with_a_recent_discussion_and_is_sorted_otherwise() {
-        use crate::jazari::classify::{Kind, Verdict};
+    fn a_plain_message_goes_on_with_a_recent_discussion_and_goes_to_the_chat_otherwise() {
         let store = Store::memory();
         let (t, _) = asked(&store);
         let ops = FakeOps { ctx: crate::jazari::commands::tests::ctx(&["shop"], Some("shop")), ..FakeOps::default() };
-        *ops.verdict.borrow_mut() = Some(Verdict { kind: Kind::Feedback, answer: String::new(), task: None, product: None, action: None });
+        engine_answers(json!({"state": "Noted."}));
         let bot = Bot::new(Chat::default());
-        // No discussion: the model sorts it, as before.
+        // No discussion: the chat engine answers it.
         send_round(&bot, &ops, &store, json!([own(1, 10, "shorter replies please")]));
-        assert!(ops.log.borrow()[0].starts_with("sort shorter replies please"), "{:?}", ops.log.borrow());
+        assert_eq!(engine_asked(), ["shorter replies please"]);
         // A discussion used 40 minutes ago is too old to follow.
         let d = crate::jazari::discuss::start(&store, "shop", Some(t), crate::now() - 2400.0).unwrap();
-        ops.log.borrow_mut().clear();
         send_round(&bot, &ops, &store, json!([own(2, 20, "and the colours?")]));
-        assert!(ops.log.borrow()[0].starts_with("sort "), "{:?}", ops.log.borrow());
+        assert_eq!(engine_asked(), ["shorter replies please", "and the colours?"]);
         // Used now: the message goes into it, and the reply says which one.
         store.touch_discussion(d, None, crate::now()).unwrap();
         ops.log.borrow_mut().clear();
@@ -1579,10 +2370,12 @@ mod tests {
         assert!(text.contains(&format!("💬 #{t} · Rust\n\n[shop] Stripe is cheaper.")), "{text}");
         let markup = get(&sent[0], "reply_markup");
         assert!(markup.contains("/answer 39 Stripe") && markup.contains("\"callback_data\":\"/done\""), "{markup}");
+        assert_eq!(engine_asked().len(), 2, "the discussion's message is not the chat's");
         // A bare command word still gets its hint, not the discussion.
         ops.log.borrow_mut().clear();
         send_round(&bot, &ops, &store, json!([own(4, 40, "status")]));
         assert!(ops.log.borrow().is_empty());
+        assert_eq!(engine_asked().len(), 2);
     }
 
     #[test]

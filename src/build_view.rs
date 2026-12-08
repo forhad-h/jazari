@@ -18,7 +18,7 @@ const REFRESH: Duration = Duration::from_secs(2);
 /// A reply longer than this, or with more than one line or with buttons, opens the reply box
 /// instead of the status line.
 const SHORT_REPLY: usize = 100;
-/// The lines that PageUp and PageDown scroll the reply box.
+/// The lines that PageUp, PageDown and Space scroll the reply box.
 const PAGE: u16 = 10;
 /// How often the connections are read again when nothing changes. The read can start processes
 /// (the secret store, `systemctl`), so it runs on its own thread and not every frame.
@@ -41,11 +41,15 @@ pub enum Pane {
     Needs,
     Products,
     Tasks,
+    /// The requests from founder sessions that wait for a confirmation.
+    Sessions,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum InputKind {
     Answer { task: i64 },
+    /// The authenticator code that confirms the request `M<id>` from a session.
+    Code { id: i64 },
 }
 
 impl InputKind {
@@ -53,6 +57,7 @@ impl InputKind {
     pub fn label(&self) -> String {
         match self {
             InputKind::Answer { task } => format!("Your answer to #{task} (start with \"override:\" to pick against a hard line)"),
+            InputKind::Code { id } => format!("The code from your authenticator app for M{id}"),
         }
     }
 }
@@ -190,9 +195,13 @@ pub struct BuildView {
     pub sel_needs: usize,
     pub sel_product: usize,
     pub sel_task: usize,
+    /// The selected request in "From sessions".
+    pub sel_sessions: usize,
     pub details: bool,
     /// The task that the open details show. The details stay on it when the lists reload.
     pub shown: Option<i64>,
+    /// The open details show the full question, the summary and the brief.
+    pub more: bool,
     /// Rows scrolled in the details.
     pub scroll: u16,
     /// The last row that scrolling can bring to the top of the details, set when they are drawn.
@@ -276,8 +285,10 @@ impl BuildView {
             sel_needs: 0,
             sel_product: 0,
             sel_task: 0,
+            sel_sessions: 0,
             details: false,
             shown: None,
+            more: false,
             scroll: 0,
             scroll_max: std::cell::Cell::new(0),
             input: None,
@@ -444,6 +455,8 @@ impl BuildView {
             KeyCode::Esc | KeyCode::Char('q' | 'L') => (self.conn_open, self.conn_scroll) = (false, 0),
             KeyCode::Down | KeyCode::Char('j') => self.conn_scroll = by(self.conn_scroll, 1),
             KeyCode::Up | KeyCode::Char('k') => self.conn_scroll = by(self.conn_scroll, -1),
+            KeyCode::Char('J') => self.conn_scroll = by(self.conn_scroll, crate::keys::SCROLL_STEP),
+            KeyCode::Char('K') => self.conn_scroll = by(self.conn_scroll, -crate::keys::SCROLL_STEP),
             KeyCode::PageDown | KeyCode::Char(' ') => self.conn_scroll = by(self.conn_scroll, PAGE.into()),
             KeyCode::PageUp => self.conn_scroll = by(self.conn_scroll, -i32::from(PAGE)),
             KeyCode::Char('g') => self.conn_scroll = 0,
@@ -486,6 +499,15 @@ impl BuildView {
         self.sel_needs = self.sel_needs.min(last(self.snap.needs_you().len()));
         self.sel_product = self.sel_product.min(last(self.snap.products.len()));
         self.sel_task = self.sel_task.min(last(self.product_tasks().len()));
+        self.sel_sessions = self.sel_sessions.min(last(self.snap.sessions.waiting.len()));
+        if self.focus == Pane::Sessions && self.snap.sessions.waiting.is_empty() {
+            self.focus = Pane::Needs;
+        }
+    }
+
+    /// The selected request from a session that waits for a confirmation.
+    pub fn request(&self) -> Option<&crate::jazari::ledger::Message> {
+        (self.focus == Pane::Sessions).then(|| self.snap.sessions.waiting.get(self.sel_sessions)).flatten()
     }
 
     pub fn product(&self) -> Option<&crate::jazari::dashboard::ProductRow> {
@@ -507,7 +529,7 @@ impl BuildView {
         match self.focus {
             Pane::Needs => self.snap.needs_you().get(self.sel_needs).copied(),
             Pane::Tasks => self.product_tasks().get(self.sel_task).copied(),
-            Pane::Products => None,
+            Pane::Products | Pane::Sessions => None,
         }
     }
 
@@ -516,7 +538,8 @@ impl BuildView {
             self.note = Some(Err(NO_CHECK.into()));
             return;
         }
-        self.busy = Some(if a.needs_presence() && self.checks { PRESENCE.into() } else { "Sending…".into() });
+        let touch_id = matches!(a, Action::ConfirmRequest { code: None, .. }) || a.needs_presence();
+        self.busy = Some(if touch_id && self.checks { PRESENCE.into() } else { "Sending…".into() });
         self.note = None;
         let _ = self.tx.send(a);
     }
@@ -543,6 +566,29 @@ impl BuildView {
             _ if self.snap.supervisor => SupervisorState::Running,
             _ => SupervisorState::Stopped,
         }
+    }
+
+    /// Starts the stopped supervisor, which asks for Touch ID, or stops the running one at once.
+    /// The dashboard's gate asked before a stop. False when the supervisor is busy starting or
+    /// stopping, or is already in the state asked for.
+    pub(crate) fn set_supervisor(&mut self, on: bool) -> bool {
+        if self.job.is_some() {
+            return false;
+        }
+        match (self.supervisor(), on) {
+            (SupervisorState::Stopped, true) => self.start_supervisor(),
+            (SupervisorState::Running, false) => {
+                let tasks: Vec<i64> = self.snap.tasks.iter().filter(|t| t.status == "running").map(|t| t.id).collect();
+                self.stop_supervisor(tasks);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Whether the supervisor runs, so `S` asks to stop it.
+    pub(crate) fn supervisor_running(&self) -> bool {
+        self.supervisor() == SupervisorState::Running
     }
 
     /// `S`: starts the stopped supervisor, or asks before it stops the running one.
@@ -628,11 +674,11 @@ impl BuildView {
         self.details = false;
         self.shown = self.task().map(|t| t.id);
         self.details = self.shown.is_some();
-        self.scroll = 0;
+        (self.scroll, self.more) = (0, false);
     }
 
     fn close_details(&mut self) {
-        (self.details, self.shown, self.scroll) = (false, None, 0);
+        (self.details, self.shown, self.scroll, self.more) = (false, None, 0, false);
     }
 
     /// Opens the details of a task that waits for the founder, selected in Needs you.
@@ -652,11 +698,13 @@ impl BuildView {
             Pane::Needs => self.snap.needs_you().len(),
             Pane::Products => self.snap.products.len(),
             Pane::Tasks => self.product_tasks().len(),
+            Pane::Sessions => self.snap.sessions.waiting.len(),
         };
         let sel = match self.focus {
             Pane::Needs => &mut self.sel_needs,
             Pane::Products => &mut self.sel_product,
             Pane::Tasks => &mut self.sel_task,
+            Pane::Sessions => &mut self.sel_sessions,
         };
         *sel = sel.saturating_add_signed(d).min(len.saturating_sub(1));
         if self.focus == Pane::Products {
@@ -666,8 +714,13 @@ impl BuildView {
 
     /// The product that the selection points at: the selected task's product, or the selected
     /// product.
-    fn selected_product(&self) -> Option<String> {
+    pub(crate) fn selected_product(&self) -> Option<String> {
         self.task().map(|t| t.product.clone()).or_else(|| self.product().map(|p| p.name.clone()))
+    }
+
+    /// The selected task's number, for a request that says "this task".
+    pub(crate) fn selected_task(&self) -> Option<i64> {
+        self.task().map(|t| t.id)
     }
 
     /// The product that commands use when they name none: the one selected when the command line
@@ -708,9 +761,24 @@ impl BuildView {
         self.line_plain = true;
     }
 
+    /// Scrolls what shows over the panes while a text box has the focus, where `J` and `K` are
+    /// letters: the reply box, else the details. Shift+↑/↓ does it.
+    fn scroll_while_typing(&mut self, key: KeyEvent) -> bool {
+        let Some(d) = crate::keys::shift_scroll(key) else { return false };
+        match self.reply.as_mut() {
+            Some(r) => r.scroll_by(d),
+            None if self.details => self.scroll_by(d),
+            None => return false,
+        }
+        true
+    }
+
     fn on_line_key(&mut self, key: KeyEvent) {
         if key.code == KeyCode::Esc {
             self.line_open = false;
+            return;
+        }
+        if self.scroll_while_typing(key) {
             return;
         }
         match self.line.key(key) {
@@ -745,6 +813,10 @@ impl BuildView {
         match shell::pick(&typed, &buttons) {
             Pick::AskNumber => {
                 self.note = Some(Err("Type the number of your choice.".into()));
+                self.line.reset("");
+            }
+            Pick::AskCode => {
+                self.note = Some(Err(shell::CODE_PROMPT.into()));
                 self.line.reset("");
             }
             Pick::Button(cmd) => self.run_line(cmd, Sent { typed, buttons }),
@@ -807,8 +879,10 @@ impl BuildView {
                 r.buttons = buttons;
             }
         }
+        // A request that waits for the authenticator code: the line opens, empty, for the code.
+        let code = r.buttons.iter().any(|(_, cmd)| cmd.contains(crate::request::paths::CODE_SLOT));
         // A request in plain English that asks for a detail: the line opens again, empty, for it.
-        if self.line_plain && !r.failed && r.text.trim_end().ends_with('?') {
+        if code || (self.line_plain && !r.failed && r.text.trim_end().ends_with('?')) {
             self.line.reset("");
             self.line_open = true;
         }
@@ -829,11 +903,15 @@ impl BuildView {
             KeyCode::Esc | KeyCode::Char('q') => self.reply = None,
             KeyCode::Down | KeyCode::Char('j') => r.scroll_by(1),
             KeyCode::Up | KeyCode::Char('k') => r.scroll_by(-1),
+            KeyCode::Char('J') => r.scroll_by(crate::keys::SCROLL_STEP),
+            KeyCode::Char('K') => r.scroll_by(-crate::keys::SCROLL_STEP),
             KeyCode::PageDown | KeyCode::Char(' ') => r.scroll_by(PAGE.into()),
             KeyCode::PageUp => r.scroll_by(-i32::from(PAGE)),
-            KeyCode::Char(c @ '1'..='9') if !r.buttons.is_empty() => {
+            KeyCode::Char('g') => r.scroll = 0,
+            KeyCode::Char('G') => r.scroll = r.last_row(),
+            KeyCode::Char(c @ '1'..='9') if !shell::choices(&r.buttons).is_empty() => {
                 let n = c as usize - '1' as usize;
-                if let Some((_, cmd)) = r.buttons.get(n) {
+                if let Some((_, cmd)) = shell::choices(&r.buttons).get(n) {
                     let (cmd, buttons) = (cmd.clone(), r.buttons.clone());
                     self.run_line(cmd, Sent { typed: c.to_string(), buttons });
                 }
@@ -890,10 +968,11 @@ impl BuildView {
                 self.move_by(-1);
                 self.open_details();
             }
-            KeyCode::Char('J') if self.details => self.scroll_by(3),
-            KeyCode::Char('K') if self.details => self.scroll_by(-3),
+            KeyCode::Char('J') if self.details => self.scroll_by(crate::keys::SCROLL_STEP),
+            KeyCode::Char('K') if self.details => self.scroll_by(-crate::keys::SCROLL_STEP),
             KeyCode::PageDown if self.details => self.scroll_by(PAGE.into()),
             KeyCode::PageUp if self.details => self.scroll_by(-i32::from(PAGE)),
+            KeyCode::Char('i') | KeyCode::Right if self.details => (self.more, self.scroll) = (!self.more, 0),
             KeyCode::Char('g') if self.details => self.scroll = 0,
             KeyCode::Char('G') if self.details => self.scroll = self.scroll_max.get(),
             // A command line that still runs goes on, and the next Build view shows its reply.
@@ -904,10 +983,12 @@ impl BuildView {
             KeyCode::Down | KeyCode::Char('j') => self.move_by(1),
             KeyCode::Up | KeyCode::Char('k') => self.move_by(-1),
             KeyCode::Tab => {
+                // "From sessions" takes the focus only while a request waits there.
                 self.focus = match self.focus {
                     Pane::Needs => Pane::Products,
                     Pane::Products => Pane::Tasks,
-                    Pane::Tasks => Pane::Needs,
+                    Pane::Tasks if !self.snap.sessions.waiting.is_empty() => Pane::Sessions,
+                    Pane::Tasks | Pane::Sessions => Pane::Needs,
                 };
                 self.close_details();
             }
@@ -944,6 +1025,17 @@ impl BuildView {
                     }
                 }
             }
+            // A request from a session: y confirms it with Touch ID, or with the code where this
+            // computer can't ask for Touch ID. n refuses it.
+            KeyCode::Char(c @ ('y' | 'n')) if self.request().is_some() => {
+                let Some(m) = self.request() else { return true };
+                let (id, what) = (m.id, crate::hook::truncate(&m.text, 60));
+                match c {
+                    'y' if self.checks => self.send(Action::ConfirmRequest { id, code: None }),
+                    'y' => self.ask(InputKind::Code { id }),
+                    _ => self.pending = Some(Pending { what: Confirm::Write(Action::RefuseRequest { id }), prompt: format!("Refuse M{id}: {what}? y refuses it") }),
+                }
+            }
             // `d` is the old key for deny, kept for one release.
             KeyCode::Char(c @ ('y' | 'n' | 'd')) => {
                 if let Some(t) = self.task().filter(|t| t.waits())
@@ -960,6 +1052,9 @@ impl BuildView {
     }
 
     fn on_input_key(&mut self, key: KeyEvent) {
+        if self.scroll_while_typing(key) {
+            return;
+        }
         let Some(input) = self.input.as_mut() else { return };
         match key.code {
             KeyCode::Esc => self.input = None,
@@ -970,6 +1065,7 @@ impl BuildView {
                 }
                 let action = match input.kind.clone() {
                     InputKind::Answer { task } => Action::Answer { task, text },
+                    InputKind::Code { id } => Action::ConfirmRequest { id, code: Some(text.trim().to_string()) },
                 };
                 self.send(action);
             }
@@ -1010,11 +1106,23 @@ impl BuildView {
         if let Some(chat) = &self.chat {
             return chat.keys();
         }
+        // Over a reply box or the details, Shift+↑/↓ scroll them while the text box has the keys.
+        let scrolls = self.reply.is_some() || self.details;
         if self.line_open {
-            return vec![("enter", if self.line_plain { "send" } else { "run" }), ("↑↓", "earlier lines"), ("esc", "close")];
+            let mut keys = vec![("enter", if self.line_plain { "send" } else { "run" }), ("↑↓", "earlier lines")];
+            if scrolls {
+                keys.push(("shift+↑↓", "scroll"));
+            }
+            keys.push(("esc", "close"));
+            return keys;
         }
         if self.input.is_some() {
-            return vec![("enter", "send"), ("esc", "cancel")];
+            let mut keys = vec![("enter", "send")];
+            if scrolls {
+                keys.push(("shift+↑↓", "scroll"));
+            }
+            keys.push(("esc", "cancel"));
+            return keys;
         }
         if let Some(p) = &self.pending {
             return match p.what {
@@ -1023,11 +1131,11 @@ impl BuildView {
             };
         }
         if self.conn_open {
-            return vec![("↑↓ pgup pgdn", "scroll"), ("r", "read again"), ("S", "supervisor"), ("L/q/esc", "close")];
+            return vec![("↑↓ J/K", "scroll"), ("r", "read again"), ("S", "supervisor"), ("L/q/esc", "close")];
         }
         if let Some(r) = &self.reply {
-            let mut keys = vec![("↑↓ pgup pgdn", "scroll")];
-            if !r.buttons.is_empty() {
+            let mut keys = vec![("↑↓ J/K", "scroll")];
+            if !shell::choices(&r.buttons).is_empty() {
                 keys.push(("1-9", "choose"));
             }
             keys.extend([(":", "ask"), ("/", "command"), ("q/esc", "close")]);
@@ -1039,6 +1147,9 @@ impl BuildView {
         let state = self.supervisor();
         if self.job.is_none() && state == SupervisorState::Stopped {
             keys.push(("S", "start supervisor"));
+        }
+        if self.request().is_some() {
+            keys.extend([("y", "confirm"), ("n", "refuse")]);
         }
         if let Some(t) = self.task().filter(|t| t.waits()) {
             if t.question.is_some() {
@@ -1053,7 +1164,7 @@ impl BuildView {
         }
         keys.push(("c/C", "discuss")); // chat view
         if self.details {
-            keys.extend([("↑↓", "select"), ("J/K", "scroll details"), ("g/G", "top/bottom"), (":", "ask"), ("/", "command")]);
+            keys.extend([("↑↓", "select"), ("J/K", "scroll details"), ("g/G", "top/bottom"), ("→", "more"), (":", "ask"), ("/", "command")]);
         } else {
             keys.extend([("↑↓", "select"), ("tab", "pane")]);
             if self.task().is_some() {
@@ -1196,11 +1307,23 @@ const NOT_STARTED: &str = "Not started: the presence check failed or was cancell
 /// The reply to `/quit` in the Build view.
 const QUIT: &str = "/quit leaves the build shell. Esc, q or B leaves the Build view.";
 
-/// Counts the build questions and approvals that wait for the founder, for the List view. It
-/// reads the store every [`COUNT_EVERY`] on its own thread, and only when the store exists.
+/// Counts the build questions and approvals that wait for the founder, for the List view, and
+/// reads Telegram control and the requests from sessions, for the header. It reads the store every
+/// [`COUNT_EVERY`] on its own thread, and only when the store exists.
 pub struct Watch {
-    rx: Receiver<usize>,
+    rx: Receiver<Count>,
     pub waiting: usize,
+    /// Away mode and the lock, as of the last reading.
+    pub phone: Option<crate::instruct::Phone>,
+    /// Requests from sessions that wait for the founder's confirmation.
+    pub requests: usize,
+}
+
+/// One reading of [`Watch`].
+struct Count {
+    waiting: usize,
+    phone: Option<crate::instruct::Phone>,
+    requests: usize,
 }
 
 const COUNT_EVERY: Duration = Duration::from_secs(10);
@@ -1214,29 +1337,38 @@ impl Watch {
                 if db.is_none() && Db::exists() {
                     db = Db::open().ok();
                 }
-                let n = db.as_ref().and_then(|d| d.waiting().ok()).unwrap_or(0);
-                if tx.send(n).is_err() {
+                // The dashboard also ends temporary setting changes, for when no supervisor runs.
+                let _ = crate::request::settings::restore_machine(crate::now());
+                let waiting = db.as_ref().and_then(|d| d.waiting().ok()).unwrap_or(0);
+                let gate = db.as_ref().and_then(|d| d.gate(crate::now()).ok());
+                let count = Count { waiting, requests: gate.as_ref().map_or(0, |g| g.1), phone: gate.map(|g| g.0) };
+                if tx.send(count).is_err() {
                     return;
                 }
                 std::thread::sleep(COUNT_EVERY);
             }
         });
-        Watch { rx, waiting: 0 }
+        Watch { rx, waiting: 0, phone: None, requests: 0 }
     }
 
     pub fn poll(&mut self) {
-        if let Some(n) = self.rx.try_iter().last() {
-            self.waiting = n;
+        if let Some(c) = self.rx.try_iter().last() {
+            (self.waiting, self.phone, self.requests) = (c.waiting, c.phone, c.requests);
         }
     }
 }
-
 
 impl BuildView {
     /// Whether the view holds a box, the command line or a second press that a stray key or wheel
     /// scroll shouldn't type into or confirm.
     pub fn asking(&self) -> bool {
         self.input.is_some() || self.pending.is_some() || self.line_open || self.chat.is_some()
+    }
+
+    /// Whether a box, the command line, a y/n or the connections window of the view has the keys,
+    /// so the dashboard's input field hides.
+    pub fn owns_keys(&self) -> bool {
+        self.asking() || self.conn_open
     }
 }
 
@@ -1343,6 +1475,7 @@ mod tests {
             supervisor: true,
             current: Some("shop".into()),
             exists: true,
+            sessions: Default::default(),
         }
     }
 
@@ -1462,7 +1595,11 @@ mod tests {
         s.tasks[0].question = Some("Which provider?".into());
         tx.send(Msg::Snapshot(Ok(s))).unwrap();
         v.tick();
-        assert_eq!(shown(&v).matches("stderr change").count(), 1, "a different question keeps the summary");
+        assert_eq!(shown(&v).matches("stderr change").count(), 0, "a different question leaves the summary to the full view");
+        v.on_key(key('i'));
+        assert_eq!(shown(&v).matches("stderr change").count(), 1, "i shows the summary");
+        v.on_key(code(KeyCode::Right));
+        assert!(!v.more, "→ hides it again");
     }
 
     #[test]
@@ -1480,6 +1617,58 @@ mod tests {
         v.on_key(key('y'));
         v.on_key(key('y'));
         assert_eq!(sent(&rx), vec![Action::Approve { task: 3 }]);
+    }
+
+    /// A snapshot with one request from a session that waits for the founder, and one halted thread.
+    fn snap_with_request() -> Snapshot {
+        use crate::jazari::ledger::{self, SessionIncoming};
+        let store = crate::jazari::store::Store::memory();
+        let now = 1_000_000.0;
+        let m = SessionIncoming { direction: "in", peer: "3f2a91c0-1111", thread: "task:3", tier: 2, proof: "none", kind: "approval", product: None, task: Some(3), text: "/approve 3", expires: None, reply_to: None };
+        let id = ledger::session_message(&store, &m, now).unwrap();
+        ledger::awaiting_confirm(&store, id, "waits for your code", now + 900.0, now).unwrap();
+        ledger::halt(&store, "task:9", "10 instructions on task:9 in an hour", now).unwrap();
+        Snapshot { sessions: crate::jazari::dashboard::FromSessions::read(&store, now).unwrap(), ..snap() }
+    }
+
+    #[test]
+    fn a_request_from_a_session_is_confirmed_with_touch_id_or_the_code_and_refused_with_n() {
+        let (mut v, rx, _) = BuildView::for_tests(snap_with_request(), true);
+        assert_eq!(v.snap.sessions.halted.len(), 1);
+        let id = v.snap.sessions.waiting[0].id;
+        // Tab reaches "From sessions" after the tasks, while a request waits there.
+        for _ in 0..3 {
+            v.on_key(code(KeyCode::Tab));
+        }
+        assert_eq!(v.focus, Pane::Sessions);
+        assert!(v.keys().contains(&("y", "confirm")) && v.keys().contains(&("n", "refuse")));
+        v.on_key(key('y'));
+        assert_eq!(sent(&rx), vec![Action::ConfirmRequest { id, code: None }]);
+        assert_eq!(v.status().unwrap().0, PRESENCE);
+        v.busy = None;
+        v.on_key(key('n'));
+        assert!(v.status().unwrap().0.starts_with(&format!("Refuse M{id}: /approve 3?")));
+        v.on_key(key('y'));
+        assert_eq!(sent(&rx), vec![Action::RefuseRequest { id }]);
+        // Without Touch ID, y opens a box for the code from the authenticator app.
+        let (mut v, rx, _) = BuildView::for_tests(snap_with_request(), false);
+        (v.focus, v.sel_sessions) = (Pane::Sessions, 0);
+        v.on_key(key('y'));
+        assert_eq!(v.input.as_ref().map(|i| i.kind.clone()), Some(InputKind::Code { id }));
+        for c in "123456".chars() {
+            v.on_key(key(c));
+        }
+        v.on_key(code(KeyCode::Enter));
+        assert_eq!(sent(&rx), vec![Action::ConfirmRequest { id, code: Some("123456".into()) }]);
+    }
+
+    #[test]
+    fn tab_skips_from_sessions_when_no_request_waits() {
+        let (mut v, _, _) = BuildView::for_tests(snap(), true);
+        for _ in 0..3 {
+            v.on_key(code(KeyCode::Tab));
+        }
+        assert_eq!(v.focus, Pane::Needs);
     }
 
     #[test]
@@ -1630,8 +1819,11 @@ mod tests {
         let (run, _) = fake_runner(Presence::Confirmed);
         let (mut v, _, _) = BuildView::for_tests_with(snap(), true, run);
         assert_eq!(v.task().map(|t| t.id), Some(3), "an approval is selected");
+        assert!(!v.owns_keys(), "the dashboard's input field has the keys");
+        assert_eq!(v.selected_task(), Some(3));
         v.on_key(key('/'));
         assert!(v.line_open && v.asking());
+        assert!(v.owns_keys(), "the command line hides the dashboard's input field, so one text box shows");
         assert_eq!(v.line.line(), "/");
         assert_eq!(v.prompt(), "[shop] ");
         assert_eq!(v.keys()[0], ("enter", "run"));
@@ -1964,10 +2156,9 @@ mod tests {
     }
 
     #[test]
-    fn b_opens_the_view_from_the_list_and_has_no_other_use() {
-        let app = include_str!("app.rs");
-        assert_eq!(app.matches("Char('B')").count(), 1);
-        assert!(app.contains("(View::List, KeyCode::Char('B'))"));
+    fn the_request_build_opens_the_view_and_b_has_no_use() {
+        assert!(include_str!("app/requests.rs").contains("(\"view.build\", _) => {"));
+        assert_eq!(include_str!("app.rs").matches("Char('B')").count(), 0);
         for other in [include_str!("clean_view.rs"), include_str!("usage.rs"), include_str!("answer_view.rs"), include_str!("prompt_view.rs"), include_str!("share_view.rs")] {
             assert!(!other.contains("Char('B')"));
         }
@@ -2217,7 +2408,7 @@ mod tests {
         assert!(v.keys().contains(&("L", "connections")));
         v.on_key(key('L'));
         assert!(v.conn_open);
-        assert_eq!(v.keys()[0], ("↑↓ pgup pgdn", "scroll"));
+        assert_eq!(v.keys()[0], ("↑↓ J/K", "scroll"));
         // The box takes the keys that act on a task, and scrolls with the same keys as the others.
         v.conn_scroll_max.set(5);
         for k in ['1', 'a', 'y', 'n', 'c'] {
@@ -2285,5 +2476,62 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().background.supervisor.running);
         drop(poke);
         t.join().unwrap();
+    }
+
+    #[test]
+    fn capital_j_k_and_g_scroll_the_reply_and_connections_boxes_and_shift_arrows_scroll_while_typing() {
+        let text = (1..=30).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+        let run: Runner = Arc::new(move |_: &str, _: Option<&str>| Outcome::Reply(text.clone().into()));
+        let (mut v, _, _) = BuildView::for_tests_with(snap(), true, run);
+        v.on_key(key('/'));
+        typed(&mut v, "status");
+        v.on_key(code(KeyCode::Enter));
+        wait(&mut v);
+        let scroll = |v: &BuildView| v.reply.as_ref().unwrap().scroll;
+        v.on_key(key('J'));
+        assert_eq!(scroll(&v), 3);
+        v.on_key(key('K'));
+        assert_eq!(scroll(&v), 0);
+        v.on_key(key('G'));
+        assert_eq!(scroll(&v), v.reply.as_ref().unwrap().last_row());
+        v.on_key(key('g'));
+        assert_eq!(scroll(&v), 0);
+        assert!(v.keys().contains(&("↑↓ J/K", "scroll")));
+
+        // In the command line J and K are letters; Shift+↑/↓ scroll the box under it.
+        v.on_key(key('/'));
+        typed(&mut v, "JK");
+        assert_eq!((v.line.line().as_str(), scroll(&v)), ("/JK", 0));
+        v.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+        assert_eq!(scroll(&v), 3);
+        v.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+        assert_eq!((scroll(&v), v.line.line().as_str()), (0, "/JK"));
+        assert!(v.keys().contains(&("shift+↑↓", "scroll")));
+        v.on_key(code(KeyCode::Esc));
+
+        v.reply = None;
+        (v.conn_open, v.conn_scroll) = (true, 0);
+        v.conn_scroll_max.set(8);
+        v.on_key(key('J'));
+        assert_eq!(v.conn_scroll, 3);
+        v.on_key(key('J'));
+        v.on_key(key('J'));
+        assert_eq!(v.conn_scroll, 8, "stops at the last row");
+        v.on_key(key('K'));
+        assert_eq!(v.conn_scroll, 5);
+    }
+
+    #[test]
+    fn shift_arrows_scroll_the_details_while_the_command_line_takes_text() {
+        let (mut v, _, _) = BuildView::for_tests(snap(), true);
+        v.on_key(code(KeyCode::Down));
+        v.on_key(code(KeyCode::Enter));
+        v.scroll_max.set(9);
+        v.on_key(key('/'));
+        typed(&mut v, "JK");
+        v.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+        assert_eq!(v.scroll, 3);
+        assert!(v.line.line().ends_with("JK"), "J and K were typed: {}", v.line.line());
+        assert!(v.keys().contains(&("shift+↑↓", "scroll")));
     }
 }
