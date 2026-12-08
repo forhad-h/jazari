@@ -95,6 +95,7 @@ fn draw_transcript(f: &mut Frame, area: Rect, v: &ChatView) {
     v.last_row.set(last);
     let top = v.scroll.unwrap_or(last).min(last);
     f.render_widget(text.scroll((top, 0)), area);
+    crate::ui::scrollbar_beside(f, area, rows.into(), top.into(), area.height.into());
 }
 
 fn draw_list(f: &mut Frame, area: Rect, v: &ChatView) {

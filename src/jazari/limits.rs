@@ -1,6 +1,7 @@
 //! When jazari may start work: the subscription's 5-hour and 7-day windows, as each worker run
 //! reports them (`rate_limit_event` in `stream-json`), against the plan's profile.
 
+use super::desk::Ceiling;
 use super::store::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -68,6 +69,15 @@ impl Plan {
     }
 }
 
+/// The most turns that a retry after the turn limit can get, on any plan.
+pub const MAX_RETRY_TURNS: u32 = 75;
+
+/// The turns of the one retry that a task gets after a run that reached its turn limit: half as
+/// many again as `max_turns`, up to [`MAX_RETRY_TURNS`], and never fewer than `max_turns`.
+pub fn retry_turns(max_turns: u32) -> u32 {
+    max_turns.saturating_add(max_turns / 2).min(MAX_RETRY_TURNS).max(max_turns)
+}
+
 /// The plan from `settings.json` (`jazari.plan`); Pro, the most careful, until one is set.
 pub fn plan() -> Plan {
     crate::settings::get("jazari").and_then(|j| j["plan"].as_str().and_then(Plan::parse)).unwrap_or(Plan::Pro)
@@ -79,7 +89,7 @@ pub fn set_plan(plan: Plan) -> anyhow::Result<()> {
     crate::settings::set("jazari", j)
 }
 
-fn jazari_settings() -> Value {
+pub(super) fn jazari_settings() -> Value {
     crate::settings::get("jazari").filter(Value::is_object).unwrap_or_else(|| serde_json::json!({}))
 }
 
@@ -183,6 +193,24 @@ pub fn set_caps(caps: &Caps) -> anyhow::Result<()> {
     let mut j = jazari_settings();
     caps.write(&mut j);
     crate::settings::set("jazari", j)
+}
+
+/// What the supervisor's budget decision reads from outside its own runs: the `jazari` settings
+/// (the plan, the caps, the saved tokens and whether to switch between them, the desk hours and
+/// the desk override) and each product's mode. The supervisor takes it before it decides and compares it while it sleeps, so a change
+/// from the CLI, the dashboard or Telegram makes it decide again at once. The `supervisor:wake`
+/// key is part of it, so a wake from the chat does the same.
+pub fn budget_fingerprint(store: &Store) -> String {
+    let modes: Vec<(String, String)> = store.products().unwrap_or_default().into_iter().map(|p| (p.name, p.mode)).collect();
+    let wake = store.get(WAKE_KEY).ok().flatten().unwrap_or_default();
+    format!("{}|{wake}", fingerprint(&jazari_settings(), &modes))
+}
+
+/// The store key that holds the time of the last wake of the supervisor.
+pub const WAKE_KEY: &str = "supervisor:wake";
+
+fn fingerprint(settings: &Value, modes: &[(String, String)]) -> String {
+    format!("{settings}|{modes:?}")
 }
 
 const FIVE_HOURS: f64 = 5.0 * 3600.0;
@@ -329,37 +357,132 @@ pub fn reading(store: &Store) -> Limits {
 /// are left out of this decision.
 #[cfg(test)]
 pub fn check(store: &Store, p: &Profile, caps: &Caps, now: f64) -> Decision {
-    check_token(store, p, caps, DEFAULT_TOKEN, true, now)
+    check_token(store, &reading(store), p, caps, DEFAULT_TOKEN, true, None, now)
 }
 
 /// [`check`] on one Claude token: its own reading and the tokens of its own runs. `pace`: whether
 /// the weekly pace may slow work on this token. It may only when the work can't move to another
 /// token, so the pace never makes the work change tokens (see [`super::schedule::Tokens::pace`]).
-pub fn check_token(store: &Store, p: &Profile, caps: &Caps, token: &str, pace: bool, now: f64) -> Decision {
-    let l = reading_on(store, token);
+/// `desk`: what desk hours allow on the founder's own account ([`super::desk::ceiling`]). It
+/// replaces the plan's reserve. The weekly pace is left out then, because the share that is kept
+/// for the office days left spreads the week already.
+/// `l`: the token's reading, from [`reading_on`] or [`super::desk::freshest`].
+#[allow(clippy::too_many_arguments)]
+pub fn check_token(store: &Store, l: &Limits, p: &Profile, caps: &Caps, token: &str, pace: bool, desk: Option<&Ceiling>, now: f64) -> Decision {
+    let l = *l;
     let hard = if caps.max_tokens_5h.is_none() && caps.max_tokens_7d.is_none() {
-        decide_hard(&l, p, caps, &Spent::default(), now)
+        decide_hard(&l, p, caps, &Spent::default(), desk, now)
     } else {
         match spent_on(store, &l, token, now) {
-            Ok(spent) => decide_hard(&l, p, caps, &spent, now),
+            Ok(spent) => decide_hard(&l, p, caps, &spent, desk, now),
             Err(e) => {
                 eprintln!("jazari: can't read jazari's own tokens, so the token caps are skipped this time: {e:#}");
-                decide_hard(&l, p, &Caps { max_tokens_5h: None, max_tokens_7d: None, ..*caps }, &Spent::default(), now)
+                decide_hard(&l, p, &Caps { max_tokens_5h: None, max_tokens_7d: None, ..*caps }, &Spent::default(), desk, now)
             }
         }
     };
     match hard {
-        Decision::Go if pace => pace_stop(&l, p, caps, now).unwrap_or(Decision::Go),
+        Decision::Go if pace && desk.is_none() => pace_stop(&l, p, caps, now).unwrap_or(Decision::Go),
         d => d,
     }
 }
 
-/// The points of the 5-hour window left before work stops on a token (at the cap, or where the
-/// plan's reserve starts), and when the window resets. None without a current reading.
-pub fn room_5h(store: &Store, p: &Profile, caps: &Caps, token: &str, now: f64) -> Option<(f64, f64)> {
-    let w = reading_on(store, token).five_hour.filter(|w| w.resets_at > now)?;
-    let stop = caps.max_5h_pct.map_or(100.0 - p.reserve_5h, f64::from);
+/// The points of the 5-hour window left before work stops on a token (at the cap, where the
+/// plan's reserve starts, or at desk hours' stop `desk_stop`), and when the window resets. None
+/// without a current reading. `l`: the token's reading.
+pub fn room_5h(l: &Limits, p: &Profile, caps: &Caps, desk_stop: Option<f64>, now: f64) -> Option<(f64, f64)> {
+    let w = l.five_hour.filter(|w| w.resets_at > now)?;
+    let stop = match desk_stop {
+        Some(stop) => caps.max_5h_pct.map_or(stop, |c| f64::from(c).min(stop)),
+        None => caps.max_5h_pct.map_or(100.0 - p.reserve_5h, f64::from),
+    };
     Some((stop - w.used_pct, w.resets_at))
+}
+
+/// Whether the key of a stop (the key of a [`Decision::Sleep`], with the token's id in front when
+/// the tokens have names) belongs to jazari's own token cap. Only a change of that cap, or the
+/// window's reset, ends such a stop: the account's usage has no part in it.
+pub fn is_token_cap_key(key: &str) -> bool {
+    key.starts_with("tokens-") || key.contains(":tokens-")
+}
+
+/// The share of the way to a window's stop at which usage starts to rise toward it, in percent.
+pub const RISING_PCT: f64 = 80.0;
+
+/// A window whose usage is on its way to the stop.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rising {
+    /// `5-hour` or `7-day`.
+    pub name: &'static str,
+    pub used: f64,
+    /// The percent at which work stops.
+    pub stop: f64,
+    pub resets_at: f64,
+}
+
+/// The windows of a token that crossed [`RISING_PCT`] of the way to their stop but did not reach
+/// it yet, for the same stops that [`check_token`] uses. A window at its stop is a pause, which
+/// has its own note. A window without a current reading is left out.
+pub fn rising(l: &Limits, p: &Profile, caps: &Caps, desk: Option<&Ceiling>, now: f64) -> Vec<Rising> {
+    let stop = |cap: Option<u32>, reserve: f64, desk_stop: Option<f64>| match desk_stop {
+        Some(d) => cap.map_or(d, |c| f64::from(c).min(d)),
+        None => cap.map_or(100.0 - reserve, f64::from),
+    };
+    [
+        ("5-hour", l.five_hour, stop(caps.max_5h_pct, p.reserve_5h, desk.map(|d| d.stop_5h))),
+        ("7-day", l.seven_day, stop(caps.max_7d_pct, p.reserve_7d, desk.map(|d| d.stop_7d))),
+    ]
+    .into_iter()
+    .filter_map(|(name, w, stop)| {
+        let w = w.filter(|w| w.resets_at > now)?;
+        (w.used_pct >= stop * RISING_PCT / 100.0 && w.used_pct < stop).then_some(Rising { name, used: w.used_pct, stop, resets_at: w.resets_at })
+    })
+    .collect()
+}
+
+/// One model's share of the 5-hour window. A reading holds only the 5-hour and the 7-day window
+/// of the account, so a model's share is what one run of that model takes from the 5-hour
+/// window ([`super::model_choice::room`]), next to the points that are left before work stops.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelShare {
+    /// `Fable`, `Opus`, `Sonnet` or `Haiku`.
+    pub model: &'static str,
+    /// The points of the window that one run takes.
+    pub run_pct: f64,
+    /// The points left before work stops; None without a current reading.
+    pub left_pct: Option<f64>,
+    /// When the 5-hour window resets; None without a current reading.
+    pub resets_at: Option<f64>,
+}
+
+impl ModelShare {
+    /// Whether a run fits in the points that are left; None without a reading.
+    pub fn fits(&self) -> Option<bool> {
+        self.left_pct.map(|left| left >= self.run_pct)
+    }
+
+    /// `Fable 6% (waits for the reset in 2h 9m, 5% left)`.
+    pub fn describe(&self, now: f64) -> String {
+        let run = format!("{} {:.0}%", self.model, self.run_pct);
+        match (self.fits(), self.left_pct, self.resets_at) {
+            (Some(true), ..) => format!("{run} (fits)"),
+            (Some(false), Some(left), Some(at)) => format!("{run} (waits for the reset in {}, {:.0}% left)", super::model_choice::wait_text(at - now), left.max(0.0)),
+            _ => run,
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({ "model": self.model, "run_pct": self.run_pct, "left_pct": self.left_pct, "fits": self.fits(), "resets_at": self.resets_at })
+    }
+}
+
+/// The share of the 5-hour window of each model that the token can use. `room`: the points left
+/// and the reset time from [`room_5h`].
+pub fn model_shares(store: &Store, plan: Plan, token: &str, room: Option<(f64, f64)>, now: f64) -> Vec<ModelShare> {
+    super::model_choice::allowed(store, plan, token, now)
+        .into_iter()
+        .map(|m| ModelShare { model: super::model_choice::short(m), run_pct: super::model_choice::room(store, m), left_pct: room.map(|r| r.0), resets_at: room.map(|r| r.1) })
+        .collect()
 }
 
 /// One usage window as a run last reported it.
@@ -458,7 +581,7 @@ pub fn pace(l: &Limits, p: &Profile, caps: &Caps, now: f64) -> Option<f64> {
 /// [`decide_hard`], then the weekly pace.
 #[cfg(test)]
 fn decide_capped(l: &Limits, p: &Profile, caps: &Caps, spent: &Spent, now: f64) -> Decision {
-    match decide_hard(l, p, caps, spent, now) {
+    match decide_hard(l, p, caps, spent, None, now) {
         Decision::Go => pace_stop(l, p, caps, now).unwrap_or(Decision::Go),
         d => d,
     }
@@ -466,29 +589,37 @@ fn decide_capped(l: &Limits, p: &Profile, caps: &Caps, spent: &Spent, now: f64) 
 
 /// The hard limits of one token: Claude refused a window, a window reached the point where work
 /// stops (the plan's reserve, [`super::accounts::FULL_PCT`] on an account that only jazari uses,
-/// or the founder's percent cap), or jazari's own tokens reached a token cap. Only these make the
-/// work change tokens.
-fn decide_hard(l: &Limits, p: &Profile, caps: &Caps, spent: &Spent, now: f64) -> Decision {
+/// or the founder's percent cap, or desk hours' stop), or jazari's own tokens reached a token cap.
+/// Only these make the work change tokens. With desk hours, a percent cap still counts when it is
+/// lower than desk hours' stop.
+fn decide_hard(l: &Limits, p: &Profile, caps: &Caps, spent: &Spent, desk: Option<&Ceiling>, now: f64) -> Decision {
     let windows = [
-        ("5-hour", l.five_hour, FIVE_HOURS, p.reserve_5h, caps.max_5h_pct, caps.max_tokens_5h, spent.tokens_5h),
-        ("7-day", l.seven_day, SEVEN_DAYS, p.reserve_7d, caps.max_7d_pct, caps.max_tokens_7d, spent.tokens_7d),
+        ("5-hour", l.five_hour, FIVE_HOURS, p.reserve_5h, caps.max_5h_pct, caps.max_tokens_5h, spent.tokens_5h, desk.map(|d| (d.stop_5h, d.why_5h.as_str(), Some(d.recheck)))),
+        ("7-day", l.seven_day, SEVEN_DAYS, p.reserve_7d, caps.max_7d_pct, caps.max_tokens_7d, spent.tokens_7d, desk.map(|d| (d.stop_7d, d.why_7d.as_str(), Some(d.recheck)))),
     ];
     // A window whose reset time has passed starts again from zero.
-    for (name, w, _, reserve, cap, _, _) in windows {
+    for (name, w, _, reserve, cap, _, _, desk) in windows {
         let Some(w) = w.filter(|w| w.resets_at > now) else { continue };
         let key = format!("{name}:{:.0}", w.resets_at);
         if !w.allowed {
             return Decision::Sleep { until: after(w.resets_at), reason: format!("the {name} limit is used up"), key };
         }
+        let cap = cap.filter(|cap| desk.is_none_or(|(stop, ..)| f64::from(*cap) <= stop));
         // A cap stop has its own key, so a cap set after the reserve's notice is announced too.
-        let (reason, key) = match cap {
-            Some(cap) if w.used_pct >= cap as f64 => (format!("{name} usage is {:.0}%, and your {name} cap is {cap}%", w.used_pct), format!("cap-{key}")),
-            None if w.used_pct >= 100.0 - reserve => (format!("{name} usage is {:.0}%, and {reserve:.0}% is kept for you", w.used_pct), key),
+        let (reason, key, until) = match (cap, desk) {
+            (Some(cap), _) if w.used_pct >= cap as f64 => (format!("{name} usage is {:.0}%, and your {name} cap is {cap}%", w.used_pct), format!("cap-{key}"), after(w.resets_at)),
+            // Desk hours' stops change when desk hours start or end, and the 7-day share gets
+            // smaller after each office day. So the stop is decided again then.
+            (None, Some((stop, why, recheck))) if w.used_pct >= stop => {
+                let until = recheck.map_or(after(w.resets_at), |r| r.min(after(w.resets_at)));
+                (format!("{name} usage is {:.0}%{why}", w.used_pct), format!("desk-{key}:{stop:.0}"), until)
+            }
+            (None, None) if w.used_pct >= 100.0 - reserve => (format!("{name} usage is {:.0}%, and {reserve:.0}% is kept for you", w.used_pct), key, after(w.resets_at)),
             _ => continue,
         };
-        return Decision::Sleep { until: after(w.resets_at), reason, key };
+        return Decision::Sleep { until, reason, key };
     }
-    for (name, w, span, _, _, max, used) in windows {
+    for (name, w, span, _, _, max, used, _) in windows {
         let Some(max) = max.filter(|max| used >= *max) else { continue };
         let w = w.filter(|w| w.resets_at > now);
         return Decision::Sleep {
@@ -559,6 +690,9 @@ mod tests {
             assert_eq!((p.reserve_5h, p.reserve_7d), (30.0, 25.0), "{plan:?}");
         }
         assert!(Plan::Pro.profile().max_turns < Plan::Max20.profile().max_turns);
+        let retry: Vec<u32> = Plan::ALL.iter().map(|p| retry_turns(p.profile().max_turns)).collect();
+        assert_eq!(retry, [22, 45, 75], "half as many again, up to the hard maximum");
+        assert_eq!((retry_turns(100), retry_turns(0)), (100, 0), "never fewer than the plan's own turns");
     }
 
     fn limits(five: f64, seven: f64, seven_resets: f64) -> Limits {
@@ -605,11 +739,98 @@ mod tests {
         let p = Plan::Pro.profile();
         let now = 1_000_000.0;
         save_reading(&store, "work", &limits(0.0, 30.0, now + 6.0 * 86_400.0)).unwrap();
-        assert!(matches!(check_token(&store, &p, &Caps::default(), "work", true, now), Decision::Sleep { reason, .. } if reason.contains("weekly pace")));
-        assert_eq!(check_token(&store, &p, &Caps::default(), "work", false, now), Decision::Go);
+        assert!(matches!(check_token(&store, &reading_on(&store, "work"), &p, &Caps::default(), "work", true, None, now), Decision::Sleep { reason, .. } if reason.contains("weekly pace")));
+        assert_eq!(check_token(&store, &reading_on(&store, "work"), &p, &Caps::default(), "work", false, None, now), Decision::Go);
         // A hard limit stops the token either way.
         save_reading(&store, "work", &limits(0.0, 80.0, now + 6.0 * 86_400.0)).unwrap();
-        assert!(matches!(check_token(&store, &p, &Caps::default(), "work", false, now), Decision::Sleep { reason, .. } if reason.contains("7-day usage is 80%")));
+        assert!(matches!(check_token(&store, &reading_on(&store, "work"), &p, &Caps::default(), "work", false, None, now), Decision::Sleep { reason, .. } if reason.contains("7-day usage is 80%")));
+    }
+
+    #[test]
+    fn usage_rises_toward_the_stop_only_between_80_percent_of_it_and_the_stop() {
+        let p = Plan::Max5.profile();
+        let now = 5_000.0;
+        let late_week = now + 3600.0;
+        // Work stops at 70% in the 5-hour window and at 75% in the 7-day window.
+        assert!(rising(&limits(50.0, 40.0, late_week), &p, &Caps::default(), None, now).is_empty());
+        let r = rising(&limits(56.0, 61.0, late_week), &p, &Caps::default(), None, now);
+        assert_eq!(r.iter().map(|r| (r.name, r.stop)).collect::<Vec<_>>(), [("5-hour", 70.0), ("7-day", 75.0)]);
+        assert!(rising(&limits(70.0, 90.0, late_week), &p, &Caps::default(), None, now).is_empty(), "at the stop it is a pause");
+        assert!(rising(&limits(60.0, 61.0, late_week), &p, &Caps::default(), None, 10_001.0).iter().all(|r| r.name != "5-hour"), "a window that reset counts for nothing");
+        // The founder's cap moves the stop.
+        let caps = Caps { max_5h_pct: Some(40), ..Caps::default() };
+        assert_eq!(rising(&limits(33.0, 0.0, late_week), &p, &caps, None, now).len(), 1);
+    }
+
+    #[test]
+    fn only_a_token_cap_stop_is_named_as_one() {
+        assert!(is_token_cap_key("tokens-5-hour:10000") && is_token_cap_key("work:tokens-7-day:10000"));
+        assert!(!is_token_cap_key("5-hour:10000") && !is_token_cap_key("cap-5-hour:10000") && !is_token_cap_key("pace:1"));
+    }
+
+    #[test]
+    fn a_models_share_of_the_5_hour_window_shows_its_run_cost_and_reset() {
+        let store = Store::memory();
+        let (now, p) = (1_000.0, Plan::Max5.profile());
+        // 66% used, and work stops at 70%: 4 points are left, and the window resets in 2h 9m.
+        let l = Limits { five_hour: Some(Window { used_pct: 66.0, resets_at: now + 7_740.0, allowed: true }), seven_day: None };
+        let room = room_5h(&l, &p, &Caps::default(), None, now);
+        let shares = model_shares(&store, Plan::Max5, "default", room, now);
+        let line: Vec<String> = shares.iter().map(|s| s.describe(now)).collect();
+        assert_eq!(line, ["Haiku 1% (fits)", "Sonnet 3% (fits)", "Opus 6% (waits for the reset in 2h 9m, 4% left)", "Fable 6% (waits for the reset in 2h 9m, 4% left)"]);
+        let fable = shares.iter().find(|s| s.model == "Fable").unwrap();
+        assert_eq!(fable.to_json(), json!({ "model": "Fable", "run_pct": 6.0, "left_pct": 4.0, "fits": false, "resets_at": now + 7_740.0 }));
+        // Pro has no Opus and no Fable; without a reading there is nothing to wait for.
+        let none: Vec<String> = model_shares(&store, Plan::Pro, "default", None, now).iter().map(|s| s.describe(now)).collect();
+        assert_eq!(none, ["Haiku 1%", "Sonnet 3%"]);
+    }
+
+    #[test]
+    fn the_budget_fingerprint_changes_with_a_cap_the_plan_or_a_mode_and_with_nothing_else() {
+        let store = Store::memory();
+        let modes = |s: &Store| s.products().unwrap().into_iter().map(|p| (p.name, p.mode)).collect::<Vec<_>>();
+        let mut j = json!({"plan": "max5", "max_tokens_5h": 2_000_000});
+        let before = fingerprint(&j, &modes(&store));
+        assert_eq!(before, fingerprint(&j.clone(), &modes(&store)), "the same inputs give the same print");
+        let mut caps = Caps::from_settings(&j);
+        caps.max_tokens_5h = Some(4_000_000);
+        caps.write(&mut j);
+        let raised = fingerprint(&j, &modes(&store));
+        assert_ne!(before, raised, "a raised cap");
+        j["plan"] = json!("max20");
+        let plan = fingerprint(&j, &modes(&store));
+        assert_ne!(raised, plan, "a new plan");
+        store.add_product("shop", "/tmp/shop", 1.0).unwrap();
+        let added = fingerprint(&j, &modes(&store));
+        store.set_mode("shop", "autonomous").unwrap();
+        assert_ne!(added, fingerprint(&j, &modes(&store)), "a new mode");
+    }
+
+    #[test]
+    fn the_budget_fingerprint_changes_with_the_desk_hours_and_the_desk_override() {
+        use super::super::desk::{Desk, Override};
+        let mut j = json!({"plan": "max5"});
+        let mut desk = Desk::default();
+        desk.write_to(&mut j);
+        let off = fingerprint(&j, &[]);
+        desk.on = true;
+        desk.write_to(&mut j);
+        let on = fingerprint(&j, &[]);
+        assert_ne!(off, on, "desk hours turned on");
+        desk.end += 60;
+        desk.write_to(&mut j);
+        let longer = fingerprint(&j, &[]);
+        assert_ne!(on, longer, "other desk hours");
+        desk.over = Override::Until(1_800_000_000.0);
+        desk.write_to(&mut j);
+        let until = fingerprint(&j, &[]);
+        assert_ne!(longer, until, "an override until a time");
+        desk.over = Override::Always;
+        desk.write_to(&mut j);
+        assert_ne!(until, fingerprint(&j, &[]), "an override with no end");
+        desk.over = Override::Off;
+        desk.write_to(&mut j);
+        assert_eq!(longer, fingerprint(&j, &[]), "the override ended: the same print as before it");
     }
 
     #[test]

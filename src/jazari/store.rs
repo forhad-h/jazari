@@ -204,6 +204,36 @@ CREATE TABLE IF NOT EXISTS answers (
     at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS answers_of ON answers(task, id);
+CREATE TABLE IF NOT EXISTS session_links (
+    id INTEGER PRIMARY KEY,
+    session TEXT NOT NULL,
+    pid INTEGER NOT NULL,
+    started REAL NOT NULL,
+    linked REAL NOT NULL,
+    ends REAL NOT NULL,
+    ended REAL,
+    proof TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS session_links_of ON session_links(session, ended);
+CREATE TABLE IF NOT EXISTS threads (
+    thread TEXT PRIMARY KEY,
+    state TEXT NOT NULL DEFAULT 'open',
+    halted REAL,
+    reason TEXT NOT NULL DEFAULT '',
+    noted INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS gate_events (
+    id INTEGER PRIMARY KEY,
+    session TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS gate_events_of ON gate_events(session, kind, at);
+CREATE TABLE IF NOT EXISTS totp_used (
+    step INTEGER PRIMARY KEY,
+    request TEXT NOT NULL,
+    at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS chat_links (
     bot TEXT NOT NULL DEFAULT 'default',
     chat_message_id INTEGER NOT NULL,
@@ -215,6 +245,35 @@ CREATE TABLE IF NOT EXISTS chat_links (
     at REAL NOT NULL,
     PRIMARY KEY (bot, chat_message_id)
 );
+CREATE TABLE IF NOT EXISTS build_events (
+    id INTEGER PRIMARY KEY,
+    at REAL NOT NULL,
+    kind TEXT NOT NULL,
+    product TEXT,
+    task INTEGER,
+    detail TEXT NOT NULL DEFAULT '',
+    data TEXT NOT NULL DEFAULT '{}',
+    audited INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS build_events_audit ON build_events(audited) WHERE audited = 0;
+";
+
+/// Writes a build event (`feed.rs`) for each change of a task's status, from any code that
+/// changes it. It is created after the later columns exist, because it reads `question` and
+/// `approval`. A changed trigger gets a new name, and the old one is dropped.
+const STATUS_TRIGGER: &str = "
+CREATE TRIGGER IF NOT EXISTS build_events_status_v1 AFTER UPDATE OF status ON tasks
+WHEN OLD.status IS NOT NEW.status
+BEGIN
+    INSERT INTO build_events (at, kind, product, task, detail, data)
+    VALUES (
+        CASE WHEN NEW.updated > OLD.updated THEN NEW.updated ELSE (julianday('now') - 2440587.5) * 86400.0 END,
+        'task.' || NEW.status, NEW.product, NEW.id, NEW.title,
+        json_object('from', OLD.status, 'to', NEW.status, 'reason', substr(CASE
+            WHEN NEW.status = 'blocked' THEN COALESCE(NEW.question, NEW.approval, NULLIF(NEW.summary, ''))
+            WHEN NEW.status IN ('failed', 'done', 'cancelled') THEN NULLIF(NEW.summary, '') END, 1, 300))
+    );
+END;
 ";
 
 /// Telegram counts message ids per bot, so a new bot's low ids can equal an old bot's. Cards,
@@ -246,7 +305,9 @@ fn add_bot_columns(conn: &Connection) -> anyhow::Result<()> {
 }
 
 /// Columns added to other tables after their first schema: (table, column, definition).
-const LATER_COLUMNS: [(&str, &str, &str); 17] = [
+const LATER_COLUMNS: [(&str, &str, &str); 25] = [
+    // A closed product: hidden from the lists, with its repo and its data kept.
+    ("products", "archived", "INTEGER NOT NULL DEFAULT 0"),
     // The run that used a founder's reply, and what came of it: `changed` or `no_effect`.
     ("replies", "run", "INTEGER"),
     ("replies", "effect", "TEXT"),
@@ -262,6 +323,18 @@ const LATER_COLUMNS: [(&str, &str, &str); 17] = [
     ("messages", "ack_buttons", "TEXT NOT NULL DEFAULT '[]'"),
     ("messages", "version", "INTEGER NOT NULL DEFAULT 0"),
     ("messages", "synced", "INTEGER NOT NULL DEFAULT 0"),
+    // Messages between a founder session and the builder (`channel = 'session'`): `in` from the
+    // session, `out` to it; the session's id; the thread (`task:<n>`, `supervisor`,
+    // `product:<name>`); the tier (0, 1, 2); what proved it (`quote:<uuid>`, `presence`, `totp`,
+    // `telegram:C<card>`, `none`); a hash of the text for the repeat check; and when a pending
+    // request or an undelivered message expires.
+    ("messages", "direction", "TEXT NOT NULL DEFAULT 'in'"),
+    ("messages", "peer", "TEXT"),
+    ("messages", "thread", "TEXT"),
+    ("messages", "tier", "INTEGER"),
+    ("messages", "proof", "TEXT"),
+    ("messages", "hash", "TEXT"),
+    ("messages", "expires", "REAL"),
     // The tokens the scheduler expected a run to use, to compare with what it used.
     ("runs", "estimate", "INTEGER"),
     // The Claude token a run used; NULL is the default token.
@@ -292,6 +365,17 @@ const NEW_COLUMNS: [(&str, &str); 15] = [
     ("model_why", "TEXT"),
 ];
 
+/// The highest priority [`Store::set_priority`] takes, and the lowest is its negative.
+pub const PRIORITY_LIMIT: i64 = 10_000;
+
+/// A priority that [`Store::set_priority`] set.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PriorityChange {
+    pub task: i64,
+    pub from: i64,
+    pub to: i64,
+}
+
 /// What a task is: `work` builds; `eval`, `review` and `security` judge a branch before it merges.
 pub const KINDS: [&str; 4] = ["work", "eval", "review", "security"];
 
@@ -300,6 +384,10 @@ pub const STATUSES: [&str; 6] = ["queued", "running", "done", "blocked", "failed
 /// A task the founder cancelled. It is final: the supervisor never starts it, and a run that was
 /// going on when it was cancelled is not merged.
 pub const CANCELLED: &str = "cancelled";
+
+/// A task that the founder paused. The supervisor doesn't start it, and a run that was going on
+/// when it was paused is not merged. `resume_task` queues it again.
+pub const PAUSED: &str = "paused";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Product {
@@ -789,8 +877,11 @@ impl Store {
             }
         }
         conn.execute_batch("CREATE INDEX IF NOT EXISTS messages_update ON messages(chat, update_id)")?;
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS messages_session ON messages(channel, peer, direction, status)")?;
         // The saved Telegram bot beside each stored message id.
         add_bot_columns(&conn)?;
+        conn.execute_batch(STATUS_TRIGGER)?;
+        conn.execute_batch(crate::control::memory::SCHEMA)?;
         Ok(Store { conn })
     }
 
@@ -813,8 +904,9 @@ impl Store {
             .optional()?)
     }
 
+    /// The products that are not closed.
     pub fn products(&self) -> anyhow::Result<Vec<Product>> {
-        let mut st = self.conn.prepare("SELECT name, repo, mode FROM products ORDER BY name")?;
+        let mut st = self.conn.prepare("SELECT name, repo, mode FROM products WHERE archived = 0 ORDER BY name")?;
         let rows = st.query_map([], |r| Ok(Product { name: r.get(0)?, repo: r.get(1)?, mode: r.get(2)? }))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -843,15 +935,123 @@ impl Store {
         anyhow::ensure!(!t.title.trim().is_empty(), "the task needs a title");
         let kind = if t.kind.is_empty() { "work" } else { t.kind };
         anyhow::ensure!(KINDS.contains(&kind), "not a task kind: {kind}");
+        // A follow-up never outranks its milestone task.
+        let follow_up = kind == "work" && t.branch.is_none();
+        let cap = match t.parent {
+            Some(parent) if follow_up => self.milestone_of(parent)?.map(|m| m.priority),
+            _ => None,
+        };
+        let priority = cap.map_or(t.priority, |c| t.priority.min(c));
         self.conn.execute(
             "INSERT INTO tasks (product, role, title, brief, priority, parent, kind, branch, owner_role, round, after_task, spec, head, created, updated)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
             params![
-                t.product, t.role, plain_title(t.title), t.brief.trim(), t.priority, t.parent, kind, t.branch, t.owner_role, t.round, t.after,
+                t.product, t.role, plain_title(t.title), t.brief.trim(), priority, t.parent, kind, t.branch, t.owner_role, t.round, t.after,
                 if t.spec.trim().is_empty() { t.brief.trim() } else { t.spec.trim() }, t.head, now
             ],
         )?;
-        Ok(self.conn.last_insert_rowid())
+        let id = self.conn.last_insert_rowid();
+        if follow_up {
+            super::dupes::note_new(self, id, now)?;
+        }
+        Ok(id)
+    }
+
+    /// The milestone task that a new child of `parent` belongs to: the task under the nearest
+    /// planning task (a role that can queue a whole milestone, [`super::personas`]) on the way up
+    /// from `parent`. None when `parent` is itself the planning task, so the child is a milestone
+    /// task, or when no planning task is above it.
+    pub fn milestone_of(&self, parent: i64) -> anyhow::Result<Option<Task>> {
+        let planner = |role: &str| super::personas::find(role).tier == super::personas::Tier::Lead;
+        let mut below: Option<Task> = None;
+        let Some(mut cur) = self.task(parent)? else { return Ok(None) };
+        // A parent chain is short. The limit only stops a loop in a broken database.
+        for _ in 0..64 {
+            if planner(&cur.role) {
+                return Ok(below);
+            }
+            let Some(up) = cur.parent else { return Ok(None) };
+            let Some(next) = self.task(up)? else { return Ok(None) };
+            below = Some(std::mem::replace(&mut cur, next));
+        }
+        Ok(None)
+    }
+
+    /// Sets a task's priority and records the change as a build event, which the supervisor
+    /// copies into the audit record. `by` is where the change came from, such as `terminal`,
+    /// `telegram` or `chat`. A follow-up can't get a higher priority than its milestone task. A
+    /// milestone task can't get a lower priority than an open follow-up. The error names the task
+    /// to change first.
+    pub fn set_priority(&self, id: i64, priority: i64, by: &str, now: f64) -> anyhow::Result<PriorityChange> {
+        anyhow::ensure!((-PRIORITY_LIMIT..=PRIORITY_LIMIT).contains(&priority), "a priority is a whole number from -{PRIORITY_LIMIT} to {PRIORITY_LIMIT}");
+        anyhow::ensure!(!by.trim().is_empty(), "the change needs a source");
+        let t = self.task(id)?.ok_or_else(|| anyhow::anyhow!("no task #{id}"))?;
+        anyhow::ensure!(!matches!(t.status.as_str(), "done" | CANCELLED), "task #{id} is {}, so its priority no longer matters", t.status);
+        let change = PriorityChange { task: id, from: t.priority, to: priority };
+        if t.priority == priority {
+            return Ok(change);
+        }
+        if t.kind == "work"
+            && t.branch.is_none()
+            && let Some(parent) = t.parent
+            && let Some(m) = self.milestone_of(parent)?
+        {
+            anyhow::ensure!(
+                priority <= m.priority,
+                "task #{id} is a follow-up of milestone task #{} (priority {}), so it can't rank above it. Raise #{} first",
+                m.id,
+                m.priority,
+                m.id
+            );
+        }
+        let above: Vec<i64> = self.open_follow_ups(id)?.into_iter().filter(|f| f.priority > priority).map(|f| f.id).collect();
+        anyhow::ensure!(
+            above.is_empty(),
+            "task #{id} is a milestone task, and its follow-ups {} would rank above it. Lower them first",
+            above.iter().map(|f| format!("#{f}")).collect::<Vec<_>>().join(", ")
+        );
+        self.nested(|| {
+            self.conn.execute("UPDATE tasks SET priority = ?2, updated = ?3 WHERE id = ?1", params![id, priority, now])?;
+            self.record_priority(&t, priority, by, now)
+        })?;
+        Ok(change)
+    }
+
+    /// The open follow-ups whose milestone task is `id`, when `id` is a milestone task: its parent
+    /// is a planning task.
+    #[allow(dead_code)] // No caller in the binary yet. The priority command and the chat will call it.
+    fn open_follow_ups(&self, id: i64) -> anyhow::Result<Vec<Task>> {
+        let Some(parent) = self.task(id)?.and_then(|t| t.parent) else { return Ok(vec![]) };
+        let Some(planner) = self.task(parent)? else { return Ok(vec![]) };
+        if super::personas::find(&planner.role).tier != super::personas::Tier::Lead {
+            return Ok(vec![]);
+        }
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::from([id]);
+        let mut next = vec![id];
+        while let Some(cur) = next.pop() {
+            for c in self.children(cur)? {
+                // A new planning task below starts its own milestone.
+                if !seen.insert(c.id) || super::personas::find(&c.role).tier == super::personas::Tier::Lead {
+                    continue;
+                }
+                next.push(c.id);
+                if c.kind == "work" && c.branch.is_none() && matches!(c.status.as_str(), "queued" | "blocked" | "running" | PAUSED) {
+                    out.push(c);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The build event of a priority change, kept for the audit record.
+    fn record_priority(&self, t: &Task, to: i64, by: &str, now: f64) -> anyhow::Result<()> {
+        let data = serde_json::json!({ "task": t.id, "from": t.priority, "to": to, "by": by.trim() });
+        self.conn.execute(
+            "INSERT INTO build_events (at, kind, product, task, detail, data, audited) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+            params![now, super::feed::PRIORITY, t.product, t.id, t.title, data.to_string()],
+        )?;
+        Ok(())
     }
 
     /// Sets a task aside until the founder answers a question or decides on an approval.
@@ -918,6 +1118,23 @@ impl Store {
             };
             self.add_answer(id, what, t.question.as_deref().or(t.approval.as_deref()), &text, &answer_source(), now)
         })?;
+        Ok(t)
+    }
+
+    /// Queues a task that waits on `question` again, with fresh attempts, when jazari itself
+    /// decides to retry it (the chat's auto list). The brief gets "jazari: <note>", and no answer
+    /// is recorded, so nothing says that the founder chose it. A task that waits for an approval,
+    /// or that asks another question now, is refused.
+    pub fn retry_blocked(&self, id: i64, question: &str, note: &str, now: f64) -> anyhow::Result<Task> {
+        let t = self.task(id)?.ok_or_else(|| anyhow::anyhow!("no task #{id}"))?;
+        anyhow::ensure!(t.approval.is_none(), "task #{id} waits for your approval, so only you decide");
+        let brief = format!("{}\n\njazari: {}", t.brief, note.trim());
+        let n = self.conn.execute(
+            "UPDATE tasks SET status = 'queued', brief = ?2, question = NULL, attempts = 0, answered_by = NULL, updated = ?3
+             WHERE id = ?1 AND status = 'blocked' AND question IS ?4 AND approval IS NULL",
+            params![id, brief.trim(), now, question],
+        )?;
+        anyhow::ensure!(n == 1, "task #{id} is {} and doesn't wait on that question now", t.status);
         Ok(t)
     }
 
@@ -1067,6 +1284,39 @@ impl Store {
         Ok((t, waiting))
     }
 
+    /// Closes a product: it leaves the lists, and its queued, blocked and running tasks are
+    /// cancelled. Its repo, its tasks and its history stay. Returns the tasks that ran, whose
+    /// workers the caller stops.
+    pub fn close_product(&self, product: &str, now: f64) -> anyhow::Result<Vec<Task>> {
+        let n = self.conn.execute("UPDATE products SET archived = 1 WHERE name = ?1 AND archived = 0", [product])?;
+        anyhow::ensure!(n == 1, "no open product called {product}");
+        let open: Vec<Task> = self.tasks(Some(product), 10_000)?.into_iter().filter(|t| matches!(t.status.as_str(), "queued" | "blocked" | "running" | PAUSED)).collect();
+        for t in &open {
+            self.conn.execute(
+                "UPDATE tasks SET status = ?2, question = NULL, approval = NULL, summary = 'Cancelled: the product was closed.', updated = ?3 WHERE id = ?1",
+                params![t.id, CANCELLED, now],
+            )?;
+        }
+        Ok(open.into_iter().filter(|t| t.status == "running").collect())
+    }
+
+    /// Pauses a queued, blocked or running task. Returns the task as it was.
+    pub fn pause_task(&self, id: i64, now: f64) -> anyhow::Result<Task> {
+        let t = self.task(id)?.ok_or_else(|| anyhow::anyhow!("no task #{id}"))?;
+        anyhow::ensure!(matches!(t.status.as_str(), "queued" | "blocked" | "running"), "task #{id} is {}, so there is nothing to pause", t.status);
+        self.conn.execute("UPDATE tasks SET status = ?2, updated = ?3 WHERE id = ?1", params![id, PAUSED, now])?;
+        Ok(t)
+    }
+
+    /// Queues a paused task again. A paused question or approval comes back as it was.
+    pub fn resume_task(&self, id: i64, now: f64) -> anyhow::Result<Task> {
+        let t = self.task(id)?.ok_or_else(|| anyhow::anyhow!("no task #{id}"))?;
+        anyhow::ensure!(t.status == PAUSED, "task #{id} is {}, not paused", t.status);
+        let back = if t.question.is_some() || t.approval.is_some() { "blocked" } else { "queued" };
+        self.conn.execute("UPDATE tasks SET status = ?2, updated = ?3 WHERE id = ?1", params![id, back, now])?;
+        Ok(t)
+    }
+
     /// Queues a failed or cancelled task again, with its attempts reset.
     pub fn retry(&self, id: i64, now: f64) -> anyhow::Result<Task> {
         let t = self.task(id)?.ok_or_else(|| anyhow::anyhow!("no task #{id}"))?;
@@ -1091,7 +1341,10 @@ impl Store {
             |r| r.get(0),
         )?;
         let priority = highest.map_or(t.priority, |h| (h + 1).max(t.priority));
-        self.conn.execute("UPDATE tasks SET priority = ?2, updated = ?3 WHERE id = ?1", params![id, priority, now])?;
+        self.nested(|| {
+            self.conn.execute("UPDATE tasks SET priority = ?2, updated = ?3 WHERE id = ?1", params![id, priority, now])?;
+            if priority == t.priority { Ok(()) } else { self.record_priority(&t, priority, &answer_source(), now) }
+        })?;
         Ok(priority)
     }
 
@@ -1141,6 +1394,11 @@ impl Store {
             let recent_work = kind == "work" && now - updated <= RECENT_DONE_SECS;
             norm(t) == want || ((status != "done" || recent_work) && overlap(&words, &title_words(t)) >= 0.6)
         }))
+    }
+
+    /// Queued tasks of every product.
+    pub fn queued_all(&self) -> anyhow::Result<i64> {
+        Ok(self.conn.query_row("SELECT COUNT(*) FROM tasks WHERE status = 'queued'", [], |r| r.get(0))?)
     }
 
     /// Queued tasks of a product.
@@ -1249,6 +1507,22 @@ impl Store {
         }
     }
 
+    /// Runs `f` in a savepoint, so all of its changes are kept or none are. It also works inside a
+    /// transaction that is already open, and [`Store::atomically`] does not.
+    fn nested<T>(&self, f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+        self.conn.execute_batch("SAVEPOINT nested")?;
+        match f() {
+            Ok(v) => {
+                self.conn.execute_batch("RELEASE nested")?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK TO nested; RELEASE nested");
+                Err(e)
+            }
+        }
+    }
+
     // ---------- the founder's signals and preferences ----------
 
     /// Stores something the founder said. Secrets are redacted first, because the learner sends
@@ -1341,6 +1615,13 @@ impl Store {
             |r| r.get(0),
         )?;
         Ok(n.max(0) as u64)
+    }
+
+    /// The tokens of jazari's own model calls of one kind (such as `control`) since `t`, on every
+    /// Claude token. Cached reads are not counted.
+    pub fn host_tokens_since(&self, kind: &str, t: f64) -> anyhow::Result<i64> {
+        let n: i64 = self.conn.query_row("SELECT COALESCE(SUM(MAX(input, 0) + MAX(output, 0)), 0) FROM host_calls WHERE kind = ?1 AND at >= ?2", params![kind, t], |r| r.get(0))?;
+        Ok(n.max(0))
     }
 
     /// A task's worker runs, oldest first.
@@ -1609,6 +1890,148 @@ mod tests {
     use super::*;
 
     #[test]
+    fn set_priority_writes_one_audit_entry() {
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        let id = s.add_task(&NewTask { product: "shop", role: "engineer", title: "Add OAuth login", priority: 2, ..Default::default() }, 0.0).unwrap();
+        let change = s.set_priority(id, 7, "terminal", 5.0).unwrap();
+        assert_eq!(change, PriorityChange { task: id, from: 2, to: 7 });
+        assert_eq!(s.task(id).unwrap().unwrap().priority, 7);
+        assert_eq!(s.set_priority(id, 7, "terminal", 6.0).unwrap(), PriorityChange { task: id, from: 7, to: 7 }, "the same priority changes nothing");
+
+        let pending = super::super::feed::unaudited(&s).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!((pending[0].audit_kind(), pending[0].task), ("priority", Some(id)));
+        assert_eq!(pending[0].audit_data(), serde_json::json!({ "task": id, "from": 2, "to": 7, "by": "terminal", "at": 5.0 }));
+        super::super::feed::mark_audited(&s, &[pending[0].id]).unwrap();
+        assert!(super::super::feed::unaudited(&s).unwrap().is_empty(), "each change reaches the audit record once");
+
+        assert!(s.set_priority(id, PRIORITY_LIMIT + 1, "terminal", 7.0).is_err());
+        assert!(s.set_priority(id, 1, " ", 7.0).is_err(), "a change says where it came from");
+        assert!(s.set_priority(99, 1, "terminal", 7.0).is_err());
+        s.set_status(id, "done", None, None, 8.0).unwrap();
+        assert!(s.set_priority(id, 1, "terminal", 9.0).is_err(), "done work has no place in the queue");
+
+        s.add_task(&NewTask { product: "shop", role: "engineer", title: "Write the billing report", priority: 3, ..Default::default() }, 0.0).unwrap();
+        let other = s.add_task(&NewTask { product: "shop", role: "engineer", title: "Clean up the logs", ..Default::default() }, 0.0).unwrap();
+        assert_eq!(s.top(other, 10.0).unwrap(), 4);
+        assert_eq!(super::super::feed::unaudited(&s).unwrap().iter().map(|e| e.task).collect::<Vec<_>>(), [Some(other)], "top is audited too");
+    }
+
+    #[test]
+    fn a_follow_up_never_outranks_its_milestone_task() {
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        let add = |role: &str, title: &str, priority: i64, parent: Option<i64>| {
+            s.add_task(&NewTask { product: "shop", role, title, priority, parent, ..Default::default() }, 0.0).unwrap()
+        };
+        let plan = add("chief-of-staff", "Plan: notes", 100, None);
+        let m1 = add("engineer", "Notes skeleton", 99, Some(plan));
+        let m2 = add("engineer", "Notes search engine", 99, Some(plan));
+        assert_eq!(s.task(m1).unwrap().unwrap().priority, 99, "a milestone task keeps its priority");
+        assert_eq!(s.milestone_of(plan).unwrap(), None, "a child of the planning task is a milestone task");
+        assert_eq!(s.milestone_of(m1).unwrap().map(|m| m.id), Some(m1));
+
+        // A worker asks for more than its milestone task has; the queue keeps it below.
+        let f = add("qa-engineer", "Test the skeleton", 150, Some(m1));
+        assert_eq!(s.task(f).unwrap().unwrap().priority, 99);
+        let ff = add("engineer", "Speed up the skeleton tests", 120, Some(f));
+        assert_eq!((s.task(ff).unwrap().unwrap().priority, s.milestone_of(ff).unwrap().map(|m| m.id)), (99, Some(m1)), "a follow-up of a follow-up has the same milestone task");
+        let low = add("engineer", "Document the skeleton", 3, Some(m1));
+        assert_eq!(s.task(low).unwrap().unwrap().priority, 3, "a lower priority stays");
+        // Judgments and fixes of a branch keep running first.
+        let review = s.add_task(&NewTask { product: "shop", role: "reviewer", title: "Review: Notes skeleton", priority: 100, parent: Some(m1), kind: "review", ..Default::default() }, 0.0).unwrap();
+        assert_eq!(s.task(review).unwrap().unwrap().priority, 100);
+        let queue: Vec<i64> = s.ready_tasks_except(&[]).unwrap().into_iter().map(|t| t.id).collect();
+        assert!(queue.iter().position(|&i| i == m1) < queue.iter().position(|&i| i == f), "{queue:?}");
+        assert!(queue.iter().position(|&i| i == m2) < queue.iter().position(|&i| i == f), "the milestone tasks start before the follow-ups: {queue:?}");
+
+        let err = s.set_priority(f, 120, "chat", 1.0).unwrap_err().to_string();
+        assert!(err.contains(&format!("milestone task #{m1}")), "{err}");
+        let err = s.set_priority(m1, 50, "chat", 1.0).unwrap_err().to_string();
+        assert!(err.contains(&format!("#{f}")) && err.contains(&format!("#{ff}")), "{err}");
+        s.set_priority(m1, 120, "chat", 1.0).unwrap();
+        s.set_priority(f, 110, "chat", 1.0).unwrap();
+        assert_eq!(s.task(f).unwrap().unwrap().priority, 110, "with the milestone task raised first, it can move up");
+        // A task with no planning task above it has no cap.
+        let alone = add("engineer", "Add OAuth login", 1, None);
+        let child = add("engineer", "Add OAuth login tests", 40, Some(alone));
+        assert_eq!(s.task(child).unwrap().unwrap().priority, 40);
+    }
+
+    #[test]
+    fn a_database_from_before_build_events_gains_them() {
+        let dir = std::env::temp_dir().join(format!("jazari-store-events-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("jazari.db");
+        {
+            // The first schema of the two tables, with one task in it.
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(
+                "CREATE TABLE products (name TEXT PRIMARY KEY, repo TEXT NOT NULL, created REAL NOT NULL);
+                 CREATE TABLE tasks (id INTEGER PRIMARY KEY, product TEXT NOT NULL REFERENCES products(name), role TEXT NOT NULL, title TEXT NOT NULL,
+                     brief TEXT NOT NULL DEFAULT '', priority INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'queued', attempts INTEGER NOT NULL DEFAULT 0,
+                     parent INTEGER, summary TEXT NOT NULL DEFAULT '', branch TEXT, created REAL NOT NULL, updated REAL NOT NULL);
+                 INSERT INTO products VALUES ('shop', '/r', 0);
+                 INSERT INTO tasks (product, role, title, created, updated) VALUES ('shop', 'engineer', 'Add OAuth login', 0, 0);",
+            )
+            .unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        s.set_status(1, "failed", Some("The checks failed."), None, 3.0).unwrap();
+        s.set_priority(1, 4, "terminal", 4.0).unwrap();
+        let events = super::super::feed::of_task(&s, 1).unwrap();
+        assert_eq!(events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), ["task.failed", super::super::feed::PRIORITY]);
+        assert_eq!(events[0].data["reason"], "The checks failed.");
+        drop(s);
+        // Opening it again keeps the table and adds no second trigger.
+        let s = Store::open(&path).unwrap();
+        s.set_status(1, "queued", None, None, 5.0).unwrap();
+        assert_eq!(super::super::feed::of_task(&s, 1).unwrap().len(), 3);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_paused_task_does_not_start_until_it_is_resumed() {
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        let add = |title: &str, priority: i64| s.add_task(&NewTask { product: "shop", role: "engineer", title, priority, ..Default::default() }, 0.0).unwrap();
+        let a = add("First", 5);
+        let b = add("Second", 0);
+        s.pause_task(a, 1.0).unwrap();
+        assert_eq!(s.task(a).unwrap().unwrap().status, PAUSED);
+        assert_eq!(s.next_task().unwrap().unwrap().id, b, "the supervisor skips a paused task");
+        assert!(s.pause_task(a, 1.0).is_err(), "it is paused already");
+        assert!(s.resume_task(b, 2.0).is_err(), "only a paused task resumes");
+        s.resume_task(a, 2.0).unwrap();
+        assert_eq!(s.next_task().unwrap().unwrap().id, a, "it starts again");
+    }
+
+    #[test]
+    fn closing_a_product_hides_it_and_keeps_its_repo_and_data() {
+        let s = Store::memory();
+        s.add_product("shop", "/code/shop", 0.0).unwrap();
+        s.add_product("notes", "/code/notes", 0.0).unwrap();
+        let add = |product: &str, title: &str| s.add_task(&NewTask { product, role: "engineer", title, ..Default::default() }, 0.0).unwrap();
+        let queued = add("shop", "Queued");
+        let running = add("shop", "Running");
+        let done = add("shop", "Done");
+        let other = add("notes", "Other");
+        s.set_status(running, "running", None, None, 1.0).unwrap();
+        s.set_status(done, "done", None, None, 1.0).unwrap();
+        let ran = s.close_product("shop", 2.0).unwrap();
+        assert_eq!(ran.iter().map(|t| t.id).collect::<Vec<_>>(), [running], "the caller stops the running worker");
+        assert_eq!(s.products().unwrap().iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["notes"], "the list hides it");
+        assert_eq!(s.product("shop").unwrap().map(|p| p.repo), Some("/code/shop".into()), "the repo and the data stay");
+        assert_eq!(s.task(queued).unwrap().unwrap().status, CANCELLED);
+        assert_eq!(s.task(done).unwrap().unwrap().status, "done", "finished work stays as it was");
+        assert_eq!(s.next_task().unwrap().unwrap().id, other, "nothing of the closed product starts");
+        assert!(s.close_product("shop", 3.0).is_err(), "it is closed already");
+    }
+
+    #[test]
     fn a_task_can_be_cancelled_tried_again_and_moved_to_the_top() {
         let s = Store::memory();
         s.add_product("shop", "/r", 0.0).unwrap();
@@ -1708,6 +2131,27 @@ mod tests {
         let t = s.task(id).unwrap().unwrap();
         assert_eq!((t.status.as_str(), t.question, t.attempts), ("queued", None, 0));
         assert_eq!(t.brief, "Send codes.\n\nYou asked: Which SMS provider?\nThe founder replied: Twilio");
+    }
+
+    #[test]
+    fn jazari_retries_a_task_blocked_on_its_question_and_never_says_the_founder_chose_it() {
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        let q = "Task #1 keeps failing its checks.\n1. Try again: run it as it is";
+        let id = s.add_task(&NewTask { product: "shop", role: "engineer", title: "Login", brief: "Add login.", ..Default::default() }, 1.0).unwrap();
+        assert!(s.retry_blocked(id, q, "x", 2.0).is_err(), "it isn't blocked");
+        s.bump_attempts(id).unwrap();
+        s.wait_for_founder(id, Some("Deploy?"), Some("deploy: production"), 2.0).unwrap();
+        assert!(s.retry_blocked(id, "Deploy?", "x", 3.0).unwrap_err().to_string().contains("approval"));
+        s.wait_for_founder(id, Some("Another question?"), None, 3.0).unwrap();
+        assert!(s.retry_blocked(id, q, "x", 4.0).is_err(), "the question changed");
+        assert_eq!(s.task(id).unwrap().unwrap().status, "blocked");
+        s.wait_for_founder(id, Some(q), None, 4.0).unwrap();
+        s.retry_blocked(id, q, "main is merged into the branch, and the checks pass.", 5.0).unwrap();
+        let t = s.task(id).unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.question, t.attempts), ("queued", None, 0));
+        assert_eq!(t.brief, "Add login.\n\njazari: main is merged into the branch, and the checks pass.");
+        assert!(s.last_answer(id).unwrap().is_none(), "no answer is recorded");
     }
 
     #[test]

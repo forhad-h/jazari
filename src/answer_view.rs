@@ -247,6 +247,7 @@ impl AnswerView {
     }
 
     /// Whether the input line is open, so letters are text.
+    #[cfg(test)]
     pub fn typing(&self) -> bool {
         self.typing.is_some()
     }
@@ -533,7 +534,9 @@ impl AnswerView {
         let at = self.cursor[self.step];
         let end = rows.iter().rposition(|r| *r == at).map_or(0, |e| e + 1);
         let skip = end.saturating_sub(area.height as usize);
+        let total = lines.len();
         f.render_widget(Paragraph::new(lines.into_iter().skip(skip).collect::<Vec<_>>()), area);
+        crate::ui::scrollbar_beside(f, area, total, skip, area.height.into());
     }
 
     /// Every question with its answer, before the answers are sent.

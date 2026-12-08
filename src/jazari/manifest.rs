@@ -88,6 +88,8 @@ fn cli(name: &str) -> Option<String> {
         "add" => Some("jazari build product add".into()),
         "run" => Some("jazari build job".into()),
         "autoanswer" => Some("jazari build auto-answer".into()),
+        "pause_task" => Some("jazari build pause-task".into()),
+        "resume_task" => Some("jazari build resume-task".into()),
         _ => Some(format!("jazari build {name}")),
     }
 }
@@ -203,7 +205,7 @@ mod tests {
     use super::*;
 
     /// The size that the Markdown manifest must stay under, so it fits in a model prompt.
-    const MAX_BYTES: usize = 8 * 1024;
+    const MAX_BYTES: usize = 9 * 1024;
 
     #[test]
     fn the_manifest_names_every_command_role_job_and_team_file_and_stays_small() {

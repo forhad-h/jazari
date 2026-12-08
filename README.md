@@ -54,8 +54,10 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/forhad-h/jazari/re
 Or download a binary from [Releases](https://github.com/forhad-h/jazari/releases), or build from
 source with `cargo install --git https://github.com/forhad-h/jazari`.
 
-`jazari --help` lists install, claude, watch, build and update first, with a "Start here" line.
+`jazari --help` lists install, claude, watch, build, handoff, resume, update and ask, with a "Start here" line.
 `jazari watch --help` and `jazari build --help` list their commands, the most used first.
+`jazari handoff` saves a handoff from a session or a builder task, and `jazari resume` starts it in a
+fresh session. [docs/guards.md](docs/guards.md) has the details.
 
 ## Quick start: watch
 
@@ -74,34 +76,36 @@ background services, if you installed any. If that step fails, it prints the com
 ## Quick start: build
 
 ```sh
-jazari build new notes "A private, end-to-end encrypted notes app"   # a new product
-jazari build supervisor                                              # start the supervisor (or: jazari build, the build shell)
-jazari build status                                                  # products, tasks, usage, disk and memory
+jazari ask "start a new product called notes: a private, end-to-end encrypted notes app"
+jazari build                          # the build shell: it starts the supervisor, and takes requests in your own words
+jazari ask status                     # products, tasks, usage, disk and memory
 ```
 
 ## Main keys
 
+Type what you want in the input field at the bottom of every window, in your own words. For
+example: `stop this`, `pause the build work for 2h`, `usage` or `how do I connect Telegram?`. jazari finds
+the action, asks for each missing detail, and asks before it changes anything.
+
+A question such as `why is #119 blocked?` goes to jazari's chat. It reads the state of the work,
+answers with the cause, and asks numbered questions that you answer with `1 yes 2 no`. It works
+in every window, in Telegram and with `jazari ask`. See [docs/control.md](docs/control.md).
+
 | Key | What it does |
 |---|---|
-| `↑↓` or `jk` | select a session |
-| `enter` | session details, with its subagents |
-| `o` | read the last reply of the session |
-| `t` | send the session a message |
-| `r` | answer the permission prompt, question or plan of the session |
-| `x` | stop the session before its next tool call |
-| `u` | usage history |
-| `B` | Build view: products, tasks and questions |
-| `:` | ask jazari in plain English, such as "add my project" or "free some disk space" |
-| `c` / `C` | in the Build view: chat about the selected task / the product |
-| `S` | in the Build view: start or stop the supervisor |
-| `L` | in the Build view: what jazari is connected to (Claude Code, Telegram, background work) |
-| `,` | settings |
-| `M` | mouse: select text with a drag, or scroll with the wheel |
-| `D` | disk cleanup |
-| `?` | Help: every key of the current view, and answers to your questions about jazari |
-| `q` | quit |
+| `enter` | send the request. With an empty field: open the selected session's screen |
+| `↑↓` | select a session, or move in the open window |
+| `→` on an empty field | the session's details |
+| `ctrl+o` | read the session's last reply |
+| `ctrl+y` | copy the session's name and id |
+| `ctrl+x` | stop the session (it asks first) |
+| `ctrl+v` | paste an image; a dragged image file works too. On a session's screen it goes to the session, elsewhere to Claude |
+| `ctrl+p` / `ctrl+n` | earlier and later requests |
+| `esc` | clear the field. On an empty field: single keys `j k i o y x X r t q`, and `:` to type again |
 
-The full key list is in [Commands and keys](docs/watch.md#commands-and-keys).
+On a session's screen, text goes to that session: `yes`, `always` or `no` answers its waiting
+prompt, and other text is a message. Text that starts with `:` goes to jazari. The old single keys,
+such as `u`, `B` and `D`, are now requests, such as `usage` or `build`. The full key list is in [Commands and keys](docs/watch.md#commands-and-keys).
 
 ## Docs
 
@@ -110,6 +114,7 @@ The full key list is in [Commands and keys](docs/watch.md#commands-and-keys).
 | [docs/watch.md](docs/watch.md) | The dashboard, keys, alerts, updates, context and usage limits, messages to sessions |
 | [docs/guards.md](docs/guards.md) | Handoff warning, disk and memory guards, disk cleanup, command check, safety net |
 | [docs/build.md](docs/build.md) | `jazari build`: products, tasks, roles, the Build view and the team rows |
+| [docs/control.md](docs/control.md) | The chat: questions, numbered answers, notes, fixes that need no tap, and what Telegram can do |
 | [docs/telegram.md](docs/telegram.md) | Telegram bot and background services |
 | [docs/skills.md](docs/skills.md) | Skills, and prompts and skills for each project |
 | [docs/usage-history.md](docs/usage-history.md) | Usage history, retention, export, import and reports |

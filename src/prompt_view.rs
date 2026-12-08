@@ -101,8 +101,10 @@ impl TextBox {
         self.cursor += 1;
     }
 
-    /// Handles an editing key; false when the key isn't one.
+    /// Handles an editing key; false when the key isn't one. Home, End and Delete have a twin on
+    /// every keyboard: Ctrl+A, Ctrl+E and Ctrl+D.
     pub(crate) fn on_key(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
             // Ctrl+Alt together is AltGr on Windows, which types characters such as `@` and `{`.
             KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) || key.modifiers.contains(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
@@ -115,10 +117,16 @@ impl TextBox {
             KeyCode::Delete if self.cursor < self.chars.len() => {
                 self.chars.remove(self.cursor);
             }
+            KeyCode::Char('d') if ctrl && self.cursor < self.chars.len() => {
+                self.chars.remove(self.cursor);
+            }
             KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
             KeyCode::Right => self.cursor = (self.cursor + 1).min(self.chars.len()),
             KeyCode::Home => self.cursor = 0,
+            KeyCode::Char('a') if ctrl => self.cursor = 0,
             KeyCode::End => self.cursor = self.chars.len(),
+            KeyCode::Char('e') if ctrl => self.cursor = self.chars.len(),
+            KeyCode::Char('d') if ctrl => {}
             KeyCode::Backspace | KeyCode::Delete => {}
             _ => return false,
         }
@@ -310,6 +318,7 @@ impl PromptView {
     }
 
     /// Whether a text box has the keys: the idea form or a line under the draft.
+    #[cfg(test)]
     pub fn typing(&self) -> bool {
         matches!(self.phase, Phase::Idea | Phase::Line(..))
     }
@@ -320,15 +329,15 @@ impl PromptView {
             Phase::Idea => vec![("enter", "write it"), ("alt+enter", "new line"), ("tab", "next field"), ("ctrl+e", "editor"), ("esc", "cancel")],
             Phase::Generating { .. } => vec![("m", "hide"), ("esc", "cancel")],
             Phase::Review => {
-                let mut keys = vec![("enter", "save"), ("e", "edit"), ("r", "ask Claude"), ("n", "rename"), ("↑↓", "scroll")];
+                let mut keys = vec![("enter", "save"), ("e", "edit"), ("r", "ask Claude"), ("n", "rename"), ("↑↓ J/K", "scroll")];
                 if self.draft.as_ref().is_some_and(|d| !d.questions.is_empty()) {
                     keys.insert(3, ("1-9", "answer"));
                 }
                 keys.push(("q/esc", "discard"));
                 keys
             }
-            Phase::Line(LineFor::Key, _) => vec![("enter", "rename"), ("esc", "back")],
-            Phase::Line(..) => vec![("enter", "revise with Claude"), ("alt+enter", "new line"), ("ctrl+e", "editor"), ("esc", "back to the draft")],
+            Phase::Line(LineFor::Key, _) => vec![("enter", "rename"), ("shift+↑↓", "scroll"), ("esc", "back")],
+            Phase::Line(..) => vec![("enter", "revise with Claude"), ("alt+enter", "new line"), ("ctrl+e", "editor"), ("shift+↑↓", "scroll"), ("esc", "back to the draft")],
         }
     }
 
@@ -490,6 +499,11 @@ impl PromptView {
 
     pub fn on_key(&mut self, key: KeyEvent) -> Outcome {
         let code = key.code;
+        // Typing a revision: letters are text, so Shift+↑/↓ scroll the draft that stays in view.
+        if let (Phase::Line(..), Some(d)) = (&self.phase, crate::keys::shift_scroll(key)) {
+            self.scroll_by(d);
+            return Outcome::Stay;
+        }
         match &mut self.phase {
             Phase::Idea => match code {
                 KeyCode::Esc => return Outcome::Close,
@@ -554,8 +568,12 @@ impl PromptView {
                     }
                     KeyCode::Down | KeyCode::Char('j') => self.scroll_by(1),
                     KeyCode::Up | KeyCode::Char('k') => self.scroll_by(-1),
+                    KeyCode::Char('J') => self.scroll_by(3),
+                    KeyCode::Char('K') => self.scroll_by(-3),
                     KeyCode::PageDown | KeyCode::Char(' ') => self.scroll_by(10),
                     KeyCode::PageUp => self.scroll_by(-10),
+                    KeyCode::Char('g') => self.scroll = 0,
+                    KeyCode::Char('G') => self.scroll = self.max_scroll.get(),
                     _ => {}
                 }
             }
@@ -1027,4 +1045,52 @@ mod tests {
     }
 
     use std::path::Path;
+
+    #[test]
+    fn the_review_scrolls_with_j_k_and_g_and_a_typed_revision_with_shift_arrows() {
+        let (env, ..) = fake(vec![Ok(draft("Short pull requests", &[]))], Vec::new());
+        let mut v = PromptView::new(env);
+        typed(&mut v, "idea");
+        v.on_key(key(KeyCode::Enter));
+        wait(&mut v);
+        v.max_scroll.set(20);
+        v.on_key(key(KeyCode::Char('J')));
+        assert_eq!(v.scroll, 3);
+        v.on_key(key(KeyCode::Char('K')));
+        assert_eq!(v.scroll, 0);
+        v.on_key(key(KeyCode::Char('G')));
+        assert_eq!(v.scroll, 20);
+        v.on_key(key(KeyCode::Char('g')));
+        assert_eq!(v.scroll, 0);
+        assert!(v.keys().contains(&("↑↓ J/K", "scroll")));
+
+        // Asking Claude for a change: J and K are letters, and Shift+↑/↓ scroll the draft.
+        v.on_key(key(KeyCode::Char('r')));
+        assert!(v.typing());
+        typed(&mut v, "JK");
+        assert_eq!(v.scroll, 0);
+        v.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+        assert_eq!(v.scroll, 3);
+        v.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+        assert_eq!(v.scroll, 0);
+        assert!(matches!(&v.phase, Phase::Line(_, t) if t.text() == "JK"), "the text stays");
+        assert!(v.keys().contains(&("shift+↑↓", "scroll")));
+    }
+
+    #[test]
+    fn ctrl_a_ctrl_e_and_ctrl_d_move_and_delete_like_home_end_and_delete() {
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        let mut t = TextBox::of("abc");
+        assert!(t.on_key(ctrl('a')));
+        assert_eq!(t.cursor, 0);
+        assert!(t.on_key(ctrl('d')));
+        assert_eq!(t.text(), "bc");
+        assert!(t.on_key(ctrl('e')));
+        assert_eq!(t.cursor, 2);
+        assert!(t.on_key(ctrl('d')), "at the end it deletes nothing");
+        assert_eq!(t.text(), "bc");
+        // Ctrl+Alt is AltGr on Windows and still types.
+        assert!(t.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL | KeyModifiers::ALT)));
+        assert_eq!(t.text(), "bca");
+    }
 }

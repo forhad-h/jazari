@@ -11,6 +11,15 @@
 //!
 //! A message can also end `ignored` (on purpose, with the reason) or `failed`.
 //!
+//! Messages between a founder session and the builder (`channel = 'session'`) use the same
+//! table, with two more states:
+//! - `awaiting_confirm`: a tier 2 request waits for the founder's own step (a Telegram card with
+//!   an authenticator code, or a code typed into jazari's own prompt);
+//! - `delivered`: the guard hook handed a builder message (`direction = 'out'`) to the session.
+//!
+//! Such a message also keeps the session's id (`peer`), its thread (`task:<n>`, `supervisor`,
+//! `product:<name>`), its tier, what proved it, and a hash of its text for the repeat check.
+//!
 //! The bridge and the CLI write the ledger. Only the supervisor copies its events into the audit
 //! record. The text is kept in the local store with no time limit, and secrets are redacted before
 //! it is stored.
@@ -19,8 +28,8 @@ use crate::jazari::store::Store;
 use crate::jazari::telegram::{self, Bot, Transport};
 use rusqlite::{OptionalExtension, params};
 
-pub const STATES: [&str; 7] = ["received", "understood", "acted", "in_run", "result", "ignored", "failed"];
-pub const KINDS: [&str; 9] = ["unknown", "command", "answer", "approval", "idea", "feedback", "question", "forwarded", "other"];
+pub const STATES: [&str; 9] = ["received", "understood", "awaiting_confirm", "acted", "delivered", "in_run", "result", "ignored", "failed"];
+pub const KINDS: [&str; 13] = ["unknown", "command", "answer", "approval", "idea", "feedback", "question", "forwarded", "other", "note", "stop", "link", "receipt"];
 pub const EFFECTS: [&str; 3] = ["changed", "no_effect", "recorded"];
 
 /// How long a card waits before the next try, at most: 30 minutes.
@@ -64,11 +73,23 @@ pub struct Message {
     pub updated: f64,
     /// The saved Telegram bot it came through; None for `default` and for messages from elsewhere.
     pub bot: Option<String>,
+    /// `in` (to jazari) or `out` (from the builder to a founder session).
+    pub direction: String,
+    /// The founder session's id, for a `session` message.
+    pub peer: Option<String>,
+    /// `task:<n>`, `supervisor` or `product:<name>`, for a `session` message.
+    pub thread: Option<String>,
+    /// 0, 1 or 2, for a `session` message.
+    pub tier: Option<i64>,
+    /// What proved it: `quote:<uuid>`, `presence`, `totp`, `telegram:C<card>` or `none`.
+    pub proof: Option<String>,
+    /// When a pending request or an undelivered message expires.
+    pub expires: Option<f64>,
 }
 
-const MESSAGE_COLUMNS: &str = "id, channel, update_id, chat_message_id, ack_message_id, card, received, text, kind, tapped, product, task, run, status, effect, detail, updated, chat, form, reply_to, redacted, bot";
+const MESSAGE_COLUMNS: &str = "id, channel, update_id, chat_message_id, ack_message_id, card, received, text, kind, tapped, product, task, run, status, effect, detail, updated, chat, form, reply_to, redacted, bot, direction, peer, thread, tier, proof, expires";
 /// How many columns [`MESSAGE_COLUMNS`] has.
-const MESSAGE_COLUMN_COUNT: usize = 22;
+const MESSAGE_COLUMN_COUNT: usize = 28;
 
 fn message_from(r: &rusqlite::Row) -> rusqlite::Result<Message> {
     Ok(Message {
@@ -94,6 +115,12 @@ fn message_from(r: &rusqlite::Row) -> rusqlite::Result<Message> {
         reply_to: r.get(19)?,
         redacted: r.get(20)?,
         bot: r.get(21)?,
+        direction: r.get(22)?,
+        peer: r.get(23)?,
+        thread: r.get(24)?,
+        tier: r.get(25)?,
+        proof: r.get(26)?,
+        expires: r.get(27)?,
     })
 }
 
@@ -177,9 +204,10 @@ pub fn received(store: &Store, m: &Incoming, now: f64) -> anyhow::Result<Option<
 }
 
 /// Messages that were stored but never acted on, oldest first. The bridge handles them when it
-/// starts.
+/// starts. A founder session's message is never the bridge's to handle: the session's own
+/// command acts on it, and a builder message waits for the session's hook.
 pub fn unhandled(store: &Store) -> anyhow::Result<Vec<Message>> {
-    query(store, "status = 'received' ORDER BY id", [])
+    query(store, &format!("status = 'received' AND channel != '{SESSION}' ORDER BY id"), [])
 }
 
 fn query(store: &Store, filter: &str, args: impl rusqlite::Params) -> anyhow::Result<Vec<Message>> {
@@ -257,8 +285,8 @@ pub fn answered(store: &Store, id: i64, task: i64, now: f64) -> anyhow::Result<(
     Ok(())
 }
 
-/// The kinds of message a run uses: the founder's answers and decisions.
-const USED_KINDS: &str = "kind IN ('answer', 'approval')";
+/// The kinds of message a run uses: the founder's answers, decisions and notes.
+const USED_KINDS: &str = "kind IN ('answer', 'approval', 'note')";
 
 /// A run of `task` starts: the answers and decisions that waited for it are now in that run.
 pub fn used(store: &Store, task: i64, now: f64) -> anyhow::Result<Vec<i64>> {
@@ -360,6 +388,8 @@ pub fn audit_kind(status: &str) -> &'static str {
         "understood" => "message.understood",
         "acted" => "message.acted",
         "in_run" => "message.used",
+        "awaiting_confirm" => "message.awaiting_confirm",
+        "delivered" => "message.delivered",
         "result" => "message.result",
         "ignored" => "message.ignored",
         _ => "message.failed",
@@ -371,6 +401,7 @@ pub fn audit_data(e: &Event, m: &Message) -> serde_json::Value {
     serde_json::json!({
         "message": m.id, "channel": m.channel, "update_id": m.update_id, "kind": m.kind, "tapped": m.tapped,
         "task": m.task, "run": m.run, "card": m.card, "status": e.status, "effect": m.effect, "detail": e.detail, "at": e.at,
+        "direction": m.direction, "peer": m.peer, "thread": m.thread, "tier": m.tier, "proof": m.proof,
     })
 }
 
@@ -387,6 +418,10 @@ fn what(kind: &str, task: Option<i64>) -> String {
         "idea" => "idea".into(),
         "feedback" => "feedback".into(),
         "forwarded" => "forwarded message".into(),
+        "note" => on("note to"),
+        "stop" => on("stop of"),
+        "link" => "session link".into(),
+        "receipt" => on("receipt for"),
         _ => "message".into(),
     }
 }
@@ -434,6 +469,7 @@ fn message_json(m: &Message) -> serde_json::Value {
         "id": m.id, "channel": m.channel, "received": m.received, "text": m.text, "kind": m.kind, "tapped": m.tapped,
         "product": m.product, "task": m.task, "run": m.run, "card": m.card, "status": m.status, "effect": m.effect,
         "detail": m.detail, "needs_a_look": needs_a_look(m),
+        "direction": m.direction, "peer": m.peer, "thread": m.thread, "tier": m.tier, "proof": m.proof, "expires": m.expires,
     })
 }
 
@@ -492,6 +528,355 @@ pub fn trail_text(m: &Message, events: &[Event]) -> String {
         out.push(format!("  {day}  {:<10} {}", e.status.replace('_', " "), e.detail));
     }
     out.join("\n")
+}
+
+// ---------- founder sessions ----------
+
+/// The channel of a message between a founder session and the builder.
+pub const SESSION: &str = "session";
+
+/// A message between a founder session and the builder, as it arrives.
+#[derive(Clone, Debug)]
+pub struct SessionIncoming<'a> {
+    /// `in` (from the session) or `out` (from the builder to the session).
+    pub direction: &'a str,
+    /// The founder session's id.
+    pub peer: &'a str,
+    pub thread: &'a str,
+    pub tier: u8,
+    pub proof: &'a str,
+    /// One of [`KINDS`].
+    pub kind: &'a str,
+    pub product: Option<&'a str>,
+    pub task: Option<i64>,
+    pub text: &'a str,
+    pub expires: Option<f64>,
+    /// The message it answers.
+    pub reply_to: Option<i64>,
+}
+
+/// The hash of a text for the repeat check: case and spaces made uniform, so the same words
+/// with other spacing are the same text.
+pub fn text_hash(text: &str) -> String {
+    use sha2::Digest;
+    let norm = text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    sha2::Sha256::digest(norm.as_bytes()).iter().take(12).map(|b| format!("{b:02x}")).collect()
+}
+
+/// The first 8 characters of a session id, as the founder sees it.
+pub fn short(id: &str) -> &str {
+    &id[..id.char_indices().nth(8).map_or(id.len(), |(i, _)| i)]
+}
+
+/// Stores a session message before anything acts on it, and returns its id.
+pub fn session_message(store: &Store, m: &SessionIncoming, now: f64) -> anyhow::Result<i64> {
+    anyhow::ensure!(matches!(m.direction, "in" | "out"), "a direction is `in` or `out`: {}", m.direction);
+    anyhow::ensure!(KINDS.contains(&m.kind), "not a message kind: {}", m.kind);
+    anyhow::ensure!(m.tier <= 2, "a tier is 0, 1 or 2");
+    let c = store.conn();
+    let text = telegram::redact(m.text.trim());
+    store.atomically(|| {
+        c.execute(
+            "INSERT INTO messages (channel, form, reply_to, redacted, received, text, kind, product, task, updated, direction, peer, thread, tier, proof, hash, expires)
+             VALUES (?1, 'typed', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?4, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![SESSION, m.reply_to, text != m.text.trim(), now, text, m.kind, m.product, m.task, m.direction, m.peer, m.thread, m.tier, m.proof, text_hash(m.text), m.expires],
+        )?;
+        let id = c.last_insert_rowid();
+        let detail = if m.direction == "in" { format!("from session {}", short(m.peer)) } else { format!("for session {}", short(m.peer)) };
+        step(store, id, "received", &detail, now)?;
+        Ok(id)
+    })
+}
+
+/// Writes the build event of a note, but only when `state` differs from the state last written for
+/// the same kind and subject, so a check that runs on every tick writes one event for one change.
+/// `state` goes into `data.state`. True when an event was written.
+#[allow(clippy::too_many_arguments)]
+pub fn note_event(store: &Store, kind: &str, subject: &str, state: &str, product: Option<&str>, task: Option<i64>, detail: &str, mut data: serde_json::Value, now: f64) -> anyhow::Result<bool> {
+    let key = format!("noted:{kind}:{subject}");
+    if store.get(&key)?.as_deref() == Some(state) {
+        return Ok(false);
+    }
+    data["state"] = serde_json::json!(state);
+    crate::jazari::feed::add(store, kind, product, task, detail, &data, now)?;
+    store.put(&key, state)?;
+    Ok(true)
+}
+
+/// A tier 2 request waits for the founder's own step until `expires`. A request from a session
+/// also gives a note for the dashboard.
+pub fn awaiting_confirm(store: &Store, id: i64, detail: &str, expires: f64, now: f64) -> anyhow::Result<()> {
+    store.conn().execute("UPDATE messages SET expires = ?2 WHERE id = ?1", params![id, expires])?;
+    step(store, id, "awaiting_confirm", detail, now)?;
+    if let Some(m) = message(store, id)?.filter(|m| m.channel == SESSION && m.direction == "in") {
+        let peer = m.peer.clone().unwrap_or_default();
+        let line = format!("A session ({}) asks to run: {}", short(&peer), crate::hook::truncate(&m.text.split_whitespace().collect::<Vec<_>>().join(" "), 80));
+        let data = serde_json::json!({ "session": peer, "message": id });
+        if let Err(e) = note_event(store, crate::control::notes::SESSION_REQUEST, &peer, &format!("M{id}"), m.product.as_deref(), m.task, &line, data, now) {
+            eprintln!("jazari: can't write the note of request M{id}: {e:#}");
+        }
+    }
+    Ok(())
+}
+
+/// The founder confirmed a waiting request: what proved it replaces the request's proof.
+pub fn confirmed(store: &Store, id: i64, proof: &str, detail: &str, now: f64) -> anyhow::Result<()> {
+    let n = store.conn().execute("UPDATE messages SET proof = ?2 WHERE id = ?1 AND status = 'awaiting_confirm'", params![id, proof])?;
+    anyhow::ensure!(n == 1, "M{id} doesn't wait for a confirmation");
+    step(store, id, "acted", detail, now)
+}
+
+/// The guard hook handed a builder message to its session.
+pub fn delivered(store: &Store, id: i64, now: f64) -> anyhow::Result<()> {
+    step(store, id, "delivered", "handed to the session", now)
+}
+
+/// Builder messages for `peer` that the session has not had yet and that have not expired,
+/// oldest first.
+pub fn undelivered(store: &Store, peer: &str, now: f64) -> anyhow::Result<Vec<Message>> {
+    query(
+        store,
+        &format!("channel = '{SESSION}' AND direction = 'out' AND peer = ?1 AND status = 'received' AND (expires IS NULL OR expires > ?2) ORDER BY id"),
+        params![peer, now],
+    )
+}
+
+/// The newest builder messages for `peer`, delivered or not, newest first: at most `limit`.
+pub fn sent_to_session(store: &Store, peer: &str, limit: usize) -> anyhow::Result<Vec<Message>> {
+    query(store, &format!("channel = '{SESSION}' AND direction = 'out' AND peer = ?1 ORDER BY id DESC LIMIT ?2"), params![peer, limit as i64])
+}
+
+/// Builder messages for `peer` that wait since before `before` and are still undelivered,
+/// oldest first. The dashboard marks such a session as needing the founder.
+pub fn late(store: &Store, before: f64, now: f64) -> anyhow::Result<Vec<Message>> {
+    query(
+        store,
+        &format!("channel = '{SESSION}' AND direction = 'out' AND status = 'received' AND received < ?1 AND (expires IS NULL OR expires > ?2) ORDER BY id"),
+        params![before, now],
+    )
+}
+
+/// When jazari last handed `peer` a builder message on `thread`. A typed prompt must be newer
+/// than that to answer the builder on the same thread.
+pub fn last_delivered(store: &Store, peer: &str, thread: &str) -> anyhow::Result<Option<f64>> {
+    Ok(store.conn().query_row(
+        &format!(
+            "SELECT MAX(e.at) FROM message_events e JOIN messages m ON m.id = e.message
+             WHERE m.channel = '{SESSION}' AND m.direction = 'out' AND m.peer = ?1 AND m.thread = ?2 AND e.status = 'delivered'"
+        ),
+        params![peer, thread],
+        |r| r.get(0),
+    )?)
+}
+
+/// How many instructions (tier 1 and 2) `peer` sent since `since`. A refused one is not counted.
+pub fn sent_by(store: &Store, peer: &str, since: f64) -> anyhow::Result<i64> {
+    count(store, &format!("channel = '{SESSION}' AND direction = 'in' AND tier >= 1 AND peer = ?1 AND received >= ?2 AND status != 'ignored'"), params![peer, since])
+}
+
+/// How many instructions arrived on `thread` since `since`, from any session.
+pub fn sent_on(store: &Store, thread: &str, since: f64) -> anyhow::Result<i64> {
+    count(store, &format!("channel = '{SESSION}' AND direction = 'in' AND tier >= 1 AND thread = ?1 AND received >= ?2 AND status != 'ignored'"), params![thread, since])
+}
+
+/// How many builder messages went to `peer` on `thread` since `since`.
+pub fn sent_to(store: &Store, peer: &str, thread: &str, since: f64) -> anyhow::Result<i64> {
+    count(store, &format!("channel = '{SESSION}' AND direction = 'out' AND peer = ?1 AND thread = ?2 AND received >= ?3"), params![peer, thread, since])
+}
+
+/// How many instructions a proof authorized, such as one typed prompt (`quote:<uuid>`).
+pub fn uses_of(store: &Store, proof: &str) -> anyhow::Result<i64> {
+    count(store, &format!("channel = '{SESSION}' AND direction = 'in' AND proof = ?1 AND status != 'ignored'"), [proof])
+}
+
+/// An earlier instruction with the same text on the same thread since `since`, other than the
+/// message `except` itself: the repeat check.
+pub fn repeat_of(store: &Store, thread: &str, text: &str, since: f64, except: i64) -> anyhow::Result<Option<i64>> {
+    Ok(store
+        .conn()
+        .query_row(
+            &format!("SELECT id FROM messages WHERE channel = '{SESSION}' AND direction = 'in' AND thread = ?1 AND hash = ?2 AND received >= ?3 AND status != 'ignored' AND id != ?4 ORDER BY id DESC LIMIT 1"),
+            params![thread, text_hash(text), since, except],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// The tier 2 requests of `peer` that still wait for the founder's step, oldest first. With
+/// None, those of every session.
+pub fn waiting_confirms(store: &Store, peer: Option<&str>, now: f64) -> anyhow::Result<Vec<Message>> {
+    query(store, &format!("channel = '{SESSION}' AND status = 'awaiting_confirm' AND (?1 IS NULL OR peer = ?1) AND expires > ?2 ORDER BY id"), params![peer, now])
+}
+
+/// Ends what expired: a request that waited too long for its confirmation is ignored, and a
+/// builder message that the session never got fails. Returns their ids.
+pub fn expire(store: &Store, now: f64) -> anyhow::Result<Vec<i64>> {
+    let gone = query(store, &format!("channel = '{SESSION}' AND status IN ('awaiting_confirm', 'received') AND expires IS NOT NULL AND expires <= ?1 ORDER BY id"), [now])?;
+    for m in &gone {
+        if m.status == "awaiting_confirm" {
+            ignored(store, m.id, "expired: no confirmation in time", now)?;
+        } else {
+            failed(store, m.id, "expired before the session took it", now)?;
+        }
+    }
+    Ok(gone.iter().map(|m| m.id).collect())
+}
+
+fn count(store: &Store, filter: &str, args: impl rusqlite::Params) -> anyhow::Result<i64> {
+    Ok(store.conn().query_row(&format!("SELECT COUNT(*) FROM messages WHERE {filter}"), args, |r| r.get(0))?)
+}
+
+/// A founder session that the founder linked with a human step: it may send tier 1 and tier 2
+/// instructions until its Claude process ends or the link times out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Link {
+    pub id: i64,
+    pub session: String,
+    /// The session's Claude Code process, and when that process started. A reused pid has
+    /// another start time, so it never matches.
+    pub pid: i64,
+    pub started: f64,
+    pub linked: f64,
+    pub ends: f64,
+    pub ended: Option<f64>,
+    /// What proved it: `presence` or `totp`.
+    pub proof: String,
+}
+
+const LINK_COLUMNS: &str = "id, session, pid, started, linked, ends, ended, proof";
+
+fn link_from(r: &rusqlite::Row) -> rusqlite::Result<Link> {
+    Ok(Link { id: r.get(0)?, session: r.get(1)?, pid: r.get(2)?, started: r.get(3)?, linked: r.get(4)?, ends: r.get(5)?, ended: r.get(6)?, proof: r.get(7)? })
+}
+
+/// Links `session` until `ends`. An older link of the same session ends now.
+pub fn link(store: &Store, session: &str, pid: i64, started: f64, proof: &str, ends: f64, now: f64) -> anyhow::Result<i64> {
+    let c = store.conn();
+    store.atomically(|| {
+        c.execute("UPDATE session_links SET ended = ?2 WHERE session = ?1 AND ended IS NULL", params![session, now])?;
+        c.execute(
+            "INSERT INTO session_links (session, pid, started, linked, ends, proof) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![session, pid, started, now, ends, proof],
+        )?;
+        Ok(c.last_insert_rowid())
+    })
+}
+
+/// The session's link that has not ended or timed out.
+pub fn live_link(store: &Store, session: &str, now: f64) -> anyhow::Result<Option<Link>> {
+    Ok(store
+        .conn()
+        .query_row(&format!("SELECT {LINK_COLUMNS} FROM session_links WHERE session = ?1 AND ended IS NULL AND ends > ?2 ORDER BY id DESC LIMIT 1"), params![session, now], link_from)
+        .optional()?)
+}
+
+/// The links that have not ended or timed out, newest first.
+pub fn live_links(store: &Store, now: f64) -> anyhow::Result<Vec<Link>> {
+    let mut st = store.conn().prepare(&format!("SELECT {LINK_COLUMNS} FROM session_links WHERE ended IS NULL AND ends > ?1 ORDER BY id DESC"))?;
+    let rows = st.query_map([now], link_from)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Ends the session's link.
+pub fn unlink(store: &Store, session: &str, now: f64) -> anyhow::Result<usize> {
+    Ok(store.conn().execute("UPDATE session_links SET ended = ?2 WHERE session = ?1 AND ended IS NULL", params![session, now])?)
+}
+
+/// The requests from sessions that the founder confirmed from Telegram since `since`, newest first:
+/// the dashboard lists each with its time and its command.
+pub fn telegram_confirmed(store: &Store, since: f64) -> anyhow::Result<Vec<Message>> {
+    query(store, &format!("channel = '{SESSION}' AND proof LIKE 'telegram:%' AND updated >= ?1 ORDER BY id DESC"), [since])
+}
+
+/// Ends every session link, as `jazari build lock --rotate` does. Gives how many it ended.
+pub fn unlink_all(store: &Store, now: f64) -> anyhow::Result<usize> {
+    Ok(store.conn().execute("UPDATE session_links SET ended = ?1 WHERE ended IS NULL", [now])?)
+}
+
+/// How long a halted thread stays halted: 1 hour.
+pub const HALT_SECS: f64 = 3600.0;
+
+/// Why `thread` is halted, while it is.
+pub fn halted(store: &Store, thread: &str, now: f64) -> anyhow::Result<Option<String>> {
+    Ok(store
+        .conn()
+        .query_row("SELECT reason FROM threads WHERE thread = ?1 AND state = 'halted' AND halted > ?2", params![thread, now - HALT_SECS], |r| r.get(0))
+        .optional()?)
+}
+
+/// The threads that are halted now, oldest halt first: each thread, why it halted, and when it
+/// opens again.
+pub fn halted_threads(store: &Store, now: f64) -> anyhow::Result<Vec<(String, String, f64)>> {
+    let mut st = store.conn().prepare("SELECT thread, reason, halted FROM threads WHERE state = 'halted' AND halted > ?1 ORDER BY halted")?;
+    let rows = st.query_map([now - HALT_SECS], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)? + HALT_SECS)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Halts `thread` for [`HALT_SECS`]. Returns true when it was open before, so the founder gets
+/// one note per halt.
+pub fn halt(store: &Store, thread: &str, reason: &str, now: f64) -> anyhow::Result<bool> {
+    if halted(store, thread, now)?.is_some() {
+        return Ok(false);
+    }
+    store.conn().execute(
+        "INSERT INTO threads (thread, state, halted, reason, noted) VALUES (?1, 'halted', ?2, ?3, 0)
+         ON CONFLICT(thread) DO UPDATE SET state = 'halted', halted = ?2, reason = ?3, noted = 0",
+        params![thread, now, reason],
+    )?;
+    Ok(true)
+}
+
+/// Opens a halted thread again before its hour is over.
+pub fn reopen(store: &Store, thread: &str) -> anyhow::Result<bool> {
+    Ok(store.conn().execute("UPDATE threads SET state = 'open', halted = NULL WHERE thread = ?1 AND state = 'halted'", [thread])? == 1)
+}
+
+/// Records a gate event for `session`, such as a presence dialog or a wake-up, for the limits
+/// that count them.
+pub fn gate_event(store: &Store, session: &str, kind: &str, now: f64) -> anyhow::Result<()> {
+    store.conn().execute("INSERT INTO gate_events (session, kind, at) VALUES (?1, ?2, ?3)", params![session, kind, now])?;
+    Ok(())
+}
+
+/// How many gate events whose kind starts with `prefix` happened since `since`: of `session`, or
+/// of every session with None.
+pub fn gate_events_since(store: &Store, session: Option<&str>, prefix: &str, since: f64) -> anyhow::Result<i64> {
+    let like = format!("{}%", prefix.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+    Ok(store.conn().query_row(
+        "SELECT COUNT(*) FROM gate_events WHERE (?1 IS NULL OR session = ?1) AND kind LIKE ?2 ESCAPE '\\' AND at >= ?3",
+        params![session, like, since],
+        |r| r.get(0),
+    )?)
+}
+
+/// Records a gate event only if none of the same kind is newer than `since`: true when it was
+/// recorded. One statement, so two processes can't both record it.
+pub fn gate_event_once(store: &Store, session: &str, kind: &str, since: f64, now: f64) -> anyhow::Result<bool> {
+    Ok(store.conn().execute(
+        "INSERT INTO gate_events (session, kind, at) SELECT ?1, ?2, ?4 WHERE NOT EXISTS (SELECT 1 FROM gate_events WHERE session = ?1 AND kind = ?2 AND at > ?3)",
+        params![session, kind, since, now],
+    )? == 1)
+}
+
+/// Marks the authenticator step `step` as used for `request` (see `totp::verify`). Returns None
+/// when it marked it now, or the request that used this step or a newer one already. One
+/// statement, so two processes can't both use the same code.
+pub fn claim_totp_step(store: &Store, step: u64, request: &str, now: f64) -> anyhow::Result<Option<String>> {
+    let c = store.conn();
+    let n = c.execute(
+        "INSERT INTO totp_used (step, request, at) SELECT ?1, ?2, ?3 WHERE NOT EXISTS (SELECT 1 FROM totp_used WHERE step >= ?1)",
+        params![step as i64, request, now],
+    )?;
+    if n == 1 {
+        return Ok(None);
+    }
+    Ok(Some(c.query_row("SELECT request FROM totp_used WHERE step >= ?1 ORDER BY step DESC LIMIT 1", [step as i64], |r| r.get(0))?))
+}
+
+/// Forgets the used authenticator steps, after a new secret replaces the old one.
+pub fn forget_totp_steps(store: &Store) -> anyhow::Result<()> {
+    store.conn().execute("DELETE FROM totp_used", [])?;
+    Ok(())
 }
 
 // ---------- cards: the outbox ----------
@@ -1099,5 +1484,213 @@ mod tests {
         let (_, text, markup) = edited(&bot).remove(0);
         assert!(text.ends_with("\n\nok\nTask #1 is back in the queue."), "{text}");
         assert!(!markup.contains("callback_data"), "an ended choice loses its buttons: {markup}");
+    }
+
+    fn from_session<'a>(peer: &'a str, thread: &'a str, text: &'a str, proof: &'a str) -> SessionIncoming<'a> {
+        SessionIncoming { direction: "in", peer, thread, tier: 1, proof, kind: "note", product: Some("shop"), task: Some(14), text, expires: None, reply_to: None }
+    }
+
+    #[test]
+    fn an_old_database_gains_the_session_columns_and_tables() {
+        let dir = std::env::temp_dir().join(format!("jazari-ledger-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("jazari.db");
+        {
+            let old = rusqlite::Connection::open(&path).unwrap();
+            old.execute_batch(
+                "CREATE TABLE messages (id INTEGER PRIMARY KEY, channel TEXT NOT NULL, update_id INTEGER, chat_message_id INTEGER, ack_message_id INTEGER,
+                     card INTEGER, received REAL NOT NULL, text TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'unknown', tapped INTEGER NOT NULL DEFAULT 0,
+                     product TEXT, task INTEGER, run INTEGER, status TEXT NOT NULL DEFAULT 'received', effect TEXT, detail TEXT NOT NULL DEFAULT '',
+                     shown TEXT NOT NULL DEFAULT '', updated REAL NOT NULL);
+                 INSERT INTO messages (channel, received, text, updated) VALUES ('telegram', 1.0, '/status', 1.0);",
+            )
+            .unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        let m = message(&s, 1).unwrap().expect("the old row");
+        assert_eq!((m.direction.as_str(), m.peer, m.tier, m.text.as_str()), ("in", None, None, "/status"));
+        let id = session_message(&s, &from_session("sess-1", "task:14", "use Stripe", "quote:u1"), 2.0).unwrap();
+        assert_eq!(message(&s, id).unwrap().unwrap().thread.as_deref(), Some("task:14"));
+        link(&s, "sess-1", 4242, 1.0, "presence", 100.0, 2.0).unwrap();
+        assert!(live_link(&s, "sess-1", 3.0).unwrap().is_some());
+        drop(s);
+        Store::open(&path).expect("opening again changes nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_request_that_waits_in_the_gate_gives_one_note_event() {
+        let s = Store::memory();
+        let ask = |text: &str, now: f64| {
+            let id = session_message(&s, &SessionIncoming { tier: 2, kind: "approval", ..from_session("sess-12345678", "task:14", text, "none") }, now).unwrap();
+            awaiting_confirm(&s, id, "waits", now + 900.0, now).unwrap();
+            id
+        };
+        let first = ask("/approve 14", 1.0);
+        let events = crate::jazari::feed::recent(&s, 10).unwrap();
+        assert_eq!(events.len(), 1);
+        let note = crate::control::notes::from_event(&events[0], false).unwrap();
+        assert_eq!((note.kind, note.session.as_deref(), note.state.as_str()), (crate::control::notes::Kind::SessionRequest, Some("sess-12345678"), format!("M{first}").as_str()));
+        assert!(note.lines[0].contains("/approve 14") && !crate::control::notes::pushes(&note), "{:?}", note.lines);
+        // The same request again writes nothing; a new request is a new state.
+        note_event(&s, crate::control::notes::SESSION_REQUEST, "sess-12345678", &format!("M{first}"), None, None, "again", serde_json::json!({}), 2.0).unwrap();
+        assert_eq!(crate::jazari::feed::recent(&s, 10).unwrap().len(), 1);
+        ask("/deny 14", 3.0);
+        assert_eq!(crate::jazari::feed::recent(&s, 10).unwrap().len(), 2);
+        // A message to a session is not a request.
+        let out = session_message(&s, &SessionIncoming { direction: "out", tier: 2, kind: "question", ..from_session("sess-12345678", "task:14", "Which provider?", "none") }, 4.0).unwrap();
+        awaiting_confirm(&s, out, "waits", 904.0, 4.0).unwrap();
+        assert_eq!(crate::jazari::feed::recent(&s, 10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn states_keep_their_order() {
+        assert_eq!(STATES, ["received", "understood", "awaiting_confirm", "acted", "delivered", "in_run", "result", "ignored", "failed"]);
+        let s = Store::memory();
+        let id = session_message(&s, &SessionIncoming { tier: 2, kind: "approval", ..from_session("sess-1", "task:14", "/approve 14", "none") }, 1.0).unwrap();
+        awaiting_confirm(&s, id, "waits for your code in Telegram (C3)", 901.0, 1.0).unwrap();
+        assert!(confirmed(&s, id, "telegram:C3", "approved", 2.0).is_ok());
+        assert!(confirmed(&s, id, "telegram:C3", "approved", 3.0).is_err(), "a request is confirmed once");
+        result(&s, id, "changed", "approved", 3.0).unwrap();
+        assert_eq!(statuses(&s, id), ["received", "awaiting_confirm", "acted", "result"]);
+        assert_eq!(message(&s, id).unwrap().unwrap().proof.as_deref(), Some("telegram:C3"));
+        assert_eq!(audit_kind("awaiting_confirm"), "message.awaiting_confirm");
+        assert_eq!(audit_kind("delivered"), "message.delivered");
+        let out = session_message(&s, &SessionIncoming { direction: "out", kind: "question", ..from_session("sess-1", "task:14", "Which provider?", "none") }, 4.0).unwrap();
+        delivered(&s, out, 5.0).unwrap();
+        assert_eq!(statuses(&s, out), ["received", "delivered"]);
+    }
+
+    #[test]
+    fn the_messages_list_shows_session_rows_and_the_bridge_leaves_them() {
+        let s = Store::memory();
+        let id = session_message(&s, &from_session("3f2a91c0aa", "task:14", "use Stripe, not PayPal", "quote:u1"), 1.0).unwrap();
+        let out = session_message(&s, &SessionIncoming { direction: "out", kind: "question", ..from_session("3f2a91c0aa", "task:14", "Which provider?", "none") }, 2.0).unwrap();
+        assert!(unhandled(&s).unwrap().is_empty(), "the bridge never handles a session's message");
+        let listed = list(&s, None, None).unwrap();
+        assert_eq!(listed.iter().map(|m| m.id).collect::<Vec<_>>(), [out, id]);
+        let text = list_text(&listed);
+        assert!(text.contains(&format!("M{id}")) && text.contains("note to #14") && text.contains("use Stripe"), "{text}");
+        let trail = trail_text(&message(&s, id).unwrap().unwrap(), &trail(&s, id).unwrap().unwrap().1);
+        assert!(trail.contains("from session 3f2a91c0"), "{trail}");
+        let v = json(&s, Some(id), None, None).unwrap();
+        assert_eq!((v["channel"].as_str(), v["peer"].as_str(), v["thread"].as_str(), v["tier"].as_i64(), v["proof"].as_str()), (Some("session"), Some("3f2a91c0aa"), Some("task:14"), Some(1), Some("quote:u1")));
+    }
+
+    #[test]
+    fn counts_repeats_and_uses_for_the_limits() {
+        let s = Store::memory();
+        let a = session_message(&s, &from_session("s1", "task:14", "Use  STRIPE", "quote:u1"), 100.0).unwrap();
+        session_message(&s, &from_session("s1", "task:15", "ship it", "quote:u1"), 110.0).unwrap();
+        session_message(&s, &from_session("s2", "task:14", "wait", "quote:u2"), 120.0).unwrap();
+        let refused = session_message(&s, &from_session("s1", "task:14", "again", "quote:u1"), 130.0).unwrap();
+        ignored(&s, refused, "limit", 130.0).unwrap();
+        session_message(&s, &SessionIncoming { tier: 0, ..from_session("s1", "task:14", "status", "none") }, 130.0).unwrap();
+        assert_eq!(sent_by(&s, "s1", 0.0).unwrap(), 2, "refused and tier 0 rows don't count");
+        assert_eq!(sent_by(&s, "s1", 105.0).unwrap(), 1);
+        assert_eq!(sent_on(&s, "task:14", 0.0).unwrap(), 2);
+        assert_eq!(uses_of(&s, "quote:u1").unwrap(), 2);
+        assert_eq!(repeat_of(&s, "task:14", "use stripe", 0.0, 0).unwrap(), Some(a), "case and spaces don't matter");
+        assert_eq!(repeat_of(&s, "task:14", "use stripe", 0.0, a).unwrap(), None, "not the message itself");
+        assert_eq!(repeat_of(&s, "task:14", "use stripe", 101.0, 0).unwrap(), None, "outside the window");
+        assert_eq!(repeat_of(&s, "task:15", "use stripe", 0.0, 0).unwrap(), None, "another thread");
+        let out = |at| session_message(&s, &SessionIncoming { direction: "out", kind: "question", ..from_session("s1", "task:14", "q", "none") }, at).unwrap();
+        let (o1, o2) = (out(200.0), out(210.0));
+        assert_eq!(sent_to(&s, "s1", "task:14", 0.0).unwrap(), 2);
+        assert_eq!(undelivered(&s, "s1", 300.0).unwrap().iter().map(|m| m.id).collect::<Vec<_>>(), [o1, o2]);
+        assert_eq!(last_delivered(&s, "s1", "task:14").unwrap(), None);
+        delivered(&s, o1, 250.0).unwrap();
+        assert_eq!(last_delivered(&s, "s1", "task:14").unwrap(), Some(250.0));
+        assert_eq!(undelivered(&s, "s1", 300.0).unwrap().iter().map(|m| m.id).collect::<Vec<_>>(), [o2]);
+        assert_eq!(sent_to_session(&s, "s1", 1).unwrap().iter().map(|m| m.id).collect::<Vec<_>>(), [o2]);
+        assert_eq!(sent_to_session(&s, "s1", 10).unwrap().len(), 2);
+        assert_eq!(late(&s, 205.0, 300.0).unwrap().len(), 0);
+        assert_eq!(late(&s, 215.0, 300.0).unwrap().iter().map(|m| m.id).collect::<Vec<_>>(), [o2]);
+    }
+
+    #[test]
+    fn requests_and_undelivered_messages_expire() {
+        let s = Store::memory();
+        let req = session_message(&s, &SessionIncoming { tier: 2, kind: "approval", ..from_session("s1", "task:14", "/approve 14", "none") }, 1.0).unwrap();
+        awaiting_confirm(&s, req, "waits", 100.0, 1.0).unwrap();
+        let out = session_message(&s, &SessionIncoming { direction: "out", kind: "question", expires: Some(50.0), ..from_session("s1", "task:14", "q", "none") }, 1.0).unwrap();
+        assert_eq!(waiting_confirms(&s, Some("s1"), 10.0).unwrap().len(), 1);
+        assert_eq!(waiting_confirms(&s, None, 10.0).unwrap().len(), 1);
+        assert!(waiting_confirms(&s, Some("s2"), 10.0).unwrap().is_empty());
+        assert_eq!(expire(&s, 60.0).unwrap(), [out]);
+        assert_eq!(expire(&s, 100.0).unwrap(), [req]);
+        assert_eq!(message(&s, req).unwrap().unwrap().status, "ignored");
+        assert_eq!(message(&s, out).unwrap().unwrap().status, "failed");
+        assert!(confirmed(&s, req, "totp", "approved", 101.0).is_err(), "an expired request can't be confirmed");
+    }
+
+    #[test]
+    fn telegram_confirmed_requests_are_listed_for_the_dashboard() {
+        let s = Store::memory();
+        let a = session_message(&s, &SessionIncoming { tier: 2, kind: "approval", ..from_session("s1", "task:14", "/approve 14", "none") }, 1.0).unwrap();
+        let b = session_message(&s, &SessionIncoming { tier: 2, kind: "approval", ..from_session("s1", "task:15", "/approve 15", "none") }, 1.0).unwrap();
+        for id in [a, b] {
+            awaiting_confirm(&s, id, "waits", 900.0, 1.0).unwrap();
+        }
+        confirmed(&s, a, "telegram:C3", "confirmed from Telegram", 5.0).unwrap();
+        confirmed(&s, b, "totp", "confirmed at the computer", 6.0).unwrap();
+        let listed = telegram_confirmed(&s, 0.0).unwrap();
+        assert_eq!(listed.iter().map(|m| (m.id, m.text.as_str())).collect::<Vec<_>>(), [(a, "/approve 14")]);
+        assert!(telegram_confirmed(&s, 10.0).unwrap().is_empty());
+        link(&s, "s1", 1, 1.0, "presence", 100.0, 1.0).unwrap();
+        link(&s, "s2", 2, 1.0, "presence", 100.0, 1.0).unwrap();
+        assert_eq!(unlink_all(&s, 2.0).unwrap(), 2);
+        assert!(live_links(&s, 3.0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_link_ends_with_a_new_link_an_unlink_or_its_time() {
+        let s = Store::memory();
+        let first = link(&s, "s1", 10, 1.0, "presence", 100.0, 1.0).unwrap();
+        assert_eq!(live_link(&s, "s1", 50.0).unwrap().map(|l| (l.id, l.pid)), Some((first, 10)));
+        assert!(live_link(&s, "s1", 100.0).unwrap().is_none(), "timed out");
+        let second = link(&s, "s1", 11, 2.0, "totp", 200.0, 60.0).unwrap();
+        assert_eq!(live_link(&s, "s1", 61.0).unwrap().map(|l| l.id), Some(second));
+        assert_eq!(live_links(&s, 61.0).unwrap().len(), 1, "the older link ended");
+        assert_eq!(unlink(&s, "s1", 62.0).unwrap(), 1);
+        assert!(live_link(&s, "s1", 63.0).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_thread_halts_once_and_opens_after_an_hour() {
+        let s = Store::memory();
+        assert!(halt(&s, "task:14", "10 instructions in an hour", 100.0).unwrap(), "the first halt sends a note");
+        assert!(!halt(&s, "task:14", "again", 200.0).unwrap(), "no second note");
+        assert_eq!(halted(&s, "task:14", 200.0).unwrap().as_deref(), Some("10 instructions in an hour"));
+        assert!(halted(&s, "task:15", 200.0).unwrap().is_none());
+        assert!(halted(&s, "task:14", 100.0 + HALT_SECS).unwrap().is_none(), "open again after an hour");
+        assert!(halt(&s, "task:14", "later", 100.0 + HALT_SECS).unwrap());
+        assert!(reopen(&s, "task:14").unwrap());
+        assert!(halted(&s, "task:14", 100.0 + HALT_SECS).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_gate_event_once_records_one_per_window() {
+        let s = Store::memory();
+        assert!(gate_event_once(&s, "s1", "wake", 0.0, 100.0).unwrap());
+        assert!(!gate_event_once(&s, "s1", "wake", 100.0 - 600.0, 300.0).unwrap(), "within 10 minutes");
+        assert!(gate_event_once(&s, "s2", "wake", 300.0 - 600.0, 300.0).unwrap(), "another session");
+        assert!(gate_event_once(&s, "s1", "wake", 701.0 - 600.0, 701.0).unwrap());
+        gate_event(&s, "s1", "tell:b:1", 5.0).unwrap();
+        gate_event(&s, "s2", "tell:b:2", 6.0).unwrap();
+        assert_eq!(gate_events_since(&s, Some("s1"), "tell:", 0.0).unwrap(), 1);
+        assert_eq!(gate_events_since(&s, None, "tell:b:", 0.0).unwrap(), 2);
+        assert_eq!(gate_events_since(&s, None, "tell:b:", 5.5).unwrap(), 1);
+        assert_eq!(gate_events_since(&s, None, "tell_", 0.0).unwrap(), 0, "_ is not a wildcard");
+        assert_eq!(claim_totp_step(&s, 100, "M1", 1.0).unwrap(), None);
+        assert_eq!(claim_totp_step(&s, 100, "M2", 2.0).unwrap().as_deref(), Some("M1"), "a used step");
+        assert_eq!(claim_totp_step(&s, 99, "M2", 2.0).unwrap().as_deref(), Some("M1"), "an older step");
+        assert_eq!(claim_totp_step(&s, 101, "M2", 31.0).unwrap(), None, "the next step");
+        forget_totp_steps(&s).unwrap();
+        assert_eq!(claim_totp_step(&s, 50, "M3", 40.0).unwrap(), None, "after a reset");
+        assert_eq!(text_hash("A  b"), text_hash("a b"));
+        assert_eq!(short("3f2a91c0-aaaa"), "3f2a91c0");
+        assert_eq!(short("abc"), "abc");
     }
 }

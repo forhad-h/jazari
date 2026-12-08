@@ -1,7 +1,8 @@
 //! The Build view's chat view: one discussion as a transcript, with an input box that is always
 //! ready to type. `c` opens the discussion about the selected task, `C` the product's discussion,
-//! and `/discuss` in the command line opens it too. Each message makes one model call on a
-//! thread, and the reply comes back through a channel read in `tick()`. The ways to settle under
+//! and `/discuss` in the command line opens it too. Each message goes to the chat engine on a
+//! thread: it reads jazari's state with its tools, and each tool that runs shows in the status
+//! line. The reply comes back through a channel read in `tick()`. The ways to settle under
 //! jazari's last reply are numbered buttons. A button runs its command through the same runner
 //! as the Build view's command line, so the same presence checks apply.
 
@@ -36,9 +37,13 @@ pub trait Talk: Send + Sync {
     /// `About::Current` uses when no discussion is open.
     fn start(&self, about: &About, current: Option<&str>) -> Result<i64, String>;
     fn load(&self, id: i64) -> Result<(Thread, Vec<Turn>), String>;
-    /// Records the founder's turn and returns jazari's reply. It can take up to
-    /// [`discuss::TIMEOUT_SECS`].
+    /// Records the founder's turn and returns jazari's reply. It can take a few minutes.
     fn say(&self, id: i64, text: &str) -> Result<Turn, String>;
+    /// [`Talk::say`], showing each step of the work through `step`.
+    fn say_with_steps(&self, id: i64, text: &str, step: crate::control::Progress) -> Result<Turn, String> {
+        let _ = step;
+        self.say(id, text)
+    }
     fn close(&self, id: i64, settled: bool) -> Result<(), String>;
     fn threads(&self) -> Result<Vec<Thread>, String>;
 }
@@ -62,8 +67,27 @@ impl Talk for Live {
     }
 
     fn say(&self, id: i64, line: &str) -> Result<Turn, String> {
+        self.say_with_steps(id, line, Box::new(|_: &str| {}))
+    }
+
+    /// The chat engine answers, with the sessions on this computer.
+    fn say_with_steps(&self, id: i64, line: &str, step: crate::control::Progress) -> Result<Turn, String> {
         let store = discuss::live_store().map_err(text)?;
-        discuss::say(&store, id, line, crate::now(), &discuss::live_model).map_err(text)
+        let step = std::sync::Mutex::new(Some(step));
+        let engine = |question: &str, place: &crate::request::Place, memory: String| {
+            match crate::control::Live::open_here() {
+                Ok(live) => {
+                    let live = live.with_memory(memory);
+                    let live = match step.lock().ok().and_then(|mut s| s.take()) {
+                        Some(f) => live.reporting(f),
+                        None => live,
+                    };
+                    crate::control::read(question, &crate::request::From::Dashboard, place, &live)
+                }
+                Err(e) => crate::control::Read::code(&format!("Couldn't open jazari's data: {e:#}")),
+            }
+        };
+        discuss::say_engine(&store, id, line, crate::now(), &engine, &discuss::Git).map_err(text)
     }
 
     fn close(&self, id: i64, settled: bool) -> Result<(), String> {
@@ -81,6 +105,8 @@ enum Msg {
     Loaded(Result<(Thread, Vec<Turn>), String>),
     /// jazari's reply to a turn in the discussion with this id.
     Said(i64, Result<Turn, String>),
+    /// A step of the work on that reply, such as "reading the report of #119…".
+    Step(i64, String),
     /// A command's reply. The label is set when the command was a way to settle.
     Ran(Option<String>, Outcome),
     Closed(Result<String, String>),
@@ -100,6 +126,8 @@ pub struct ChatView {
     pub input: TextBox,
     /// When the message that waits for jazari's reply was sent.
     pub thinking: Option<Instant>,
+    /// The step of the work on that reply, such as "reading the report of #119…".
+    pub step: Option<String>,
     /// What the status line says while a command runs.
     pub running: Option<String>,
     /// The last result, for the status line. Err is shown in red.
@@ -137,6 +165,7 @@ impl ChatView {
             turns: Vec::new(),
             input: TextBox::default(),
             thinking: None,
+            step: None,
             running: None,
             note: None,
             scroll: None,
@@ -177,8 +206,13 @@ impl ChatView {
                     }
                 }
                 Msg::Loaded(Err(e)) => self.note = Some(Err(format!("Couldn't open the discussion: {e}"))),
+                Msg::Step(id, line) => {
+                    if self.thinking.is_some() && self.thread.as_ref().is_some_and(|t| t.id == id) {
+                        self.step = Some(line);
+                    }
+                }
                 Msg::Said(id, result) => {
-                    self.thinking = None;
+                    (self.thinking, self.step) = (None, None);
                     match result {
                         Ok(turn) if self.thread.as_ref().is_some_and(|t| t.id == id) => self.turns.push(turn),
                         Ok(_) => {}
@@ -263,7 +297,7 @@ impl ChatView {
         if !self.offers().is_empty() {
             keys.push((SETTLE_KEYS, "settle"));
         }
-        keys.extend([("↑↓ pgup/pgdn", "scroll"), ("ctrl+g/ctrl+e", "top/bottom"), ("ctrl+t", "threads"), ("ctrl+d", "close thread"), ("esc", "back")]);
+        keys.extend([("↑↓ shift+↑↓", "scroll"), ("ctrl+g/ctrl+e", "top/bottom"), ("ctrl+t", "threads"), ("ctrl+d", "close thread"), ("esc", "back")]);
         keys
     }
 
@@ -281,7 +315,8 @@ impl ChatView {
             return Some((r.clone(), false));
         }
         if let Some(at) = self.thinking {
-            return Some((format!("jazari is thinking… {}s (up to {} s). You can scroll and type your next message.", at.elapsed().as_secs(), discuss::TIMEOUT_SECS), false));
+            let step = self.step.as_deref().map(|s| format!("{s} ")).unwrap_or_default();
+            return Some((format!("jazari is thinking… {step}{}s. You can scroll and type your next message.", at.elapsed().as_secs()), false));
         }
         if let Some(Ok(n)) = &self.note {
             return Some((n.clone(), false));
@@ -350,7 +385,9 @@ impl ChatView {
             KeyCode::Char(c @ '1'..='3') if (ctrl || alt) && !(ctrl && alt) => self.pick(c as usize - '1' as usize),
             KeyCode::Char('g') if ctrl && !alt => self.scroll = (self.last_row.get() > 0).then_some(0),
             KeyCode::Char('e') if ctrl && !alt => self.scroll = None,
-            // The box has one line, so the arrows and the page keys always scroll.
+            // The box has one line, so the arrows always scroll: one line each, and three with Shift.
+            // The page keys stay as an extra.
+            KeyCode::Up | KeyCode::Down if crate::keys::shift_scroll(key).is_some() => self.scroll_by(crate::keys::shift_scroll(key).unwrap_or(0)),
             KeyCode::Up => self.scroll_by(-1),
             KeyCode::Down => self.scroll_by(1),
             KeyCode::PageUp => self.scroll_by(-PAGE),
@@ -419,7 +456,11 @@ impl ChatView {
         (self.thinking, self.note, self.scroll) = (Some(Instant::now()), None, None);
         let (talk, tx) = (self.talk.clone(), self.tx.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(Msg::Said(id, talk.say(id, &text)));
+            let steps = tx.clone();
+            let step: crate::control::Progress = Box::new(move |line: &str| {
+                let _ = steps.send(Msg::Step(id, line.to_string()));
+            });
+            let _ = tx.send(Msg::Said(id, talk.say_with_steps(id, &text, step)));
         });
     }
 
@@ -534,6 +575,11 @@ pub(crate) mod tests {
             let reply = Turn { who: Who::Jazari, text: format!("About {text}: it waits for you."), at: 0.0, settle: self.settle.clone() };
             self.turns.lock().unwrap().extend([founder, reply.clone()]);
             Ok(reply)
+        }
+        /// The engine's first step, then the reply.
+        fn say_with_steps(&self, id: i64, text: &str, step: crate::control::Progress) -> Result<Turn, String> {
+            step(&format!("reading #{id}…"));
+            self.say(id, text)
         }
         fn close(&self, id: i64, settled: bool) -> Result<(), String> {
             self.log.lock().unwrap().push(format!("close {id} {settled}"));
@@ -668,6 +714,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_status_line_shows_the_tool_that_runs() {
+        let (go, gate) = channel();
+        let talk = Arc::new(FakeTalk { gate: Mutex::new(Some(gate)), ..Default::default() });
+        let (mut v, _) = open(talk, true);
+        typed(&mut v, "why is #24 blocked?");
+        v.on_key(code(KeyCode::Enter));
+        until(&mut v, |v| v.step.is_some());
+        assert!(v.status().unwrap().0.starts_with("jazari is thinking… reading #24…"), "{:?}", v.status());
+        for (w, h) in [(182, 37), (110, 33)] {
+            assert!(screen(&v, w, h).contains("reading #24…"), "{w}x{h}");
+        }
+        go.send(()).unwrap();
+        until(&mut v, |v| v.thinking.is_none());
+        assert_eq!(v.step, None, "the step ends with the reply");
+    }
+
+    #[test]
     fn the_ways_to_settle_are_buttons_and_a_pick_runs_the_command() {
         let talk = Arc::new(FakeTalk { settle: stripe(), ..Default::default() });
         let (mut v, lines) = open(talk.clone(), true);
@@ -799,5 +862,23 @@ pub(crate) mod tests {
         v.on_key(code(KeyCode::Enter));
         until(&mut v, |v| v.thread.as_ref().is_some_and(|t| t.product == "cafe"));
         assert_eq!(v.header(), "💬 cafe · project");
+    }
+
+    #[test]
+    fn shift_arrows_scroll_three_lines_while_typing_and_ctrl_a_moves_to_the_start() {
+        let talk = Arc::new(FakeTalk::default());
+        let (mut v, _) = open(talk, true);
+        v.last_row.set(20);
+        typed(&mut v, "JK");
+        assert_eq!((v.input.text().as_str(), v.scroll), ("JK", None), "J and K are letters");
+        v.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+        assert_eq!(v.scroll, Some(17));
+        v.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+        assert_eq!(v.scroll, None, "back at the bottom it follows again");
+        assert_eq!(v.input.text(), "JK");
+        v.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        typed(&mut v, ">");
+        assert_eq!(v.input.text(), ">JK");
+        assert!(v.keys().iter().any(|(k, _)| k.contains("shift+↑↓")));
     }
 }

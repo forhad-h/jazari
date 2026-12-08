@@ -1,7 +1,7 @@
 //! Small one-shot Claude calls on the host for jazari's own bookkeeping: calibrating the judges,
 //! learning the founder's preferences, and drawing lessons from rework. Each call has no tools,
 //! saves no session, is hidden from the dashboard, returns structured output and is stopped after
-//! a timeout. It runs on jazari's Claude token in use (`accounts.rs`), when one is stored. Each
+//! a timeout. `--safe-mode` keeps CLAUDE.md files, hooks, plugins and MCP servers out of the call. It runs on jazari's Claude token in use (`accounts.rs`), when one is stored. Each
 //! call's input and output tokens are recorded with that token, so they count against jazari's
 //! token caps like its task runs.
 
@@ -28,10 +28,42 @@ pub const SMALL: &str = "claude-haiku-5-5";
 /// The middle model, for talking with the founder.
 pub const MID: &str = "sonnet";
 
+/// The big model, for diagnosing a blocked or failed task.
+pub const BIG: &str = "opus";
+
+/// The kind of the chat engine's calls (`control`), as their tokens are recorded.
+pub const CONTROL: &str = "control";
+
+/// The tokens of one call, from the `usage` of its JSON reply.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub input: i64,
+    pub cache_write: i64,
+    pub cache_read: i64,
+    pub output: i64,
+}
+
+impl Usage {
+    pub fn of(reply: &Value) -> Usage {
+        let n = |k: &str| reply["usage"][k].as_i64().unwrap_or(0).max(0);
+        Usage { input: n("input_tokens"), cache_write: n("cache_creation_input_tokens"), cache_read: n("cache_read_input_tokens"), output: n("output_tokens") }
+    }
+
+    /// The tokens that count in jazari's caps: cache reads don't.
+    pub fn counted(&self) -> i64 {
+        self.input + self.cache_write + self.output
+    }
+}
+
 pub fn claude(a: &Ask) -> anyhow::Result<Value> {
+    claude_with_usage(a).map(|(v, _)| v)
+}
+
+/// [`claude`], with the tokens that the call used.
+pub fn claude_with_usage(a: &Ask) -> anyhow::Result<(Value, Usage)> {
     let program = std::env::var_os("JAZARI_CLAUDE").filter(|p| !p.is_empty()).unwrap_or_else(|| "claude".into());
     let args = [
-        "-p", "--no-session-persistence", "--tools", "", "--max-turns", "3", "--model", a.model, "--effort", a.effort, "--output-format", "json",
+        "-p", "--safe-mode", "--no-session-persistence", "--tools", "", "--max-turns", "3", "--model", a.model, "--effort", a.effort, "--output-format", "json",
         "--json-schema", a.schema, "--append-system-prompt", a.system,
     ];
     let mut cmd = std::process::Command::new(program);
@@ -75,14 +107,14 @@ pub fn claude(a: &Ask) -> anyhow::Result<Value> {
     anyhow::ensure!(v["is_error"] != true, "Claude failed: {}", v["result"].as_str().unwrap_or("unknown error"));
     let s = &v["structured_output"];
     anyhow::ensure!(s.is_object(), "Claude gave no structured answer");
-    Ok(s.clone())
+    Ok((s.clone(), Usage::of(&v)))
 }
 
 /// The tokens one call used, from the `usage` of its JSON reply: the input with the tokens written
 /// to the cache, and the output. `token`: the Claude token it ran on; None is the default one.
 pub fn host_call(kind: &str, token: Option<String>, reply: &Value, at: f64) -> HostCall {
-    let n = |k: &str| reply["usage"][k].as_i64().unwrap_or(0).max(0);
-    HostCall { at, kind: kind.to_string(), token, input: n("input_tokens") + n("cache_creation_input_tokens"), output: n("output_tokens") }
+    let u = Usage::of(reply);
+    HostCall { at, kind: kind.to_string(), token, input: u.input + u.cache_write, output: u.output }
 }
 
 /// Keeps a call's tokens in jazari's store, for the budget. A failure to record does not fail the
@@ -111,6 +143,8 @@ mod tests {
         let c = host_call("classify", Some("work".into()), &reply, 1_000.0);
         assert_eq!((c.input, c.output, c.kind.as_str(), c.token.as_deref()), (150, 30, "classify", Some("work")));
         assert_eq!(host_call("retro", None, &json!({}), 0.0).input, 0, "a reply without usage counts nothing");
+        let u = Usage::of(&reply);
+        assert_eq!((u.cache_read, u.counted()), (9_000, 180), "cache reads are kept but not counted");
         let s = Store::memory();
         s.add_host_call(&c).unwrap();
         s.add_host_call(&host_call("retro", None, &reply, 1_000.0)).unwrap();

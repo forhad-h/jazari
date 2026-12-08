@@ -11,7 +11,7 @@ jazari's notes reach you as context beginning with `[jazari]`, at a tool call or
 - **A message from the user** ("The user sent this session a message through jazari"): act on it before going on. If it asks something and the user may not be watching this session, answer with `jazari watch say "..."` as well.
 - **Disk almost full, and jazari is freeing space on its own**: go on with your work. Start no large image pulls or installs until `jazari watch system` shows the disk is ok, and remove nothing yourself.
 - **Disk almost full without automatic cleanup, or the machine busy**: finish the current step, start no builds, test runs, installs, image pulls or containers, and write a handoff (goal, what is done, decisions, next steps, file paths) so the work can go on later.
-- **Usage limit near** ("The Claude usage limit is at 92%"): finish the current step, then write a handoff with `jazari build handoff --no-launch <<'EOF'` as the note says, and tell the user where the work stands. The work goes on after the reset or on another account. From the block level, jazari refuses heavy work (builds, test runs, installs, containers, new subagents, web research) and lets small steps go on; close to 100% it refuses every tool call except reading, searching and the handoff. That block ends by itself when the window resets.
+- **Usage limit near** ("The Claude usage limit is at 92%"): keep working on your task. Do not stop and do not write a handoff because of the limit. Write a handoff only when the note asks for one: your context is nearly full and heavy work is left. From the block level, jazari refuses heavy work (builds, test runs, installs, containers, new subagents, web research) and small steps go on. If the rest of the work needs a refused call, stop and say that the work waits for the usage reset. jazari wakes this session after the reset, and it continues here. Close to 100%, jazari refuses every tool call except reading, searching and the handoff. That block ends by itself when the window resets.
 - **A refused tool call**: don't retry it or work around it. If it says to wait, run `jazari watch system --wait`, then try again. If it names a risky command, tell the user what you were trying to do.
 - **Stopped from jazari**: stop at once and give a short summary of where the work stands.
 
@@ -53,6 +53,6 @@ When you spawn a subagent or a teammate with the Agent tool, choose its model an
 
 The steps, from low to high, are: haiku, sonnet at medium, sonnet at high, opus at high, opus at xhigh, opus at max, and fable.
 
-Quality comes first. Never choose a weaker model to save usage. Near a usage limit, do not downgrade. Follow the usage limit rule in "What jazari tells you": finish the step, write a handoff, and wait for the reset.
+Quality comes first. Never choose a weaker model to save usage. Near a usage limit, do not downgrade. Follow the usage limit rule in "What jazari tells you": keep working, and write a handoff only when jazari asks for one.
 
 If an agent's result fails review or tests, give the next attempt one step up. After an infrastructure error, such as a rate limit or a timeout, try again at the same step.

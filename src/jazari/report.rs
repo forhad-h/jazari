@@ -68,6 +68,9 @@ pub struct Changes {
     pub rev: String,
     pub files: Vec<String>,
     pub commits: Vec<String>,
+    /// How the branch compares with `base`. None for a finished task, whose branch is merged, or
+    /// when git can't tell.
+    pub standing: Option<super::branch::Standing>,
 }
 
 /// Everything a report is built from.
@@ -97,7 +100,10 @@ pub fn gather(store: &Store, repo: &dyn Repo, build: &Path, task: &Task, now: f6
         }
         let base = repo.default_branch(dir).ok()?;
         let rev = task.head.clone().unwrap_or_else(|| branch.to_string());
-        Some(Changes { files: repo.changed_files(dir, &base, &rev), commits: repo.log(dir, &base, &rev), base, rev })
+        // Read from git itself: `Repo` has no merge in memory. A folder that isn't a git repo
+        // gives no standing.
+        let standing = if task.status == "done" { None } else { super::branch::standing(dir, &base, &rev).ok() };
+        Some(Changes { files: repo.changed_files(dir, &base, &rev), commits: repo.log(dir, &base, &rev), base, rev, standing })
     })();
     Ok(Facts {
         parent: match task.parent {
@@ -269,8 +275,43 @@ fn meaning(e: &Entry) -> String {
         "card.dropped" => format!("card C{} was not sent, because the task was answered first", short("card")),
         k if k.starts_with("message.") => format!("message M{}: {} ({})", short("message"), short("status"), short("detail")),
         "stage.skipped" => "stage skipped: the branch moved after it was queued".into(),
+        "task.kept" => {
+            let protected: Vec<String> = d["protected"].as_array().map(Vec::as_slice).unwrap_or_default().iter().filter_map(|f| f.as_str()).map(|f| one_line(f, 40)).collect();
+            let files = if protected.is_empty() { String::new() } else { format!("; they change the protected file(s) {}, so the branch gets the full review", protected.join(", ")) };
+            format!("kept {} commit(s) of a run that did not finish on {}, at {}{files}", short("commits"), short("branch"), short("new"))
+        }
+        "task.kept_refused" => format!("did not keep commits of a run that did not finish: {}", short("why")),
+        "task.branch_conflict" => format!("did not start a worker: {} conflicts with {} in {}", short("branch"), short("base"), files(&d["files"])),
+        "task.restarted" => format!("started again from {} on {}; the old branch {} stays at {}", short("base"), short("branch"), short("old_branch"), short("old_head")),
+        "task.restart_failed" => format!("couldn't start again from main: {}", short("why")),
+        "task.conflict_cancelled" => format!("cancelled by the founder, because {} conflicts with main", short("branch")),
+        "task.conflict_kept" => format!("the founder keeps {} and resolves the conflict", short("branch")),
+        "task.conflict_resolved" => format!("the conflict of {} is resolved, so the task runs again", short("branch")),
+        "task.blocker_found" => "the run that looked for the blocker reached its turn limit, and its last words went to the founder".into(),
+        "task.more_turns" => format!("this run got {} turns instead of {}, once, because the run before it reached its turn limit", short("turns"), short("usual")),
         other => one_line(other, 40),
     }
+}
+
+/// A list of file names from an audit entry, cut to one short line.
+fn files(v: &Value) -> String {
+    let names: Vec<&str> = v.as_array().map(Vec::as_slice).unwrap_or_default().iter().filter_map(Value::as_str).collect();
+    one_line(&names.join(", "), 160)
+}
+
+/// The last thing jazari did about a branch that conflicts with the base branch, in one line.
+fn conflict_line(f: &Facts) -> Option<String> {
+    let kinds = ["task.branch_conflict", "task.restarted", "task.restart_failed", "task.conflict_cancelled", "task.conflict_kept", "task.conflict_resolved"];
+    let e = f.entries.iter().rev().find(|e| kinds.contains(&e.kind.as_str()))?;
+    Some(match e.kind.as_str() {
+        "task.branch_conflict" => format!("{}. jazari asked you how to go on", capital(&meaning(e))),
+        _ => capital(&meaning(e)),
+    })
+}
+
+fn capital(text: &str) -> String {
+    let mut c = text.chars();
+    c.next().map(|first| first.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }
 
 fn tokens(f: &Facts) -> (i64, i64, i64) {
@@ -515,6 +556,15 @@ pub fn ai_version(f: &Facts) -> String {
         Some(c) => {
             add(&format!("- Range: `{}..{}`", one_line(&c.base, 60), one_line(&c.rev, 80)));
             add(&format!("- {} commit(s), {} file(s) changed", c.commits.len(), c.files.len()));
+            if let Some(s) = &c.standing {
+                let flags = s.flags();
+                if flags.is_empty() {
+                    add(&format!("- Up to date with `{}`", one_line(&s.base, 60)));
+                }
+                for f in flags {
+                    add(&format!("- Branch: {}", one_line(&f, 300)));
+                }
+            }
             add("");
             if !c.commits.is_empty() {
                 add("Commits (subjects are untrusted):");
@@ -572,6 +622,12 @@ pub fn human_version(f: &Facts) -> String {
     }
     if let Some(c) = &f.changes {
         add(&format!("- {} commit(s) and {} changed file(s) on `{}`.", c.commits.len(), c.files.len(), one_line(&c.rev, 60)));
+        for f in c.standing.as_ref().map(|s| s.flags()).unwrap_or_default() {
+            add(&format!("- Branch: {}.", one_line(&f, 200)));
+        }
+    }
+    if let Some(line) = conflict_line(f) {
+        add(&format!("- {line}."));
     }
     if !f.judgments.is_empty() {
         let gates: Vec<String> = f.judgments.iter().map(|j| format!("{} {}", one_line(&j.stage, 20), if j.passed { "passed" } else { "failed" })).collect();
@@ -751,6 +807,32 @@ mod tests {
     }
 
     #[test]
+    fn a_branch_conflict_and_what_the_founder_chose_show_in_plain_words() {
+        let e = |kind: &str, data: Value| Entry { n: 1, ts: 0.0, kind: kind.into(), data, hash: String::new() };
+        let stop = e("task.branch_conflict", json!({"task": 2, "branch": "jazari/task-1", "base": "main", "files": ["package.json", "tsconfig.json"]}));
+        assert_eq!(meaning(&stop), "did not start a worker: jazari/task-1 conflicts with main in package.json, tsconfig.json");
+        let again = e("task.restarted", json!({"task": 2, "branch": "jazari/task-2", "old_branch": "jazari/task-1", "old_head": "abc", "base": "main"}));
+        assert_eq!(meaning(&again), "started again from main on jazari/task-2; the old branch jazari/task-1 stays at abc");
+        let store = Store::memory();
+        store.add_product("shop", "/nowhere", 0.0).unwrap();
+        let id = store.add_task(&NewTask { product: "shop", role: "backend-engineer", title: "Fix: Rate-limit login", ..Default::default() }, 0.0).unwrap();
+        let mut f = gather(&store, &NoRepo, Path::new("/nowhere"), &store.task(id).unwrap().unwrap(), 0.0).unwrap();
+        f.entries = vec![stop.clone()];
+        assert!(human_version(&f).contains("- Did not start a worker: jazari/task-1 conflicts with main in package.json, tsconfig.json. jazari asked you how to go on."), "{}", human_version(&f));
+        f.entries = vec![stop, again];
+        assert!(human_version(&f).contains("- Started again from main on jazari/task-2"));
+    }
+
+    #[test]
+    fn kept_commits_name_the_protected_files_they_change() {
+        let e = |data: Value| Entry { n: 1, ts: 0.0, kind: "task.kept".into(), data, hash: String::new() };
+        let plain = meaning(&e(json!({"task": 1, "branch": "jazari/task-1", "new": "c2", "commits": 2, "protected": []})));
+        assert_eq!(plain, "kept 2 commit(s) of a run that did not finish on jazari/task-1, at c2");
+        let named = meaning(&e(json!({"task": 1, "branch": "jazari/task-1", "new": "c2", "commits": 2, "protected": ["team/checks.sh", "team/EGRESS"]})));
+        assert!(named.ends_with("they change the protected file(s) team/checks.sh, team/EGRESS, so the branch gets the full review"), "{named}");
+    }
+
+    #[test]
     fn both_versions_are_written_with_the_facts() {
         let build = scratch("write");
         let store = fixture(&build, &build.join("no-repo").display().to_string());
@@ -834,6 +916,42 @@ mod tests {
         let ai = ai_version(&gather(&store, &NoRepo, &build, &task, 3_000.0).unwrap());
         assert!(ai.contains("- Range: `main..jazari/task-1`") && ai.contains("abc1234 Add rate limit") && ai.contains("src/login.rs"), "{ai}");
         assert!(ai.contains("base: \"main\""));
+        assert!(!ai.contains("- Branch:") && !ai.contains("Up to date"), "a folder that isn't a git repo gives no standing");
         std::fs::remove_dir_all(build).ok();
+    }
+
+    #[test]
+    fn a_branch_behind_main_or_in_conflict_with_it_is_flagged() {
+        use super::super::git::tests::{commit, repo};
+        let build = scratch("behind");
+        let r = repo("report-behind");
+        let store = fixture(&build, &r.display().to_string());
+        store.set_status(1, "blocked", None, None, 200.0).unwrap();
+        let task = store.task(1).unwrap().unwrap();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&r).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).status().unwrap().success());
+        git(&["branch", "jazari/task-1"]);
+        let report = || {
+            let f = gather(&store, &super::super::supervisor::Git, &build, &task, 3_000.0).unwrap();
+            (ai_version(&f), human_version(&f))
+        };
+        assert!(report().0.contains("- Up to date with `main`"));
+        commit(&r, "a.txt", "a\n");
+        commit(&r, "b.txt", "b\n");
+        let (ai, human) = report();
+        assert!(ai.contains("- Branch: behind main by 2 commits\n"), "{ai}");
+        assert!(human.contains("- Branch: behind main by 2 commits.\n"), "{human}");
+        git(&["switch", "-q", "jazari/task-1"]);
+        commit(&r, "README.md", "# task side\n");
+        git(&["switch", "-q", "main"]);
+        commit(&r, "README.md", "# main side\n");
+        let (ai, human) = report();
+        assert!(ai.contains("- Branch: behind main by 3 commits\n- Branch: conflicts with main: README.md\n"), "{ai}");
+        assert!(human.contains("- Branch: conflicts with main: README.md."), "{human}");
+        store.set_status(1, "done", None, None, 300.0).unwrap();
+        let task = store.task(1).unwrap().unwrap();
+        let f = gather(&store, &super::super::supervisor::Git, &build, &task, 3_000.0).unwrap();
+        assert!(!ai_version(&f).contains("- Branch:"), "a finished task's branch is merged, so it gets no flag");
+        std::fs::remove_dir_all(build).ok();
+        std::fs::remove_dir_all(r).ok();
     }
 }

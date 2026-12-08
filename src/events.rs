@@ -22,6 +22,12 @@ fn after_reset(session: &mut Session, ev: &Value, event: &str, stop: crate::usag
     }
 }
 
+/// Whether the usage limit ended the main agent's turn: Claude Code's `StopFailure` with the error
+/// `rate_limit`.
+fn limit_end(ev: &Value) -> bool {
+    ev["hook_event_name"] == "StopFailure" && ev["error"] == "rate_limit" && ev.get("agent_id").is_none()
+}
+
 pub fn apply(sessions: &mut HashMap<String, Session>, ev: &Value) {
     let s = |k: &str| ev.get(k).and_then(Value::as_str);
     let (Some(id), Some(event)) = (s("session_id"), s("hook_event_name")) else { return };
@@ -59,7 +65,7 @@ pub fn apply(sessions: &mut HashMap<String, Session>, ev: &Value) {
     if ev.get("agent_id").is_none() {
         session.last_hook = session.last_hook.max(ts);
         if !idle_note {
-            session.stopped = matches!(event, "Stop" | "SessionStart");
+            session.stopped = matches!(event, "Stop" | "SessionStart") || limit_end(ev);
             // The main agent's own hooks decide its status again.
             session.held = false;
         }
@@ -178,6 +184,12 @@ pub fn apply(sessions: &mut HashMap<String, Session>, ev: &Value) {
         "Stop" => {
             session.set_idle(IdleCause::Finished, ts);
             session.detail.clear();
+        }
+        // The real usage limit ended the main agent's turn. The session waits at its prompt for
+        // the reset, and jazari logged the stop just before this line.
+        "StopFailure" if limit_end(ev) && session.limit_stop.is_some() => {
+            session.set_idle(IdleCause::Finished, ts);
+            session.detail = "usage limit reached".into();
         }
         "StopFailure" => {
             session.set_status(Status::Error, ts);
@@ -390,6 +402,24 @@ mod tests {
         let mut sub = limit_stop();
         sub["agent_id"] = json!("a1");
         assert_eq!(run(&[sub, stop.clone()]).limit_stop, None);
+    }
+
+    #[test]
+    fn the_real_usage_limit_ends_the_turn_and_the_session_waits_for_the_reset() {
+        let tool = json!({"hook_event_name": "PreToolUse", "tool_name": "Bash"});
+        let prompt = json!({"hook_event_name": "UserPromptSubmit", "prompt": "go"});
+        let failed = json!({"hook_event_name": "StopFailure", "error": "rate_limit"});
+        let mut stop = limit_stop();
+        stop["cause"] = json!("limit");
+        let s = run(&[prompt.clone(), tool.clone(), stop, failed.clone()]);
+        assert_eq!(s.waits_for_reset().map(|l| l.resets_at), Some(1e9));
+        assert_eq!((s.status, s.detail.as_str()), (Status::Idle, "usage limit reached"));
+        // A rate limit error that jazari logged no stop for stays an error.
+        let s = run(&[prompt.clone(), tool.clone(), failed]);
+        assert_eq!((s.status, s.waits_for_reset()), (Status::Error, None));
+        // Another error is no usage limit.
+        let s = run(&[prompt, tool, limit_stop(), json!({"hook_event_name": "StopFailure", "error": "server_error"})]);
+        assert_eq!((s.status, s.waits_for_reset()), (Status::Error, None));
     }
 
     #[test]

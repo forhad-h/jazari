@@ -60,6 +60,12 @@ pub struct Snapshot {
     pub generator_model: String,
     pub judge_model: Option<String>,
     pub plan: String,
+    /// The usage caps that are set; a cap that is not set is None.
+    pub caps: crate::jazari::limits::Caps,
+    /// Where the plan's reserve stops work, as a percent of the 5-hour and the 7-day window.
+    pub plan_stop_5h: u32,
+    pub plan_stop_7d: u32,
+    pub desk: crate::jazari::desk::Desk,
     /// The saved Claude tokens, the one in use first.
     pub claude_tokens: String,
     pub auto_switch: bool,
@@ -71,6 +77,8 @@ pub struct Snapshot {
     pub bots: Vec<(String, Option<String>)>,
     /// The name of the bot in use.
     pub bot_in_use: String,
+    /// The temporary changes that wait to be undone (`request::settings`).
+    pub temporary: Vec<crate::request::settings::Temp>,
 }
 
 impl Snapshot {
@@ -109,14 +117,24 @@ impl Snapshot {
             generator_model: crate::settings::generator_model(),
             judge_model: crate::settings::get("models").and_then(|m| m["clean_judge"].as_str().map(str::to_string)).filter(|m| !m.trim().is_empty()),
             plan: crate::jazari::plan_label().to_string(),
+            caps: crate::jazari::limits::caps(),
+            plan_stop_5h: plan_stop(crate::jazari::limits::plan().profile().reserve_5h),
+            plan_stop_7d: plan_stop(crate::jazari::limits::plan().profile().reserve_7d),
+            desk: crate::jazari::desk::settings(),
             claude_tokens: accounts::tokens_line(&j),
             auto_switch: accounts::auto_switch(&j),
             telegram_bot: accounts::bot_line(&j),
             tokens: accounts::claude_tokens(&j).into_iter().map(|t| (t.name, t.use_it)).collect(),
             bot_in_use: bots.iter().find(|b| b.id == active).map_or(active.clone(), |b| b.name.clone()),
             bots: bots.into_iter().map(|b| (b.name, b.username)).collect(),
+            temporary: crate::request::settings::temporary(),
         }
     }
+}
+
+/// The percent of a window at which the plan's reserve stops work.
+pub(crate) fn plan_stop(reserve: f64) -> u32 {
+    (100.0 - reserve).round().clamp(0.0, 100.0) as u32
 }
 
 /// One setting the view lists.
@@ -151,6 +169,11 @@ pub enum Id {
     GeneratorModel,
     JudgeModel,
     Plan,
+    Cap5h,
+    Cap7d,
+    Tokens5h,
+    Tokens7d,
+    DeskHours,
     ClaudeTokens,
     AutoSwitch,
     AutoAnswer,
@@ -189,13 +212,18 @@ pub const ROWS: &[Row] = &[
     Row { id: Id::AutoCleanB, area: "Disk", name: "Auto-clean tier B", help: "When tier A is not enough, also removes items that are slow to get back but hold no data, such as unused Docker images and the node_modules of idle projects. It goes from the largest and stops when the disk is below the warning level. It needs auto-clean tier A. Turning it on asks for Touch ID or your password." },
     Row { id: Id::AutoCleanFrom, area: "Disk", name: "Auto-clean starts at", help: "The disk level at which auto-clean starts: the warning level (by default 90% used or 15 GB free) or the earlier notice level (by default 80% used or 30 GB free). Auto-clean removes only tiers A and B, and it stops once the disk is below this level. Making it start earlier asks for Touch ID or your password." },
     Row { id: Id::DiskLimits, area: "Disk", name: "Disk limits", help: "The warning and critical levels, the reserve file and the ntfy and webhook addresses. Edit the `disk` key in settings.json." },
-    Row { id: Id::FocusAuto, area: "Focus", name: "Ask to close apps", help: "When memory reaches the warning level, jazari asks on Telegram which apps to close (macOS)." },
+    Row { id: Id::FocusAuto, area: "Focus", name: "Ask to close apps", help: "When memory reaches the warning level, jazari tells you on Telegram which apps use the most memory. You close them at your computer with `jazari watch focus` (macOS)." },
     Row { id: Id::Answer, area: "Answering from the dashboard", name: "Answer prompts here", help: "Lets the `r` key answer a session's permission prompt or question. Only you can change it, from a terminal outside Claude Code." },
     Row { id: Id::AnswerWait, area: "Answering from the dashboard", name: "Wait for an answer", help: "How long a prompt waits for an answer from the dashboard. Only you can change it, from a terminal outside Claude Code." },
     Row { id: Id::Retention, area: "History", name: "Keep usage history", help: "How long jazari keeps usage history. A shorter time deletes older history, so it is set from a terminal." },
     Row { id: Id::GeneratorModel, area: "Models", name: "Prompt writer", help: "The model that writes a prompt from a rough idea (`n`). Edit `generator_model` in settings.json." },
     Row { id: Id::JudgeModel, area: "Models", name: "Cleanup advice", help: "The model that `J` asks about data in the disk view. Edit `models.clean_judge` in settings.json." },
     Row { id: Id::Plan, area: "Build", name: "Claude plan", help: "Your Claude plan. jazari's workers keep part of the usage window free for you, based on it." },
+    Row { id: Id::Cap5h, area: "Build", name: "5-hour cap (%)", help: "The most of the 5-hour usage window that the account may use, your own sessions included, before jazari's workers stop. Type 1 to 100, or off to go back to the plan's reserve. Add `until 13:00` or `for 2h` to make it temporary. A higher cap asks for Touch ID or your password." },
+    Row { id: Id::Cap7d, area: "Build", name: "7-day cap (%)", help: "The most of the 7-day usage window that the account may use before jazari's workers stop. Type 1 to 100, or off to go back to the plan's reserve. Add `until 13:00` or `for 2h` to make it temporary. A higher cap asks for Touch ID or your password." },
+    Row { id: Id::Tokens5h, area: "Build", name: "Tokens per 5 hours", help: "The most tokens that jazari's own work may use in a 5-hour window, such as 500k or 2M. Type off for no cap. Add `until 13:00` or `for 2h` to make it temporary. A higher cap, or off, asks for Touch ID or your password." },
+    Row { id: Id::Tokens7d, area: "Build", name: "Tokens per 7 days", help: "The most tokens that jazari's own work may use in a 7-day window, such as 4M or 15M. Type off for no cap. Add `until 13:00` or `for 2h` to make it temporary. A higher cap, or off, asks for Touch ID or your password." },
+    Row { id: Id::DeskHours, area: "Build", name: "Desk hours", help: "On your own Claude account, jazari starts only urgent fixes in your desk hours, and at night it works up to 95% of each window. Enter steps through off, on, an override until today's desk hours end, and an override with no end. `jazari build desk` sets the hours." },
     Row { id: Id::ClaudeTokens, area: "Build", name: "Claude tokens", help: "The Claude login tokens that jazari's work runs on, in order. The first one runs the next task. Press a to save a new token from `claude setup-token`, or enter to choose the token in use." },
     Row { id: Id::AutoSwitch, area: "Build", name: "Auto-switch tokens", help: "When the first token's usage window is full, the next task runs on the next token, and the work goes back once the window resets. Turning it on asks for Touch ID or your password." },
     Row { id: Id::AutoAnswer, area: "Build", name: "Auto-answer", help: "Per product: jazari answers a worker's routine question with the worker's recommended option." },
@@ -229,6 +257,137 @@ pub enum Write {
     AutoCleanFrom(crate::disk::Level),
     FocusAuto(bool),
     AutoSwitch(bool),
+    DeskHours(crate::jazari::desk::Step),
+    /// A usage cap: its new value (a percent or a token count; None removes it) and, for a
+    /// temporary change, when it ends.
+    Cap(Cap, Option<u64>, Option<f64>),
+}
+
+/// The four usage caps that the Build area lets you type.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Cap {
+    Pct5h,
+    Pct7d,
+    Tokens5h,
+    Tokens7d,
+}
+
+impl Cap {
+    fn of(id: Id) -> Option<Cap> {
+        Some(match id {
+            Id::Cap5h => Cap::Pct5h,
+            Id::Cap7d => Cap::Pct7d,
+            Id::Tokens5h => Cap::Tokens5h,
+            Id::Tokens7d => Cap::Tokens7d,
+            _ => return None,
+        })
+    }
+
+    fn id(self) -> Id {
+        match self {
+            Cap::Pct5h => Id::Cap5h,
+            Cap::Pct7d => Id::Cap7d,
+            Cap::Tokens5h => Id::Tokens5h,
+            Cap::Tokens7d => Id::Tokens7d,
+        }
+    }
+
+    /// The action of the request layer that changes this cap.
+    fn action(self) -> &'static str {
+        match self {
+            Cap::Pct5h => "setting.max_5h",
+            Cap::Pct7d => "setting.max_7d",
+            Cap::Tokens5h => "setting.max_tokens_5h",
+            Cap::Tokens7d => "setting.max_tokens_7d",
+        }
+    }
+
+    fn flag(self) -> &'static str {
+        match self {
+            Cap::Pct5h => "--max-5h",
+            Cap::Pct7d => "--max-7d",
+            Cap::Tokens5h => "--max-tokens-5h",
+            Cap::Tokens7d => "--max-tokens-7d",
+        }
+    }
+
+    fn setting(self) -> &'static crate::request::settings::Setting {
+        crate::request::settings::find(self.action()).expect("every cap is a setting")
+    }
+
+    fn is_pct(self) -> bool {
+        matches!(self, Cap::Pct5h | Cap::Pct7d)
+    }
+
+    /// The cap that is set now, if any.
+    fn set_now(self, s: &Snapshot) -> Option<u64> {
+        match self {
+            Cap::Pct5h => s.caps.max_5h_pct.map(u64::from),
+            Cap::Pct7d => s.caps.max_7d_pct.map(u64::from),
+            Cap::Tokens5h => s.caps.max_tokens_5h,
+            Cap::Tokens7d => s.caps.max_tokens_7d,
+        }
+    }
+
+    /// Where the plan's reserve stops work, for a percent cap.
+    fn plan_stop(self, s: &Snapshot) -> Option<u64> {
+        match self {
+            Cap::Pct5h => Some(u64::from(s.plan_stop_5h)),
+            Cap::Pct7d => Some(u64::from(s.plan_stop_7d)),
+            _ => None,
+        }
+    }
+
+    /// The value as the row and the messages show it.
+    fn label(self, v: Option<u64>) -> String {
+        match (v, self.is_pct()) {
+            (Some(n), true) => format!("{n}%"),
+            (Some(n), false) => crate::model::fmt_count(n),
+            (None, true) => "plan reserve".into(),
+            (None, false) => "no cap".into(),
+        }
+    }
+
+    /// The caps with this one changed.
+    fn put(self, caps: &mut crate::jazari::limits::Caps, v: Option<u64>) {
+        match self {
+            Cap::Pct5h => caps.max_5h_pct = v.map(|n| n as u32),
+            Cap::Pct7d => caps.max_7d_pct = v.map(|n| n as u32),
+            Cap::Tokens5h => caps.max_tokens_5h = v,
+            Cap::Tokens7d => caps.max_tokens_7d = v,
+        }
+    }
+}
+
+/// Whether a new cap asks for Touch ID: the rule that requests use too
+/// ([`crate::request::settings::needs_touch_id`]). It counts a temporary cap that runs now and the
+/// cap that comes back after it.
+fn cap_needs_touch_id(cap: Cap, new: Option<u64>, until: Option<f64>, s: &Snapshot, now: f64) -> bool {
+    use crate::request::settings::{Value, needs_touch_id};
+    let value = |v: Option<u64>| if cap.is_pct() { Value::Pct(v.map(|n| n as u32)) } else { Value::Tokens(v) };
+    needs_touch_id(cap.setting(), &value(cap.set_now(s)), &value(new), until, &s.temporary, cap.plan_stop(s), now)
+}
+
+/// Reads what is typed in a cap form: a value, and for a temporary change `until 13:00` or
+/// `for 2h` after it. It checks the value as `jazari build limits` does.
+fn parse_cap(cap: Cap, text: &str, now: f64) -> Result<(Option<u64>, Option<f64>), String> {
+    use crate::request::settings::{Value, parse, parse_until};
+    let lower = text.to_ascii_lowercase();
+    let split = [" until ", " for "].iter().filter_map(|k| lower.find(k)).min();
+    let (value, until) = match split {
+        Some(i) => (text[..i].trim(), Some(text[i..].trim())),
+        None => (text.trim(), None),
+    };
+    if value.is_empty() {
+        return Err(if cap.is_pct() { "Type a percent from 1 to 100, or off." } else { "Type a token count, such as 500k or 2M, or off." }.into());
+    }
+    let to = match parse(cap.setting(), value)? {
+        Value::Pct(p) => p.map(u64::from),
+        Value::Tokens(n) => n,
+        _ => return Err("That is not a cap.".into()),
+    };
+    let until = until.map(|u| parse_until(u, now, None)).transpose()?;
+    Ok((to, until))
 }
 
 /// The handoff warning's steps, each one earlier than the one before it.
@@ -271,6 +430,45 @@ fn pct_label(p: Option<u32>) -> String {
 
 /// The value shown for a row.
 pub fn value(id: Id, s: &Snapshot) -> String {
+    let plain = plain_value(id, s);
+    // A temporary change shows when it ends and what comes back: "95% until 13:00, then 98%".
+    match setting_of(id) {
+        Some(action) => crate::request::settings::shown(action, &plain, &s.temporary),
+        None => plain,
+    }
+}
+
+/// The setting action of a row, for the rows that a request can change.
+fn setting_of(id: Id) -> Option<&'static str> {
+    Some(match id {
+        Id::CommandCheck => "setting.command_check",
+        Id::Osv => "setting.osv",
+        Id::DiskGuard => "setting.disk_guard",
+        Id::ResourcesGuard => "setting.resources_guard",
+        Id::Warn => "setting.handoff_warning",
+        Id::Block => "setting.context_block",
+        Id::HandoffPick => "setting.handoff_pick",
+        Id::HandoffClose => "setting.handoff_close",
+        Id::UsageWarn => "setting.usage_warning",
+        Id::UsageBlock => "setting.usage_block",
+        Id::UsageReserve => "setting.handoff_reserve",
+        Id::UsageResume => "setting.usage_resume",
+        Id::SkillCheck => "setting.skill_check",
+        Id::AutoClean => "setting.auto_clean",
+        Id::AutoCleanB => "setting.auto_clean_b",
+        Id::AutoCleanFrom => "setting.auto_clean_from",
+        Id::FocusAuto => "setting.focus_auto",
+        Id::AutoSwitch => "setting.auto_switch",
+        Id::DeskHours => "setting.desk",
+        Id::Cap5h => "setting.max_5h",
+        Id::Cap7d => "setting.max_7d",
+        Id::Tokens5h => "setting.max_tokens_5h",
+        Id::Tokens7d => "setting.max_tokens_7d",
+        _ => return None,
+    })
+}
+
+fn plain_value(id: Id, s: &Snapshot) -> String {
     match id {
         Id::Alerts => on_off(s.alerts).into(),
         Id::Mouse => mouse_label(s.mouse_wheel).into(),
@@ -305,6 +503,15 @@ pub fn value(id: Id, s: &Snapshot) -> String {
         Id::GeneratorModel => s.generator_model.clone(),
         Id::JudgeModel => s.judge_model.clone().unwrap_or_else(|| "default".into()),
         Id::Plan => s.plan.clone(),
+        Id::DeskHours => s.desk.short(crate::now()),
+        Id::Cap5h | Id::Cap7d | Id::Tokens5h | Id::Tokens7d => {
+            let cap = Cap::of(id).expect("a cap row");
+            match (cap.set_now(s), cap.plan_stop(s)) {
+                (Some(n), _) => cap.label(Some(n)),
+                (None, Some(stop)) => format!("{stop}% (plan reserve)"),
+                (None, None) => cap.label(None),
+            }
+        }
         Id::ClaudeTokens => s.claude_tokens.clone(),
         Id::AutoSwitch => on_off(s.auto_switch).into(),
         Id::TelegramBot => s.telegram_bot.clone(),
@@ -338,6 +545,7 @@ pub fn next(id: Id, s: &Snapshot) -> Option<Write> {
         Id::AutoCleanFrom => Write::AutoCleanFrom(if s.auto_clean_from == crate::disk::Level::Notice { crate::disk::Level::Warning } else { crate::disk::Level::Notice }),
         Id::FocusAuto => Write::FocusAuto(!s.focus_auto),
         Id::AutoSwitch => Write::AutoSwitch(!s.auto_switch),
+        Id::DeskHours => Write::DeskHours(s.desk.step(crate::now()).next()),
         _ => return None,
     })
 }
@@ -364,6 +572,10 @@ pub fn needs_presence(w: Write, s: &Snapshot) -> bool {
         Write::AutoCleanFrom(level) => level == crate::disk::Level::Notice,
         // It can move jazari's work to another account, so turning it on needs the check.
         Write::AutoSwitch(on) => on,
+        // Desk hours keep your usage windows free, so turning them off or overriding them is the
+        // looser change.
+        Write::DeskHours(step) => step != crate::jazari::desk::Step::On,
+        Write::Cap(cap, v, until) => cap_needs_touch_id(cap, v, until, s, crate::now()),
         Write::Warn(p) => later(s.warn, p),
         Write::Block(p) => later(s.block, p),
         Write::UsageWarn(p) => later(s.usage_warn, p),
@@ -390,13 +602,27 @@ pub fn write_command(w: Write) -> String {
         Write::UsageBlock(p) => format!("jazari watch usage-guard --block {}", p.map_or("off".into(), |p| p.to_string())),
         Write::UsageReserve(p) => format!("jazari watch usage-guard --reserve {p}"),
         Write::UsageResume(on) => format!("jazari watch usage-guard --resume {}", on_off(on)),
-        Write::HandoffPick(on) => format!("jazari build handoff --pick {}", on_off(on)),
-        Write::HandoffClose(on) => format!("jazari build handoff --auto-close {}", on_off(on)),
+        Write::HandoffPick(on) => format!("jazari handoff --pick {}", on_off(on)),
+        Write::HandoffClose(on) => format!("jazari handoff --auto-close {}", on_off(on)),
         Write::AutoClean(on) => format!("press o in the disk view to turn auto-clean {}", on_off(on)),
         Write::AutoCleanB(on) => format!("jazari watch clean --auto-clean-tier-b {}", on_off(on)),
         Write::AutoCleanFrom(level) => format!("jazari watch clean --auto-from {}", level.key()),
         Write::FocusAuto(on) => format!("jazari watch focus --auto {}", on_off(on)),
         Write::AutoSwitch(on) => format!("jazari build claude auto-switch {}", on_off(on)),
+        Write::DeskHours(step) => match step {
+            crate::jazari::desk::Step::Off => "jazari build desk off".into(),
+            crate::jazari::desk::Step::On => "jazari build desk on --override off".into(),
+            crate::jazari::desk::Step::Today => "jazari build desk on --override today".into(),
+            crate::jazari::desk::Step::Always => "jazari build desk on --override on".into(),
+        },
+        Write::Cap(cap, v, until) => {
+            let value = v.map_or("off".into(), |n| n.to_string());
+            match until {
+                // The terminal command has no temporary form.
+                Some(_) => format!("jazari build limits {} {value} (and put the old cap back yourself)", cap.flag()),
+                None => format!("jazari build limits {} {value}", cap.flag()),
+            }
+        }
         Write::Alerts(_) => "press m in the list".into(),
         Write::MouseWheel(_) => "press M in the list".into(),
         Write::LaunchMode(_) => "choose it in the c picker".into(),
@@ -472,7 +698,7 @@ fn default_free(kind: Kind) -> bool {
 
 /// Saves one change through the same functions as the matching command, so the action log
 /// records it.
-fn apply(w: Write) -> anyhow::Result<()> {
+pub(crate) fn apply(w: Write) -> anyhow::Result<()> {
     use serde_json::json;
     match w {
         Write::Alerts(on) => crate::settings::set_alerts(on),
@@ -505,6 +731,14 @@ fn apply(w: Write) -> anyhow::Result<()> {
             let mut j = crate::jazari::accounts::settings();
             j["claude_auto_switch"] = json!(on);
             crate::jazari::accounts::save(j)
+        }
+        Write::DeskHours(step) => crate::jazari::desk::set_step(step, crate::now()),
+        // The request layer's own change, so a temporary value is recorded and put back as it is
+        // for `/setting`.
+        Write::Cap(cap, v, until) => {
+            use crate::request::settings::{Real, Value, change};
+            let to = if cap.is_pct() { Value::Pct(v.map(|n| n as u32)) } else { Value::Tokens(v) };
+            change(&Real, cap.setting(), to, until).map(|_| ()).map_err(anyhow::Error::msg)
         }
     }
 }
@@ -669,6 +903,14 @@ impl Form {
     }
 }
 
+/// The form that types a usage cap.
+pub struct CapForm {
+    pub cap: Cap,
+    pub text: String,
+    /// Why the last try to save was refused.
+    pub error: Option<String>,
+}
+
 /// The list that chooses the token or the bot in use.
 pub struct Choose {
     pub kind: Kind,
@@ -703,6 +945,7 @@ impl Pair {
 /// A form or a list over the view.
 pub enum Popup {
     Add(Form),
+    Cap(CapForm),
     Choose(Choose),
     Pair(Pair),
 }
@@ -770,8 +1013,10 @@ impl SettingsView {
 
     /// A paste goes into the open form.
     pub fn on_paste(&mut self, text: &str) {
-        if let Some(Popup::Add(form)) = self.popup.as_mut() {
-            form.on_paste(text);
+        match self.popup.as_mut() {
+            Some(Popup::Add(form)) => form.on_paste(text),
+            Some(Popup::Cap(form)) => form.text.push_str(text.lines().next().unwrap_or("").trim()),
+            _ => {}
         }
     }
 
@@ -784,12 +1029,27 @@ impl SettingsView {
             Id::ClaudeTokens => return self.open_choose(Kind::Token),
             Id::TelegramBot => return self.open_choose(Kind::Bot),
             Id::Telegram => return self.start_pair(self.snap.bot_in_use.clone()),
+            id if Cap::of(id).is_some() => {
+                self.popup = Some(Popup::Cap(CapForm { cap: Cap::of(id).expect("a cap row"), text: String::new(), error: None }));
+                self.note = None;
+                return;
+            }
             _ => {}
         }
         let Some(w) = next(row.id, &self.snap) else {
             self.note = command(row.id).map(|c| format!("Change it from a terminal: {c}"));
             return;
         };
+        self.run_write(w, row.id);
+    }
+
+    /// Saves a change on the worker, after Touch ID or the password where it makes jazari looser.
+    fn run_write(&mut self, w: Write, id: Id) {
+        if self.pending.is_some() {
+            self.note = Some("Wait until the change that is running ends.".into());
+            return;
+        }
+        let row = ROWS.iter().find(|r| r.id == id).expect("a listed row");
         let presence = needs_presence(w, &self.snap);
         if presence && !self.env.presence {
             self.note = Some(format!("This change needs Touch ID, which this computer can't ask for. Run: {}", write_command(w)));
@@ -882,6 +1142,29 @@ impl SettingsView {
                         self.run_account(cmd, Some(secret));
                     }
                 },
+            },
+            Some(Popup::Cap(form)) => match key.code {
+                KeyCode::Esc => self.popup = None,
+                KeyCode::Enter => {
+                    let (cap, text) = (form.cap, form.text.clone());
+                    match parse_cap(cap, &text, crate::now()) {
+                        Err(e) => form.error = Some(e),
+                        Ok((v, until)) => {
+                            self.popup = None;
+                            self.run_write(Write::Cap(cap, v, until), cap.id());
+                        }
+                    }
+                }
+                KeyCode::Backspace => {
+                    form.text.pop();
+                    form.error = None;
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => form.text.clear(),
+                KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                    form.text.push(c);
+                    form.error = None;
+                }
+                _ => {}
             },
             Some(Popup::Choose(choose)) => {
                 let (kind, selected) = (choose.kind, choose.selected);
@@ -1045,6 +1328,7 @@ impl SettingsView {
                 keys.extend([("enter", if form.last() { "save" } else { "next" }), ("esc", "cancel")]);
                 keys
             }
+            Some(Popup::Cap(_)) => vec![("enter", "save"), ("esc", "cancel")],
             Some(Popup::Choose(choose)) => {
                 let mut keys = vec![("↑↓", "select"), ("enter", "use it")];
                 if choose.kind == Kind::Bot {
@@ -1131,6 +1415,8 @@ fn after(id: Id, w: Write, s: &Snapshot) -> String {
         Write::AutoCleanFrom(v) => s.auto_clean_from = v,
         Write::FocusAuto(v) => s.focus_auto = v,
         Write::AutoSwitch(v) => s.auto_switch = v,
+        Write::DeskHours(step) => s.desk = s.desk.with_step(step, crate::now()),
+        Write::Cap(cap, v, _) => cap.put(&mut s.caps, v),
     }
     value(id, &s)
 }
@@ -1147,6 +1433,7 @@ fn hint(id: Id, s: &Snapshot, presence: bool) -> String {
         Id::TelegramBot if presence => return "enter · choose · a · add · p · pair".into(),
         Id::TelegramBot => return "a · add · p · pair · choose: jazari build telegram use".into(),
         Id::Telegram => return "enter · pair a chat".into(),
+        Id::Cap5h | Id::Cap7d | Id::Tokens5h | Id::Tokens7d => return "enter · type a value".into(),
         _ => {}
     }
     match next(id, s) {
@@ -1208,7 +1495,9 @@ pub fn draw(f: &mut Frame, area: Rect, v: &SettingsView) {
     // Scrolls only when the selected row would leave the list, with one line of room below it.
     let height = list.height as usize;
     let top = (selected_line + 2).saturating_sub(height).min(lines.len().saturating_sub(height));
+    let total = lines.len();
     f.render_widget(Paragraph::new(lines).scroll((top as u16, 0)), list);
+    crate::ui::scrollbar_beside(f, list, total, top, height);
 
     let row = v.row();
     let status = match (&v.pending, &v.note) {
@@ -1222,6 +1511,7 @@ pub fn draw(f: &mut Frame, area: Rect, v: &SettingsView) {
     let keys = crate::keys::ranked(v.keys());
     match &v.popup {
         Some(Popup::Add(form)) => draw_form(f, area, form, &keys),
+        Some(Popup::Cap(form)) => draw_cap_form(f, area, v, form, &keys),
         Some(Popup::Choose(choose)) => draw_choose(f, area, v, choose, &keys),
         Some(Popup::Pair(pair)) => draw_pair(f, area, pair, &keys),
         None => {}
@@ -1283,6 +1573,27 @@ fn draw_form(f: &mut Frame, area: Rect, form: &Form, keys: &[crate::keys::Key]) 
         Kind::Bot => "Make a bot with @BotFather in Telegram and copy the token it gives you. jazari checks the token with Telegram before it saves it.",
     };
     lines.push(Line::from(dim(help)));
+    if let Some(e) = &form.error {
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(e.clone(), Style::new().fg(Color::Red))));
+    }
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn draw_cap_form(f: &mut Frame, area: Rect, v: &SettingsView, form: &CapForm, keys: &[crate::keys::Key]) {
+    let row = ROWS.iter().find(|r| r.id == form.cap.id()).expect("a listed row");
+    let inner = popup(f, area, 80, 13, row.name, keys);
+    let dim = |t: &str| Span::styled(t.to_string(), Style::new().fg(MUTED));
+    let typed = if form.text.is_empty() { dim("a value, or off") } else { Span::raw(form.text.clone()) };
+    let example = if form.cap.is_pct() { "85, 85 until 13:00, 70 for 2h, off" } else { "2M, 500k, 4M for 2h, off" };
+    let mut lines = vec![
+        Line::default(),
+        Line::from(format!("  Now    {}", value(form.cap.id(), &v.snap))),
+        Line::from(vec![Span::styled("▸ New    ", Style::new().fg(ACCENT).bold()), typed, Span::styled("▏", Style::new().fg(ACCENT))]),
+        Line::default(),
+        Line::from(dim(&format!("For example: {example}. Off removes the cap."))),
+        Line::from(dim(if v.env.presence { "A higher cap asks for Touch ID or your password." } else { "A higher cap needs Touch ID, which this computer can't ask for." })),
+    ];
     if let Some(e) = &form.error {
         lines.push(Line::default());
         lines.push(Line::from(Span::styled(e.clone(), Style::new().fg(Color::Red))));
@@ -1400,6 +1711,7 @@ mod tests {
                     Write::Warn(v) => snap.warn = v,
                     Write::Pause => snap.paused = true,
                     Write::Resume => snap.paused = false,
+                    Write::Cap(cap, v, _) => cap.put(&mut snap.caps, v),
                     _ => {}
                 }
                 Ok(())
@@ -1445,6 +1757,17 @@ mod tests {
             bot_in_use: "default".into(),
             ..Snapshot::default()
         }
+    }
+
+    #[test]
+    fn a_temporary_change_shows_when_it_ends_and_what_comes_back() {
+        use crate::request::settings::{Temp, clock};
+        let until = 1_796_600_000.0;
+        let mut s = Snapshot { usage_block: Some(95), ..Snapshot::default() };
+        assert_eq!(value(Id::UsageBlock, &s), "95%");
+        s.temporary = vec![Temp { action: "setting.usage_block".into(), value: "95%".into(), restore: "98%".into(), until }];
+        assert_eq!(value(Id::UsageBlock, &s), format!("95% until {}, then 98%", clock(until)));
+        assert_eq!(value(Id::UsageWarn, &s), "off", "another row is not changed");
     }
 
     fn select(v: &mut SettingsView, id: Id) {
@@ -1626,10 +1949,168 @@ mod tests {
     fn every_changeable_row_has_a_command_or_a_change() {
         let s = safe();
         for row in ROWS {
-            let form = matches!(row.id, Id::ClaudeTokens | Id::TelegramBot | Id::Telegram);
+            let form = matches!(row.id, Id::ClaudeTokens | Id::TelegramBot | Id::Telegram | Id::Cap5h | Id::Cap7d | Id::Tokens5h | Id::Tokens7d);
             assert!(form || next(row.id, &s).is_some() != command(row.id).is_some(), "{:?}", row.id);
             assert!(!form || (next(row.id, &s).is_none() && command(row.id).is_none()), "{:?}", row.id);
         }
+    }
+
+    #[test]
+    fn desk_hours_turn_on_freely_and_ask_before_they_are_turned_off_or_overridden() {
+        use crate::jazari::desk::{Desk, Step};
+        let off = safe();
+        assert_eq!(next(Id::DeskHours, &off), Some(Write::DeskHours(Step::On)));
+        assert!(!needs_presence(Write::DeskHours(Step::On), &off));
+        let on = Snapshot { desk: Desk { on: true, ..Desk::default() }, ..safe() };
+        assert_eq!(value(Id::DeskHours, &on), "on, 09:00–18:00");
+        assert_eq!(next(Id::DeskHours, &on), Some(Write::DeskHours(Step::Today)));
+        for step in [Step::Today, Step::Always, Step::Off] {
+            assert!(needs_presence(Write::DeskHours(step), &on), "{step:?}");
+        }
+        assert_eq!(write_command(Write::DeskHours(Step::Today)), "jazari build desk on --override today");
+    }
+
+    fn with_plan_caps(caps: crate::jazari::limits::Caps) -> Snapshot {
+        Snapshot { caps, plan_stop_5h: 70, plan_stop_7d: 75, ..safe() }
+    }
+
+    fn type_cap(v: &mut SettingsView, id: Id, text: &str) {
+        select(v, id);
+        v.on_key(KeyCode::Enter);
+        for c in text.chars() {
+            v.on_key(KeyCode::Char(c));
+        }
+        v.on_key(KeyCode::Enter);
+    }
+
+    fn cap_error(v: &SettingsView) -> Option<String> {
+        match &v.popup {
+            Some(Popup::Cap(form)) => form.error.clone(),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn the_cap_rows_show_the_value_in_effect_and_the_plan_default() {
+        use crate::jazari::limits::Caps;
+        let none = with_plan_caps(Caps::default());
+        assert_eq!(value(Id::Cap5h, &none), "70% (plan reserve)");
+        assert_eq!(value(Id::Cap7d, &none), "75% (plan reserve)");
+        assert_eq!(value(Id::Tokens5h, &none), "no cap");
+        assert_eq!(value(Id::Tokens7d, &none), "no cap");
+        let set = with_plan_caps(Caps { max_5h_pct: Some(90), max_7d_pct: Some(60), max_tokens_5h: Some(8_000_000), max_tokens_7d: Some(25_000_000) });
+        assert_eq!((value(Id::Cap5h, &set).as_str(), value(Id::Cap7d, &set).as_str()), ("90%", "60%"));
+        assert_eq!((value(Id::Tokens5h, &set).as_str(), value(Id::Tokens7d, &set).as_str()), ("8M", "25M"));
+    }
+
+    #[test]
+    fn a_temporary_cap_shows_when_it_ends_and_what_comes_back() {
+        use crate::request::settings::{Temp, clock};
+        let until = 1_796_600_000.0;
+        let mut s = with_plan_caps(crate::jazari::limits::Caps { max_5h_pct: Some(95), ..Default::default() });
+        s.temporary = vec![Temp { action: "setting.max_5h".into(), value: "95%".into(), restore: "80%".into(), until }];
+        assert_eq!(value(Id::Cap5h, &s), format!("95% until {}, then 80%", clock(until)));
+        assert_eq!(value(Id::Cap7d, &s), "75% (plan reserve)", "another cap is not changed");
+    }
+
+    #[test]
+    fn during_a_looser_temporary_cap_making_it_permanent_or_longer_asks_for_touch_id() {
+        use crate::request::settings::Temp;
+        let now = crate::now();
+        let mut s = with_plan_caps(crate::jazari::limits::Caps { max_7d_pct: Some(95), ..Default::default() });
+        s.temporary = vec![Temp { action: "setting.max_7d".into(), value: "95%".into(), restore: "60%".into(), until: now + 3600.0 }];
+        assert!(needs_presence(Write::Cap(Cap::Pct7d, Some(95), None), &s), "the same cap with no end");
+        assert!(needs_presence(Write::Cap(Cap::Pct7d, Some(90), Some(now + 86_400.0)), &s), "a stricter cap that ends later");
+        assert!(!needs_presence(Write::Cap(Cap::Pct7d, Some(95), Some(now + 600.0)), &s), "an earlier end");
+        assert!(!needs_presence(Write::Cap(Cap::Pct7d, Some(60), None), &s), "the cap that comes back");
+        assert!(needs_presence(Write::Cap(Cap::Pct7d, Some(50), Some(now + 30.0 * 86_400.0)), &s), "more than 7 days");
+    }
+
+    #[test]
+    fn a_cap_form_checks_its_value_like_the_command() {
+        let (mut v, f) = fake(with_plan_caps(Default::default()), true, true);
+        for bad in ["0", "101", "abc", "-5", ""] {
+            type_cap(&mut v, Id::Cap5h, bad);
+            assert!(cap_error(&v).is_some(), "{bad:?} is refused");
+            v.on_key(KeyCode::Esc);
+        }
+        for bad in ["0", "lots", "-3k", ""] {
+            type_cap(&mut v, Id::Tokens5h, bad);
+            assert!(cap_error(&v).is_some(), "{bad:?} is refused");
+            v.on_key(KeyCode::Esc);
+        }
+        type_cap(&mut v, Id::Cap7d, "60 until never");
+        assert!(cap_error(&v).is_some(), "a bad end time is refused");
+        assert!(f.writes.lock().unwrap().is_empty(), "nothing was saved");
+        assert_eq!(parse_cap(Cap::Tokens7d, "2M", 0.0), Ok((Some(2_000_000), None)));
+        assert_eq!(parse_cap(Cap::Tokens7d, "500k", 0.0), Ok((Some(500_000), None)));
+        assert_eq!(parse_cap(Cap::Pct5h, "85%", 0.0), Ok((Some(85), None)));
+        assert_eq!(parse_cap(Cap::Pct5h, "70 for 2h", 1000.0), Ok((Some(70), Some(8200.0))));
+    }
+
+    #[test]
+    fn a_stricter_cap_saves_at_once_and_off_removes_it() {
+        use crate::jazari::limits::Caps;
+        let (mut v, f) = fake(with_plan_caps(Caps { max_5h_pct: Some(90), ..Default::default() }), true, false);
+        type_cap(&mut v, Id::Cap5h, "60");
+        assert!(v.popup.is_none());
+        settle(&mut v);
+        assert_eq!(*f.writes.lock().unwrap(), vec![Write::Cap(Cap::Pct5h, Some(60), None)]);
+        assert!(f.asked.lock().unwrap().is_empty(), "a stricter cap needs no Touch ID");
+        assert_eq!(value(Id::Cap5h, &v.snap), "60%");
+        assert_eq!(v.note.as_deref(), Some("Saved: 5-hour cap (%): 60%"));
+        // A token cap that was not set: any value is stricter.
+        type_cap(&mut v, Id::Tokens7d, "4M");
+        settle(&mut v);
+        assert_eq!(value(Id::Tokens7d, &v.snap), "4M");
+        assert!(f.asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_looser_cap_asks_for_touch_id_and_off_is_looser_than_a_cap() {
+        use crate::jazari::limits::Caps;
+        let s = with_plan_caps(Caps { max_5h_pct: Some(60), max_tokens_5h: Some(2_000_000), ..Default::default() });
+        assert!(needs_presence(Write::Cap(Cap::Pct5h, Some(85), None), &s));
+        assert!(!needs_presence(Write::Cap(Cap::Pct5h, Some(50), None), &s));
+        assert!(needs_presence(Write::Cap(Cap::Pct5h, None, None), &s), "off falls back to the plan's 70%, above the 60% cap");
+        let high = with_plan_caps(Caps { max_5h_pct: Some(90), ..Default::default() });
+        assert!(!needs_presence(Write::Cap(Cap::Pct5h, None, None), &high), "off falls back to the plan's 70%, below the 90% cap");
+        assert!(needs_presence(Write::Cap(Cap::Tokens5h, Some(3_000_000), None), &s));
+        assert!(needs_presence(Write::Cap(Cap::Tokens5h, None, None), &s), "no token cap is the loosest");
+        assert!(!needs_presence(Write::Cap(Cap::Tokens5h, Some(1_000_000), None), &s));
+        // A cap above the plan's reserve is looser than the default, and below it stricter.
+        let plain = with_plan_caps(Caps::default());
+        assert!(needs_presence(Write::Cap(Cap::Pct7d, Some(90), None), &plain));
+        assert!(!needs_presence(Write::Cap(Cap::Pct7d, Some(60), None), &plain));
+        assert!(!needs_presence(Write::Cap(Cap::Tokens7d, Some(5_000_000), None), &plain), "a first token cap limits more");
+
+        let (mut v, f) = fake(s.clone(), true, true);
+        type_cap(&mut v, Id::Cap5h, "85");
+        assert!(v.pending.as_deref().unwrap().contains("Touch ID"));
+        settle(&mut v);
+        assert_eq!(f.asked.lock().unwrap().len(), 1);
+        assert_eq!(*f.writes.lock().unwrap(), vec![Write::Cap(Cap::Pct5h, Some(85), None)]);
+
+        // Declined: nothing is saved.
+        let (mut v, f) = fake(s.clone(), true, false);
+        type_cap(&mut v, Id::Tokens5h, "off");
+        settle(&mut v);
+        assert!(f.writes.lock().unwrap().is_empty());
+        assert!(v.note.as_deref().unwrap().starts_with("Not changed"));
+
+        // No Touch ID on this computer: the command is shown and nothing runs.
+        let (mut v, f) = fake(s, false, true);
+        type_cap(&mut v, Id::Cap5h, "85");
+        assert!(f.writes.lock().unwrap().is_empty());
+        assert!(v.note.as_deref().unwrap().contains("jazari build limits --max-5h 85"), "{:?}", v.note);
+    }
+
+    #[test]
+    fn the_cap_form_has_no_way_to_clear_every_cap() {
+        for cap in [Cap::Pct5h, Cap::Pct7d, Cap::Tokens5h, Cap::Tokens7d] {
+            assert!(!write_command(Write::Cap(cap, None, None)).contains("--clear"));
+        }
+        assert!(ROWS.iter().all(|r| !r.help.contains("--clear")));
     }
 
     fn press(v: &mut SettingsView, keys: &str) {

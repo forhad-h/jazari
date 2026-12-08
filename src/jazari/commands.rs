@@ -63,6 +63,8 @@ pub const SPECS: &[Spec] = &[
     spec("cancel", "<task>", "cancel a task: it never starts, and a running one stops", "/cancel 12", Scope::Both, "Queue"),
     spec("retry", "<task>", "queue a failed or cancelled task again", "/retry 12", Scope::Both, "Queue"),
     spec("top", "<task>", "move a queued task to the top of its product's queue", "/top 12", Scope::Both, "Queue"),
+    spec("pause_task", "<task>", "hold a task until /resume_task; a running one stops", "/pause_task 4", Scope::Both, "Queue"),
+    spec("resume_task", "<task>", "queue a paused task again", "/resume_task 4", Scope::Both, "Queue"),
     spec("tasks", "[product]", "what runs, what waits for you, and what comes next", "/tasks", Scope::Both, "Follow"),
     spec("ask", "<question>", "ask about the work; the answer uses what /status and /tasks show", "/ask why did #40 fail?", Scope::Both, "Follow"),
     spec("discuss", "[product|#task] [text]", "talk a task or a product through, then settle it with a tap", "/discuss #24 why did it fail?", Scope::Both, "Follow"),
@@ -71,6 +73,9 @@ pub const SPECS: &[Spec] = &[
     spec("messages", "[id]", "your recent messages and what came of each; with an id, its full trail", "/messages 41", Scope::Both, "Follow"),
     spec("limits", "", "the usage, your caps, and whether jazari would start a task now", "/limits", Scope::Both, "Follow"),
     spec("report", "<task>", "what jazari did for a task, and why", "/report 12", Scope::Terminal, "Follow"),
+    spec("events", "[since]", "what changed in the team's work, newest last; with an id, the events after it", "/events", Scope::Terminal, "Follow"),
+    spec("checks", "<task> [merged]", "run main's checks on a task's branch in its container; merged: on main merged into it first", "/checks 119", Scope::Terminal, "Follow"),
+    spec("priority", "<task> <n>", "set a task's priority; a higher number starts first", "/priority 12 50", Scope::Terminal, "Queue"),
     spec("reports", "[product]", "the task reports, newest first", "/reports", Scope::Terminal, "Follow"),
     spec("team", "", "the roles, how their work fares, and the team retro", "/team", Scope::Terminal, "Follow"),
     spec("feedback", "[product|all] <text>", "tell the team how you like the work", "/feedback Keep the screen text short", Scope::Both, "Preferences"),
@@ -78,10 +83,12 @@ pub const SPECS: &[Spec] = &[
     spec("prefs", "", "what jazari learned about how you like the work", "/prefs", Scope::Both, "Preferences"),
     spec("forget", "<id>", "drop a preference", "/forget 4", Scope::Both, "Preferences"),
     spec("mode", "[product] normal|autonomous", "stop after your tasks, or keep improving the product", "/mode autonomous", Scope::Both, "Settings"),
+    spec("close", "<product>", "hide a product and stop its tasks; its repo and data stay", "/close shop", Scope::Terminal, "Settings"),
     spec("autoanswer", "[product] on|off", "let jazari answer routine questions, or send each one to you", "/autoanswer off", Scope::Both, "Settings"),
     spec("ci", "[product] on|off", "run the product's GitHub CI on each task branch before it merges; on only at your computer", "/ci on", Scope::Both, "Settings"),
     spec("pause", "[30m|2h|1d]", "start no new task; a running task finishes", "/pause 2h", Scope::Both, "Settings"),
     spec("resume", "", "start tasks again after /pause", "/resume", Scope::Both, "Settings"),
+    spec("lock", "", "lock Telegram control at once: away mode ends, and only your computer can unlock it", "/lock", Scope::Both, "Settings"),
     spec("clean", "[free]", "what can be freed on this computer's disk; free removes only caches that rebuild themselves", "/clean", Scope::Terminal, "Settings"),
     spec("plan", "[pro|max5|max20]", "show your Claude plan; set it at your computer", "/plan", Scope::Both, "Settings"),
     spec("claude", "tokens|use|order|skip|remove|auto-switch", "the Claude tokens that jazari's work runs on, and their order", "/claude use work", Scope::Terminal, "Settings"),
@@ -151,6 +158,10 @@ pub enum TaskOp {
     Retry,
     /// A queued task gets the highest priority of its product.
     Top,
+    /// The task doesn't start until it is resumed, and a running worker is stopped.
+    Pause,
+    /// A paused task goes back in the queue.
+    Resume,
 }
 
 impl TaskOp {
@@ -159,6 +170,8 @@ impl TaskOp {
             TaskOp::Cancel => "cancel",
             TaskOp::Retry => "retry",
             TaskOp::Top => "top",
+            TaskOp::Pause => "pause_task",
+            TaskOp::Resume => "resume_task",
         }
     }
 }
@@ -177,8 +190,10 @@ pub enum Command {
     Jobs,
     /// `/job <job> [product]`: queue a scheduled job now. `job` is a key of [`cadence::JOBS`].
     RunJob { product: String, job: String },
-    /// `/cancel`, `/retry` or `/top` with a task.
+    /// `/cancel`, `/retry`, `/top`, `/pause_task` or `/resume_task` with a task.
     Manage { task: i64, op: TaskOp },
+    /// `/close <product>`: the product leaves the lists, and its tasks stop.
+    Close(String),
     Tasks(Option<String>),
     Answer { task: i64, text: String },
     Decide { task: i64, approve: bool },
@@ -193,6 +208,8 @@ pub enum Command {
     Ci { product: String, on: bool },
     Pause(Option<String>),
     Resume,
+    /// The panic lock for Telegram control (`instruct::lock`).
+    Lock,
     Limits,
     /// The founder's messages in the ledger, or one message's trail.
     Messages(Option<i64>),
@@ -203,6 +220,12 @@ pub enum Command {
     Clean { free: bool },
     Report(i64),
     Reports(Option<String>),
+    /// `/events [since]`: the build events.
+    Events(Option<i64>),
+    /// `/checks <task> [merged]`: main's checks on a task's branch.
+    Checks { task: i64, merged: bool },
+    /// `/priority <task> <n>`.
+    Priority { task: i64, priority: i64 },
     Team,
     Ask(String),
     /// `/discuss [product|#task] [text]`: start or go on with a discussion.
@@ -238,6 +261,7 @@ impl Command {
             Command::Task { .. } => "task",
             Command::Jobs | Command::RunJob { .. } => "job",
             Command::Manage { op, .. } => op.name(),
+            Command::Close(_) => "close",
             Command::Tasks(_) => "tasks",
             Command::Answer { .. } => "answer",
             Command::Decide { approve: true, .. } => "approve",
@@ -253,6 +277,7 @@ impl Command {
             Command::Ci { .. } => "ci",
             Command::Pause(_) => "pause",
             Command::Resume => "resume",
+            Command::Lock => "lock",
             Command::Limits => "limits",
             Command::Messages(_) => "messages",
             Command::Plan(_) => "plan",
@@ -260,6 +285,9 @@ impl Command {
             Command::Account(AccountCmd::Bots | AccountCmd::AddBot(_) | AccountCmd::BotToken(_) | AccountCmd::PairBot(_) | AccountCmd::UseBot(_) | AccountCmd::RemoveBot(_)) => "telegram",
             Command::Account(_) => "claude",
             Command::Report(_) => "report",
+            Command::Events(_) => "events",
+            Command::Checks { .. } => "checks",
+            Command::Priority { .. } => "priority",
             Command::Reports(_) => "reports",
             Command::Team => "team",
             Command::Ask(_) => "ask",
@@ -299,7 +327,8 @@ impl Command {
                 | Command::Mode { .. }
                 | Command::AutoAnswer { .. }
                 | Command::Ci { .. }
-                | Command::Manage { op: TaskOp::Retry, .. }
+                | Command::Manage { op: TaskOp::Retry | TaskOp::Resume, .. }
+                | Command::Close(_)
         ) || matches!(self, Command::Confirm { choice, .. } if matches!(choice.as_str(), "answer" | "idea" | "task" | "run"))
             || matches!(self, Command::Account(a) if a.needs_presence())
     }
@@ -350,7 +379,8 @@ impl Command {
             Command::Mode { product, mode } => format!("set {product} to {mode} mode"),
             Command::AutoAnswer { product, .. } => format!("change who answers the questions for {product}"),
             Command::Ci { product, on } => format!("turn CI on GitHub {} for {product}", if *on { "on" } else { "off" }),
-            Command::Manage { task, op: TaskOp::Retry } => format!("queue build task #{task} again"),
+            Command::Manage { task, op: TaskOp::Retry | TaskOp::Resume } => format!("queue build task #{task} again"),
+            Command::Close(p) => format!("close the product {p}"),
             Command::Account(a) => a.reason(),
             Command::Confirm { choice, .. } if choice == "answer" => "send your answer to a build task".into(),
             Command::Confirm { choice, .. } if choice == "task" => "queue your task".into(),
@@ -423,13 +453,15 @@ pub fn parse(text: &str, ctx: &Ctx) -> Command {
         "task" => needs_product("task", &|product, t| (!t.is_empty()).then(|| Command::Task { product, title: t.into() })),
         // `/run` is the old name of `/job`.
         "job" | "run" => run_job(rest, ctx),
-        "cancel" | "retry" | "top" => {
+        "cancel" | "retry" | "top" | "pause_task" | "pause-task" | "resume_task" | "resume-task" => {
             let op = match name.as_str() {
                 "cancel" => TaskOp::Cancel,
                 "retry" => TaskOp::Retry,
+                "pause_task" | "pause-task" => TaskOp::Pause,
+                "resume_task" | "resume-task" => TaskOp::Resume,
                 _ => TaskOp::Top,
             };
-            number(rest).map_or_else(|| usage(&name), |task| Command::Manage { task, op })
+            number(rest).map_or_else(|| usage(op.name()), |task| Command::Manage { task, op })
         }
         "tasks" => Command::Tasks(arg(rest)),
         "answer" => match first_word(rest) {
@@ -451,6 +483,11 @@ pub fn parse(text: &str, ctx: &Ctx) -> Command {
             Err(why) => Command::Unknown(why),
         },
         "prefs" => Command::Prefs,
+        "close" => match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
+            [p] if ctx.is_product(p) => Command::Close(p.to_string()),
+            [p] => Command::Unknown(no_product(p, &ctx.products)),
+            _ => usage("close"),
+        },
         "forget" => number(rest).map_or_else(|| usage("forget"), Command::Forget),
         "mode" => needs_product("mode", &|product, m| {
             let mode = m.to_ascii_lowercase();
@@ -468,6 +505,9 @@ pub fn parse(text: &str, ctx: &Ctx) -> Command {
         }),
         "pause" => Command::Pause(arg(rest)),
         "resume" => Command::Resume,
+        "lock" => Command::Lock,
+        // The build shell and the dashboard read `/setting` in the request layer first.
+        "setting" => Command::Unknown("Settings change only at your computer: tap Run it in the dashboard or the build shell.".into()),
         "limits" => Command::Limits,
         "messages" | "message" => match rest {
             "" => Command::Messages(None),
@@ -482,6 +522,21 @@ pub fn parse(text: &str, ctx: &Ctx) -> Command {
         "claude" => AccountCmd::parse_claude(rest).map_or_else(Command::Unknown, Command::Account),
         "telegram" => AccountCmd::parse_telegram(rest).map_or_else(Command::Unknown, Command::Account),
         "report" => number(rest).map_or_else(|| usage("report"), Command::Report),
+        "events" => match rest.trim().trim_start_matches("--since").trim() {
+            "" => Command::Events(None),
+            n => number(n).map_or_else(|| usage("events"), |id| Command::Events(Some(id))),
+        },
+        "checks" => match first_word(rest) {
+            (id, more) if number(id).is_some() && matches!(more.trim().trim_start_matches("--"), "" | "merged") => Command::Checks { task: number(id).unwrap_or_default(), merged: !more.trim().is_empty() },
+            _ => usage("checks"),
+        },
+        "priority" => {
+            let (id, n) = first_word(rest);
+            match (number(id), n.trim().parse::<i64>()) {
+                (Some(task), Ok(priority)) => Command::Priority { task, priority },
+                _ => usage("priority"),
+            }
+        }
         "reports" => Command::Reports(arg(rest)),
         "team" => Command::Team,
         "ask" if !rest.is_empty() => Command::Ask(rest.into()),
@@ -564,6 +619,8 @@ pub trait Ops {
     fn use_product(&self, product: &str) -> anyhow::Result<String>;
     fn pause(&self, duration: Option<&str>) -> anyhow::Result<String>;
     fn resume(&self) -> anyhow::Result<String>;
+    /// Locks Telegram control and ends away mode.
+    fn lock(&self) -> anyhow::Result<String>;
     fn idea(&self, product: &str, text: &str) -> anyhow::Result<String>;
     fn new_product(&self, name: &str, idea: &str) -> anyhow::Result<String>;
     fn add_product(&self, name: &str, repo: &str) -> anyhow::Result<String>;
@@ -573,6 +630,10 @@ pub trait Ops {
     fn tasks(&self, product: Option<&str>) -> anyhow::Result<String>;
     /// Cancels a task, queues it again, or moves it to the top of the queue.
     fn manage(&self, task: i64, op: TaskOp) -> anyhow::Result<String>;
+    /// Closes a product. Only the computer can, so the default refuses.
+    fn close(&self, product: &str) -> anyhow::Result<String> {
+        anyhow::bail!("closing {product} works only at your computer")
+    }
     /// Whether the supervisor's heartbeat is recent, so queued tasks start.
     fn supervisor_running(&self) -> bool;
     /// `tapped`: the answer came from a button, so its words are an option that a worker wrote.
@@ -615,6 +676,22 @@ pub trait Ops {
         path.is_dir()
     }
     fn report(&self, task: i64) -> anyhow::Result<String>;
+    /// The build events after the event `since`, or the newest ones.
+    fn events(&self, since: Option<i64>) -> anyhow::Result<String> {
+        let _ = since;
+        anyhow::bail!("/events works only at your computer")
+    }
+    /// Runs the base branch's checks on a task's branch; with `merged`, on the base branch merged
+    /// into it. Nothing is written to the branch.
+    fn checks(&self, task: i64, merged: bool) -> anyhow::Result<String> {
+        let _ = (task, merged);
+        anyhow::bail!("/checks works only at your computer")
+    }
+    /// Sets a task's priority, with an entry for the audit record.
+    fn priority(&self, task: i64, priority: i64) -> anyhow::Result<String> {
+        let _ = (task, priority);
+        anyhow::bail!("/priority works only at your computer")
+    }
     fn reports(&self, product: Option<&str>) -> anyhow::Result<String>;
     fn team(&self) -> anyhow::Result<String>;
     /// Sorts a plain message with one model call; `question` forces a question (`/ask`).
@@ -623,6 +700,19 @@ pub trait Ops {
     fn hold(&self, held: &Held) -> anyhow::Result<String>;
     /// Takes a held message, once, while it is fresh.
     fn take(&self, key: &str) -> anyhow::Result<Option<Held>>;
+    /// What this computer can ask for at tier 2: Touch ID, else the authenticator code.
+    fn second_factor(&self) -> crate::instruct::Factor {
+        crate::instruct::Factor::Presence
+    }
+    /// Checks an authenticator code for the held request `request`, which waits until `until`.
+    fn check_code(&self, request: &str, until: f64, code: &str) -> Result<(), String> {
+        let _ = (request, until);
+        crate::request::gate::no_code(code)
+    }
+    /// Whether tasks wait in the queue, so that stopping the supervisor needs tier 2.
+    fn tasks_waiting(&self) -> bool {
+        true
+    }
     /// Starts or goes on with a discussion. With `text`, one model call answers it. Returns the
     /// reply and the ways to settle as buttons (label, command).
     fn discuss(&self, about: &About, text: Option<&str>) -> anyhow::Result<(String, Vec<(String, String)>)>;
@@ -725,6 +815,8 @@ fn cli_name(name: &str) -> Option<&'static str> {
         "add" => "product add",
         "clean" => return None,
         "autoanswer" => "auto-answer",
+        "pause_task" => "pause-task",
+        "resume_task" => "resume-task",
         "help" => "--help",
         "quit" | "team" => return None,
         _ => find(name)?.name,
@@ -820,6 +912,11 @@ fn run(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> Result<St
             }
             _ => {}
         }
+        // The founder's rule: from Telegram, only jazari's sandbox work. A command with no row
+        // (an unknown one) is refused below with its own reason.
+        if let Some(s) = cmd.spec() {
+            crate::instruct::telegram_may(s.name)?;
+        }
     }
     // A settle command that a discussion offered settles that discussion once it ran.
     let settling = discuss::settles(&cmd).then(|| cmd.clone());
@@ -846,6 +943,7 @@ fn run(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> Result<St
         Command::Jobs => Ok(cadence::list()),
         Command::RunJob { product, job } => about(&product, ops.run_job(&product, &job)),
         Command::Manage { task, op } => done(ops.manage(task, op)),
+        Command::Close(p) => about(&p, ops.close(&p)),
         Command::Tasks(p) => done(ops.tasks(p.as_deref())),
         Command::Answer { task, text } => done(ops.answer(task, &text, tapped)),
         Command::Decide { task, approve } => done(ops.decide(task, approve)),
@@ -859,12 +957,16 @@ fn run(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> Result<St
         Command::Ci { product, on } => about(&product, ops.ci(&product, on)),
         Command::Pause(d) => done(ops.pause(d.as_deref())),
         Command::Resume => done(ops.resume()),
+        Command::Lock => done(ops.lock()),
         Command::Limits => done(ops.limits()),
         Command::Messages(id) => done(ops.messages(id)),
         Command::Plan(p) => done(ops.plan(p.as_deref())),
         Command::Account(a) => done(ops.accounts(&a)),
         Command::Clean { free } => done(ops.clean(free).map(|(text, _)| text)),
         Command::Report(task) => done(ops.report(task)),
+        Command::Events(since) => done(ops.events(since)),
+        Command::Checks { task, merged } => done(ops.checks(task, merged)),
+        Command::Priority { task, priority } => done(ops.priority(task, priority)),
         Command::Reports(p) => done(ops.reports(p.as_deref())),
         Command::Team => done(ops.team()),
         Command::Ask(q) => Ok(answer_of(ops.sort(&q, true))),
@@ -917,6 +1019,11 @@ fn about(p: &str, r: anyhow::Result<String>) -> Result<String, String> {
 /// one model call. Only feedback is stored at once. An answer or an idea waits for a tap, and so
 /// does a message that the model could not sort.
 fn plain(text: &str, surface: Surface, ops: &dyn Ops) -> Reply {
+    // The request layer first: an open draft, a whole phrase or the fuzzy match, with no model
+    // call. A text that it can't place goes on to the sorting call below.
+    if let Some(r) = crate::request::paths::plain(text, surface, ops) {
+        return r;
+    }
     // A request that waits for a detail takes this message as that detail.
     let ctx = ops.context();
     let is_dir = |p: &std::path::Path| ops.is_dir(p);
@@ -939,6 +1046,18 @@ fn plain(text: &str, surface: Surface, ops: &dyn Ops) -> Reply {
         Ok(key) => Reply { text: question, buttons: buttons.iter().map(|(label, choice)| (label.to_string(), format!("/confirm {key} {choice}"))).collect(), failed: false },
         Err(e) => Err::<String, String>(format!("Couldn't: {e}")).into(),
     };
+    // The founder's rule: from Telegram, only jazari's sandbox work.
+    let name = match v.kind {
+        Kind::Feedback => "feedback",
+        Kind::Answer => "answer",
+        Kind::Idea => "idea",
+        _ => "ask",
+    };
+    if surface == Surface::Telegram
+        && let Err(why) = crate::instruct::telegram_may(name)
+    {
+        return Err::<String, String>(why).into();
+    }
     match (v.kind, &product, v.task) {
         (Kind::Feedback, p, _) => {
             let p = p.clone().unwrap_or_else(|| "all".into());
@@ -1001,6 +1120,18 @@ fn confirm(key: &str, choice: &str, surface: Surface, ops: &dyn Ops) -> Reply {
         Ok(None) => return "That choice is too old or was already used. Send the message again.".to_string().into(),
         Err(e) => return Err::<String, String>(format!("Couldn't: {e}")).into(),
     };
+    // The founder's rule: from Telegram, only jazari's sandbox work. "run" and "request" check
+    // their own command where it runs.
+    let name = match choice {
+        "question" => "ask",
+        "no" | "run" | crate::request::paths::CHOICE => "status",
+        other => other,
+    };
+    if surface == Surface::Telegram
+        && let Err(why) = crate::instruct::telegram_may(name)
+    {
+        return Err::<String, String>(why).into();
+    }
     match (choice, held.task, held.product.as_deref()) {
         ("no", ..) => "OK. Nothing was sent.".to_string().into(),
         // The founder's own words, confirmed with a tap: a typed answer, so it can teach a preference.
@@ -1012,6 +1143,8 @@ fn confirm(key: &str, choice: &str, surface: Surface, ops: &dyn Ops) -> Reply {
             about(p, ops.feedback(p, &held.text)).into()
         }
         ("question", ..) => answer_of(ops.sort(&held.text, true)).into(),
+        // An action that the request layer held: it runs through the gate.
+        (crate::request::paths::CHOICE, ..) => crate::request::paths::confirmed(&held.text, surface, ops, None),
         // A request in plain English, after "Run it": its command line runs as if typed.
         ("run", ..) => match parse(&held.text, &ops.context()) {
             cmd @ (Command::Plain(_) | Command::Confirm { .. }) => Err::<String, String>(format!("Couldn't run {:?}.", cmd)).into(),
@@ -1127,7 +1260,18 @@ fn all_commands(surface: Surface) -> String {
 
 /// The commands for Telegram's command menu (`setMyCommands`): every command that runs there.
 pub fn telegram_menu() -> Vec<(&'static str, &'static str)> {
-    SPECS.iter().filter(|s| s.scope == Scope::Both).map(|s| (s.name, s.summary)).collect()
+    MENU.iter().filter_map(|name| find(name)).filter(|s| s.scope == Scope::Both).map(|s| (s.name, s.summary)).collect()
+}
+
+/// The commands in Telegram's menu. Every other command still works when it is typed, and a
+/// request in plain English reaches the rest.
+const MENU: &[&str] = &["status", "tasks", "help", "lock"];
+
+/// The text and buttons of the Telegram card that asks the founder to confirm the tier 2 request
+/// `M<message>` from a session (see `card::confirm_request`).
+pub fn confirm_card(message: i64, what: &str, until: &str) -> (String, Vec<(String, String)>) {
+    let card = super::card::confirm_request(message, what, until);
+    (card.text(), card.buttons())
 }
 
 // ---------- the real machine ----------
@@ -1152,6 +1296,12 @@ fn stop_worker(t: &store::Task) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("no log of its run was found"))?;
     let w = crate::model::Worker { product: t.product.clone(), task: t.id, role: t.role.clone(), title: t.title.clone() };
     workers::stop(&logs, &w, &run.session, &run.path, &workers::docker_restart, workers::STOP_WAIT)
+}
+
+/// A warning after a new task's reply when an open task of the same product looks like it
+/// (`dupes.rs`), on its own line; empty when none does.
+fn duplicate_note(store: &store::Store, product: &str, title: &str, id: i64) -> String {
+    super::dupes::open_like(store, product, title, Some(id)).ok().and_then(|like| super::dupes::warning(&like)).map_or_else(String::new, |w| format!("\n{w}"))
 }
 
 /// The store key of the current product.
@@ -1224,9 +1374,16 @@ impl Ops for Machine {
         Ok(if crate::act::resume_in(&super::dir(), "jazari.paused")? { "Product work is back on." } else { "Product work wasn't paused." }.into())
     }
 
+    fn lock(&self) -> anyhow::Result<String> {
+        let channel = crate::act::origin().key();
+        let fresh = crate::instruct::lock(&super::open()?, channel, "/lock", crate::now())?;
+        Ok(if fresh { "Telegram control is locked, and away mode is off. Unlock it at the computer with `jazari build unlock`." } else { "Telegram control was locked already." }.into())
+    }
+
     fn idea(&self, product: &str, text: &str) -> anyhow::Result<String> {
-        let id = super::queue_idea(&super::open()?, product, text)?;
-        Ok(format!("Idea queued as task #{id}: the Chief of Staff turns it into a plan and the first tasks."))
+        let store = super::open()?;
+        let id = super::queue_idea(&store, product, text)?;
+        Ok(format!("Idea queued as task #{id}: the Chief of Staff turns it into a plan and the first tasks.{}", duplicate_note(&store, product, text, id)))
     }
 
     fn new_product(&self, name: &str, idea: &str) -> anyhow::Result<String> {
@@ -1239,8 +1396,9 @@ impl Ops for Machine {
     }
 
     fn task(&self, product: &str, title: &str) -> anyhow::Result<String> {
-        let id = super::queue_task(&super::open()?, product, title, "engineer", 0, "")?;
-        Ok(format!("Queued task #{id}."))
+        let store = super::open()?;
+        let id = super::queue_task(&store, product, title, "engineer", 0, "")?;
+        Ok(format!("Queued task #{id}.{}", duplicate_note(&store, product, title, id)))
     }
 
     fn run_job(&self, product: &str, job: &str) -> anyhow::Result<String> {
@@ -1287,7 +1445,36 @@ impl Ops for Machine {
                 store.top(task, now)?;
                 Ok(format!("Task #{task} is first in its product's queue now. A running task finishes first."))
             }
+            TaskOp::Pause => {
+                let t = store.pause_task(task, now)?;
+                let mut out = format!("Paused task #{task}: {}. It doesn't start until /resume_task {task}.", t.title);
+                if t.status == "running" {
+                    out.push_str(&match stop_worker(&t) {
+                        Ok(()) => " Its worker was stopped, and nothing of that run is merged.".to_string(),
+                        Err(e) => format!(" Its worker couldn't be stopped now ({e}). When the run ends, nothing of it is merged."),
+                    });
+                }
+                Ok(out)
+            }
+            TaskOp::Resume => {
+                let t = store.resume_task(task, now)?;
+                Ok(format!("Task #{task} ({}) is back in the queue.", t.title))
+            }
         }
+    }
+
+    fn close(&self, product: &str) -> anyhow::Result<String> {
+        let store = super::open()?;
+        let ran = store.close_product(product, crate::now())?;
+        let stopped: Vec<String> = ran.iter().map(|t| match stop_worker(t) {
+            Ok(()) => format!("#{} stopped", t.id),
+            Err(e) => format!("#{} couldn't be stopped now ({e}), and nothing of it is merged", t.id),
+        }).collect();
+        let mut out = "Closed. It no longer shows in the lists, and its open tasks are cancelled. Its repo and its data stay.".to_string();
+        if !stopped.is_empty() {
+            out.push_str(&format!(" Running work: {}.", stopped.join(", ")));
+        }
+        Ok(out)
     }
 
     fn supervisor_running(&self) -> bool {
@@ -1356,6 +1543,25 @@ impl Ops for Machine {
         super::run_account(cmd)
     }
 
+    fn events(&self, since: Option<i64>) -> anyhow::Result<String> {
+        let store = super::open()?;
+        let events = match since {
+            Some(id) => super::feed::after(&store, id, 50)?,
+            None => super::feed::recent(&store, 30)?,
+        };
+        Ok(if events.is_empty() { "No build events yet.".into() } else { events.iter().map(|e| format!("{:>5} {}", e.id, e.line())).collect::<Vec<_>>().join("\n") })
+    }
+
+    fn checks(&self, task: i64, merged: bool) -> anyhow::Result<String> {
+        let checked = super::with_deps(|d| super::branch::check_branch(d, task, merged))??;
+        Ok(super::branch::checked_text(&checked))
+    }
+
+    fn priority(&self, task: i64, priority: i64) -> anyhow::Result<String> {
+        let c = super::open()?.set_priority(task, priority, "founder", crate::now())?;
+        Ok(format!("Task #{}: priority {} → {}. A higher number starts first.", c.task, c.from, c.to))
+    }
+
     fn report(&self, task: i64) -> anyhow::Result<String> {
         Ok(super::report::show(&super::open()?, &super::supervisor::Git, &super::dir(), task, false, false, false, crate::now())?.trim_end().to_string())
     }
@@ -1398,6 +1604,21 @@ impl Ops for Machine {
 
     fn take(&self, key: &str) -> anyhow::Result<Option<Held>> {
         classify::take(&super::open()?, key, crate::now())
+    }
+
+    fn second_factor(&self) -> crate::instruct::Factor {
+        crate::instruct::factor(&crate::instruct::Env::real())
+    }
+
+    fn check_code(&self, request: &str, until: f64, code: &str) -> Result<(), String> {
+        let store = super::open().map_err(|e| format!("Couldn't open jazari's data: {e:#}"))?;
+        let secret = crate::totp::load();
+        crate::instruct::check_code(&store, secret.as_deref(), request, until, code, crate::now()).map_err(|e| format!("Couldn't check the code: {e:#}"))?
+    }
+
+    fn tasks_waiting(&self) -> bool {
+        // Without the store, assume that tasks wait: the stricter rule.
+        !matches!(super::open().and_then(|s| s.queued_all()), Ok(0))
     }
 
     fn discuss(&self, about: &About, text: Option<&str>) -> anyhow::Result<(String, Vec<(String, String)>)> {
@@ -1500,6 +1721,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn pause_task_resume_task_and_close_parse_and_close_only_at_the_computer() {
+        let c = ctx(&["shop"], Some("shop"));
+        assert_eq!(parse("/pause_task 4", &c), Command::Manage { task: 4, op: TaskOp::Pause });
+        assert_eq!(parse("/pause-task #4", &c), Command::Manage { task: 4, op: TaskOp::Pause });
+        assert_eq!(parse("/resume_task 4", &c), Command::Manage { task: 4, op: TaskOp::Resume });
+        assert_eq!(parse("/close shop", &c), Command::Close("shop".into()));
+        assert!(matches!(parse("/close nope", &c), Command::Unknown(ref why) if why.contains("No product named 'nope'")));
+        assert!(parse("/close shop", &c).needs_presence() && parse("/resume_task 4", &c).needs_presence() && !parse("/pause_task 4", &c).needs_presence());
+        let ops = FakeOps { ctx: c, ..Default::default() };
+        let r = reply(parse("/close shop", &ops.ctx), Surface::Telegram, &ops, false);
+        assert!(r.failed && r.text.contains("only at your computer"), "{r:?}");
+    }
+
+    #[test]
     fn every_command_is_valid_in_telegram_and_its_example_parses() {
         let c = ctx(&["shop"], Some("shop"));
         for s in SPECS {
@@ -1558,6 +1793,10 @@ pub(crate) mod tests {
         pub stopped: std::cell::Cell<bool>,
         /// The request in plain English that waits for a detail.
         pub draft: RefCell<Option<Draft>>,
+        /// What the place asks for at tier 2; None is Touch ID.
+        pub factor: Option<crate::instruct::Factor>,
+        /// The requests that the right code ("123456") confirmed already.
+        pub codes: RefCell<Vec<String>>,
     }
 
     impl FakeOps {
@@ -1599,6 +1838,9 @@ pub(crate) mod tests {
         }
         fn resume(&self) -> anyhow::Result<String> {
             anyhow::bail!("nothing to resume")
+        }
+        fn lock(&self) -> anyhow::Result<String> {
+            self.note("lock".into())
         }
         fn idea(&self, p: &str, t: &str) -> anyhow::Result<String> {
             self.note(format!("idea {p} {t}"))
@@ -1666,6 +1908,15 @@ pub(crate) mod tests {
         fn report(&self, t: i64) -> anyhow::Result<String> {
             self.note(format!("report {t}"))
         }
+        fn events(&self, since: Option<i64>) -> anyhow::Result<String> {
+            self.note(format!("events {since:?}"))
+        }
+        fn checks(&self, t: i64, merged: bool) -> anyhow::Result<String> {
+            self.note(format!("checks {t} merged={merged}"))
+        }
+        fn priority(&self, t: i64, n: i64) -> anyhow::Result<String> {
+            self.note(format!("priority {t} {n}"))
+        }
         fn reports(&self, p: Option<&str>) -> anyhow::Result<String> {
             self.note(format!("reports {p:?}"))
         }
@@ -1684,6 +1935,19 @@ pub(crate) mod tests {
         fn take(&self, key: &str) -> anyhow::Result<Option<Held>> {
             Ok(self.held.borrow_mut().remove(key))
         }
+        fn second_factor(&self) -> crate::instruct::Factor {
+            self.factor.unwrap_or(crate::instruct::Factor::Presence)
+        }
+        fn check_code(&self, request: &str, _until: f64, code: &str) -> Result<(), String> {
+            if code != "123456" {
+                return Err("That code is wrong.".into());
+            }
+            if self.codes.borrow().iter().any(|r| r == request) {
+                return Err("That code was used already.".into());
+            }
+            self.codes.borrow_mut().push(request.into());
+            Ok(())
+        }
         fn discuss(&self, about: &About, text: Option<&str>) -> anyhow::Result<(String, Vec<(String, String)>)> {
             self.log.borrow_mut().push(format!("discuss {about:?} {text:?}"));
             Ok(("[shop] Stripe is cheaper.".into(), vec![("Use Stripe".into(), "/answer 39 Stripe".into())]))
@@ -1693,6 +1957,9 @@ pub(crate) mod tests {
         }
         fn close_thread(&self, settled: bool) -> anyhow::Result<String> {
             self.note(format!("done {settled}"))
+        }
+        fn close(&self, product: &str) -> anyhow::Result<String> {
+            self.note(format!("close {product}"))
         }
         fn settled_by(&self, _: &Command) -> Option<i64> {
             self.settled.borrow_mut().take()
@@ -1707,7 +1974,7 @@ pub(crate) mod tests {
             let reply = run(t, Surface::Telegram);
             assert!(reply.contains("at your computer") || reply.contains("build shell"), "{t}: {reply}");
         }
-        assert!(ops.log.borrow().is_empty(), "nothing ran: {:?}", ops.log.borrow());
+        assert!(ops.log.borrow().iter().all(|l| l.starts_with("sort ")), "only the sorting call ran: {:?}", ops.log.borrow());
         assert_eq!(run("/tell abcd use staging", Surface::Telegram), HOST_ONLY);
         assert!(run("/stop abcd", Surface::Terminal).contains("jazari watch tell"));
         run("/plan", Surface::Telegram);
@@ -1795,8 +2062,8 @@ pub(crate) mod tests {
         let send = |t: &str| reply(parse(t, &ops.ctx), Surface::Telegram, &ops, false);
         let log = || std::mem::take(&mut *ops.log.borrow_mut());
 
-        // A command word without its slash: a hint, and no model call.
-        assert!(send("status").text.contains("Did you mean /status?"));
+        // A command word without its slash runs the command, with no model call.
+        assert_eq!(send("status").text, "status");
         assert!(log().is_empty());
 
         *ops.verdict.borrow_mut() = verdict(Kind::Feedback, "", None, Some("notes"));
@@ -1851,13 +2118,78 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn priority_checks_and_events_parse_and_stay_out_of_telegram() {
+        let ops = FakeOps { ctx: ctx(&["shop"], Some("shop")), ..Default::default() };
+        let p = |t: &str| parse(t, &ops.ctx);
+        assert_eq!(p("/priority 12 50"), Command::Priority { task: 12, priority: 50 });
+        assert_eq!(p("/checks 119"), Command::Checks { task: 119, merged: false });
+        assert_eq!(p("/checks 119 merged"), Command::Checks { task: 119, merged: true });
+        assert_eq!(p("/events"), Command::Events(None));
+        assert_eq!(p("/events 40"), Command::Events(Some(40)));
+        for bad in ["/priority 12", "/priority x 3", "/checks", "/checks 1 now", "/events x"] {
+            assert!(matches!(p(bad), Command::Unknown(_)), "{bad}");
+        }
+        let term = |t: &str| reply(p(t), Surface::Terminal, &ops, false);
+        assert!(!term("/priority 12 50").failed && !term("/checks 119 merged").failed && !term("/events 40").failed);
+        assert_eq!(*ops.log.borrow(), ["priority 12 50", "checks 119 merged=true", "events Some(40)"]);
+        for line in ["/priority 12 50", "/checks 119", "/events"] {
+            assert!(reply(p(line), Surface::Telegram, &ops, false).failed, "{line} is not offered from Telegram");
+        }
+        assert_eq!(ops.log.borrow().len(), 3);
+    }
+
+    /// An instruction from Telegram never reaches a session that the founder started by hand.
+    /// `Ops`, the only thing that a Telegram command can call, has no method that reaches a
+    /// session, so each path below must end in a refusal with nothing run.
+    #[test]
+    fn telegram_never_reaches_a_normal_session_on_any_path() {
+        let ops = FakeOps { ctx: ctx(&["shop"], Some("shop")), ..Default::default() };
+        let telegram = |t: &str| reply(parse(t, &ops.ctx), Surface::Telegram, &ops, false);
+        // 1. A typed command for a session: a message or a stop.
+        for line in ["/tell 1fe6aa00 run the tests", "/stop", "/stop 1fe6aa00"] {
+            let r = telegram(line);
+            assert!(r.failed && r.text == HOST_ONLY, "{line}: {r:?}");
+        }
+        // 2. A request in plain English: a message, a stop, an interrupt, a prompt answer.
+        for text in ["tell session 1fe6aa00 run the tests", "stop this session", "interrupt session 1fe6aa00", "answer the prompt of 1fe6aa00 yes", "stop session 1fe6aa00"] {
+            let r = telegram(text);
+            assert!(r.failed && r.text == HOST_ONLY, "{text}: {r:?}");
+        }
+        // 3. The sorting call names a session action, a resume plan or a setting that sessions
+        // feel: only build commands run from it.
+        for name in ["session.message", "session.stop", "session.interrupt", "session.answer", "resume.cancel", "setting.context_block", "setting.usage_block"] {
+            *ops.verdict.borrow_mut() = action(name, &[("session", "1fe6aa00"), ("text", "hi"), ("value", "off")]);
+            let r = telegram("please do the thing with my session");
+            assert!(r.buttons.is_empty() && !r.text.contains("Run it"), "{name}: {r:?}");
+        }
+        *ops.verdict.borrow_mut() = None;
+        // 4. A held "Run it" whose command is a session command runs nothing.
+        let key = ops.hold(&Held { text: "/tell 1fe6aa00 hi".into(), product: None, task: None, at: crate::now() }).unwrap();
+        let r = telegram(&format!("/confirm {key} run"));
+        assert!(r.failed && r.text == HOST_ONLY, "{r:?}");
+        // 5. A setting, which sessions feel (the guards, the blocks, the handoff), never changes
+        // from Telegram, also as the Build chat's Run it.
+        let r = telegram("/setting context_block off");
+        assert!(r.failed && r.text.contains("only at your computer"), "{r:?}");
+        let r = crate::request::paths::plain("set the context block to off", Surface::Telegram, &ops).unwrap();
+        assert!(r.failed, "{r:?}");
+        assert!(ops.log.borrow().iter().all(|l| l.starts_with("sort ")), "only the sorting call ran: {:?}", ops.log.borrow());
+        // 6. A confirmation in Telegram of a session's own request runs only builder commands:
+        // never a link, a note or a thread, and never a session command.
+        for line in ["/link 1 2", "/note 14 hi", "/thread task:14 --open", "/tell 1fe6aa00 hi", "/stop 1fe6aa00"] {
+            assert!(crate::instruct::phone_forbidden(line, None).is_some(), "{line}");
+        }
+    }
+
+    #[test]
     fn a_request_in_plain_english_asks_for_what_is_missing_then_runs_after_a_tap() {
         let ops = FakeOps { ctx: ctx(&["notes"], None), ..Default::default() };
         let send = |t: &str| reply(parse(t, &ops.ctx), Surface::Terminal, &ops, false);
         let log = || std::mem::take(&mut *ops.log.borrow_mut());
 
+        // The matcher doesn't place this text, so the model names the command.
         *ops.verdict.borrow_mut() = action("add", &[]);
-        assert_eq!(send("add my existing project").text, "Where is the project? Type its folder, such as ~/code/shop.");
+        assert_eq!(send("bring in a repo that I already have").text, "Where is the project? Type its folder, such as ~/code/shop.");
         // The next messages are the details: no model call, and a wrong folder is asked again.
         *ops.verdict.borrow_mut() = None;
         assert!(send("/tmp/nowhere").text.starts_with("I can't find the folder /tmp/nowhere."));
@@ -1865,12 +2197,13 @@ pub(crate) mod tests {
         assert_eq!(r.buttons, [("Call it shop".to_string(), "shop".to_string())]);
         let r = send(&r.buttons[0].1);
         assert_eq!(r.text, "Add the project in /home/me/code/shop as shop? (same as /add shop /home/me/code/shop)");
-        assert_eq!(log(), ["sort add my existing project question=false"], "nothing ran before the tap");
+        assert_eq!(log(), ["sort bring in a repo that I already have question=false"], "nothing ran before the tap");
         assert!(ops.draft.borrow().is_none(), "the request is complete");
-        let tap = parse(&r.buttons[0].1, &ops.ctx);
-        assert!(tap.needs_presence(), "Run it asks for Touch ID like the command");
-        reply(tap, Surface::Terminal, &ops, true);
-        assert_eq!(log(), ["add shop /home/me/code/shop"]);
+        // "Run it" goes back to the request layer. The build shell asks for Touch ID there
+        // (`shell::run_typed`); without that check, adding a project is refused.
+        assert!(r.buttons[0].1.ends_with(" request"), "{:?}", r.buttons);
+        assert!(reply(parse(&r.buttons[0].1, &ops.ctx), Surface::Terminal, &ops, true).failed);
+        assert!(log().is_empty());
 
         // A request that only reads runs at once; "no" drops a request.
         *ops.verdict.borrow_mut() = action("status", &[]);
@@ -1955,7 +2288,7 @@ pub(crate) mod tests {
             assert!(!send("/threads", s).failed && !send("/done settled", s).failed);
         }
         assert_eq!(ops.log.borrow()[..3], ["discuss Task(39) Some(\"which is cheaper?\")", "threads", "done true"]);
-        assert!(telegram_menu().iter().any(|(n, _)| *n == "discuss") && help(Some("all"), Surface::Telegram).contains("/done"));
+        assert!(find("discuss").is_some_and(|s| s.scope == Scope::Both) && help(Some("all"), Surface::Telegram).contains("/done"));
         assert_eq!(execute_cli(parse("/discuss hi", &ops.ctx), &ops, false), Ok("[shop] Stripe is cheaper.\nWays to settle:\n  jazari build answer 39 Stripe – Use Stripe".into()));
 
         // A settle button runs its command, and the reply says which discussion it settled.
@@ -1986,7 +2319,7 @@ pub(crate) mod tests {
         assert_eq!(send("/retry 12").text, "ok\nNext: `/tasks` shows the queue.");
         assert_eq!(send("/top 12").text, "ok\nNext: `/tasks` shows the queue.");
         assert_eq!(*ops.log.borrow(), ["cancel 12", "retry 12", "top 12"]);
-        assert!(telegram_menu().iter().any(|(n, _)| *n == "cancel"));
+        assert!(find("cancel").is_some_and(|s| s.scope == Scope::Both), "it works in Telegram, though the menu leaves it out");
     }
 
     #[test]

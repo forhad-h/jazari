@@ -524,15 +524,76 @@ pub fn run_actions(a: ActionsArgs) -> anyhow::Result<()> {
 pub fn hook_check(raw: &Value) -> Option<String> {
     let input = &raw["tool_input"];
     let data = [crate::data_dir()];
+    let claude = crate::claude_dir();
+    let cwd = raw["cwd"].as_str().map(Path::new);
     match raw["tool_name"].as_str()? {
-        "Bash" => command_check(input["command"].as_str()?, &data, raw["cwd"].as_str().map(Path::new)),
+        "Bash" => {
+            let cmd = input["command"].as_str()?;
+            command_check(cmd, &data, cwd).map(|f| f.reason).or_else(|| transcript_write(cmd, &claude, cwd).then(|| TRANSCRIPT_REASON.to_string()))
+        }
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
             let path = input["file_path"].as_str().or(input["notebook_path"].as_str())?;
-            in_data(&resolved(Path::new(path), raw["cwd"].as_str().map(Path::new)), &data)
-                .then(|| format!("[jazari] This edits jazari's own data ({path}), which only jazari writes. jazari asks you first."))
+            let target = resolved(Path::new(path), cwd);
+            if in_data(&target, &data) {
+                return Some(format!("[jazari] This edits jazari's own data ({path}), which only jazari writes. jazari asks you first."));
+            }
+            in_transcripts(&target, &claude).then(|| TRANSCRIPT_REASON.to_string())
         }
         _ => None,
     }
+}
+
+/// Why jazari asks before a session writes Claude Code's transcripts or session files.
+const TRANSCRIPT_REASON: &str = "[jazari] This writes Claude Code's transcripts or session files, which jazari reads to check that you typed an instruction. Only Claude Code writes them. jazari asks you first.";
+
+/// Whether a resolved path is a transcript or a session file of Claude Code: anything under
+/// `~/.claude/sessions`, and anything under `~/.claude/projects` except a project's `memory`
+/// folder, which sessions write as notes.
+fn in_transcripts(target: &Path, claude: &Path) -> bool {
+    let (projects, sessions) = (claude.join("projects"), claude.join("sessions"));
+    if in_data(target, std::slice::from_ref(&sessions)) {
+        return true;
+    }
+    let under = [&projects, &resolved(&projects, None)].into_iter().find_map(|p| target.strip_prefix(p).ok());
+    under.is_some_and(|rest| !rest.components().any(|c| c.as_os_str() == "memory"))
+}
+
+/// Whether a shell command writes Claude Code's transcripts or session files (see
+/// [`in_transcripts`]), by the same rules as a write to jazari's data folder.
+fn transcript_write(cmd: &str, claude: &Path, cwd: Option<&Path>) -> bool {
+    let named = |text: &str| {
+        let t = text.replace('\\', "/");
+        t.contains(".claude/sessions") || (t.contains(".claude/projects") && !t.contains("/memory"))
+    };
+    let home = dirs::home_dir();
+    let names = |text: &str| named(text) || reaches(text, cwd, home.as_deref(), &|p| in_transcripts(p, claude));
+    match simple_commands(cmd, 0) {
+        Some(commands) => data_write(&commands, &names),
+        None => {
+            let writes = [">", "rm ", "mv ", "cp ", "tee ", "sed -i", "truncate ", "ln ", "chmod ", "dd "];
+            cmd.split_whitespace().any(|w| names(w.trim_matches(['"', '\'']))) && writes.iter().any(|w| cmd.contains(w))
+        }
+    }
+}
+
+/// The refusal for a `jazari build` command that changes the builder's work, in a permission mode
+/// where Claude Code may run the call without showing the user a prompt: `bypassPermissions`
+/// (which Claude Code does not document for a hook's question) and `dontAsk` (which turns every
+/// question into a refusal). Then jazari refuses the call itself, with its reason, and never lets
+/// it through without the user's yes.
+pub fn hook_refusal(raw: &Value) -> Option<String> {
+    if raw["tool_name"] != "Bash" || !matches!(raw["permission_mode"].as_str(), Some("bypassPermissions" | "dontAsk")) {
+        return None;
+    }
+    let found = command_check(raw["tool_input"]["command"].as_str()?, &[crate::data_dir()], raw["cwd"].as_str().map(Path::new))?;
+    found.builder.then(|| format!("{} In this permission mode Claude Code shows no question, so jazari refuses it. Run the command yourself in a terminal, or use the build shell or the dashboard.", found.reason))
+}
+
+/// Why a shell command needs the user's yes, and whether it is a `jazari build` command that
+/// changes the builder's work.
+struct Finding {
+    reason: String,
+    builder: bool,
 }
 
 /// Where `path` really leads: relative to `cwd`, with `.` and `..` removed (as Node, which runs
@@ -560,7 +621,7 @@ fn resolved(path: &Path, cwd: Option<&Path>) -> PathBuf {
 }
 
 /// The reason to ask about a shell command, if any.
-fn command_check(cmd: &str, data: &[PathBuf], cwd: Option<&Path>) -> Option<String> {
+fn command_check(cmd: &str, data: &[PathBuf], cwd: Option<&Path>) -> Option<Finding> {
     // A jazari command counts only where the shell runs it: text in quotes or in a here-document
     // (a PR body, a commit message) only mentions it. When the command can't be read with
     // certainty (an unclosed quote), every word counts, as before.
@@ -577,17 +638,33 @@ fn command_check(cmd: &str, data: &[PathBuf], cwd: Option<&Path>) -> Option<Stri
         let Some(mut at) = at else { continue };
         // `jazari watch <cmd>` and `jazari build <cmd>`: the command is after the group.
         let build = words.get(at + 1) == Some(&"build");
-        if matches!(words.get(at + 1), Some(&"watch") | Some(&"build")) {
+        let top_level = !matches!(words.get(at + 1), Some(&"watch") | Some(&"build"));
+        if !top_level {
             at += 1;
         }
         // `jazari build` with no command opens the build shell, which reads commands from its
         // input: `echo /pause 1d | jazari build` would pause jazari. A redirect is not a command.
         if build && words.get(at + 1).is_none_or(|w| !w.starts_with(|c: char| c.is_ascii_alphabetic() || c == '-')) {
-            return Some("[jazari] `jazari build` with no command opens the build shell, which can pause or resume jazari and set the plan. jazari asks you before a session does that. Run the one command instead, for example `jazari build status`.".into());
+            let reason = "[jazari] `jazari build` with no command opens the build shell, which can pause or resume jazari and set the plan. jazari asks you before a session does that. Run the one command instead, for example `jazari build status`.".into();
+            return Some(Finding { reason, builder: true });
         }
         let Some(sub) = words.get(at + 1) else { continue };
+        // Top-level `jazari resume` starts a handoff; only `jazari build resume` and `jazari watch resume`
+        // turn jazari's own actions back on. With `--account`, the new session spends another
+        // saved account's usage, so jazari asks first.
+        if top_level && *sub == "resume" {
+            if names_account(&words[at + 2..]) {
+                let reason = "[jazari] `jazari resume --account` here starts a session on another saved Claude account. jazari asks you before a session does that.".into();
+                return Some(Finding { reason, builder: false });
+            }
+            continue;
+        }
+        if build && (SELF_CHECKED.contains(sub) || (*sub == "lock" && words[at + 2..].contains(&"--rotate"))) {
+            continue;
+        }
         if let Some(what) = acting(sub, &words[at + 2..]) {
-            return Some(format!("[jazari] `jazari {sub}` here {what}. jazari asks you before a session does that."));
+            let reason = format!("[jazari] `jazari {sub}` here {what}. jazari asks you before a session does that.");
+            return Some(Finding { reason, builder: false });
         }
     }
     let named = |text: &str| text.contains(".jazari") || data.iter().any(|d| !d.as_os_str().is_empty() && text.contains(&*d.to_string_lossy()));
@@ -600,7 +677,7 @@ fn command_check(cmd: &str, data: &[PathBuf], cwd: Option<&Path>) -> Option<Stri
         (named(cmd) || cmd.split_whitespace().any(|w| leads_into(w.trim_matches(['"', '\'']), data, cwd, home.as_deref())))
             && writes.iter().any(|w| cmd.contains(w))
     };
-    writes_data.then(|| "[jazari] This command writes to jazari's own data folder, which only jazari writes. jazari asks you first.".to_string())
+    writes_data.then(|| Finding { reason: "[jazari] This command writes to jazari's own data folder, which only jazari writes. jazari asks you first.".into(), builder: false })
 }
 
 /// Whether the word `w` of a command is a path that leads into one of the `data` folders, through
@@ -608,6 +685,12 @@ fn command_check(cmd: &str, data: &[PathBuf], cwd: Option<&Path>) -> Option<Stri
 /// `--flag=path` counts, other flags do not. `~/` is the home folder, and a relative path counts
 /// from `cwd`, the folder the command runs in.
 fn leads_into(w: &str, data: &[PathBuf], cwd: Option<&Path>, home: Option<&Path>) -> bool {
+    reaches(w, cwd, home, &|p| in_data(p, data))
+}
+
+/// Whether the word `w` of a command is a path that `inside` accepts once it is resolved (see
+/// [`leads_into`]).
+fn reaches(w: &str, cwd: Option<&Path>, home: Option<&Path>, inside: &dyn Fn(&Path) -> bool) -> bool {
     let value = match w.split_once('=') {
         Some((_, v)) => v,
         None if w.starts_with('-') => return false,
@@ -625,7 +708,7 @@ fn leads_into(w: &str, data: &[PathBuf], cwd: Option<&Path>, home: Option<&Path>
     if !value.contains('/') && cwd.is_none_or(|c| std::fs::symlink_metadata(c.join(value)).is_err()) {
         return false;
     }
-    in_data(&resolved(&path, cwd), data)
+    inside(&resolved(&path, cwd))
 }
 
 /// Whether a resolved path is inside one of the `data` folders, under the folder's name as given
@@ -692,7 +775,8 @@ fn redirect_targets(words: &[String]) -> Vec<&str> {
 }
 
 /// Words that run the command after them: `sudo jazari update` runs jazari.
-pub(crate) const WRAPPERS: [&str; 9] = ["sudo", "env", "exec", "command", "nohup", "time", "nice", "xargs", "doas"];
+/// `script`, `unbuffer`, `expect`, `tmux`, `screen` and `osascript` also give it a terminal.
+pub(crate) const WRAPPERS: [&str; 15] = ["sudo", "env", "exec", "command", "nohup", "time", "nice", "xargs", "doas", "script", "unbuffer", "expect", "tmux", "screen", "osascript"];
 
 fn is_jazari(w: &str) -> bool {
     Path::new(w).file_stem().is_some_and(|n| n == "jazari") && !w.ends_with('/')
@@ -927,6 +1011,11 @@ pub(crate) fn simple_commands(cmd: &str, depth: usize) -> Option<Vec<Vec<String>
 }
 
 /// What a jazari subcommand with these arguments does that needs the user's yes.
+/// Whether a `resume` command names a saved Claude account with `--account`.
+fn names_account(args: &[&str]) -> bool {
+    args.iter().take_while(|a| **a != "--").any(|a| *a == "--account" || a.starts_with("--account="))
+}
+
 fn acting(sub: &str, args: &[&str]) -> Option<&'static str> {
     // Help only prints text, so it never asks. After `--`, `--help` is a plain value.
     if args.iter().take_while(|a| **a != "--").any(|a| matches!(*a, "--help" | "-h")) {
@@ -943,16 +1032,18 @@ fn acting(sub: &str, args: &[&str]) -> Option<&'static str> {
         "context" if has("--warn") => Some("changes the handoff warning"),
         "context" if has("--block") => Some("changes when a session must hand off"),
         "context" if has("--allow") => Some("lets a session keep working past the context block"),
-        "usage-guard" if has("--warn") || has("--block") || has("--reserve") => Some("changes the usage limit guard"),
+        "usage-guard" if !crate::usage_guard::reads_only(args) => Some("changes the usage limit guard"),
         "retention" if args.iter().any(|a| !a.starts_with('-')) => Some("changes how long usage history is kept"),
         "handoff" if has("--close") || has("--auto-close") => Some("ends a session after the handoff"),
         "handoff" if has("--session") => Some("hands off a session other than this one"),
         "handoff" if args.first() == Some(&"close") => Some("ends a session"),
+        "handoff" if args.first() == Some(&"resume") && names_account(args) => Some("starts a session on another saved Claude account"),
         "update" if !has("--check") => Some("installs or changes jazari updates"),
         "prompt" if matches!(args.first(), Some(&("rm" | "restore"))) => Some("deletes or restores a saved prompt"),
         "pause" | "resume" => Some("pauses or resumes what jazari does on its own"),
         "ci" if args.iter().any(|a| !a.starts_with('-')) => Some("turns CI on GitHub on or off, which lets jazari push task branches to the product's GitHub repo"),
         "plan" if args.iter().any(|a| !a.starts_with('-')) => Some("sets the Claude plan, which decides how much usage jazari leaves free"),
+        "desk" if !args.is_empty() => Some("changes the desk hours, which decide how much of your own usage jazari leaves free"),
         "claude" if args.first().is_some_and(|a| !matches!(*a, "tokens" | "list" | "--help" | "-h")) => Some("changes the Claude tokens that jazari's work runs on"),
         "telegram" if matches!(args.first(), Some(&("add" | "token" | "pair" | "use" | "remove" | "unpair"))) => Some("changes the Telegram bot that jazari talks through"),
         "uninstall" => Some("removes jazari's hooks and checks from ~/.claude/settings.json"),
@@ -960,6 +1051,15 @@ fn acting(sub: &str, args: &[&str]) -> Option<&'static str> {
         _ => None,
     }
 }
+
+/// `jazari build` commands that check their caller themselves (`jazari/session_cli.rs` and
+/// `instruct.rs`): an instruction to the builder from a session needs a link and the founder's words
+/// or the founder's own step (Touch ID, or a code typed outside the session), and Telegram control
+/// works only in a terminal of the founder's own. So the hook does not ask about them.
+const SELF_CHECKED: [&str; 26] = [
+    "approve", "accept", "answer", "deny", "cancel", "top", "retry", "task", "idea", "new", "job", "run-job", "mode", "auto-answer", "autoanswer",
+    "pause", "resume", "ci", "plan", "link", "note", "stop", "away", "unlock", "pin", "totp",
+];
 
 /// The hook output that asks the user about a tool call.
 pub fn ask_json(reason: &str, note: Option<&str>) -> Value {
@@ -1084,9 +1184,6 @@ mod tests {
             "jazari watch usage-guard --warn=95",
             "jazari watch usage-guard --reserve 0",
             "jazari watch pause --for 1d",
-            "jazari build pause 1d",
-            "jazari build plan max5",
-            "jazari build ci shop on",
             "jazari build claude use work",
             "jazari build claude auto-switch on",
             "jazari build claude add work --plan max20",
@@ -1111,6 +1208,29 @@ mod tests {
         ] {
             assert!(asks(cmd), "{cmd}");
         }
+    }
+
+    #[test]
+    fn a_wrapper_that_gives_jazari_a_terminal_is_still_asked_about() {
+        for cmd in ["script -q /dev/null jazari watch tell x --stop", "unbuffer jazari watch tell x --stop", "tmux new-session -d jazari watch tell x --stop", "screen -dm jazari watch tell x --stop"] {
+            assert!(asks(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_change_of_the_desk_hours_is_asked_about() {
+        for cmd in ["jazari build desk off", "jazari build desk --override on", "jazari build desk --hours 09:00-17:00"] {
+            assert!(asks(cmd), "{cmd}");
+        }
+        assert!(!asks("jazari build desk"), "showing the setting only reads");
+    }
+
+    #[test]
+    fn every_change_of_the_usage_guard_is_asked_about() {
+        for cmd in ["jazari watch usage-guard --handoff-left 2000000", "jazari watch usage-guard --cancel 1fe6aa00", "jazari watch usage-guard --resume off"] {
+            assert!(asks(cmd), "{cmd}");
+        }
+        assert!(!asks("jazari watch usage-guard --format json"), "a read");
     }
 
     #[test]
@@ -1210,6 +1330,26 @@ jazari watch system --wait >/dev/null 2>&1; cargo test --locked probe_tmp -- --n
     }
 
     #[test]
+    fn resuming_a_handoff_runs_without_asking_but_resuming_jazari_still_asks() {
+        for cmd in ["jazari resume", "jazari resume 20261205-101010-abcd1234", "jazari resume --list --all", "/opt/jazari resume 1 --no-pick", "jazari handoff <<'EOF'\nGoal: x\nEOF"] {
+            assert!(!asks(cmd), "{cmd}");
+        }
+        for cmd in ["jazari watch resume", "/opt/jazari watch resume", "jazari watch pause --for 1d", "jazari handoff --open --close < note.md"] {
+            assert!(asks(cmd), "{cmd}");
+        }
+        // `jazari build resume` checks its caller itself (SELF_CHECKED), as before.
+        assert!(!asks("jazari build resume"));
+    }
+
+    #[test]
+    fn resuming_a_handoff_on_another_account_asks() {
+        for cmd in ["jazari resume 1 --account work", "jazari resume --account=work", "/opt/jazari resume 1 --no-pick --account work", "jazari build handoff resume 1 --account work", "jazari handoff resume 1 --account=work"] {
+            assert!(asks(cmd), "{cmd}");
+        }
+        assert!(!asks("jazari build handoff resume 1"));
+    }
+
+    #[test]
     fn reading_reporting_and_tier_a_cleanups_run_without_asking() {
         for cmd in [
             "jazari watch status --format json",
@@ -1239,6 +1379,114 @@ jazari watch system --wait >/dev/null 2>&1; cargo test --locked probe_tmp -- --n
             "cat ~/.jazari/actions.jsonl",
             "cd ~/Projects/jazari && cargo test",
             "ls ~/Projects/jazari/ > files.txt",
+        ] {
+            assert!(!asks(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn writes_to_transcripts_and_session_files_ask_but_memory_notes_do_not() {
+        let claude = PathBuf::from("/home/me/.claude");
+        let edit = |p: &str| in_transcripts(&resolved(Path::new(p), None), &claude);
+        assert!(edit("/home/me/.claude/projects/-w-shop/3f2a.jsonl"));
+        assert!(edit("/home/me/.claude/projects/-w-shop/3f2a/subagents/agent-1.jsonl"));
+        assert!(edit("/home/me/.claude/sessions/4242.json"));
+        assert!(edit("/home/me/.claude/projects/x/../-w-shop/3f2a.jsonl"), "through ..");
+        assert!(!edit("/home/me/.claude/projects/-w-shop/memory/notes.md"), "memory notes are the session's own");
+        assert!(!edit("/home/me/.claude/settings.json"));
+        assert!(!edit("/w/shop/projects/a.jsonl"));
+        let writes = |cmd: &str| transcript_write(cmd, &claude, None);
+        for cmd in [
+            "echo '{}' >> /home/me/.claude/projects/-w-shop/3f2a.jsonl",
+            "sed -i s/a/b/ ~/.claude/projects/-w-shop/3f2a.jsonl",
+            "rm ~/.claude/sessions/4242.json",
+            "cp fake.json /home/me/.claude/sessions/4242.json",
+            "cd ~/.claude/projects/-w-shop && echo x > 3f2a.jsonl",
+        ] {
+            assert!(writes(cmd), "{cmd}");
+        }
+        for cmd in [
+            "cat ~/.claude/projects/-w-shop/3f2a.jsonl",
+            "grep human ~/.claude/projects/-w-shop/*.jsonl > /tmp/out",
+            "echo note > ~/.claude/projects/-w-shop/memory/a.md",
+            "git commit -m 'read ~/.claude/sessions'",
+            "ls ~/.claude/sessions",
+        ] {
+            assert!(!writes(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn build_instructions_are_left_to_the_gate() {
+        for cmd in [
+            "jazari build approve 14",
+            "jazari build accept 3",
+            "jazari build answer 39 Stripe",
+            "jazari build answer 39 'override: ship it'",
+            "jazari build retry 12",
+            "jazari build task shop \"add a cart\"",
+            "jazari build idea a dark mode",
+            "jazari build new shop \"a small shop\"",
+            "jazari build job red-team",
+            "jazari build run-job ux shop",
+            "jazari build mode shop autonomous",
+            "jazari build auto-answer off",
+            "jazari build autoanswer shop on",
+            "jazari build away 12h",
+            "jazari build unlock",
+            "jazari build pin",
+            "jazari build totp setup",
+            "jazari build lock --rotate",
+            "jazari build link",
+            "jazari build pause 1d",
+            "jazari build plan max5",
+            "jazari build ci shop on",
+            "jazari build note 14 --quote \"use stripe please\"",
+            "cd /tmp && /usr/local/bin/jazari build approve 14",
+        ] {
+            assert!(!asks(cmd), "the command checks its caller itself: {cmd}");
+        }
+    }
+
+    #[test]
+    fn a_build_command_is_refused_where_no_question_would_show() {
+        let call = |cmd: &str, mode: Option<&str>| {
+            let mut raw = json!({ "tool_name": "Bash", "tool_input": { "command": cmd } });
+            if let Some(m) = mode {
+                raw["permission_mode"] = json!(m);
+            }
+            raw
+        };
+        for mode in ["bypassPermissions", "dontAsk"] {
+            let why = hook_refusal(&call("jazari build", Some(mode))).expect(mode);
+            assert!(why.contains("build shell") && why.contains("refuses"), "the build shell can approve: {why}");
+            assert!(hook_refusal(&call("jazari build approve 14", Some(mode))).is_none(), "the gate asks for Touch ID itself");
+            assert!(hook_refusal(&call("jazari build tasks", Some(mode))).is_none(), "a read");
+            assert!(hook_refusal(&call("jazari watch pause --for 1d", Some(mode))).is_none(), "not a builder command");
+        }
+        for mode in [None, Some("default"), Some("auto"), Some("acceptEdits"), Some("plan")] {
+            assert!(hook_refusal(&call("jazari build", mode)).is_none(), "{mode:?} shows the question");
+            assert!(hook_check(&call("jazari build", mode)).is_some(), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn build_reads_help_and_stops_do_not_ask() {
+        for cmd in [
+            "jazari build approve --help",
+            "jazari build answer -h",
+            "jazari build task --help",
+            "jazari build job",
+            "jazari build mode",
+            "jazari build auto-answer",
+            "jazari build tasks",
+            "jazari build messages M41",
+            "jazari build report 12",
+            "jazari build deny 14",
+            "jazari build cancel 12",
+            "jazari build lock",
+            "jazari watch answer --help",
+            "jazari watch answering",
         ] {
             assert!(!asks(cmd), "{cmd}");
         }

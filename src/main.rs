@@ -21,6 +21,7 @@ mod clean_judge;
 mod clean_view;
 mod clipboard;
 mod context;
+mod control;
 mod disk;
 mod events;
 mod focus;
@@ -30,8 +31,10 @@ mod help_chat;
 mod help_eval;
 mod help_ui;
 mod help_view;
+mod input_bar;
 mod hook;
 mod install;
+mod instruct;
 mod jazari;
 mod jsonl;
 mod keys;
@@ -49,9 +52,11 @@ mod project;
 mod prompt_view;
 mod reply_view;
 mod report;
+mod request;
 mod risk;
 mod rules;
 mod settings;
+mod session_view;
 mod settings_view;
 mod share;
 mod skill_check;
@@ -64,12 +69,14 @@ mod store;
 mod system;
 mod term;
 mod terminal;
+mod totp;
 mod transcript;
 mod ui;
 mod update;
 mod usage;
 mod usage_guard;
 mod watch;
+mod why;
 
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -86,39 +93,34 @@ struct Cli {
 /// The first steps after the list of `jazari --help`.
 const TOP_HELP: &str = "Start here:
   jazari install   adds the hooks, then `jazari` opens the dashboard
-  jazari build     builds products with a team of AI roles (`jazari build --help`)
+  jazari ask       does what you ask in plain English: jazari ask \"pause the build work for 2h\"
+  jazari build     opens the build shell, where a team of AI roles builds your products
+  jazari handoff   saves a handoff (prompt on stdin); jazari resume starts it in a fresh session
 
 More help: `jazari watch --help` for sessions, usage and disk, and `jazari <command> --help`.
-Ask a question: `jazari help \"how do I connect Telegram?\"` answers from jazari's docs.";
+Ask a question: `jazari ask \"how do I connect Telegram?\"` answers from jazari's docs.";
 
 /// The most used `jazari watch` commands, after its list.
 const WATCH_HELP: &str = "Start here: run `jazari` alone to open the dashboard, or `jazari watch status` for the same
 sessions as text.
 
-Most used: status, report, clean, disk, system, answering, tell.
-The other commands set limits, keep or move your data, and hold jazari's own actions.";
+Most used: status, report, clean, system, tell.
+To go on in a fresh session: `jazari handoff` saves a handoff and `jazari resume` starts it.
+Other requests go to `jazari ask` in plain English, such as `jazari ask \"free disk space\"`.
+The older commands still work for one release, and `jazari watch <command> --help` shows each one.";
 
 /// The groups and the first steps after the list of `jazari build --help`.
-const BUILD_HELP: &str = "Start here: `jazari build new <name> \"<idea>\"`, then `jazari build` to open the shell.
+const BUILD_HELP: &str = "Start here: `jazari build` opens the build shell. Type what you want in plain English there,
+such as \"start a new product called notes: a private notes app\". From any terminal,
+`jazari ask \"<request>\"` does the same.
 
 Commands by group:
-  Start:        new, products, use, product add, idea, task, job
-  Decide:       answer, approve, deny, accept, ignore, discuss, threads, done
-  Queue:        cancel, retry, top
-  Follow:       status, tasks, limits, report, reports, messages, ask
-  Preferences:  feedback, prefer, prefs, forget
-  Settings:     mode, auto-answer, ci, plan, pause, resume
-  Team:         personas, quality, retro, evals, audit
-  Setup:        connections, claude, telegram, bridge, service, notify, supervisor
-  Your own Claude Code sessions: handoff, rules, prompt, skill, project, coordination
+  Sessions:     link, note, stop, inbox, confirm, refuse, thread, totp, pin, away, lock, unlock
+  Branches and the queue: checks, priority, events
 
-Run `jazari build` with no command to open the build shell. It starts the supervisor, shows what
-the team does, and takes the same commands as Telegram. In the shell, type /help.
-
-First time:
-  1. jazari build telegram pair         (optional: talk to jazari from your phone)
-  2. jazari build new notes \"A private notes app\"
-  3. jazari build                       (opens the shell and starts the work)";
+The other build commands, such as `jazari build new` and `jazari build task`, still work for one
+release. They are hidden from this list: ask for the same thing in plain English.
+`jazari build handoff` is now `jazari handoff` and `jazari resume`.";
 
 #[derive(Subcommand)]
 enum Top {
@@ -148,6 +150,10 @@ enum Top {
         #[command(subcommand)]
         cmd: Option<jazari::JazariCmd>,
     },
+    /// Save a handoff prompt (stdin or --file), so a fresh session can go on with the work.
+    Handoff(handoff::SaveArgs),
+    /// Start a Claude Code session from a saved handoff: the newest one for this folder, or an id.
+    Resume(handoff::ResumeArgs),
     /// Update jazari to the latest release (or turn automatic updates on/off with --auto).
     Update(update::UpdateArgs),
     /// Remove jazari's hooks from ~/.claude/settings.json.
@@ -167,7 +173,14 @@ enum Top {
         #[arg(long, hide = true, requires = "eval")]
         judge: bool,
     },
+    /// Ask jazari in plain English: an action ("pause the build work for 2h") or a question.
+    Ask {
+        /// The request, in your own words.
+        #[arg(trailing_var_arg = true, required = true)]
+        words: Vec<String>,
+    },
     /// List jazari's commands, roles and jobs (--format json for tools).
+    #[command(hide = true)]
     Manifest(jazari::manifest::ManifestArgs),
     /// Hook entrypoint called by Claude Code (reads hook JSON on stdin).
     #[command(hide = true)]
@@ -191,11 +204,14 @@ impl Top {
             Top::Watch { cmd } => cmd,
             Top::Build { cmd } => Some(Cmd::Build(cmd)),
             Top::Claude(a) => Some(Cmd::Claude(a)),
+            Top::Handoff(a) => Some(Cmd::Handoff(a)),
+            Top::Resume(a) => Some(Cmd::ResumeHandoff(a)),
             Top::Install { no_statusline, refresh, exe } => Some(Cmd::Install { no_statusline, refresh, exe }),
             Top::Uninstall => Some(Cmd::Uninstall),
             Top::Help { eval: true, only, judge, .. } => Some(Cmd::HelpEval { only, judge }),
             Top::Help { words, .. } => Some(Cmd::Help(words)),
             Top::Manifest(a) => Some(Cmd::Manifest(a)),
+            Top::Ask { words } => Some(Cmd::Ask(words)),
             Top::Update(a) => Some(Cmd::Update(a)),
             Top::Hook => Some(Cmd::Hook),
             Top::Statusline => Some(Cmd::Statusline),
@@ -231,10 +247,12 @@ enum Cmd {
     /// Find caches, build output and Docker data that can be rebuilt, and remove them safely.
     Clean(clean::CleanArgs),
     /// Free disk space and the levels at which sessions are warned and stopped (--guard on/off).
+    #[command(hide = true)]
     Disk(disk::DiskArgs),
     /// Disk, memory, swap and CPU in one reading, with what to be careful about before heavy work.
     System(system::SystemArgs),
     /// Answer permission prompts and questions from the dashboard: turn it on or off, set the wait.
+    #[command(hide = true)]
     Answering {
         /// on or off (alone: show whether it is on).
         #[arg(value_parser = ["on", "off"])]
@@ -249,25 +267,32 @@ enum Cmd {
     /// Send a running session a message, or stop (--stop) or interrupt (--interrupt) it.
     Tell(channel::TellArgs),
     /// Index new transcript data into the usage history.
+    #[command(hide = true)]
     Sync,
     /// Show or set how many days of usage history are kept (default 30).
+    #[command(hide = true)]
     Retention(report::RetentionArgs),
     /// Total tokens used since jazari started counting, including days no longer kept.
     Total(report::TotalArgs),
     /// Show your rank and achievement levels, with progress to the next.
+    #[command(hide = true)]
     Badges(badges::BadgesArgs),
     /// Print a LinkedIn post of today's work and your rank (--print), and write its PNG card.
+    #[command(hide = true)]
     Share(share::ShareArgs),
     /// Run a read-only SQL query against the usage history.
     Sql(report::SqlArgs),
     /// Print the usage history database schema.
+    #[command(hide = true)]
     Schema,
     /// Write all jazari data (day counter, history, settings) to one file, to back up or move it.
+    #[command(hide = true)]
     Export {
         /// Output file (default: jazari-export-YYYY-MM-DD.json).
         file: Option<PathBuf>,
     },
     /// Merge a `jazari watch export` file into this machine's data; importing twice never double counts.
+    #[command(hide = true)]
     Import {
         file: PathBuf,
         /// The file is this machine's own earlier data (a reinstall with the old transcripts still
@@ -279,14 +304,18 @@ enum Cmd {
     Context(context::ContextArgs),
     /// The usage limit guard: the 5-hour and 7-day usage, and when sessions are warned (--warn) and
     /// refused work until a handoff (--block).
+    #[command(hide = true)]
     UsageGuard(usage_guard::UsageGuardArgs),
     /// From inside a session: post what it is doing to jazari (--attention: it needs the user).
     Say(channel::SayArgs),
     /// Free memory by closing apps the work does not need, after you agree (on Telegram or here).
+    #[command(hide = true)]
     Focus(focus::FocusArgs),
     /// Copy a session without its thinking and resume the copy, after a switch to another Claude account.
+    #[command(hide = true)]
     Carry(carry::CarryArgs),
     /// Ask about or refuse risky tool calls: check a command (--check), turn it on/off, list findings.
+    #[command(hide = true)]
     Risk(risk::RiskArgs),
     /// Background disk watcher (started by the SessionStart hook), or with --hook the synchronous
     /// hook that checks the disk and risky commands before each tool call and prompt.
@@ -299,10 +328,13 @@ enum Cmd {
     #[command(hide = true)]
     Update(update::UpdateArgs),
     /// Hold what jazari does on its own (interrupting or ending sessions, cleaning up, updating).
+    #[command(hide = true)]
     Pause(act::PauseArgs),
     /// Turn jazari's own actions back on after `jazari watch pause`.
+    #[command(hide = true)]
     Resume,
     /// What jazari did, refused or held: messages, stops, cleanups, setting changes and more.
+    #[command(hide = true)]
     Actions(act::ActionsArgs),
     /// Never parsed: `jazari build …` reaches it through [`Top::Build`] only, so no `watch` spelling
     /// of a build command slips past the command check.
@@ -311,6 +343,16 @@ enum Cmd {
     /// Never parsed: `jazari claude` reaches it through [`Top::Claude`] only.
     #[command(skip)]
     Claude(launch::ClaudeArgs),
+    /// Never parsed: `jazari handoff` reaches it through [`Top::Handoff`] only.
+    #[command(skip)]
+    Handoff(handoff::SaveArgs),
+    /// Never parsed: `jazari resume` reaches it through [`Top::Resume`] only. (`jazari watch resume`
+    /// is [`Cmd::Resume`], which turns jazari's own actions back on.)
+    #[command(skip)]
+    ResumeHandoff(handoff::ResumeArgs),
+    /// Never parsed: `jazari ask` reaches it through [`Top::Ask`] only.
+    #[command(skip)]
+    Ask(Vec<String>),
     /// Never parsed: `jazari help` reaches it through [`Top::Help`] only.
     #[command(skip)]
     Help(Vec<String>),
@@ -454,7 +496,10 @@ fn dispatch(cmd: Option<Cmd>) -> anyhow::Result<()> {
         Some(Cmd::Actions(args)) => act::run_actions(args),
         Some(Cmd::Build(cmd)) => jazari::run(cmd),
         Some(Cmd::Claude(args)) => launch::run(args),
+        Some(Cmd::Handoff(args)) => handoff::save_run(args),
+        Some(Cmd::ResumeHandoff(args)) => handoff::resume_run(args),
         Some(Cmd::Help(words)) => help(&words),
+        Some(Cmd::Ask(words)) => request::cli::run(&words),
         Some(Cmd::HelpEval { only, judge }) => help_eval::run_cli(only.as_deref(), judge),
         None => app::run(),
     }
@@ -524,7 +569,7 @@ mod cli_tests {
         assert!(help_of(&["watch"]).contains("Start here:"));
         assert!(help_of(&["build"]).contains("Start here:"));
         let watch = help_of(&["watch"]);
-        assert!(watch.find("\n  status ").unwrap() < watch.find("\n  sync ").unwrap());
+        assert!(watch.find("\n  status ").unwrap() < watch.find("\n  tell ").unwrap());
     }
 
     #[test]
@@ -552,6 +597,27 @@ mod cli_tests {
             "notify", "run", "run-job", "job", "supervisor", "cancel", "retry", "top", "ask",
         ] {
             assert!(b.find_subcommand(name).is_some(), "jazari build {name}");
+        }
+    }
+
+    #[test]
+    fn ask_takes_the_request_and_the_hidden_commands_still_run() {
+        let ask = |args: &[&str]| match Cli::try_parse_from(args).ok().and_then(|c| c.top).and_then(Top::into_cmd) {
+            Some(Cmd::Ask(words)) => words,
+            _ => panic!("{args:?} isn't `jazari ask`"),
+        };
+        assert_eq!(ask(&["jazari", "ask", "pause", "the", "work", "for", "2h"]), ["pause", "the", "work", "for", "2h"]);
+        assert!(Cli::try_parse_from(["jazari", "ask"]).is_err(), "a request is needed");
+        // The commands that scripts, hooks and the skill call stay in the help.
+        let tree = Cli::command();
+        let watch = tree.find_subcommand("watch").unwrap();
+        for name in ["status", "context", "system", "clean", "say", "tell", "total", "report", "sql"] {
+            assert!(!watch.find_subcommand(name).unwrap().is_hide_set(), "watch {name}");
+        }
+        // The others are hidden for one release, and still run.
+        for (args, hidden) in [(&["jazari", "watch", "disk"][..], ("watch", "disk")), (&["jazari", "watch", "answering"][..], ("watch", "answering")), (&["jazari", "build", "status"][..], ("build", "status")), (&["jazari", "build", "pause"][..], ("build", "pause"))] {
+            assert!(Cli::try_parse_from(args).is_ok(), "{args:?} still parses");
+            assert!(tree.find_subcommand(hidden.0).unwrap().find_subcommand(hidden.1).unwrap().is_hide_set(), "{args:?} is hidden");
         }
     }
 
@@ -733,7 +799,7 @@ mod cli_tests {
             })
             .collect();
         assert!(failures.is_empty(), "{} doc command lines don't parse:\n{}", failures.len(), failures.join("\n"));
-        assert!(found.iter().any(|(_, l)| l.starts_with("jazari build handoff")), "the handoff line is checked");
+        assert!(found.iter().any(|(_, l)| l.starts_with("jazari handoff")) && found.iter().any(|(_, l)| l.starts_with("jazari resume")), "the handoff lines are checked");
     }
 
     #[test]
@@ -741,7 +807,25 @@ mod cli_tests {
         assert!(Cli::try_parse_from(["jazari", "build", "handoff", "--close"]).is_ok());
         assert!(Cli::try_parse_from(["jazari", "watch", "jazari", "handoff", "--close"]).is_err());
         assert!(Cli::try_parse_from(["jazari", "watch", "build", "tasks"]).is_err());
-        assert!(Cli::try_parse_from(["jazari", "handoff"]).is_err(), "no top-level handoff");
+        assert!(Cli::try_parse_from(["jazari", "watch", "handoff"]).is_err(), "handoff is not a watch command");
+    }
+
+    #[test]
+    fn handoff_and_resume_are_top_level_commands_and_the_old_name_is_hidden() {
+        for line in ["jazari handoff", "jazari handoff --file note.md --task 3", "jazari handoff --open --keep", "jazari resume", "jazari resume 20261123-090507-ab12cd34 --no-pick", "jazari resume --list --all"] {
+            Cli::try_parse_from(words(line)).unwrap_or_else(|e| panic!("{line}: {e}"));
+        }
+        assert!(matches!(Cli::try_parse_from(["jazari", "resume"]).unwrap().top.and_then(Top::into_cmd), Some(Cmd::ResumeHandoff(_))), "the top-level resume starts a handoff");
+        assert!(matches!(Cli::try_parse_from(["jazari", "watch", "resume"]).unwrap().top.and_then(Top::into_cmd), Some(Cmd::Resume)), "`watch resume` is still the unpause");
+        // The old spelling still saves, lists and resumes, and stays out of the build list.
+        for line in ["jazari build handoff --no-launch", "jazari build handoff list", "jazari build handoff resume 1 --no-pick", "jazari build handoff --keep"] {
+            Cli::try_parse_from(words(line)).unwrap_or_else(|e| panic!("{line}: {e}"));
+        }
+        let tree = Cli::command();
+        assert!(tree.find_subcommand("build").unwrap().find_subcommand("handoff").unwrap().is_hide_set());
+        for name in ["handoff", "resume"] {
+            assert!(!tree.find_subcommand(name).unwrap().is_hide_set(), "{name} shows in `jazari --help`");
+        }
     }
 
     #[test]
@@ -760,11 +844,11 @@ mod cli_tests {
         for line in ["jazari build autoanswer off", "jazari build auto-answer shop off"] {
             assert!(matches!(build(line), jazari::JazariCmd::AutoAnswer { .. }), "{line}");
         }
-        assert!(matches!(build("jazari build pause --for 2h"), jazari::JazariCmd::Pause { for_: Some(_), duration: None }));
-        assert!(matches!(build("jazari build pause 2h"), jazari::JazariCmd::Pause { duration: Some(_), for_: None }));
+        assert!(matches!(build("jazari build pause --for 2h"), jazari::JazariCmd::Pause { for_: Some(_), duration: None, .. }));
+        assert!(matches!(build("jazari build pause 2h"), jazari::JazariCmd::Pause { duration: Some(_), for_: None, .. }));
         assert!(matches!(build("jazari build idea Add gift cards"), jazari::JazariCmd::Idea { product: None, .. }));
         assert!(matches!(build("jazari build ask why did 40 fail?"), jazari::JazariCmd::Ask { .. }));
-        assert!(matches!(build("jazari build cancel 12"), jazari::JazariCmd::Cancel { task: 12 }));
+        assert!(matches!(build("jazari build cancel 12"), jazari::JazariCmd::Cancel { task: 12, .. }));
         assert!(matches!(build("jazari build status --format json"), jazari::JazariCmd::Status { format: act::Format::Json }));
         for line in ["jazari watch answer --on", "jazari watch answer --hook", "jazari watch answering on", "jazari watch answering"] {
             ok(line);

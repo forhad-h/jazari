@@ -182,6 +182,47 @@ fn context_spans(ctx: &ContextInfo, width: usize, long: bool) -> Vec<Span<'stati
 pub const MIN_COLS: u16 = 100;
 pub const MIN_ROWS: u16 = 24;
 
+/// Draws a scrollbar on the right border of `area`, a bordered box, between its corners, so it
+/// takes no column from the text. `total` rows of content, `visible` of them shown, from row
+/// `offset`. When everything fits, it draws nothing. Every scrolling view uses it, so they all
+/// look the same: a dim track and a brighter thumb, with plain characters and no arrows.
+pub fn scrollbar(f: &mut Frame, area: Rect, total: usize, offset: usize, visible: usize) {
+    if area.width < 2 || area.height < 3 {
+        return;
+    }
+    let track = Rect { x: area.x + area.width - 1, y: area.y + 1, width: 1, height: area.height - 2 };
+    scrollbar_in(f, track, total, offset, visible);
+}
+
+/// [`scrollbar`] in the column just right of `inner`: a box's border, or the margin between the
+/// text and the border. At the right edge of the screen, it takes the last column of `inner`.
+pub fn scrollbar_beside(f: &mut Frame, inner: Rect, total: usize, offset: usize, visible: usize) {
+    let x = inner.x + inner.width;
+    let track = if x < f.area().x + f.area().width { Rect { x, width: 1, ..inner } } else { inner };
+    scrollbar_in(f, track, total, offset, visible);
+}
+
+/// [`scrollbar`] in a column of its own: the last column of `area`, for a box with no border.
+/// The caller leaves that column free of text.
+pub fn scrollbar_in(f: &mut Frame, area: Rect, total: usize, offset: usize, visible: usize) {
+    if total <= visible || area.width == 0 || area.height == 0 {
+        return;
+    }
+    let track = Rect { x: area.x + area.width - 1, width: 1, ..area };
+    // One position for each first row that can show, so the last position puts the thumb at the
+    // bottom.
+    let positions = total - visible + 1;
+    let mut state = ScrollbarState::new(positions).position(offset.min(positions - 1)).viewport_content_length(visible);
+    let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .track_symbol(Some("│"))
+        .thumb_symbol("█")
+        .track_style(Style::new().fg(Color::Indexed(240)))
+        .thumb_style(Style::new().fg(MUTED));
+    f.render_stateful_widget(bar, track, &mut state);
+}
+
 pub fn too_small(area: Rect) -> bool {
     area.width < MIN_COLS || area.height < MIN_ROWS
 }
@@ -205,14 +246,32 @@ pub fn draw(f: &mut Frame, app: &App) {
     let listed = app.listed();
     let note_height = if app.copy_note.is_some() { 4 } else { 0 };
     let status = status_row(app);
-    let [header, body, copy_note, status_area, footer] = Layout::vertical([
+    // The input field under every window, and the reply strip over it.
+    let bar = app.bar_shown();
+    let strip = match app.help.last() {
+        Some(t) if bar && app.bar.strip && !app.help.open => {
+            let lines = crate::input_bar::strip_lines(&t.question, t.answer.as_deref(), app.bar.step.as_deref(), &app.bar.choices);
+            let h = crate::input_bar::strip_height(&lines, f.area().width);
+            Some((lines, h))
+        }
+        _ => None,
+    };
+    let [header, body, copy_note, status_area, strip_area, field, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(4),
         Constraint::Length(note_height),
         Constraint::Length(u16::from(status.is_some())),
+        Constraint::Length(strip.as_ref().map_or(0, |s| s.1)),
+        Constraint::Length(u16::from(bar)),
         Constraint::Length(1),
     ])
     .areas(f.area());
+    if let Some((lines, _)) = strip {
+        crate::input_bar::draw_strip(f, strip_area, lines);
+    }
+    if bar {
+        crate::input_bar::draw_field(f, field, &app.bar, &app.bar_label());
+    }
     draw_header(f, header, app, &listed);
     if let Some(build) = status {
         // Reset times go first when the row doesn't fit.
@@ -245,6 +304,14 @@ pub fn draw(f: &mut Frame, app: &App) {
             draw_clean(f, body, clean, app.system.as_ref(), app.tick);
             ranked(clean.keys())
         }
+        (View::Session, Some(s)) => {
+            let entries: Vec<_> = s.timeline().into_iter().filter(|e| e.agent == crate::model::MAIN_AGENT).collect();
+            let ended = s.status == Status::Ended;
+            let waiting = crate::session_view::waiting_lines(app.waiting_prompt(), crate::answer::enabled(), ended);
+            let why = why_of(app, s);
+            crate::session_view::draw(f, body, s, &entries, crate::session_view::Notes { why: why.as_ref(), waiting }, app.session_scroll, &app.session_last);
+            crate::keys::session()
+        }
         (View::History, Some(s)) => {
             draw_history(f, body, app, s);
             let team_run = s.team().is_some_and(|t| t.lead.is_some());
@@ -261,7 +328,11 @@ pub fn draw(f: &mut Frame, app: &App) {
     };
     let keys = match &app.reply {
         Some(reply) => {
-            crate::reply_view::draw(f, body, reply);
+            // In the list, the reply is already drawn in the session box.
+            if !reply_in_list(app) {
+                let why = app.selected_session().and_then(|s| why_of(app, s));
+                crate::reply_view::draw(f, body, reply, why_block(why.as_ref()));
+            }
             ranked(reply.keys())
         }
         None => keys,
@@ -297,12 +368,28 @@ pub fn draw(f: &mut Frame, app: &App) {
     } else if let Some(c) = &app.control {
         draw_control(f, body, c);
     }
-    // The Help window lists the whole table that the footer shows the best of, so the two never
-    // disagree. `? help` ends the footer wherever `?` opens the window.
-    let help = !app.help.open && !app.typing();
+    // The conversation lists the whole table of the window under it, so the footer and the
+    // table never disagree. The footer shows the field's keys while it has the keys.
+    let help = false;
+    let typing = bar && app.bar.focus == crate::input_bar::Focus::Typing;
     let keys = if app.help.open {
         crate::help_ui::draw(f, body, &app.help, &keys);
-        ranked(app.help.keys())
+        ranked(app.help.keys().into_iter().chain(app.bar.keys(false)))
+    } else if typing && app.view == View::Session {
+        ranked([("enter", "send to the session"), ("ctrl+v", "image"), ("ctrl+o", "reply"), ("ctrl+x", "stop"), ("→ on empty", "details"), (":", "to jazari"), ("esc", "keys"), ("← on empty", "back")])
+    } else if typing || (bar && app.view == View::List) {
+        let mut keys = ranked(app.bar.keys(app.view == View::List));
+        // Build questions that wait: the request `build` opens them.
+        let waiting = app.build_watch.as_ref().map_or(0, |w| w.waiting);
+        if app.view == View::List && waiting > 0 {
+            keys.insert(0, crate::keys::Key::new("build", format!("{waiting} question{} wait", if waiting == 1 { "" } else { "s" }), 0));
+        }
+        keys
+    } else if bar {
+        // Window focus in a window: its own keys, and `:` to write.
+        let mut keys = keys;
+        keys.push(crate::keys::Key::new(":", "write", 9));
+        keys
     } else {
         keys
     };
@@ -394,6 +481,9 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App, visible: &[&Session]) {
     if waiting > 0 {
         left.push(Span::styled(format!(" · {waiting} need you"), Style::new().fg(Color::Yellow).bold()));
     }
+    if let Some(w) = app.build_watch.as_ref() {
+        left.extend(gate_spans(w.phone.as_ref(), w.requests));
+    }
     let left = Line::from(left);
     let room = (area.width as usize).saturating_sub(left.width() + 2);
     f.render_widget(Paragraph::new(left), area);
@@ -417,6 +507,24 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App, visible: &[&Session]) {
     };
     let right = (0..=2).map(build).find(|l| l.width() <= room).unwrap_or_else(|| build(2));
     f.render_widget(Paragraph::new(right).alignment(Alignment::Right), area);
+}
+
+/// Telegram control and the requests from sessions, for the header: "Telegram locked" or "away
+/// until 21:40", and how many requests wait for a confirmation in the Build view.
+fn gate_spans(phone: Option<&crate::instruct::Phone>, requests: usize) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    match phone {
+        Some(p) if p.locked.is_some() => spans.push(Span::styled(" · Telegram locked", Style::new().fg(Color::Red).bold())),
+        Some(crate::instruct::Phone { away_until: Some(until), .. }) => {
+            let at = chrono::DateTime::from_timestamp(*until as i64, 0).map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string()).unwrap_or_default();
+            spans.push(Span::styled(format!(" · away until {at}"), Style::new().fg(Color::Yellow)));
+        }
+        _ => {}
+    }
+    if requests > 0 {
+        spans.push(Span::styled(format!(" · {requests} session request{} wait", if requests == 1 { "" } else { "s" }), Style::new().fg(Color::Yellow).bold()));
+    }
+    spans
 }
 
 /// The row above the footer, laid out like Claude Code's own status line: the selected session's
@@ -740,7 +848,9 @@ fn draw_clean(f: &mut Frame, area: Rect, v: &crate::clean_view::CleanView, sys: 
         lines.push(Line::from(dim(format!(" {msg}"))));
     }
     let skip = selected_line.saturating_sub(list.height.saturating_sub(2) as usize);
+    let total = lines.len();
     f.render_widget(Paragraph::new(lines).scroll((skip as u16, 0)), list);
+    scrollbar_beside(f, list, total, skip, list.height as usize);
 
     let mut out = Vec::new();
     let spin = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][(tick as usize) % 10];
@@ -761,25 +871,67 @@ fn draw_clean(f: &mut Frame, area: Rect, v: &crate::clean_view::CleanView, sys: 
     f.render_widget(Paragraph::new(out).wrap(Wrap { trim: false }), status);
 }
 
+/// Whether the open reply is drawn inside the list's session box.
+fn reply_in_list(app: &App) -> bool {
+    app.view == View::List && app.reply.is_some() && app.selected_session().is_some()
+}
+
 fn draw_list(f: &mut Frame, area: Rect, app: &App, listed: &[&Session]) {
-    let selected = app.selected_session();
+    let reply = app.reply.as_ref().filter(|_| reply_in_list(app));
+    let table = |f: &mut Frame, rect: Rect| {
+        if listed.is_empty() {
+            draw_empty(f, rect, app);
+        } else {
+            draw_table(f, rect, app, listed);
+        }
+    };
+    let why = app.selected_session().and_then(|s| why_of(app, s));
+    draw_list_parts(f, area, app.selected_session(), why.as_ref(), reply, app.system.as_ref(), table);
+}
+
+/// The summary of why the selected session `s` stopped, with the prompt that waits for an answer.
+fn why_of(app: &App, s: &Session) -> Option<crate::why::Why> {
+    crate::why::of_session(s, &crate::why::Ctx { now: crate::now(), resume_on: crate::after_reset::resume_on(), compact_window: app.compact_window, prompt: app.waiting_prompt() })
+}
+
+/// The lines above the last reply: why the session stopped, what waits for the founder and how to
+/// go on. The reply under them has the report itself, so where the work stands is left out.
+fn why_block(why: Option<&crate::why::Why>) -> Option<Vec<Line<'static>>> {
+    why.map(|w| w.lines(crate::why::Parts { stands: false, waiting: true }))
+}
+
+/// The list's three parts: the table, then below it the selected session's box and the machine's.
+/// The open `reply` replaces the session box and grows it upward, so it takes rows from the table
+/// and nothing is drawn over the table's header.
+fn draw_list_parts(
+    f: &mut Frame,
+    area: Rect,
+    selected: Option<&Session>,
+    why: Option<&crate::why::Why>,
+    reply: Option<&crate::reply_view::ReplyView>,
+    system: Option<&crate::system::Snapshot>,
+    table: impl FnOnce(&mut Frame, Rect),
+) {
     // Session info on the left, the machine on the right; the taller side sets the height.
-    let session_rows = selected.map_or(0, |s| 5 + u16::from(s.flag.is_some()) + u16::from(s.said.is_some() || s.waiting > 0 || s.stop_requested || s.limit_resumed.is_some()));
-    let system_rows = app.system.as_ref().map_or(1, |s| 3 + u16::from(s.disk.is_some()) + u16::from(s.swap_total > 0));
-    let [table, bottom] =
-        Layout::vertical([Constraint::Min(4), Constraint::Length(2 + session_rows.max(system_rows))]).areas(area);
-    if listed.is_empty() {
-        draw_empty(f, table, app);
-    } else {
-        draw_table(f, table, app, listed);
-    }
+    let session_rows = selected.map_or(0, |s| 5 + u16::from(why.is_some()) + u16::from(s.flag.is_some()) + u16::from(s.said.is_some() || s.waiting > 0 || s.stop_requested || s.limit_resumed.is_some()));
+    let system_rows = system.map_or(1, |s| 3 + u16::from(s.disk.is_some()) + u16::from(s.swap_total > 0));
+    let natural = 2 + session_rows.max(system_rows);
+    // The open reply grows the session box to two thirds of the screen.
+    let height = if reply.is_some() { (area.height * 2 / 3).max(natural) } else { natural };
+    let [top, bottom] = Layout::vertical([Constraint::Min(4), Constraint::Length(height)]).areas(area);
+    table(f, top);
     match selected {
         Some(s) => {
-            let [details, system] = Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(bottom);
-            draw_details(f, details, s);
-            draw_system(f, system, app.system.as_ref());
+            let [details, machine] = Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(bottom);
+            match reply {
+                Some(reply) => crate::reply_view::draw(f, details, reply, why_block(why)),
+                None => draw_details(f, details, s, why),
+            }
+            // The machine's box keeps its height at the bottom edge.
+            let rows = natural.min(machine.height);
+            draw_system(f, Rect { y: machine.y + machine.height - rows, height: rows, ..machine }, system);
         }
-        None => draw_system(f, bottom, app.system.as_ref()),
+        None => draw_system(f, bottom, system),
     }
 }
 
@@ -1077,7 +1229,9 @@ fn draw_rules_picker(f: &mut Frame, area: Rect, picker: &crate::app::RulesPicker
     // A long library scrolls so the highlighted prompt and its summary stay in view.
     let visible = inner.height as usize;
     let scroll = (cursor_line + 2).saturating_sub(visible).min(body_len.saturating_sub(1));
+    let total = lines.len();
     f.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), inner);
+    scrollbar_beside(f, inner, total, scroll, visible);
 }
 
 /// The row for "Working with jazari" at the top of the prompts: every launch file starts with it,
@@ -1217,7 +1371,9 @@ fn draw_prompt_idea(
     let rows: Vec<Line> = cursor_lines(idea, field == Field::Idea).into_iter().flat_map(|l| wrap_line(l, inner.width as usize)).collect();
     // Typing happens at the end, so a long idea shows its last rows.
     let scroll = rows.len().saturating_sub(inner.height as usize) as u16;
+    let total = rows.len();
     f.render_widget(Paragraph::new(rows).scroll((scroll, 0)), inner);
+    scrollbar_beside(f, inner, total, scroll.into(), inner.height.into());
     f.render_widget(labelled("Name (optional)", field == Field::Name), name_label);
     let block = boxed(field == Field::Name);
     let inner = block.inner(name_box);
@@ -1383,7 +1539,9 @@ fn draw_prompt_review(
             f.render_widget(block, box_area);
             // Typing happens at the end, so a long request shows its last rows.
             let scroll = (rows.len() as u16).saturating_sub(inner.height);
+            let total = rows.len();
             f.render_widget(Paragraph::new(rows).scroll((scroll, 0)), inner);
+            scrollbar_beside(f, inner, total, scroll.into(), inner.height.into());
             rest
         }
         None => area,
@@ -1401,7 +1559,9 @@ fn draw_prompt_review(
     f.render_widget(block, draft_area);
     let rows: Vec<Line> = markdown_lines(&draft.body).into_iter().flat_map(|l| wrap_line(l, inner.width as usize)).collect();
     view.max_scroll.set((rows.len() as u16).saturating_sub(inner.height));
-    f.render_widget(Paragraph::new(rows).scroll((view.scroll.min(view.max_scroll.get()), 0)), inner);
+    let (total, top) = (rows.len(), view.scroll.min(view.max_scroll.get()));
+    f.render_widget(Paragraph::new(rows).scroll((top, 0)), inner);
+    scrollbar_beside(f, inner, total, top.into(), inner.height.into());
     // The name input is last, so a long side panel keeps it in view.
     let scroll = (side.len() as u16).saturating_sub(side_area.height);
     f.render_widget(Paragraph::new(side).scroll((if key_line.is_some() { scroll } else { 0 }, 0)), side_area);
@@ -1639,7 +1799,9 @@ fn draw_share_preview(f: &mut Frame, area: Rect, share: &ShareView, post: &str, 
     }
     let rows: Vec<Line> = post.lines().flat_map(|l| wrap_line(Line::from(l.to_string()), width)).collect();
     share.max_scroll.set((rows.len() as u16).saturating_sub(body.height));
-    f.render_widget(Paragraph::new(rows).scroll((share.scroll.min(share.max_scroll.get()), 0)), body);
+    let (total, top) = (rows.len(), share.scroll.min(share.max_scroll.get()));
+    f.render_widget(Paragraph::new(rows).scroll((top, 0)), body);
+    scrollbar_beside(f, body, total, top.into(), body.height.into());
     f.render_widget(Paragraph::new(status), status_area);
     let n = post.chars().count();
     let style = if n > crate::share_view::MAX_POST { Style::new().fg(Color::Red).bold() } else { Style::new().fg(MUTED) };
@@ -1756,7 +1918,9 @@ fn draw_board(f: &mut Frame, area: Rect, app: &App) {
     let rows: Vec<Line> = lines.into_iter().flat_map(|l| wrap_line(l, inner.width as usize)).collect();
     state.max_scroll.set(rows.len().saturating_sub(inner.height as usize));
     let scroll = state.scroll.min(state.max_scroll.get()) as u16;
+    let total = rows.len();
     f.render_widget(Paragraph::new(rows).scroll((scroll, 0)), inner);
+    scrollbar_beside(f, inner, total, scroll.into(), inner.height.into());
 }
 
 fn plural(n: usize, word: &str) -> String {
@@ -1912,6 +2076,15 @@ fn group_header(group: Group, count: usize, active: usize, waiting: usize, folde
     Row::new(vec![Cell::from(Line::from(spans))])
 }
 
+/// The reason that a session stopped, in a few words for its list row. A prompt that waits has
+/// no reason here, because the status column says it, and a team's row has none.
+fn row_reason(s: &Session, now: f64, compact_window: Option<u64>) -> Option<String> {
+    if s.team().is_some() || s.status.needs_user() {
+        return None;
+    }
+    crate::why::short(s, &crate::why::Ctx { now, resume_on: crate::after_reset::resume_on(), compact_window, prompt: None })
+}
+
 fn session_row<'a>(app: &App, s: &'a Session, now: f64) -> Row<'a> {
     let (style, label) = status_style(s.status);
     let running = s.subagents.values().filter(|a| a.running).count();
@@ -1931,6 +2104,7 @@ fn session_row<'a>(app: &App, s: &'a Session, now: f64) -> Row<'a> {
     if let Some(w) = s.worker().filter(|w| !w.role.is_empty()) {
         name.push(dim(format!(" · {}", w.role)));
     }
+    name.extend(row_reason(s, now, app.compact_window).map(|r| dim(format!(" · {r}"))));
     // A team shows the work that waits; with no run now, it has no context, time or tokens.
     let mut run = true;
     if let Some(t) = s.team() {
@@ -1995,9 +2169,12 @@ fn draw_table(f: &mut Frame, area: Rect, app: &App, listed: &[&Session]) {
         .border_type(BorderType::Rounded)
         .border_style(FRAME).title_style(TITLE)
         .title(Line::from(" Sessions ").fg(ACCENT));
+    let len = rows.len();
     let table = styled_table(rows, &widths, block).header(header);
     let mut state = TableState::default().with_selected(selected);
     f.render_stateful_widget(table, area, &mut state);
+    // Borders and header take three rows.
+    scrollbar(f, area, len, state.offset(), area.height.saturating_sub(3) as usize);
 }
 
 fn usage_spans(u: &TokenUsage) -> Vec<Span<'static>> {
@@ -2045,7 +2222,7 @@ fn context_line(s: &Session, app: &App) -> Line<'static> {
     Line::from(spans)
 }
 
-fn draw_details(f: &mut Frame, area: Rect, s: &Session) {
+fn draw_details(f: &mut Frame, area: Rect, s: &Session, why: Option<&crate::why::Why>) {
     let width = area.width.saturating_sub(2) as usize;
     let now = now_line(s, width);
     // A team's row has the id of the run it shows, which `y` copies.
@@ -2057,6 +2234,7 @@ fn draw_details(f: &mut Frame, area: Rect, s: &Session) {
     let model = s.snapshot.as_ref().and_then(|x| x.model.clone()).or(s.model.clone());
     let model = vec![label("model"), model.map_or_else(|| dim("not known yet"), Span::raw)];
     let mut lines = vec![now, reply_line(s, width), type_line(s), Line::from(id), Line::from(model)];
+    lines.extend(why.map(|w| why_line(w, width)));
     lines.extend(flag_line(s));
     lines.extend(channel_line(s));
     let block = Block::bordered()
@@ -2065,6 +2243,13 @@ fn draw_details(f: &mut Frame, area: Rect, s: &Session) {
         .title(session_heading(s));
     // Each line keeps to one row; a long one is cut rather than pushing the others out.
     f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// Why the session stopped, in one line: the whole reason when it fits, else the short one.
+fn why_line(w: &crate::why::Why, width: usize) -> Line<'static> {
+    let room = width.saturating_sub(10);
+    let text = if w.reason.chars().count() <= room { w.reason.clone() } else { crate::hook::truncate(&w.short, room) };
+    Line::from(vec![label("why"), Span::styled(text, Style::new().fg(w.tone_color()))])
 }
 
 /// Who runs the session. For a jazari worker: its role, task and product, and the keys that act
@@ -2214,14 +2399,7 @@ fn draw_roles(f: &mut Frame, area: Rect, t: &Team, scroll: u16, focused: bool) {
         .title_bottom(Line::from(hint).alignment(Alignment::Right));
     let len = lines.len();
     f.render_widget(Paragraph::new(lines).scroll((scroll, 0)).block(block), area);
-    if len > inner as usize {
-        let mut sb = ScrollbarState::new(len.saturating_sub(inner as usize) + 1).position(scroll as usize);
-        f.render_stateful_widget(
-            Scrollbar::new(ScrollbarOrientation::VerticalRight).style(Style::new().fg(MUTED)),
-            area.inner(Margin { vertical: 1, horizontal: 0 }),
-            &mut sb,
-        );
-    }
+    scrollbar(f, area, len, scroll.into(), inner as usize);
 }
 
 fn run_lines(s: &Session, tick: u64, project: Option<&crate::app::ProjectSet>) -> Vec<Line<'static>> {
@@ -2602,7 +2780,10 @@ fn draw_history(f: &mut Frame, area: Rect, app: &App, s: &Session) {
     let scroll = app.detail_scroll.min(lines.len().saturating_sub(1) as u16);
     let hint = if app.scrolls_roles() { vec![dim(" tab "), Span::raw("scroll here ")] } else { vec![dim(" J/K "), Span::raw("scroll ")] };
     let detail_block = detail_block.title_bottom(Line::from(hint).alignment(Alignment::Right));
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((scroll, 0)).block(detail_block), detail);
+    let para = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let total = para.line_count(detail.width.saturating_sub(2));
+    f.render_widget(para.scroll((scroll, 0)).block(detail_block), detail);
+    scrollbar(f, detail, total, scroll.into(), detail.height.saturating_sub(2).into());
 }
 
 /// Renders a bordered table with a header, selecting row `scroll`, plus a scrollbar
@@ -2611,17 +2792,8 @@ fn render_scrolled(f: &mut Frame, table: Table<'static>, area: Rect, len: usize,
     let scroll = scroll.min(len.saturating_sub(1));
     let mut state = TableState::default().with_selected(Some(scroll));
     f.render_stateful_widget(table, area, &mut state);
-
     // Borders and header take three rows.
-    if len <= area.height.saturating_sub(3) as usize {
-        return;
-    }
-    let mut sb = ScrollbarState::new(len).position(scroll);
-    f.render_stateful_widget(
-        Scrollbar::new(ScrollbarOrientation::VerticalRight).style(Style::new().fg(MUTED)),
-        area.inner(Margin { vertical: 1, horizontal: 0 }),
-        &mut sb,
-    );
+    scrollbar(f, area, len, state.offset(), area.height.saturating_sub(3) as usize);
 }
 
 const AGENT_WIDTHS: [Constraint; 10] = [
@@ -2755,14 +2927,7 @@ fn draw_subagents(f: &mut Frame, area: Rect, s: &Session, selected: Option<&str>
     let table = styled_table(rows, &AGENT_WIDTHS, block).header(Row::new(AGENT_HEADER).style(Style::new().fg(MUTED)));
     let mut state = TableState::default().with_selected(highlight);
     f.render_stateful_widget(table, area, &mut state);
-    if len > area.height.saturating_sub(3) as usize {
-        let mut sb = ScrollbarState::new(len).position(highlight.unwrap_or(0));
-        f.render_stateful_widget(
-            Scrollbar::new(ScrollbarOrientation::VerticalRight).style(Style::new().fg(MUTED)),
-            area.inner(Margin { vertical: 1, horizontal: 0 }),
-            &mut sb,
-        );
-    }
+    scrollbar(f, area, len, state.offset(), area.height.saturating_sub(3) as usize);
 }
 
 fn pane_block(title: &'static str, focused: bool) -> Block<'static> {
@@ -2873,8 +3038,11 @@ fn draw_usage(f: &mut Frame, area: Rect, u: &Usage) {
         title = title.title_bottom(Line::from(Span::styled(format!(" {} ", crate::hook::truncate(e, 28)), Style::new().fg(Color::Red))));
     }
     let widths = [Constraint::Length(11), Constraint::Length(8), Constraint::Fill(1)];
+    let len = rows.len();
     let table = styled_table(rows, &widths, title);
-    f.render_stateful_widget(table, left, &mut TableState::default().with_selected(Some(u.day_index())));
+    let mut state = TableState::default().with_selected(Some(u.day_index()));
+    f.render_stateful_widget(table, left, &mut state);
+    scrollbar(f, left, len, state.offset(), left.height.saturating_sub(2) as usize);
 
     let scope = u.day.as_deref().map(fmt_day).unwrap_or_else(|| u.period_label());
 
@@ -2906,8 +3074,11 @@ fn draw_usage(f: &mut Frame, area: Rect, u: &Usage) {
     let block = pane_block("Sessions", u.focus == Pane::Sessions)
         .title(Line::from(dim(format!(" {scope} · {} ", u.sessions.len()))).alignment(Alignment::Right));
     let sel = (u.focus == Pane::Sessions && !u.sessions.is_empty()).then_some(u.session_idx);
+    let len = rows.len();
     let table = styled_table(rows, &widths, block).header(header);
-    f.render_stateful_widget(table, sessions_area, &mut TableState::default().with_selected(sel));
+    let mut state = TableState::default().with_selected(sel);
+    f.render_stateful_widget(table, sessions_area, &mut state);
+    scrollbar(f, sessions_area, len, state.offset(), sessions_area.height.saturating_sub(3) as usize);
 
     // Skills
     let max_k = u.skills.first().map(|s| s.total).unwrap_or(0);
@@ -2933,8 +3104,11 @@ fn draw_usage(f: &mut Frame, area: Rect, u: &Usage) {
     let block = pane_block("Skills", u.focus == Pane::Skills)
         .title(Line::from(dim(format!(" {scope} · ≈ tokens inside skill windows "))).alignment(Alignment::Right));
     let sel = (u.focus == Pane::Skills && !u.skills.is_empty()).then_some(u.skill_idx);
+    let len = rows.len();
     let table = styled_table(rows, &widths, block).header(header);
-    f.render_stateful_widget(table, skills_area, &mut TableState::default().with_selected(sel));
+    let mut state = TableState::default().with_selected(sel);
+    f.render_stateful_widget(table, skills_area, &mut state);
+    scrollbar(f, skills_area, len, state.offset(), skills_area.height.saturating_sub(3) as usize);
 }
 
 /// One session from history: per-day totals and every skill run.
@@ -2980,7 +3154,7 @@ fn draw_drill(f: &mut Frame, area: Rect, u: &Usage) {
         return;
     }
     let max = d.runs.iter().map(|r| r.total).max().unwrap_or(0) as u64;
-    let rows = d
+    let rows: Vec<Row<'static>> = d
         .runs
         .iter()
         .enumerate()
@@ -2989,13 +3163,37 @@ fn draw_drill(f: &mut Frame, area: Rect, u: &Usage) {
             run_row(i, Some(&r.at), &r.agent_type, &r.skill, r.via, turns, r.output as u64, r.total as u64, max)
         })
         .collect();
+    let len = rows.len();
     let table = runs_table(rows, block);
-    f.render_stateful_widget(table, list, &mut TableState::default().with_selected(Some(d.scroll)));
+    let mut state = TableState::default().with_selected(Some(d.scroll));
+    f.render_stateful_widget(table, list, &mut state);
+    scrollbar(f, list, len, state.offset(), list.height.saturating_sub(3) as usize);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The column of a scrollbar drawn on the right border of a box `h` rows high.
+    fn bar_rows(total: usize, offset: usize, visible: usize, h: u16) -> String {
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(10, h)).unwrap();
+        t.draw(|f| scrollbar(f, f.area(), total, offset, visible)).unwrap();
+        let buf = t.backend().buffer().clone();
+        (1..h - 1).map(|y| buf[(9, y)].symbol().to_string()).collect()
+    }
+
+    #[test]
+    fn the_scrollbar_shows_only_when_the_content_does_not_fit() {
+        assert_eq!(bar_rows(10, 0, 10, 12), " ".repeat(10), "everything fits: no bar");
+        assert_eq!(bar_rows(5, 0, 10, 12), " ".repeat(10));
+        let top = bar_rows(100, 0, 10, 12);
+        assert!(top.starts_with('█') && top.ends_with('│'), "{top}");
+        let bottom = bar_rows(100, 90, 10, 12);
+        assert!(bottom.starts_with('│') && bottom.ends_with('█'), "{bottom}");
+        let middle = bar_rows(100, 45, 10, 12);
+        assert!(middle.starts_with('│') && middle.ends_with('│') && middle.contains('█'), "{middle}");
+        assert!(!top.contains('▲') && !top.contains('↑'), "no arrows");
+    }
 
     #[test]
     fn a_session_stopped_at_the_limit_says_what_it_waits_for_and_then_that_it_went_on() {
@@ -3191,12 +3389,98 @@ mod tests {
         assert!(rows[row("Plan")].contains("running") && rows[row("Explore")].contains("done"));
     }
 
+    #[test]
+    fn the_open_reply_grows_the_session_box_and_leaves_the_table_header_alone() {
+        use crate::model::{Event, EventKind, TokenUsage};
+        let mut s = Session::new("s1", 0.0);
+        s.cwd = "/work/shop".into();
+        let body: Vec<String> = (1..=60).map(|i| format!("Reply line {i}")).collect();
+        s.stats.timeline = vec![
+            Event { at: Some("2026-11-29T10:00:00Z".into()), kind: EventKind::Prompt("go".into()), tokens: TokenUsage::default() },
+            Event { at: Some("2026-11-29T10:09:00Z".into()), kind: EventKind::Response(format!("## Report\n{}", body.join("\n"))), tokens: TokenUsage::default() },
+        ];
+        let view = crate::reply_view::ReplyView::open(&s).unwrap();
+        for (w, h) in [(182, 37), (110, 33)] {
+            let draw_with = |reply: Option<&crate::reply_view::ReplyView>| {
+                screen(w, h, |f| {
+                    let table = |f: &mut Frame, rect: Rect| {
+                        f.render_widget(Block::bordered().title(" sessions ").title_bottom(" end of table "), rect);
+                        f.render_widget(Paragraph::new("NAME  STATUS  CONTEXT"), Rect { x: rect.x + 1, y: rect.y + 1, width: rect.width - 2, height: 1 });
+                    };
+                    draw_list_parts(f, f.area(), Some(&s), None, reply, None, table);
+                })
+            };
+            let closed = draw_with(None);
+            let open = draw_with(Some(&view));
+            assert!(open[0].contains("sessions") && open[1].contains("NAME  STATUS  CONTEXT"), "{w}x{h}: the table header is intact: {:?}", &open[..2]);
+            let left = |row: &String| row.chars().take(w as usize / 2).collect::<String>();
+            let right = |row: &String| row.chars().skip(w as usize / 2).collect::<String>();
+            let title = open.iter().position(|r| left(r).contains("Last reply")).expect("the box has the reply's title");
+            assert!(left(&open[title]).contains("esc") && left(&open[title]).contains("close"), "{w}x{h}: the title says how to close");
+            assert!(open[title - 1].contains("end of table"), "{w}x{h}: the box sits right under the table: {:?}", open[title - 1]);
+            assert!(left(&open[title + 1]).contains("Report"), "{w}x{h}: the reply starts in the box: {:?}", open[title + 1]);
+            assert!(open.iter().all(|r| !right(r).contains("Reply line") && !right(r).contains("Report")), "{w}x{h}: the reply stays in the left box");
+            assert!(title <= h as usize / 2, "{w}x{h}: the box grew upward to about two thirds of the screen");
+            assert!(view.max_scroll.get() > 0, "{w}x{h}: a long reply scrolls");
+            assert!(open.iter().any(|r| r.chars().nth(w as usize / 2 - 1) == Some('█')), "{w}x{h}: the scrollbar sits on the box's right edge");
+            assert!(open.len() == closed.len() && closed.iter().all(|r| !r.contains("Last reply")), "{w}x{h}: closed, the box is the session box");
+        }
+    }
+
+    #[test]
+    fn the_summary_shows_in_the_list_the_details_and_above_the_reply() {
+        use crate::model::{Event, EventKind, IdleCause, TokenUsage};
+        let mut s = Session::new("s1", 0.0);
+        s.cwd = "/work/shop".into();
+        s.stats.timeline = vec![
+            Event { at: Some("2026-12-07T10:00:00Z".into()), kind: EventKind::Prompt("go".into()), tokens: TokenUsage::default() },
+            Event { at: Some("2026-12-07T10:09:00Z".into()), kind: EventKind::Response("## Report\nThe dark mode switch works.\n\n".to_string() + &"More text.\n".repeat(40)), tokens: TokenUsage::default() },
+        ];
+        s.set_idle(IdleCause::Finished, 10.0);
+        let ctx = crate::why::Ctx { now: crate::now(), resume_on: true, compact_window: None, prompt: None };
+        assert_eq!(row_reason(&s, ctx.now, None).as_deref(), Some("done"), "the list row says why in a few words");
+        s.set_status(Status::Approve, 11.0);
+        assert_eq!(row_reason(&s, ctx.now, None), None, "a waiting prompt is in the status column");
+        s.set_idle(IdleCause::Finished, 12.0);
+        let why = crate::why::of_session(&s, &ctx);
+        assert!(why.is_some());
+        let view = crate::reply_view::ReplyView::open(&s).unwrap();
+        for (w, h) in [(182, 37), (110, 33)] {
+            let draw_with = |reply: Option<&crate::reply_view::ReplyView>| {
+                screen(w, h, |f| {
+                    let table = |f: &mut Frame, rect: Rect| f.render_widget(Block::bordered().title(" sessions "), rect);
+                    draw_list_parts(f, f.area(), Some(&s), why.as_ref(), reply, None, table);
+                })
+            };
+            let left = |rows: &[String]| rows.iter().map(|r| r.chars().take(w as usize / 2).collect::<String>()).collect::<Vec<_>>().join("\n");
+            let details = left(&draw_with(None));
+            assert!(details.contains("why") && details.contains("It finished its turn."), "{w}x{h}: the details have the reason\n{details}");
+            let open = left(&draw_with(Some(&view)));
+            let at = |needle: &str| open.find(needle).unwrap_or_else(|| panic!("{w}x{h}: {needle}\n{open}"));
+            assert!(at("Why it stopped") < at("To go on") && at("To go on") < at("Report"), "{w}x{h}: the summary is above the reply\n{open}");
+            assert!(!open.contains("Where the work stands"), "{w}x{h}: the reply under it has the report, so it is not repeated");
+        }
+    }
+
     fn list_keys() -> Vec<crate::keys::Key> {
         crate::keys::ranked([("r", "answer (2 waiting)"), ("↑↓", "select"), ("enter", "details"), ("y", "copy name+id"), ("u", "usage"), ("t", "message"), ("D", "disk cleanup"), ("q", "quit")])
     }
 
     fn line_text(l: &Line) -> String {
         l.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn the_header_shows_the_lock_or_away_mode_and_the_waiting_requests() {
+        use crate::instruct::Phone;
+        let text = |p: Option<&Phone>, n: usize| gate_spans(p, n).iter().map(|s| s.content.to_string()).collect::<String>();
+        let off = Phone { away_until: None, locked: None, failures: 0 };
+        assert_eq!(text(Some(&off), 0), "");
+        assert_eq!(text(None, 1), " · 1 session request wait");
+        let away = Phone { away_until: Some(1_796_600_000.0), ..off.clone() };
+        assert!(text(Some(&away), 2).starts_with(" · away until ") && text(Some(&away), 2).ends_with(" · 2 session requests wait"));
+        let locked = Phone { locked: Some((0.0, "lost phone".into())), ..away };
+        assert_eq!(text(Some(&locked), 0), " · Telegram locked", "the lock wins over away mode");
     }
 
     #[test]

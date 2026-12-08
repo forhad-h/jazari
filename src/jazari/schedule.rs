@@ -21,8 +21,14 @@
 //! token cap or the task does not fit in what is left of it. Being ahead of the weekly pace is not
 //! a hard limit: the pace slows work only when there is no other token to move to
 //! ([`Tokens::pace`]). A setup with only the [`DEFAULT_TOKEN`] works as it did before saved tokens.
+//!
+//! With desk hours on ([`super::desk`]), the founder's own account ("mine") gets their stops in
+//! place of the plan's reserve. In desk hours, and while the 5-hour window is kept fresh for desk
+//! start, only urgent work starts on that account ([`choose`]). Other accounts keep their rules,
+//! so with automatic switching on the work can move to them.
 
 use super::accounts;
+use super::desk::{self, Ceiling};
 use super::limits::{self, Budget, Caps, Decision, Profile};
 use super::model_choice::{self, Diff};
 use super::store::{CostSample, Store, Task};
@@ -175,7 +181,8 @@ impl Candidate {
 /// window, a task waits unless the window has room for a run of its model.
 pub fn candidates(store: &Store, tasks: &[Task], free: &dyn Fn(&Task) -> bool, on: &[OnToken], diff: &dyn Fn(&Task) -> Option<Diff>, now: f64) -> anyhow::Result<Vec<Candidate>> {
     let history = store.cost_history(HISTORY)?;
-    let rooms: Vec<Option<(f64, f64)>> = on.iter().map(|o| limits::room_5h(store, &o.token.profile, &o.token.caps, &o.token.id, now)).collect();
+    let rooms: Vec<Option<(f64, f64)>> =
+        on.iter().map(|o| limits::room_5h(&o.reading, &o.token.profile, &o.token.caps, o.desk.as_ref().map(|d| d.stop_5h), now)).collect();
     let allowed: Vec<Vec<&'static str>> = on.iter().map(|o| model_choice::allowed(store, o.token.profile.plan, &o.token.id, now)).collect();
     tasks
         .iter()
@@ -346,6 +353,14 @@ pub struct Tokens {
     pub auto_switch: bool,
 }
 
+impl Token {
+    /// Whether the founder's own sessions use this account too. Only such an account keeps the
+    /// plan's reserve ([`token_profile`]).
+    pub fn mine(&self) -> bool {
+        self.profile == token_profile(self.profile.plan, true)
+    }
+}
+
 impl Tokens {
     /// One `default` token with these caps and this profile: a setup from before saved tokens.
     #[cfg(test)]
@@ -446,6 +461,10 @@ pub type Gate = (f64, String, String);
 pub struct OnToken<'a> {
     pub token: &'a Token,
     pub gate: Option<Gate>,
+    /// What desk hours allow on this token: only on the founder's own account, with desk hours on.
+    pub desk: Option<Ceiling>,
+    /// The usage reading that the stops use ([`reading`]).
+    pub reading: limits::Limits,
     pub budget: Budget,
     pub was_low: bool,
 }
@@ -454,9 +473,12 @@ pub struct OnToken<'a> {
 /// `backoff_until:<id>`, [`limits::spent_on`]). `named`: the stop's reason names the token.
 /// `pace`: whether the weekly pace may stop it ([`Tokens::pace`]).
 pub fn on_token<'a>(store: &Store, token: &'a Token, named: bool, pace: bool, now: f64) -> OnToken<'a> {
+    let setting = desk::settings();
+    let l = reading(store, token, &setting, now);
+    let desk = desk_ceiling(&l, store, token, &setting, now);
     let gate = match limits::backoff_until(store, &token.id).filter(|t| *t > now) {
         Some(until) => Some((until, "a usage limit refused the last run".to_string(), format!("backoff:{until:.0}"))),
-        None => match limits::check_token(store, &token.profile, &token.caps, &token.id, pace, now) {
+        None => match limits::check_token(store, &l, &token.profile, &token.caps, &token.id, pace, desk.as_ref(), now) {
             Decision::Sleep { until, reason, key } => Some((until, reason, key)),
             Decision::Go => None,
         },
@@ -466,7 +488,48 @@ pub fn on_token<'a>(store: &Store, token: &'a Token, named: bool, pace: bool, no
         true => (until, format!("{}: {reason}", token.name), format!("{}:{key}", token.id)),
         false => (until, reason, key),
     });
-    OnToken { token, gate, budget: limits::budget(store, &token.caps, &token.id, now), was_low: was_low(store, &token.id) }
+    OnToken { token, gate, desk, reading: l, budget: limits::budget(store, &token.caps, &token.id, now), was_low: was_low(store, &token.id) }
+}
+
+/// The usage reading that the stops on a token use. With desk hours on, on the founder's own
+/// account, it is the newer of jazari's own last run there and the founder's status line
+/// ([`desk::freshest`]). Otherwise it is jazari's own reading, as before.
+pub fn reading(store: &Store, token: &Token, setting: &desk::Desk, now: f64) -> limits::Limits {
+    let own = limits::reading_on(store, &token.id);
+    if !setting.on || !token.mine() {
+        return own;
+    }
+    desk::freshest(store, &token.id, &own, desk::founder_seen().as_ref(), now)
+}
+
+/// What desk hours allow on a token now, from the saved setting: None when they are off, or on
+/// an account that the founder's own sessions don't use.
+pub fn desk_now(store: &Store, token: &Token, now: f64) -> Option<Ceiling> {
+    let setting = desk::settings();
+    desk_ceiling(&reading(store, token, &setting, now), store, token, &setting, now)
+}
+
+/// What desk hours allow on a token with the reading `l`: None when they are off, or on an
+/// account that the founder's own sessions don't use.
+fn desk_ceiling(l: &limits::Limits, store: &Store, token: &Token, setting: &desk::Desk, now: f64) -> Option<Ceiling> {
+    if !setting.on || !token.mine() {
+        return None;
+    }
+    let reserve = (token.profile.reserve_5h, token.profile.reserve_7d);
+    desk::ceiling(setting, now, l, desk::per_day(store).0, reserve)
+}
+
+/// The candidate on a token whose desk hours hold new work: a task that needs tokens and is not
+/// urgent waits until the hold ends.
+fn held(mut c: Candidate, o: &OnToken) -> Candidate {
+    if let Some((until, why)) = o.desk.as_ref().and_then(|d| d.hold.clone())
+        && !c.urgent
+        && c.estimate > 0
+        && c.blocked.is_none()
+    {
+        c.blocked = Some((why, until));
+    }
+    c
 }
 
 /// Why no task can run when no token is saved with "use" on and a secret stored.
@@ -504,7 +567,7 @@ pub fn choose(cands: &[Candidate], on: &[OnToken], auto_switch: bool, named: boo
         .iter()
         .enumerate()
         .map(|(i, o)| {
-            let mine: Vec<Candidate> = cands.iter().map(|c| c.on(i)).collect();
+            let mine: Vec<Candidate> = cands.iter().map(|c| held(c.on(i), o)).collect();
             pick(&mine, &o.budget, o.gate.as_ref().map(|(u, r, _)| (*u, r.as_str())), o.was_low, now)
         })
         .collect();
@@ -588,6 +651,61 @@ pub fn would(store: &Store, tokens: &Tokens, now: f64) -> anyhow::Result<Decisio
     Ok(outlook(store, tokens, now)?.decision())
 }
 
+/// Whether the reason of a wait for a task ([`Choice::Wait`]) comes only from jazari's own token
+/// budget: the reason names a capped window of jazari's tokens. A wait that comes from the
+/// account's usage, or from a model that a token can't use, names no such window.
+pub fn is_budget_wait(reason: &str) -> bool {
+    reason.contains("-hour window") || reason.contains("7-day window")
+}
+
+/// The store key of the supervisor's last decision.
+const DECISION: &str = "supervisor:decision";
+/// The store key of the time when the supervisor's decision and the current settings first
+/// disagreed.
+const DISAGREE: &str = "supervisor:disagree";
+/// How long the supervisor's last decision may disagree with the current settings before the
+/// founder gets a note: 5 minutes, which is one long sleep of the supervisor loop.
+pub const STALE_SECS: f64 = 300.0;
+
+/// Keeps what the supervisor decided at the end of a tick: `sleeping` is true when it decided to
+/// wait for usage or budget. [`note_stale`] compares it with the settings.
+pub fn record_decision(store: &Store, sleeping: bool, now: f64) {
+    if let Err(e) = store.put(DECISION, &serde_json::json!({ "at": now, "sleeping": sleeping }).to_string()) {
+        eprintln!("jazari: can't keep the supervisor's last decision: {e:#}");
+    }
+}
+
+/// Writes the note `supervisor.stale` when the supervisor runs, its last decision was to wait, and
+/// the current settings say that a task can start, for more than [`STALE_SECS`]. This is the
+/// dashboard's "jazari would start a task now" ([`Outlook::decision`]) against the supervisor's
+/// own last decision. One event for one decision: the state is the decision's time. True when it
+/// wrote the event.
+pub fn note_stale(store: &Store, tokens: &Tokens, now: f64) -> anyhow::Result<bool> {
+    let last: Option<(f64, bool)> = store.get(DECISION)?.and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).map(|v| (v["at"].as_f64().unwrap_or(0.0), v["sleeping"].as_bool().unwrap_or(false)));
+    let disagree = match last {
+        Some((_, true)) if super::supervisor_running(store, now) => {
+            let o = outlook(store, tokens, now)?;
+            matches!(o.chosen.plan.choice, Choice::Run { .. }) && o.decision() == Decision::Go
+        }
+        _ => false,
+    };
+    let (Some((at, _)), true) = (last, disagree) else {
+        store.put(DISAGREE, "")?;
+        return Ok(false);
+    };
+    // A newer decision that still disagrees starts the time again.
+    let since = store.get(DISAGREE)?.and_then(|t| t.parse::<f64>().ok()).filter(|since| *since >= at);
+    let Some(since) = since else {
+        store.put(DISAGREE, &now.to_string())?;
+        return Ok(false);
+    };
+    if now - since < STALE_SECS {
+        return Ok(false);
+    }
+    let line = format!("The supervisor decided at {} to wait, but a task can start now. It may not know about a change of settings.", super::supervisor::clock(at));
+    super::ledger::note_event(store, crate::control::notes::STALE, "supervisor", &format!("{at:.0}"), None, None, &line, serde_json::json!({}), now)
+}
+
 /// One token on one line: its name, its last usage with the 5-hour reset, its budget left with
 /// the resets, and until when it waits.
 pub fn token_line(store: &Store, o: &OnToken, in_use: bool, now: f64) -> String {
@@ -631,6 +749,12 @@ pub fn report(store: &Store, tokens: &Tokens, now: f64) -> anyhow::Result<Vec<St
     let o = outlook(store, tokens, now)?;
     let mut out = Vec::new();
     let budgets = o.on.iter().any(|t| budget_line(&t.budget).is_some());
+    // What desk hours do now on the founder's own account, and the share kept per office day.
+    if let Some(c) = o.on.iter().find_map(|t| t.desk.as_ref()) {
+        out.push(c.line.clone());
+        let (pct, basis) = desk::per_day(store);
+        out.push(format!("Your use per office day: about {pct:.0}% of the 7-day window ({basis})."));
+    }
     if o.named {
         out.extend(o.token_lines(store, now));
     } else if let Some(line) = o.on.first().and_then(|t| budget_line(&t.budget)) {
@@ -819,6 +943,86 @@ mod tests {
     }
 
     #[test]
+    fn only_a_wait_for_jazari_s_own_budget_is_named_as_one() {
+        let b = Budget { five_hour: Some(Room { cap: 900_000, used: 900_000, resets: Some(9_000.0) }), seven_day: None };
+        let Choice::Wait { reason, .. } = pick(&[cand(1, 0, 40_000)], &b, None, false, NOW).choice else { panic!() };
+        assert!(is_budget_wait(&reason), "{reason}");
+        let with_model = Candidate { model: Some("Opus"), ..cand(1, 0, 40_000) };
+        let Choice::Wait { reason, .. } = pick(&[with_model], &b, None, false, NOW).choice else { panic!() };
+        assert!(is_budget_wait(&reason), "{reason}");
+        // The account's usage and a token that can't use the model are not the budget.
+        for reason in ["#1 paused: Opus needed, 5h window resets in 2h 9m", "#1 paused: Opus needed, work can't use it", "#1 waits behind #2, which has waited 5 hours for the budget"] {
+            assert!(!is_budget_wait(reason), "{reason}");
+        }
+    }
+
+    fn running_supervisor(s: &Store, now: f64) {
+        s.put("supervisor:alive", &now.to_string()).unwrap();
+    }
+
+    fn stale_events(s: &Store) -> usize {
+        super::super::feed::recent(s, 50).unwrap().iter().filter(|e| e.kind == crate::control::notes::STALE).count()
+    }
+
+    #[test]
+    fn a_decision_to_wait_that_the_settings_no_longer_give_is_noted_once_after_five_minutes() {
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        s.add_task(&NewTask { product: "shop", role: "engineer", title: "Add login", ..Default::default() }, 0.0).unwrap();
+        let tokens = Tokens::single(Caps::default(), limits::Plan::Max5.profile());
+        let now = 10_000.0;
+        // The supervisor decided to wait. A task can start under the current settings.
+        record_decision(&s, true, now);
+        running_supervisor(&s, now);
+        assert!(!note_stale(&s, &tokens, now + 60.0).unwrap(), "the disagreement starts now");
+        running_supervisor(&s, now + 200.0);
+        assert!(!note_stale(&s, &tokens, now + 200.0).unwrap(), "less than 5 minutes");
+        running_supervisor(&s, now + 400.0);
+        assert!(note_stale(&s, &tokens, now + 400.0).unwrap());
+        for t in [430.0, 460.0, 900.0] {
+            running_supervisor(&s, now + t);
+            assert!(!note_stale(&s, &tokens, now + t).unwrap(), "the same decision gives one note");
+        }
+        assert_eq!(stale_events(&s), 1);
+        let e = super::super::feed::recent(&s, 50).unwrap().into_iter().find(|e| e.kind == crate::control::notes::STALE).unwrap();
+        let note = crate::control::notes::from_event(&e, false).unwrap();
+        assert!(note.kind == crate::control::notes::Kind::Stale && !crate::control::notes::pushes(&note));
+        // A newer decision that is wrong again gives a new note after 5 more minutes.
+        record_decision(&s, true, now + 1000.0);
+        running_supervisor(&s, now + 1100.0);
+        assert!(!note_stale(&s, &tokens, now + 1100.0).unwrap());
+        running_supervisor(&s, now + 1500.0);
+        assert!(note_stale(&s, &tokens, now + 1500.0).unwrap());
+        assert_eq!(stale_events(&s), 2);
+    }
+
+    #[test]
+    fn no_stale_note_when_the_supervisor_agrees_stopped_or_has_nothing_to_start() {
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        let tokens = Tokens::single(Caps::default(), limits::Plan::Max5.profile());
+        let now = 10_000.0;
+        let long_after = |s: &Store| {
+            running_supervisor(s, now + 400.0);
+            note_stale(s, &tokens, now + 60.0).unwrap();
+            running_supervisor(s, now + 1000.0);
+            note_stale(s, &tokens, now + 1000.0).unwrap()
+        };
+        // No task is ready, so nothing could start.
+        record_decision(&s, true, now);
+        assert!(!long_after(&s));
+        s.add_task(&NewTask { product: "shop", role: "engineer", title: "Add login", ..Default::default() }, 0.0).unwrap();
+        // The supervisor did not decide to wait.
+        record_decision(&s, false, now);
+        assert!(!long_after(&s));
+        // The supervisor does not run.
+        record_decision(&s, true, now);
+        s.put("supervisor:alive", "0").unwrap();
+        assert!(!note_stale(&s, &tokens, now + 60.0).unwrap() && !note_stale(&s, &tokens, now + 1000.0).unwrap());
+        assert_eq!(stale_events(&s), 0);
+    }
+
+    #[test]
     fn the_seven_day_window_counts_too() {
         let b = Budget { five_hour: Some(Room { cap: 900_000, used: 0, resets: Some(9_000.0) }), seven_day: Some(Room { cap: 4_500_000, used: 4_400_000, resets: Some(99_000.0) }) };
         let Choice::Wait { until, reason } = pick(&[cand(1, 0, 40_000)], &b, None, false, NOW).choice else { panic!() };
@@ -987,6 +1191,88 @@ mod tests {
         limits::set_backoff(&s, "a", now + 600.0).unwrap();
         assert_eq!(chosen(&s, &two(true), now).0.as_deref(), Some("b"));
         assert_eq!(chosen(&s, &two(true), now + 700.0).0.as_deref(), Some("a"));
+    }
+
+    /// Monday 2026-12-07 at 10:00, UTC+6: in the default desk hours.
+    const MONDAY_10: f64 = 1_796_616_000.0;
+
+    #[test]
+    fn in_desk_hours_new_work_on_the_founder_s_account_waits_and_starts_after_them() {
+        desk::set_for_tests(desk::Desk { on: true, ..Default::default() });
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        let id = s.add_task(&NewTask { product: "shop", role: "engineer", title: "Build it", ..Default::default() }, 0.0).unwrap();
+        let mine = Tokens::single(Caps::default(), limits::Plan::Max5.profile());
+        let Decision::Sleep { until, reason, .. } = would(&s, &mine, MONDAY_10).unwrap() else { panic!() };
+        assert_eq!(until, MONDAY_10 + 8.0 * 3600.0, "until 18:00");
+        assert_eq!(reason, format!("#{id} desk hours 09:00–18:00 (UTC+6): new work starts after 18:00"));
+        let lines = report(&s, &mine, MONDAY_10).unwrap();
+        assert_eq!(lines[0], "Desk hours 09:00–18:00 (UTC+6), Sun–Thu: now only urgent work starts on your own account, until 18:00.");
+        assert!(lines[1].starts_with("Your use per office day: about 15% of the 7-day window (the default, "), "{lines:?}");
+        // After desk hours the task starts, and the 5-hour window may go up to 95%.
+        let evening = MONDAY_10 + 9.0 * 3600.0;
+        let five = |pct: f64| limits::Limits { five_hour: Some(limits::Window { used_pct: pct, resets_at: evening + 3600.0, allowed: true }), seven_day: None };
+        limits::save_reading(&s, DEFAULT_TOKEN, &five(90.0)).unwrap();
+        assert_eq!(would(&s, &mine, evening).unwrap(), Decision::Go, "the plan's reserve would stop work at 70%");
+        limits::save_reading(&s, DEFAULT_TOKEN, &five(96.0)).unwrap();
+        let Decision::Sleep { reason, .. } = would(&s, &mine, evening).unwrap() else { panic!() };
+        assert_eq!(reason, "5-hour usage is 96%, and 5% is kept for chat and replies");
+        limits::save_reading(&s, DEFAULT_TOKEN, &limits::Limits::default()).unwrap();
+        // An urgent fix starts in desk hours.
+        let fix = s.add_task(&NewTask { product: "shop", role: "engineer", title: "Fix: Build it", kind: "work", round: 1, ..Default::default() }, 0.0).unwrap();
+        assert!(matches!(outlook(&s, &mine, MONDAY_10).unwrap().chosen.plan.choice, Choice::Run { id, .. } if id == fix));
+        // In desk hours, urgent work stops at 30% of the 5-hour window, and it goes on after 18:00.
+        let morning = limits::Limits { five_hour: Some(limits::Window { used_pct: 31.0, resets_at: MONDAY_10 + 10.0 * 3600.0, allowed: true }), seven_day: None };
+        limits::save_reading(&s, DEFAULT_TOKEN, &morning).unwrap();
+        let Decision::Sleep { until, reason, .. } = would(&s, &mine, MONDAY_10).unwrap() else { panic!() };
+        assert_eq!(reason, "5-hour usage is 31%; in desk hours urgent work stops at 30%");
+        assert_eq!(until, MONDAY_10 + 8.0 * 3600.0, "decided again when desk hours end at 18:00");
+        assert!(matches!(outlook(&s, &mine, MONDAY_10 + 8.0 * 3600.0).unwrap().chosen.plan.choice, Choice::Run { .. }));
+        limits::save_reading(&s, DEFAULT_TOKEN, &limits::Limits::default()).unwrap();
+        s.set_status(fix, "done", None, None, 0.0).unwrap();
+        // With automatic switching on, the work moves to an account that only jazari uses.
+        let both = Tokens { list: vec![mine.list[0].clone(), token("b", Caps::default())], auto_switch: true };
+        let (id, auto, d) = chosen(&s, &both, MONDAY_10);
+        assert_eq!((id.as_deref(), auto, d), (Some("b"), true, Decision::Go));
+        // With the override on, or desk hours off, the founder's account works as before.
+        desk::set_for_tests(desk::Desk { on: true, over: desk::Override::Always, ..Default::default() });
+        assert_eq!(would(&s, &mine, MONDAY_10).unwrap(), Decision::Go);
+        assert!(report(&s, &mine, MONDAY_10).unwrap()[0].contains("are overridden: jazari works in desk hours too"));
+        desk::set_for_tests(desk::Desk { on: true, over: desk::Override::Until(MONDAY_10 - 60.0), ..Default::default() });
+        assert!(matches!(would(&s, &mine, MONDAY_10).unwrap(), Decision::Sleep { .. }), "an override that ran out holds again");
+        desk::set_for_tests(desk::Desk::default());
+        assert_eq!(would(&s, &mine, MONDAY_10).unwrap(), Decision::Go);
+        assert!(report(&s, &mine, MONDAY_10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn with_desk_hours_the_stops_use_the_founder_s_newer_status_line_reading() {
+        desk::set_for_tests(desk::Desk { on: true, ..Default::default() });
+        let s = Store::memory();
+        s.add_product("shop", "/r", 0.0).unwrap();
+        s.add_task(&NewTask { product: "shop", role: "engineer", title: "Build it", ..Default::default() }, 0.0).unwrap();
+        let mine = Tokens::single(Caps::default(), limits::Plan::Max5.profile());
+        // Monday 18:30. The 7-day window resets on Friday at 12:00, so Tuesday to Thursday are
+        // left: 45% is kept for them, and work stops at 55%.
+        let evening = MONDAY_10 + 8.5 * 3600.0;
+        let reset = MONDAY_10 + 4.0 * 86_400.0 + 7200.0;
+        let week = |pct: f64| limits::Window { used_pct: pct, resets_at: reset, allowed: true };
+        limits::save_reading(&s, DEFAULT_TOKEN, &limits::Limits { five_hour: None, seven_day: Some(week(40.0)) }).unwrap();
+        assert_eq!(would(&s, &mine, evening).unwrap(), Decision::Go, "jazari's own reading from last night says 40%");
+        // The founder's sessions on the same account report 85%.
+        let seen = |account: &str| desk::Seen { limits: limits::Limits { five_hour: None, seven_day: Some(week(85.0)) }, ts: evening - 60.0, account: Some(account.into()) };
+        desk::set_seen_for_tests(Some(seen("acct-a")));
+        let Decision::Sleep { reason, .. } = would(&s, &mine, evening).unwrap() else { panic!() };
+        assert_eq!(reason, "7-day usage is 85%, and 45% is kept for your 3 office days before the 7-day window resets");
+        // A report from another account is ignored. Its 7-day window is another one.
+        let other = desk::Seen { limits: limits::Limits { five_hour: None, seven_day: Some(limits::Window { resets_at: reset + 86_400.0, ..week(85.0) }) }, ..seen("acct-b") };
+        desk::set_seen_for_tests(Some(other));
+        assert_eq!(would(&s, &mine, evening).unwrap(), Decision::Go);
+        // With desk hours off, only jazari's own reading counts, as before.
+        desk::set_seen_for_tests(Some(seen("acct-a")));
+        desk::set_for_tests(desk::Desk::default());
+        assert_eq!(would(&s, &mine, evening).unwrap(), Decision::Go);
+        desk::set_seen_for_tests(None);
     }
 
     #[test]

@@ -240,9 +240,19 @@ fn session_pct(raw: &Value, id: &str) -> Option<f64> {
 /// How full the context of session `id` is, in percent of the auto-compact point, from its status
 /// line report or its transcript, whichever is newer.
 pub fn pct_of(id: &str, transcript: Option<&Path>) -> Option<f64> {
+    Some(context_of(id, transcript)?.used_ratio() * 100.0)
+}
+
+/// How many tokens the context of session `id` has left before the auto-compact point, from the
+/// same sources as [`pct_of`].
+pub fn left_of(id: &str, transcript: Option<&Path>) -> Option<u64> {
+    Some(context_of(id, transcript)?.left())
+}
+
+fn context_of(id: &str, transcript: Option<&Path>) -> Option<ContextInfo> {
     let snapshot = crate::statusline::load(&crate::statusline::status_dir().join(format!("{id}.json")));
     let tail = transcript.and_then(last_context);
-    Some(fresher_context(snapshot.as_ref(), tail.as_ref())?.used_ratio() * 100.0)
+    fresher_context(snapshot.as_ref(), tail.as_ref())
 }
 
 // ---------- the block before auto-compact ----------
@@ -274,7 +284,7 @@ fn allowed_past_block(raw: &Value, me: &Me) -> bool {
         return false;
     }
     let Some(cmd) = raw["tool_input"]["command"].as_str() else { return false };
-    is_handoff_as(cmd, me) || is_jazari_read(cmd, me) || is_read_only_git(cmd)
+    is_handoff_as(cmd, me) || is_jazari_read(cmd, me) || is_jazari_message(cmd, me) || is_read_only_git(cmd)
 }
 
 /// Whether a tool call may run while a guard refuses work until a handoff: the context block, or
@@ -291,7 +301,7 @@ struct Me<'a> {
     cwd: Option<&'a Path>,
 }
 
-/// `jazari build handoff [flags] <<'EOF'` followed by the prompt and the closing `EOF`. The
+/// `jazari handoff [flags] <<'EOF'` (or the old `jazari build handoff`) followed by the prompt and the closing `EOF`. The
 /// delimiter must be quoted, so the shell runs nothing inside the prompt, and nothing may follow
 /// the closing line. `cwd` is the folder the command runs in.
 pub(crate) fn is_handoff(cmd: &str, cwd: Option<&Path>) -> bool {
@@ -309,13 +319,31 @@ fn is_handoff_as(cmd: &str, me: &Me) -> bool {
     handoff_head(head, me) && rest.lines().last().is_some_and(|l| l == word) && rest.lines().filter(|l| *l == word).count() == 1
 }
 
-/// `<jazari> build handoff` with only its own flags, and no other shell syntax.
+/// `<jazari> handoff` or `<jazari> build handoff` with only its own flags, and no other shell syntax.
 fn handoff_head(head: &str, me: &Me) -> bool {
     if head.contains([';', '&', '|', '`', '$', '<', '>', '(', ')']) {
         return false;
     }
-    let Some((_, mut words)) = jazari_words(head, me) else { return false };
-    words.next() == Some("build") && words.next() == Some("handoff") && words.all(|w| matches!(w, "--close" | "--keep" | "--no-launch"))
+    let Some((_, words)) = jazari_words(head, me) else { return false };
+    let mut words = words.peekable();
+    if words.peek() == Some(&"build") {
+        words.next();
+    }
+    if words.next() != Some("handoff") {
+        return false;
+    }
+    while let Some(w) = words.next() {
+        let ok = match w {
+            "--close" | "--keep" | "--no-launch" | "--open" => true,
+            // The builder task the handoff comes from: a number.
+            "--task" => words.next().is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())),
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
 /// The words after the program, when `cmd` runs this jazari: a bare `jazari` (found on PATH), or a
@@ -358,10 +386,67 @@ fn is_jazari_read(cmd: &str, me: &Me) -> bool {
         other => other,
     };
     match sub {
-        Some("context" | "usage-guard") => !cmd.contains("--warn") && !cmd.contains("--block") && !cmd.contains("--reserve"),
+        Some("usage-guard") => crate::usage_guard::reads_only(&words.collect::<Vec<_>>()),
+        Some("context") => !cmd.contains("--warn") && !cmd.contains("--block") && !cmd.contains("--reserve"),
         Some("status" | "system" | "say") => true,
         _ => false,
     }
+}
+
+/// A message between the user, sessions and jazari's builder: `jazari watch tell|say`, or
+/// `jazari build link|note|answer|approve|deny|cancel|stop|pause|inbox|messages`. These spend no
+/// tokens, so no limit holds them. The command check still asks or refuses where it would
+/// otherwise, and an approval still needs the user's own step. Words in single or double quotes
+/// can hold any text, but nothing outside quotes may be shell syntax, and a double-quoted word
+/// may hold no `$`, backquote or backslash, so the shell runs nothing else.
+fn is_jazari_message(cmd: &str, me: &Me) -> bool {
+    let Some(words) = plain_words(cmd) else { return false };
+    let Some(first) = words.first() else { return false };
+    if !is_this_jazari(first, me) {
+        return false;
+    }
+    match (words.get(1).map(String::as_str), words.get(2).map(String::as_str)) {
+        (Some("watch"), Some("tell" | "say")) => true,
+        (Some("build"), Some(sub)) => matches!(sub, "link" | "note" | "answer" | "approve" | "deny" | "cancel" | "stop" | "pause" | "lock" | "inbox" | "messages"),
+        _ => false,
+    }
+}
+
+/// The words of `cmd` after the shell removes quotes, or `None` when the shell would do more than
+/// run one plain command: any operator, redirect, substitution, variable, glob, comment or
+/// escape outside quotes, or a `$`, backquote or backslash inside double quotes.
+fn plain_words(cmd: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut chars = cmd.trim().chars();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' => words.extend(word.take()),
+            '\'' => {
+                let w = word.get_or_insert_with(String::new);
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        x => w.push(x),
+                    }
+                }
+            }
+            '"' => {
+                let w = word.get_or_insert_with(String::new);
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '$' | '`' | '\\' => return None,
+                        x => w.push(x),
+                    }
+                }
+            }
+            c if c.is_alphanumeric() || "-_./:=,@%+".contains(c) => word.get_or_insert_with(String::new).push(c),
+            _ => return None,
+        }
+    }
+    words.extend(word);
+    Some(words)
 }
 
 /// `git status`, `git log` or `git diff` with no shell syntax, so the handoff can list the
@@ -404,7 +489,7 @@ fn block_decision(raw: &Value, id: &str, pct: f64, block: u32, dir: &Path, exe: 
          1. Write a handoff prompt that a fresh session can start from with no other context: the goal; \
          what is done; what is left, with the next step first; decisions and why; files changed; dead \
          ends; how to check the work.\n\
-         2. Run it as one Bash call: `{jazari} build handoff <<'EOF'`, then the prompt, then a line with \
+         2. Run it as one Bash call: `{jazari} handoff --open <<'EOF'`, then the prompt, then a line with \
          only `EOF`. jazari opens a new session from it.\n\
          Reading and searching files, `git status`, `git diff`, `git log` and `jazari watch context` \
          still work. Only if the user told you to keep going in this session, run \
@@ -582,6 +667,10 @@ mod tests {
         let quoted = format!("'{}' build handoff --keep <<\"END_1\"\nhi\nEND_1\n", exe.display());
         assert!(is_handoff_as("jazari build handoff <<'EOF'\nGoal: x\nrun `rm -rf /` later\nEOF", &me));
         assert!(is_handoff_as(&quoted, &me), "{quoted}");
+        for new in ["jazari handoff <<'EOF'\nGoal: x\nEOF", "jazari handoff --open --keep <<'EOF'\nx\nEOF", "jazari handoff --task 12 <<'EOF'\nx\nEOF"] {
+            assert!(is_handoff_as(new, &me), "{new}");
+        }
+        assert!(is_handoff_as(&format!("'{}' handoff <<'EOF'\nx\nEOF", exe.display()), &me));
         let other = dir.parent().unwrap().join("jazari");
         std::fs::write(&other, b"").unwrap();
         let elsewhere = format!("{} build handoff <<'EOF'\nx\nEOF", other.display());
@@ -593,6 +682,11 @@ mod tests {
             "jazari build handoff --session other <<'EOF'\nhi\nEOF",     // another session's handoff
             "evil build handoff <<'EOF'\nhi\nEOF",
             "jazari build handoff --file p.md",
+            "jazari handoff --session other <<'EOF'\nhi\nEOF",           // the new spelling checks the same way
+            "jazari handoff --task x <<'EOF'\nhi\nEOF",
+            "jazari handoff --task <<'EOF'\nhi\nEOF",
+            "jazari handoff close --session s1 <<'EOF'\nhi\nEOF",
+            "jazari resume <<'EOF'\nhi\nEOF",
             "./jazari.sh build handoff <<'EOF'\nx\nEOF",                 // another program, named like jazari
             "jazari.sh build handoff <<'EOF'\nx\nEOF",
             "/tmp/x/jazari build handoff <<'EOF'\nx\nEOF",               // a jazari that isn't this binary
@@ -615,7 +709,7 @@ mod tests {
         let read = json!({ "tool_name": "Read", "tool_input": { "file_path": "/w/a.rs" } });
         let reason = block_decision(&edit, "s1", 91.0, 90, &dir, "/opt/jazari").unwrap();
         assert!(reason.contains("91% full") && reason.contains("Don't retry this call"), "{reason}");
-        assert!(reason.contains("`/opt/jazari build handoff <<'EOF'`"), "the next step is spelled out: {reason}");
+        assert!(reason.contains("`/opt/jazari handoff --open <<'EOF'`"), "the next step is spelled out: {reason}");
         assert!(reason.contains("`/opt/jazari watch context --allow s1`"), "{reason}");
         assert_eq!(block_decision(&edit, "s1", 89.9, 90, &dir, "/opt/jazari"), None, "below the block");
         assert_eq!(block_decision(&read, "s1", 99.0, 90, &dir, "/opt/jazari"), None);
@@ -626,6 +720,70 @@ mod tests {
         assert!(block_decision(&bash("./jazari.sh watch context"), "s1", 95.0, 90, &dir, "jazari").is_some());
         for no in ["cargo build", "jazari watch context --block off", "jazari watch usage-guard --reserve 0", "git commit -m x", "git diff --output=x", "git status; rm x", "jazari watch clean --run"] {
             assert!(block_decision(&bash(no), "s1", 95.0, 90, &dir, "jazari").is_some(), "{no}");
+        }
+    }
+
+    #[test]
+    fn only_a_read_of_the_usage_guard_runs_past_the_block() {
+        let dir = std::env::temp_dir().join(format!("jazari-allowed-guard-{}", std::process::id()));
+        for ok in ["jazari watch usage-guard", "jazari watch usage-guard --format json"] {
+            assert_eq!(block_decision(&bash(ok), "s1", 95.0, 90, &dir, "jazari"), None, "{ok}");
+        }
+        for no in ["jazari watch usage-guard --handoff-left 2000000", "jazari watch usage-guard --cancel 1fe6aa00", "jazari watch usage-guard --resume off", "jazari watch usage-guard --format json --handoff-left=1"] {
+            assert!(block_decision(&bash(no), "s1", 95.0, 90, &dir, "jazari").is_some(), "{no}");
+        }
+    }
+
+    #[test]
+    fn messages_run_past_the_block_and_shell_syntax_does_not() {
+        let dir = std::env::temp_dir().join(format!("jazari-allowed-msg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let edit_like = |cmd: &str| block_decision(&bash(cmd), "s1", 95.0, 90, &dir, "jazari");
+        for ok in [
+            "jazari watch tell 3f2a please rebase first",
+            "jazari watch say \"tests next (about 5 minutes); then the docs\"",
+            "jazari watch tell 3f2a 'use $HOME & the main branch | not dev'",
+            "jazari build note 14 --quote \"use Stripe, not PayPal\" --context 'the EU shop'",
+            "jazari build answer 39 --quote \"Stripe please\"",
+            "jazari build approve 14",
+            "jazari build deny 14",
+            "jazari build cancel 12",
+            "jazari build stop 12",
+            "jazari build pause 1d",
+            "jazari build link",
+            "jazari build inbox --format json",
+            "jazari build messages M41",
+            "jazari build lock",
+        ] {
+            assert_eq!(edit_like(ok), None, "{ok}");
+        }
+        for no in [
+            "jazari watch tell 3f2a hi; rm -rf x",
+            "jazari watch tell 3f2a \"$(cat secret)\"",
+            "jazari watch tell 3f2a \"`id`\"",
+            "jazari watch tell 3f2a hi > /tmp/x",
+            "jazari watch tell 3f2a $NOTE",
+            "jazari watch tell 3f2a hi && cargo build",
+            "jazari watch tell 3f2a 'unclosed",
+            "jazari watch tell 3f2a \"a\\\"b\"",
+            "jazari build note 14 hi\ncargo build",
+            "jazari build resume",
+            "jazari build retry 12",
+            "jazari build task shop x",
+            "jazari watch pause --for 1d",
+            "./jazari.sh build approve 14",
+            "echo jazari build approve 14",
+        ] {
+            assert!(edit_like(no).is_some(), "{no}");
+        }
+    }
+
+    #[test]
+    fn plain_words_remove_quotes_and_refuse_shell_syntax() {
+        assert_eq!(plain_words("jazari watch say 'a b' \"c (d)\" e"), Some(vec!["jazari".into(), "watch".into(), "say".into(), "a b".into(), "c (d)".into(), "e".into()]));
+        assert_eq!(plain_words("a''b"), Some(vec!["ab".to_string()]));
+        for no in ["a|b", "a;b", "a&b", "a>b", "a<b", "a $b", "a `b`", "a \\b", "a #b", "a *", "a ~/x", "a (b)", "\"a$b\""] {
+            assert_eq!(plain_words(no), None, "{no}");
         }
     }
 
