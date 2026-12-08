@@ -1048,10 +1048,54 @@ them as the session's words, not yours. An answer from a session must use words 
 jazari build link                                    # in the session: link it (Touch ID or your code)
 jazari build note 14 --quote "use Stripe, not PayPal" --context "the EU shop"   # the next run of #14 reads it
 jazari build answer 14 Stripe --quote "go with Stripe please"
+jazari build answer 275 yes --question q1796717254607 --quote "yes"   # a short answer to jazari's question
 jazari build stop 14 --quote "stop task 14 now"      # stop the worker and cancel the task
 jazari build inbox                                   # in a session: the builder's messages for it
 jazari build thread task:14 [--open]                 # whether a thread is halted; --open opens it (high risk)
 ```
+
+**Short answers.** jazari's chat can ask you about a blocked task. You can then answer in the
+session with a short answer: yes, no, an option's number or an option's label. The session then names the
+question with `--question` and its id, such as `q1796717254607`.
+`jazari build events --format json` shows that id as `question`. The quote can be just your
+answer, such as `--quote "yes"`.
+jazari accepts the short answer only when all of these are true:
+
+- The question is about that task, and it is still the task's current question. The task still
+  waits, it did not ask again, and jazari asked nothing newer about it.
+- The question offered that answer. Yes and no answer only a question in which jazari proposed
+  exactly one answer, and you did not answer that proposal in another place. A number must be one
+  of the options (1 to N), and a label must match an option. The case of the letters and
+  "(Recommended)" do not matter.
+- The options are still in the order that they had when jazari asked. jazari's look at a stuck
+  task can put its own answer first, and then the numbers move. After that, only a label picks
+  an option.
+- Your prompt is just the answer, typed after jazari asked: "yes", "2", "go with 2" or "yes
+  please". A few words such as "please", "go with" and "option" are allowed. "fix the 2 failing
+  tests" does not answer 2, and a prompt with both yes and no answers nothing.
+- When more than one task waits for you, your prompt names the task, such as "yes for #275",
+  or the question id. When it names neither, the session must have shown you that task's
+  question first.
+- One prompt gives one short answer, and nothing else after it.
+- The answer sends no override and no risky text. If jazari's proposal or the option would
+  override a hard line, push or merge into main, delete data or a branch, or change the checks or
+  the allowed hosts, answer it in the dashboard or in your own terminal.
+- The task's question does not cross a hard line. A question that crosses a hard line takes no
+  short answer: answer it in the dashboard or in your own terminal, with Touch ID.
+- The session is linked, and the other checks for low-risk instructions pass: the age of the
+  prompt, the limits, and the log.
+
+What each short answer does:
+
+| Answer | What jazari does |
+|---|---|
+| a number or a label | picks that option, as a pick in the dashboard does. The worker reads "the founder chose option N", and the pick is not learned as your preference. |
+| yes | sends jazari's proposed answer, marked as jazari's words that you accepted. When the question holds that answer as an option ("jazari's answer", or an option that the answer names as "Label: …"), yes picks that option. |
+| no | sends nothing. The task keeps waiting for your answer, and the log records the no. |
+
+A short answer without `--question` is refused, because the quote has fewer than 3 words. Any
+other answer still needs at least 3 of your words. An approval takes no short answer: `approve`
+still needs your own step, and `deny` still needs 3 of your words.
 
 **Your own step.** A high-risk instruction asks for Touch ID or the password at once, in the
 command's own process. jazari shows at most one such dialog per session every 2 minutes. A second
