@@ -261,8 +261,8 @@ pub fn draw(f: &mut Frame, app: &App) {
             entries: &entries,
             sessions: &visible,
             current: &current,
-            build_waiting: waiting.build,
-            watch_waiting: waiting.names.len(),
+            build_waiting: waiting.build + waiting.teams,
+            watch_waiting: waiting.names.len() - waiting.teams,
             tick: app.tick,
         };
         crate::sidebar::draw(f, side, &view);
@@ -344,12 +344,14 @@ pub fn draw(f: &mut Frame, app: &App) {
         (View::Session, Some(s)) => {
             let entries: Vec<_> = s.timeline().into_iter().filter(|e| e.agent == crate::model::MAIN_AGENT).collect();
             let ended = s.status == Status::Ended;
-            let waiting = crate::session_view::waiting_lines(app.waiting_prompt(), crate::answer::enabled(), ended);
+            // A docked question says what waits and how to answer: the summary would repeat it.
+            let docked = app.answer_view.is_some();
+            let waiting = if docked { None } else { crate::session_view::waiting_lines(app.waiting_prompt(), crate::answer::enabled(), ended) };
             let why = why_of(app, s);
             let session_cards = app.session_cards(&s.id);
             let last = crate::session_view::last_mark(s, why.as_ref(), crate::now());
             // A reply marked done says it already; the summary stays for a stop that needs a reason.
-            let summary = why.as_ref().filter(|w| !matches!(w.tone, crate::why::Tone::Done) || last.is_none());
+            let summary = why.as_ref().filter(|w| !docked && (!matches!(w.tone, crate::why::Tone::Done) || last.is_none()));
             crate::session_view::draw(f, body, s, &entries, crate::session_view::Notes { why: summary, cards: &session_cards, last, working: crate::session_view::working_line(s, crate::now(), app.tick), waiting }, app.session_scroll, &app.session_last);
             crate::keys::session()
         }

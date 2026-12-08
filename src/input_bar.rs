@@ -591,7 +591,7 @@ pub fn draw_field(f: &mut Frame, area: Rect, bar: &InputBar, label: &str) {
                     _ if bar.code() => "the code from your authenticator app",
                     _ if bar.waiting.is_some() => "1 runs it · 2 drops it",
                     _ if bar.thinking.is_some() => "reading your request…",
-                    _ => "type here · / for commands · shift+enter for a new line",
+                    _ => "type here · / for commands",
                 };
                 spans.push(Span::styled(format!(" {hint}"), muted));
             }
@@ -1003,13 +1003,13 @@ mod tests {
         for w in [182, 110] {
             let (h, s) = field_screen(&b, w);
             assert_eq!(h, 3, "one line of text in a border");
-            assert!(s.contains("╭") && s.contains("watch ›") && s.contains("shift+enter for a new line"), "{s}");
+            assert!(s.contains("╭") && s.contains("watch ›") && s.contains("/ for commands"), "{s}");
         }
         let mut b = InputBar::default();
         b.paste("a\nb\nc");
         let (h, s) = field_screen(&b, 110);
         assert_eq!(h, 5);
-        assert!(!s.contains("for a new line"), "the hint shows only while the field is empty");
+        assert!(!s.contains("for commands"), "the hint shows only while the field is empty");
         let rows: Vec<&str> = s.lines().collect();
         assert!(rows[1].contains("watch › a") && rows[2].trim_start_matches('│').trim_start().starts_with('b'), "{s}");
         // A long line wraps under the text, not under the label.

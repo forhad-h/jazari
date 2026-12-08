@@ -16,6 +16,9 @@ GitHub release. Keep each bullet to one short line.
 - The working line no longer says "waiting for your prompt" while the session works
 - The input field is a box like Claude Code's prompt: several lines, `shift+enter` (or `\` + `enter`, `option+enter`, `ctrl+j`) for a new line
 - The input field takes Claude Code's line keys: `ctrl+a/e`, `ctrl+k`, `ctrl+u`, `alt+b/f`, and `↑↓` between lines
+- The selected sidebar row starts with `›`, and an approval shows as `!`; the sidebar stays down to 100 columns
+- A docked question hides the summary box, and its keys show once, in the footer, with the real number range
+- jazari watch counts your waiting sessions; jazari build counts every worker task, the products' tasks included
 - The dashboard no longer captures the mouse: a drag selects text, and the keyboard does the moving; `/mouse` is gone
 
 ## 1.2.3 - 2026-12-08

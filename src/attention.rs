@@ -46,8 +46,11 @@ impl Mode {
 pub struct Waiting {
     /// The name of each session that waits, with what it waits for: `fix login (question)`.
     pub names: Vec<String>,
-    /// Questions and approvals of jazari's workers.
+    /// Questions and approvals of jazari's workers that no team row names.
     pub build: usize,
+    /// How many of `names` are the waiting tasks of jazari's team rows. They count under jazari
+    /// build in the sidebar.
+    pub teams: usize,
 }
 
 impl Waiting {
@@ -184,8 +187,8 @@ mod tests {
 
     #[test]
     fn the_header_line_names_each_wait() {
-        let w = Waiting { names: vec!["fix login (question)".into()], build: 1 };
+        let w = Waiting { names: vec!["fix login (question)".into()], build: 1, teams: 0 };
         assert_eq!(w.line(), "2 wait for you: fix login (question) · jazari build (1)");
-        assert_eq!(Waiting { names: vec!["a (approval)".into()], build: 0 }.line(), "1 waits for you: a (approval)");
+        assert_eq!(Waiting { names: vec!["a (approval)".into()], build: 0, teams: 0 }.line(), "1 waits for you: a (approval)");
     }
 }

@@ -50,7 +50,12 @@ The dashboard has a sidebar on the left. Its rows, from top to bottom:
 4. One row for each product of jazari's, under jazari build.
 
 The two jazari rows have a `◆` mark, a grey band and their own colour (cyan and magenta). A
-count such as `1!` on a jazari row says how much waits for you there.
+count such as `1!` on a jazari row says how much waits for you there: on jazari watch your own
+sessions, and on jazari build the tasks of jazari's workers, the products' tasks included.
+
+The selected row starts with `›`. The status marks are: a turning `◐` works, `?` asks a question, `!` waits
+for an approval, `○` waits for your next message, `✗` stopped with an error, and `·` ended. So
+every state reads without colour too.
 
 The right pane shows the selected row's conversation. Other windows, such as the usage history
 or disk cleanup, open over it. `esc` goes back to the conversation.
@@ -60,7 +65,7 @@ Keys:
 - `↑↓` on an empty field selects the previous or the next row.
 - `alt+↑↓` does the same in every window.
 - `pgup`/`pgdn` scroll the conversation.
-- `ctrl+b` hides or shows the sidebar. In a window narrower than 120 columns, the sidebar hides
+- `ctrl+b` hides or shows the sidebar. In a window narrower than 100 columns, the sidebar hides
   itself, and the title over the conversation names the selected session.
 
 The line under the input field shows usage. With a session row selected, it starts with that

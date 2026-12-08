@@ -17,7 +17,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 /// The sidebar's width, its border included.
 pub const WIDTH: u16 = 30;
 /// Under this many columns the sidebar hides itself.
-pub const MIN_COLUMNS: u16 = 120;
+pub const MIN_COLUMNS: u16 = 100;
 
 pub const WATCH_COLOR: Color = Color::Cyan;
 pub const BUILD_COLOR: Color = Color::Magenta;
@@ -149,7 +149,7 @@ fn rule(width: usize) -> Line<'static> {
 fn fixed_line(name: &str, color: Color, waiting: usize, selected: bool, width: usize, tick: u64) -> Line<'static> {
     let band = if selected { Style::new().bg(color).fg(Color::Black) } else { Style::new().bg(BAND).fg(color) };
     let count = if waiting > 0 { format!("{waiting}! ") } else { String::new() };
-    let left = format!(" ◆ {name}");
+    let left = format!("{}◆ {name}", if selected { "›" } else { " " });
     let pad = width.saturating_sub(left.chars().count() + count.chars().count());
     let mut spans = vec![Span::styled(left, band.add_modifier(Modifier::BOLD)), Span::styled(" ".repeat(pad), band)];
     if waiting > 0 {
@@ -162,7 +162,14 @@ fn fixed_line(name: &str, color: Color, waiting: usize, selected: bool, width: u
 /// A session row: its status mark, its name, and a `?` that blinks while it waits for the user.
 /// A team row of jazari's is indented under jazari build.
 fn session_line(s: &Session, selected: bool, width: usize, tick: u64) -> Line<'static> {
-    let indent = if Group::of(s) == Group::Jazari { "   " } else { " " };
+    // The selected row starts with `›`, as the selected option of a question does, so it shows
+    // without colour too.
+    let indent = match (Group::of(s) == Group::Jazari, selected) {
+        (true, true) => "  ›",
+        (true, false) => "   ",
+        (false, true) => "›",
+        (false, false) => " ",
+    };
     let (mark, color) = mark(s.status, tick);
     // A session that waits blinks its own mark; a team row shows a `?` for its workers' questions.
     let waits = !s.status.needs_user() && s.team().is_some_and(|t| t.waiting().is_some());
@@ -192,7 +199,7 @@ fn blink(style: Style, tick: u64) -> Style {
 fn mark(status: Status, tick: u64) -> (&'static str, Color) {
     const SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
     match status {
-        Status::Approve => ("●", ATTENTION),
+        Status::Approve => ("!", ATTENTION),
         Status::Question => ("?", ATTENTION),
         Status::Error => ("✗", Color::Red),
         Status::Active => (SPINNER[(tick / 2 % 4) as usize], Color::Green),
@@ -244,7 +251,8 @@ mod tests {
     #[test]
     fn the_sidebar_hides_itself_in_a_narrow_window() {
         assert!(shown(true, 182));
-        assert!(!shown(true, 110));
+        assert!(shown(true, 110), "the 110-column window keeps the sidebar");
+        assert!(!shown(true, 99));
         assert!(!shown(false, 182));
     }
 }

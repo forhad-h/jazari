@@ -245,8 +245,9 @@ impl App {
             .filter_map(|t| t.waiting().map(|w| format!("{} #{} ({})", t.product, w.id, if w.note.starts_with("waits for your approval") { "approval" } else { "question" })))
             .collect();
         let build = self.build_watch.as_ref().map_or(0, |w| w.waiting).saturating_sub(teams.len());
+        let count = teams.len();
         let names = names.into_iter().chain(teams).collect();
-        crate::attention::Waiting { names, build }
+        crate::attention::Waiting { names, build, teams: count }
     }
 }
 

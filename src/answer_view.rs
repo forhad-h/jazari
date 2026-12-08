@@ -82,6 +82,12 @@ pub fn task_action(task: i64, answer: Answer) -> Option<Action> {
     }
 }
 
+/// The number keys of `n` choices, as the footer names them: `1`, `1-2` … `1-9`.
+fn numbers(n: usize) -> &'static str {
+    const KEYS: [&str; 9] = ["1", "1-2", "1-3", "1-4", "1-5", "1-6", "1-7", "1-8", "1-9"];
+    KEYS[n.clamp(1, 9) - 1]
+}
+
 /// What the docked box shows, in the order it stacks: fixed lines, detail lines that give way to
 /// the rows below them, then the rows (the options).
 struct Docked {
@@ -366,7 +372,8 @@ impl AnswerView {
 
     /// The footer's key hints.
     pub fn keys(&self) -> Vec<(&'static str, String)> {
-        let leave = ("q/esc", "leave it to the terminal".to_string());
+        // A worker's task waits in jazari's store; a session's prompt also waits in its terminal.
+        let leave = ("q/esc", if self.task.is_some() { "answer later" } else { "answer in the terminal" }.to_string());
         if self.typing.is_some() {
             return if self.req.is_plan() {
                 vec![("enter", "send the note and keep planning".into()), ("esc", "back".into())]
@@ -385,14 +392,14 @@ impl AnswerView {
         if !self.is_question() {
             let mut keys = Vec::new();
             if self.can_allow {
-                keys.push(("y", "allow".to_string()));
+                keys.push(("y", if self.task.is_some() { "approve" } else { "allow" }.to_string()));
                 if self.req.rule.is_some() {
                     keys.push(("A", "always allow".into()));
                 }
             }
             keys.push(("n", "deny".into()));
             if self.can_allow {
-                keys.push(("1-3", "choose".into()));
+                keys.push((numbers(self.permission_choices().len()), "choose".into()));
             }
             keys.push(leave);
             return keys;
@@ -411,10 +418,10 @@ impl AnswerView {
         keys.push(("↑↓", "move".to_string()));
         if self.can_allow && q.multi {
             let enter = if on_option { "mark" } else if several { "next" } else { "send the marked" };
-            keys.extend([("enter", enter.to_string()), ("space/1-9", "mark".into())]);
+            keys.extend([("enter", enter.to_string()), ("space", "mark".into()), (numbers(q.options.len()), "mark".into())]);
         } else if self.can_allow {
             keys.push(("enter", if on_option { "choose" } else { "type an answer" }.to_string()));
-            keys.push((if q.options.len() > 1 { "1-9" } else { "1" }, "choose".into()));
+            keys.push((numbers(q.options.len()), "choose".into()));
             keys.push(("e", "type an answer".into()));
         }
         if several {
@@ -582,8 +589,8 @@ impl AnswerView {
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(Style::new().fg(Color::Yellow))
-            .title(self.docked_title())
-            .title_bottom(crate::ui::window_keys(&ranked(self.keys()), area.width));
+            .title(self.docked_title());
+        // The footer under the box lists its keys, so its border doesn't repeat them.
         let inner = block.inner(area).inner(Margin { horizontal: 1, vertical: 0 });
         f.render_widget(block, area);
         if inner.width == 0 || inner.height == 0 {
@@ -1264,9 +1271,9 @@ mod tests {
             assert_eq!(v.on_key(k), Key::Stay, "{k:?}");
         }
         assert!(v.reviewing() && v.chosen.is_empty() && !v.typing());
-        assert_eq!(v.keys(), vec![("←", "back to the questions".to_string()), ("q/esc", "leave it to the terminal".to_string())]);
+        assert_eq!(v.keys(), vec![("←", "back to the questions".to_string()), ("q/esc", "answer in the terminal".to_string())]);
         v.on_key(KeyCode::Left);
-        assert_eq!(v.keys(), vec![("↑↓", "move".to_string()), ("←→", "questions".to_string()), ("q/esc", "leave it to the terminal".to_string())]);
+        assert_eq!(v.keys(), vec![("↑↓", "move".to_string()), ("←→", "questions".to_string()), ("q/esc", "answer in the terminal".to_string())]);
         assert_eq!(v.on_key(KeyCode::Esc), Key::Close);
     }
 
@@ -1282,10 +1289,10 @@ mod tests {
         for (w, h) in [(182, 37), (110, 33)] {
             let prompt = AnswerView::open("s1", "app".into(), req(vec![], Some("Bash(mkdir:*)")), 1, true);
             let rows = draw_rows(&prompt, w, h);
-            assert!(border(&rows, "y allow") && border(&rows, "A always allow") && border(&rows, "q/esc leave it to the terminal"), "{w}x{h}\n{}", rows.join("\n"));
+            assert!(border(&rows, "y allow") && border(&rows, "A always allow") && border(&rows, "q/esc answer in the terminal"), "{w}x{h}\n{}", rows.join("\n"));
             let questions = open(vec![q("Which fruit?", &["Apple", "Pear"], false), q("Size?", &["Small", "Big"], false)]);
             let rows = draw_rows(&questions, w, h);
-            assert!(border(&rows, "↑↓ move") && border(&rows, "q/esc leave it to the terminal"), "{w}x{h}\n{}", rows.join("\n"));
+            assert!(border(&rows, "↑↓ move") && border(&rows, "q/esc answer in the terminal"), "{w}x{h}\n{}", rows.join("\n"));
         }
     }
 
@@ -1321,7 +1328,7 @@ mod tests {
         for (w, h) in [(140, 12), (90, 10)] {
             let rows = docked_rows(&v, w, h);
             let all = rows.join("\n");
-            for part in ["fix login asks · 1 of 2", "Fruit", "Size", "Submit", "Which fruit?", "› 1. Apple (Recommended)", "2. Pear", "3. Plum", "4. Type something.", "Crisp and sweet", "↑↓ move"] {
+            for part in ["fix login asks · 1 of 2", "Fruit", "Size", "Submit", "Which fruit?", "› 1. Apple (Recommended)", "2. Pear", "3. Plum", "4. Type something.", "Crisp and sweet"] {
                 assert!(all.contains(part), "{part} at {w}x{h}\n{all}");
             }
             let tabs = rows.iter().position(|r| r.contains("Fruit") && r.contains("Size")).expect("one tab line");
@@ -1421,7 +1428,7 @@ mod tests {
         let v = AnswerView::open("s1", "fix login".into(), r, 1, true);
         for (w, h) in [(140, 12), (90, 10)] {
             let all = docked_rows(&v, w, h).join("\n");
-            for part in ["fix login asks to use Bash", "Bash: cargo test --all", "1. Allow", "2. Always allow  Bash(cargo test:*)", "3. Deny", "y allow"] {
+            for part in ["fix login asks to use Bash", "Bash: cargo test --all", "1. Allow", "2. Always allow  Bash(cargo test:*)", "3. Deny"] {
                 assert!(all.contains(part), "{part} at {w}x{h}\n{all}");
             }
             assert!(all.contains("second line"), "the command shows when there is room");
