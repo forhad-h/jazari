@@ -1602,7 +1602,9 @@ fn run_task(d: &Deps, task: &Task, now: f64, estimate: Option<u64>, on: Option<&
     let notes = notes_for_run(d.store, task.id)?;
     ledger::used(d.store, task.id, now)?;
     // The one retry after a run that reached its turn limit gets more turns.
-    let usual = d.profile.max_turns;
+    // A fix of docs or notes only gets half the turns.
+    let docs = task.brief.lines().any(|l| l.trim() == model_choice::DOCS_FIX);
+    let usual = if docs { (d.profile.max_turns / 2).max(10) } else { d.profile.max_turns };
     let more = d.store.get(&more_turns_key(task.id))?.as_deref() == Some(MORE_DUE);
     let max_turns = if more { limits::retry_turns(usual) } else { usual };
     (d.audit)("task.start", json!({ "task": task.id, "product": task.product, "role": task.role, "kind": task.kind, "title": task.title, "branch": branch, "estimate": estimate, "max_turns": max_turns }));
@@ -2161,7 +2163,7 @@ fn safe_prefix(d: &Deps, repo: &Path, since: &str, fetched: &str) -> (Vec<String
 fn fix(d: &Deps, task: &Task, branch: &str, title: &str, findings: &str) -> anyhow::Result<i64> {
     let owner = owner(task);
     let round = task.round + 1;
-    let brief = format!("{findings}\n\nThe original spec:\n{}", task.spec);
+    let brief = fix_brief(findings, &task.spec);
     let id = d.store.add_task(
         &NewTask {
             product: &task.product,
@@ -2191,6 +2193,33 @@ fn fix(d: &Deps, task: &Task, branch: &str, title: &str, findings: &str) -> anyh
         say(d, &card); // push: a task keeps failing, and the team needs the founder's guidance
     }
     Ok(id)
+}
+
+/// Whether the findings of a fix name only docs or notes: every file they name is Markdown.
+fn docs_fix(findings: &str) -> bool {
+    super::git::docs_only(&model_choice::named_paths(findings))
+}
+
+/// The findings in a fix task's brief, without the original spec. Older fix briefs put the
+/// findings first and then "The original spec:".
+fn fix_findings(brief: &str) -> String {
+    match brief.strip_prefix("# What to fix\n\n") {
+        Some(rest) => rest.split("\n\nFix only these points").next().unwrap_or("").to_string(),
+        None => brief.split("\n\nThe original spec:").next().unwrap_or("").to_string(),
+    }
+}
+
+/// The brief of a fix task. The findings are the task. The original spec follows only as
+/// reference, because its work is already on the branch, and a run that redoes it runs out of
+/// turns. A fix of docs or notes only says so ([`model_choice::DOCS_FIX`]), so it runs on a
+/// smaller model with fewer turns.
+fn fix_brief(findings: &str, spec: &str) -> String {
+    let scope = if docs_fix(findings) { format!("\n\n{}", model_choice::DOCS_FIX) } else { String::new() };
+    format!(
+        "# What to fix\n\n{}\n\nFix only these points, then end with the structured result.{scope}\n\n# Reference only, do not redo\n\nThe original spec, for context. Its work is already on the branch.\n\n{}",
+        findings.trim(),
+        spec.trim()
+    )
 }
 
 /// Queues the next stage of a branch (an evaluation or a review) for the commit `head`.
@@ -2229,7 +2258,7 @@ fn learn_from_rework(d: &Deps, task: &Task, branch: &str) {
         .unwrap_or_default()
         .into_iter()
         .filter(|t| t.branch.as_deref() == Some(branch) && t.title.starts_with("Fix: "))
-        .map(|t| (t.id, t.brief.split("\n\nThe original spec:").next().unwrap_or("").to_string()))
+        .map(|t| (t.id, fix_findings(&t.brief)))
         .collect::<std::collections::BTreeMap<_, _>>()
         .into_values()
         .collect();
@@ -3856,6 +3885,21 @@ mod tests {
     }
 
     #[test]
+    fn a_fix_of_docs_only_runs_on_a_smaller_model_with_half_the_turns() {
+        let brief = fix_brief("The evaluator asked for changes:\nREADME.md does not name the new flag, and docs/usage.md has a broken link.", "Add the --fast flag.");
+        assert!(brief.contains(model_choice::DOCS_FIX), "{brief}");
+        assert_eq!(fix_findings(&brief), "The evaluator asked for changes:\nREADME.md does not name the new flag, and docs/usage.md has a broken link.");
+        assert!(!fix_brief("src/main.rs and README.md are wrong", "x").contains(model_choice::DOCS_FIX), "code too");
+        let w = World::new(vec![done(json!({}))]);
+        let id = w.store.add_task(&NewTask { product: "shop", role: "platform-engineer", title: "Fix: Login", brief: &brief, kind: "work", round: 3, branch: Some("jazari/task-9"), ..Default::default() }, 0.0).unwrap();
+        let t = w.store.task(id).unwrap().unwrap();
+        let c = model_choice::choose(&model_choice::Signals::of(&t, None), 0, model_choice::failures(&w.store, &t), model_choice::plan_models(limits::Plan::Max20), true);
+        assert_eq!((c.label().as_str(), c.reason.as_str()), ("Sonnet · medium", "a fix of docs or notes only"), "fix round 3 does not climb to Opus max");
+        w.tick();
+        assert_eq!(turns_and_prompts(&w)[0].0, "15", "half of the usual 30 turns");
+    }
+
+    #[test]
     fn failing_checks_and_secrets_go_back_to_the_builder_without_spending_an_evaluation() {
         let w = World::new(vec![done(json!({})), done(json!({}))]);
         w.runner.checks.borrow_mut().push((1, "FAILED test_login - assert 401 == 200".into()));
@@ -3863,7 +3907,9 @@ mod tests {
         w.tick();
         let fix = w.next();
         assert_eq!((fix.title.as_str(), fix.round, fix.kind.as_str(), fix.branch.as_deref()), ("Fix: Build login", 1, "work", Some("jazari/task-1")));
-        assert!(fix.brief.contains("assert 401 == 200") && fix.brief.contains("The original spec:\nAccept: 5 tries a minute."));
+        assert!(fix.brief.starts_with("# What to fix\n\n") && fix.brief.contains("assert 401 == 200"), "{}", fix.brief);
+        assert!(fix.brief.contains("# Reference only, do not redo\n\nThe original spec, for context. Its work is already on the branch.\n\nAccept: 5 tries a minute."), "{}", fix.brief);
+        assert!(!fix.brief.contains(model_choice::DOCS_FIX), "a fix of code is not a docs fix");
         w.repo.secrets.borrow_mut().push("config.py".into());
         w.tick();
         let fix2 = w.next();
@@ -4246,7 +4292,7 @@ mod tests {
         w.now.set(w.now.get() + ci::TIMEOUT_SECS);
         w.tick();
         let fix = task_titled(&w, "Fix: Build login");
-        assert!(fix.brief.starts_with("CI timed out") && fix.brief.contains("within 45 minutes. Still not finished: CI."), "{}", fix.brief);
+        assert!(fix_findings(&fix.brief).starts_with("CI timed out") && fix.brief.contains("within 45 minutes. Still not finished: CI."), "{}", fix.brief);
         assert!(ci_waits(&w.store).is_empty());
     }
 

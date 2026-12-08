@@ -171,7 +171,7 @@ pub struct Diff {
 }
 
 /// The file paths that a brief names: words with a `/`, or with a file extension.
-fn named_paths(text: &str) -> Vec<String> {
+pub(crate) fn named_paths(text: &str) -> Vec<String> {
     let mut out: Vec<String> = text
         .split_whitespace()
         .filter(|w| !w.contains("://"))
@@ -213,7 +213,13 @@ pub struct Signals {
     pub security_role: bool,
     pub risk: Option<Risk>,
     pub size: Size,
+    /// A fix that changes only docs or notes ([`DOCS_FIX`] in its brief): it starts on Sonnet and
+    /// its fix rounds don't move it up.
+    pub docs_fix: bool,
 }
+
+/// The line in a fix task's brief that says the fix changes only docs or notes.
+pub const DOCS_FIX: &str = "Scope: docs and notes only.";
 
 impl Signals {
     pub fn of(task: &Task, diff: Option<&Diff>) -> Signals {
@@ -221,7 +227,8 @@ impl Signals {
         let kind = if task.kind == "work" && task.round > 0 { "fix".to_string() } else { task.kind.clone() };
         let text = format!("{}\n{}\n{}", task.title, task.brief, task.spec);
         let paths = diff.map(|d| d.files.clone()).unwrap_or_default();
-        Signals { kind, tier: persona.tier, security_role: persona.rubric == "security", risk: risk_of(&text, &paths), size: size_of(diff, &text) }
+        let docs_fix = kind == "fix" && task.brief.lines().any(|l| l.trim() == DOCS_FIX);
+        Signals { kind, tier: persona.tier, security_role: persona.rubric == "security", risk: risk_of(&text, &paths), size: size_of(diff, &text), docs_fix }
     }
 
     pub fn risky(&self) -> bool {
@@ -240,6 +247,9 @@ impl Signals {
 
     /// The rung the score gives, before learning and failures.
     pub fn start(&self) -> usize {
+        if self.docs_fix {
+            return 1;
+        }
         let large = self.size == Size::Large;
         if self.judge() {
             let strong = self.kind == "security" || self.risky() || large;
@@ -261,6 +271,9 @@ impl Signals {
 
     /// Why the score gives its start rung, in a few words.
     fn reason(&self) -> String {
+        if self.docs_fix {
+            return "a fix of docs or notes only".into();
+        }
         if let Some(r) = self.risk {
             return r.reason().into();
         }
@@ -335,6 +348,8 @@ fn rung_of(model: &'static str, effort: &'static str) -> Rung {
 /// the effort flag.
 pub fn choose(s: &Signals, step: i64, failures: i64, allowed: &[&'static str], effort_ok: bool) -> Choice {
     let start = s.start();
+    // A docs fix needs no stronger model, however many rounds it takes.
+    let (step, failures) = if s.docs_fix { (0, 0) } else { (step, failures) };
     let planned = (start as i64 + step).clamp(s.floor() as i64, TOP_PLANNED as i64) as usize;
     let rung = (planned + failures.max(0) as usize).min(LADDER.len() - 1);
     let (r, missing) = fit(rung, allowed);
@@ -578,7 +593,7 @@ mod tests {
     use super::*;
 
     fn sig(kind: &str, risk: Option<Risk>, size: Size) -> Signals {
-        Signals { kind: kind.into(), tier: Tier::Build, security_role: false, risk, size }
+        Signals { kind: kind.into(), tier: Tier::Build, security_role: false, risk, size, docs_fix: false }
     }
 
     #[test]
