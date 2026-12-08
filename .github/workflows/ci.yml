@@ -1,17 +1,64 @@
 name: CI
 
+# How much each event runs, so that a release waits as little as possible:
+# - a feature PR: the full test matrix on Linux, macOS and Windows;
+# - a PR that only bumps the version (Cargo.toml, Cargo.lock, CHANGELOG.md): Linux only;
+# - the release PR from develop into main: no tests, because develop already passed them;
+# - a push to main: the full matrix and the release build, before the tag;
+# - a push to a jazari/** task branch: the full matrix, which jazari reads before it merges.
+# A push to develop runs nothing, because its PR already ran the same code.
+
 on:
   push:
-    # jazari/** : task branches that jazari pushes to run CI before it merges them.
-    branches: [main, develop, 'jazari/**']
+    branches: [main, 'jazari/**']
   pull_request:
 
+# A new push to the same PR or branch cancels the older run.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  scope:
+    runs-on: ubuntu-latest
+    outputs:
+      os: ${{ steps.pick.outputs.os }}
+    steps:
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          HEAD: ${{ github.head_ref }}
+          BASE: ${{ github.base_ref }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          full='["ubuntu-latest","macos-latest","windows-latest"]'
+          if [ "$EVENT" != "pull_request" ]; then
+            echo "os=$full" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$HEAD" = "develop" ] && [ "$BASE" = "main" ]; then
+            echo "The release PR: develop already passed the tests."
+            echo "os=[]" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          files=$(gh api "repos/$REPO/pulls/$PR/files" --paginate --jq '.[].filename')
+          other=$(printf '%s\n' "$files" | grep -v -x -e Cargo.toml -e Cargo.lock -e CHANGELOG.md || true)
+          if [ -n "$files" ] && [ -z "$other" ]; then
+            echo "Only the version changes: Linux only."
+            echo 'os=["ubuntu-latest"]' >> "$GITHUB_OUTPUT"
+          else
+            echo "os=$full" >> "$GITHUB_OUTPUT"
+          fi
+
   test:
+    needs: scope
+    if: needs.scope.outputs.os != '[]'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(needs.scope.outputs.os) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -25,4 +72,8 @@ jobs:
       - name: Quality gate (build, test, clippy, doc links)
         run: bash team/checks.sh
         shell: bash
-      - run: cargo build --release --locked
+      # The release build runs once, on main before the tag. dist builds the binaries again
+      # from the tag, so a PR does not need it.
+      - name: Release build
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: cargo build --release --locked
