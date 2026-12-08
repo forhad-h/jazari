@@ -1725,7 +1725,7 @@ mod tests {
             assert!(at("failed 3 times") < at("Why: Each run ran out of turns") && at("Why: Each run ran out of turns") < at("1. Smaller steps (Recommended)"), "{}", rows.join("\n"));
             assert!(at("The team does one small step now") == at("1. Smaller steps") || at("The team does one small step now") == at("1. Smaller steps") + 1);
             at("4. Type something");
-            at("q/esc close");
+            assert!(v.keys().contains(&("q/esc", "answer later".to_string())));
         }
     }
 
@@ -1754,7 +1754,8 @@ mod tests {
             v.follow.set(false);
             v.top.set(0);
             let first = docked_rows(&v, w, h).join("\n");
-            assert!(first.contains("Production list: Which list of production hosts") && first.contains("pgup/pgdn scroll"), "{first}");
+            assert!(first.contains("Production list: Which list of production hosts"), "{first}");
+            assert!(v.keys().iter().any(|(k, _)| *k == "pgup/pgdn"), "the footer names the scroll keys");
             // Every part can be reached, and nothing shows cut.
             let mut seen = first.clone();
             for _ in 0..12 {
