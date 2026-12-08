@@ -3,6 +3,17 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- The team decides routine build questions itself and records each decision as an ADR; only hard lines reach you
+- The routine check judges what the chosen option does, not the words of the question
+- The first time a task fails 3 times, the team takes smaller steps by itself; you are asked only if that fails too
+- A run that runs out of turns moves the next run down a model step and gives it one step to do
+- A fix task's brief starts with what to fix; the original spec is reference only
+- A fix of docs only runs on Sonnet with half the turns
+- A task that waits for jazari tasks waits in the queue behind them
+- A worker can ask several questions at once; one answer covers them all
+
 ## 1.2.4 - 2026-12-08
 
 - The questions and approvals of jazari's workers dock over the input field: numbers pick, "Type something" answers
