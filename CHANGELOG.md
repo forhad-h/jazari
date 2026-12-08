@@ -5,6 +5,12 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- `tab` on an empty field goes to the next question or approval that waits for you, oldest first
+- jazari watch shows an inbox of everything that waits for you, with jazari's chat under it
+- On jazari watch, `↑↓` select an inbox item, and `enter` goes to it; the sidebar count is the total
+- `shift+tab` switches the Build view's pane and a team's Roles box, which `tab` did before
+- A session can send your short answer (yes, no, an option's number or label) with `--question <id>` of jazari's question
+- A short answer goes only to the task's current question, and only when that question offered it
 - jazari's chat engine decides routine build questions as the product's role and records an ADR; only hard lines reach you
 - A session message about a build question names the chat question's id, for `--question`
 - When the chat engine can't decide, the fixed rule decides routine questions, so an outage adds no stop
