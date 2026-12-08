@@ -44,7 +44,6 @@ fn log(ev: Value) {
 /// The longest message a session is handed, in characters.
 const MAX_MESSAGE_CHARS: usize = 2000;
 /// The longest message a hook takes from a holder: the text plus the paths of its images.
-#[cfg(unix)]
 const MAX_DELIVERED_CHARS: usize = MAX_MESSAGE_CHARS + 1500;
 /// Messages a session can have waiting before more are refused.
 const MAX_WAITING: usize = 20;
