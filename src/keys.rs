@@ -97,11 +97,11 @@ pub fn session() -> Vec<Key> {
     keys
 }
 
-/// Session details (→ on a session). `roles` is what `J/K` scroll; `team_run` adds `tab`.
+/// Session details (→ on a session). `roles` is what `J/K` scroll; `team_run` adds `shift+tab`.
 pub fn history(roles: bool, team_run: bool, roles_focus: bool, filter: &str) -> Vec<Key> {
     let mut keys = vec![Key::new("↑↓", "scroll", 0), Key::new("J/K", if roles { "scroll roles" } else { "scroll details" }, 1)];
     if team_run {
-        keys.push(Key::new("tab", if roles_focus { "J/K to details" } else { "J/K to roles" }, 2));
+        keys.push(Key::new("shift+tab", if roles_focus { "J/K to details" } else { "J/K to roles" }, 2));
     }
     keys.extend([
         Key::new("f", format!("filter: {filter}"), 3),

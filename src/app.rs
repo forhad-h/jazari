@@ -2024,8 +2024,6 @@ impl App {
         if self.view == View::Build
             && let Some(build) = self.build.as_mut()
         {
-            // tab goes to the next item that waits, so shift+tab switches the pane.
-            let key = if key.code == KeyCode::BackTab { KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE) } else { key };
             if !build.on_key(key) {
                 if self.row != crate::sidebar::Row::Build {
                     self.build = None;
