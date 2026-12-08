@@ -1415,6 +1415,21 @@ joins the question:
 Telegram then gets the question again, with the cause and the recommended answer. The buttons of
 the older card for the same question then do nothing. The reply to a tap says that a newer card waits.
 
+**A long question that was cut short.** jazari stores a worker's question with at most 400
+characters. It stores each option with at most 80 characters for its name and 160 for what it does. A
+longer text ends with "…" in the store. The worker often wrote the full text in its questions file,
+`team/FOUNDER-QUESTIONS.md` or the file that the question names. So jazari reads that file from the
+task's branch, or else from the base branch. It reads the file with `git show`, so it checks out
+nothing and writes nothing in the repo. jazari looks for the start of the question's
+text in the file. If it does not find it, it uses the `Qn` that the question names. Then:
+- The supervisor stores the full question and the full options, and Telegram gets the full question
+  again. The buttons of the older card then do nothing. The supervisor does this one time for each stored question.
+- The dashboard shows the full text at once, even before the supervisor stores it.
+- Each option keeps its place, so option 2 is the same option in every place.
+
+A question box can be taller than its room. Then `pgup` and `pgdn` move its text, and `↑↓`
+follow the highlighted option. So the box never cuts a long question.
+
 The request `hide jazari` on jazari watch hides the team rows, and `show jazari` shows them again.
 While they are hidden, the `jazari` header stays in the list with its counts. `↑↓` then moves only through your own sessions.
 

@@ -26,6 +26,8 @@ GitHub release. Keep each bullet to one short line.
 - Questions in a repo file (Q1, Q2 …) get one tab each in the question box; the answers go as one
 - When jazari finds why a task is stuck, its proposed answer becomes the recommended option, in the dashboard and in Telegram
 - Telegram question cards mark the recommended option and say that a plain reply is your own answer
+- A question that was cut short in the store shows in full, from the questions file on the task's branch
+- A question box that is taller than its room scrolls with `pgup`/`pgdn`
 
 ## 1.2.3 - 2026-12-08
 
