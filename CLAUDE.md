@@ -12,8 +12,11 @@ JAZARI_HOME=/tmp/jazari-dev cargo run         # dashboard against a scratch data
 JAZARI_HOME=/tmp/jazari-dev cargo run -- <subcommand>
 ```
 
-CI runs `cargo test --locked` and `cargo build --release --locked` on Linux, macOS and Windows:
-commit `Cargo.lock`, and give every `cfg`-gated platform path a fallback.
+CI runs `team/checks.sh` (build, test, clippy, doc links) with `--locked` on Linux, macOS and
+Windows: commit `Cargo.lock`, and give every `cfg`-gated platform path a fallback. A PR that only
+bumps the version runs on Linux only, the PR from `develop` to `main` runs no tests, and a push to
+`develop` runs nothing. A push to `main` runs everything plus `cargo build --release --locked`.
+The comment at the top of `.github/workflows/ci.yml` lists each case.
 
 ## Rules
 
