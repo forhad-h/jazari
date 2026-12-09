@@ -3,7 +3,7 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## Unreleased
+## 1.2.7 - 2026-12-09
 
 - Workers reach every host by default; the proxy blocks only payment, mail, deploy and upload hosts
 - `jazari.egress` set to `allowlist` brings back the strict allow list of hosts
