@@ -1463,7 +1463,7 @@ fn set_ci(store: &store::Store, product: &str, on: bool) -> anyhow::Result<Strin
 fn queue_task(store: &store::Store, product: &str, title: &str, role: &str, priority: i64, brief: &str) -> anyhow::Result<i64> {
     anyhow::ensure!(!title.trim().is_empty(), "say what the task is");
     ensure_product(store, product)?;
-    let role = personas::resolve(role);
+    let role = personas::specialise(role, &format!("{title}\n{brief}"), None);
     store.add_task(&store::NewTask { product, role: &role, title: title.trim(), brief, priority, ..Default::default() }, crate::now())
 }
 

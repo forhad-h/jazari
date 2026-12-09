@@ -1,5 +1,6 @@
 //! The conversation with jazari: every request that the founder typed into the input field and
-//! jazari's reply, oldest first. It stays in memory until the dashboard quits. The request
+//! jazari's reply, oldest first. The dashboard saves it in `crate::chats`, so that `/clear`
+//! keeps it and `/resume` loads it back. The request
 //! "show the chat" opens it over the window, with every key of that window at the top; the input
 //! field stays at the bottom, so it is the one place where text goes.
 
@@ -12,7 +13,7 @@ use std::time::Instant;
 const HISTORY: usize = 6;
 
 /// One request in the conversation, and jazari's reply once it is in.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Turn {
     pub question: String,
     pub answer: Option<String>,
@@ -29,6 +30,9 @@ pub struct HelpView {
     pub scroll: Option<u16>,
     /// The last row that scrolling can bring to the top, set when the transcript is drawn.
     pub last_row: Cell<u16>,
+    /// The file name of this conversation in `crate::chats`, and when it started. None until
+    /// its first turn.
+    pub id: Option<(String, f64)>,
 }
 
 impl HelpView {

@@ -44,9 +44,11 @@ impl App {
         match cmd.run {
             Run::Quit => return Some(self.quit_action()),
             Run::Clear => {
-                self.help = crate::help_view::HelpView::default();
-                self.info = Some("new conversation ".into());
+                self.keep_chat();
+                self.start_chat(crate::help_view::HelpView::default());
+                self.info = Some("new conversation; /resume brings back the old one ".into());
             }
+            Run::Resume => self.resume(cmd.name, &rest),
             Run::Card(card) => self.show_card(card),
             Run::Build => self.send_request(text),
             Run::Supervisor => match rest.as_str() {
@@ -113,14 +115,97 @@ impl App {
                 self.session_scroll = None;
             }
             Card::System => {
-                let d = crate::cards::Dashboard { alerts_on: self.alerts_on, attention: self.attention };
-                let card = crate::cards::system(self.system.as_ref(), self.rate_limits(), &d);
-                self.chat_card(&card);
+                self.help.asked("/system");
+                self.help.replied(&self.system_text());
+                self.help.scroll = None;
+                self.back_to_row();
             }
             Card::Sessions => {
                 let card = crate::cards::sessions(&self.listed(), self.compact_window, now);
                 self.chat_card(&card);
             }
+        }
+    }
+
+    /// The `/system` card's text with the time of its reading.
+    fn system_text(&self) -> String {
+        let d = crate::cards::Dashboard { alerts_on: self.alerts_on, attention: self.attention };
+        let card = crate::cards::system(self.system.as_ref(), self.rate_limits(), &d);
+        let time = chrono::Local::now().format("%H:%M:%S");
+        format!("{}\nAs of {time}. It updates while it is the newest message.", card.text())
+    }
+
+    /// Updates the newest `/system` card after a new reading of the machine, while it is still
+    /// the last message of jazari's chat. An older card stays as it was, as a snapshot.
+    pub(crate) fn refresh_live_system(&mut self) {
+        if !self.help.turns.last().is_some_and(|t| t.question == "/system" && t.answer.is_some()) {
+            return;
+        }
+        let text = self.system_text();
+        if let Some(t) = self.help.turns.last_mut() {
+            t.answer = Some(text);
+        }
+    }
+
+    /// Saves jazari's conversation when it has changed since it was saved last. The listing of
+    /// `/resume` is not saved: it only helps to pick a conversation.
+    pub(crate) fn keep_chat(&mut self) {
+        let Some(dir) = self.chats.clone() else { return };
+        let turns: Vec<crate::help_view::Turn> = self.help.turns.iter().filter(|t| !is_resume(&t.question)).cloned().collect();
+        let mark = (turns.len(), turns.last().is_some_and(|t| t.answer.is_some()));
+        if turns.is_empty() || mark == self.chat_saved {
+            return;
+        }
+        let now = crate::now();
+        let (id, started) = self.help.id.get_or_insert_with(|| (crate::chats::new_id(now), now)).clone();
+        match crate::chats::save(&dir, &id, started, &turns) {
+            Ok(()) => self.chat_saved = mark,
+            Err(e) => self.error = Some(format!("couldn't save the conversation: {e:#} ")),
+        }
+    }
+
+    /// Shows `help` as jazari's conversation. The rows' exchanges point into the old
+    /// conversation's turns, so they go.
+    fn start_chat(&mut self, help: crate::help_view::HelpView) {
+        let open = self.help.open;
+        self.help = help;
+        self.help.open = open;
+        self.chat_saved = (self.help.turns.len(), self.help.turns.last().is_some_and(|t| t.answer.is_some()));
+        self.session_turns.clear();
+    }
+
+    /// `/resume`: lists the earlier conversations, and `/resume 2` loads the second one back.
+    /// `name` is the command's name on this row: `resume`, or `chats` on jazari build.
+    fn resume(&mut self, name: &str, rest: &str) {
+        let Some(dir) = self.chats.clone() else { return };
+        self.keep_chat();
+        let current = self.help.id.as_ref().map(|(id, _)| id.clone());
+        let list = crate::chats::list(&dir, current.as_deref());
+        if rest.is_empty() {
+            let text = if list.is_empty() {
+                "No earlier conversations yet. /clear starts a new one and keeps this one.".to_string()
+            } else {
+                let mut lines = vec!["Earlier conversations, newest first:".to_string()];
+                lines.extend(list.iter().enumerate().map(|(i, c)| format!("{:>2}  {}  {}  ({} turns)", i + 1, when(c.started), crate::hook::truncate(&c.first, 60), c.turns)));
+                lines.push(format!("Type /{name} 1 to load the first one{}.", if current.is_some() { ". This conversation stays saved" } else { "" }));
+                lines.join("\n")
+            };
+            self.help.asked(&format!("/{name}"));
+            self.help.replied(&text);
+            self.back_to_row();
+            return;
+        }
+        let Some(pick) = rest.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| list.get(i)) else {
+            self.info = Some(format!("type /{name} and a number from 1 to {} ", list.len().max(1)));
+            return;
+        };
+        match crate::chats::load(&dir, &pick.id) {
+            Ok((started, turns)) => {
+                self.start_chat(crate::help_view::HelpView { turns, id: Some((pick.id.clone(), started)), ..Default::default() });
+                self.info = Some(format!("loaded the conversation of {} ", when(started)));
+                self.back_to_row();
+            }
+            Err(e) => self.error = Some(format!("couldn't load that conversation: {e:#} ")),
         }
     }
 
@@ -131,6 +216,16 @@ impl App {
         self.help.scroll = None;
         self.back_to_row();
     }
+}
+
+/// Whether a turn is the listing of `/resume` (or `/chats` on jazari build).
+fn is_resume(question: &str) -> bool {
+    ["/resume", "/chats"].iter().any(|c| question == *c || question.strip_prefix(c).is_some_and(|r| r.starts_with(' ')))
+}
+
+/// A time as `8 Dec 18:30`, in local time.
+fn when(ts: f64) -> String {
+    chrono::DateTime::from_timestamp(ts as i64, 0).map(|t| t.with_timezone(&chrono::Local).format("%-d %b %H:%M").to_string()).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -172,11 +267,59 @@ mod tests {
     }
 
     #[test]
+    fn the_newest_system_card_updates_and_an_older_one_stays_a_snapshot() {
+        let mut app = app_with_session();
+        app.run_slash("/system");
+        assert!(app.help.last().unwrap().answer.as_deref().unwrap().contains("no reading yet"));
+        app.system = Some(crate::system::Snapshot { mem_total: 16 << 30, mem_available: 4 << 30, ..Default::default() });
+        app.refresh_live_system();
+        let live = app.help.last().unwrap().answer.clone().unwrap();
+        assert!(live.contains("Memory") && live.contains("As of "), "{live}");
+        app.run_slash("/sessions");
+        app.refresh_live_system();
+        assert_eq!(app.help.turns[0].answer.as_deref(), Some(live.as_str()), "a card that is not the newest message stays as it was");
+    }
+
+    #[test]
     fn clear_starts_a_new_chat() {
         let mut app = app_with_session();
         app.run_slash("/system");
         assert!(app.help.last().is_some());
         app.run_slash("/clear");
         assert!(app.help.last().is_none());
+    }
+
+    #[test]
+    fn clear_keeps_the_old_conversation_and_resume_loads_it_back() {
+        let mut app = app_with_session();
+        let dir = std::env::temp_dir().join(format!("jazari-resume-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        app.chats = Some(dir.clone());
+        app.help.asked("how do I quit?");
+        app.help.replied("Type /quit.");
+        app.run_slash("/clear");
+        assert!(app.help.turns.is_empty());
+        app.run_slash("/resume");
+        let listing = app.help.last().unwrap().answer.clone().unwrap();
+        assert!(listing.contains(" 1  ") && listing.contains("how do I quit?  (1 turns)"), "{listing}");
+        app.keep_chat();
+        assert_eq!(crate::chats::list(&dir, None).len(), 1, "the listing alone is not a conversation to keep");
+        app.run_slash("/resume 1");
+        assert_eq!(app.help.turns.len(), 1, "the loaded conversation, without the listing");
+        assert_eq!(app.help.exchanges()[0].answer, "Type /quit.", "the chat engine's history follows the loaded conversation");
+        app.help.asked("and pause?");
+        app.help.replied("Type /pause.");
+        app.keep_chat();
+        let saved = crate::chats::list(&dir, None);
+        assert_eq!((saved.len(), saved[0].turns), (1, 2), "the loaded conversation goes on in the same file");
+        app.run_slash("/resume 9");
+        assert!(app.info.as_deref().unwrap_or("").contains("a number from 1 to"));
+        app.move_row(2);
+        assert_eq!(app.slash_kind(), Kind::Build);
+        app.run_slash("/clear");
+        app.run_slash("/chats");
+        let listing = app.help.last().unwrap().answer.clone().unwrap();
+        assert!(listing.contains("Type /chats 1"), "jazari build keeps /resume for its tasks: {listing}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

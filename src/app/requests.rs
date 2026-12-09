@@ -966,7 +966,9 @@ fn capitalized(s: &str) -> String {
 /// the real model. Each step goes to the strip as it happens.
 fn engine_turn(req: &Request, env: &request::cli::Local, rows: Vec<sessions::Row>, tx: std::sync::mpsc::Sender<Turn>) -> Turn {
     let live = match control::Live::open(rows.clone()) {
-        Ok(l) => l.reporting(Box::new(move |line: &str| {
+        // The engine reads the conversation that the dashboard shows, so that it follows
+        // `/clear` and `/resume`.
+        Ok(l) => l.with_thread(control::memory::thread(&env.history)).reporting(Box::new(move |line: &str| {
             let _ = tx.send(Turn::Step(line.to_string()));
         })),
         Err(e) => return Turn::Refused { why: format!("Couldn't open jazari's data: {e:#}") },

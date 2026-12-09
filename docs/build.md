@@ -125,7 +125,10 @@ Elsewhere, set `JAZARI_CLAUDE_TOKEN`. You can also save it with `jazari build cl
 
 **The team.** Each task names a role from `jazari build personas`. There are 36 roles:
 - **Leadership and planning:** Chief of Staff, Product Manager, Architect, Security Architect, CISO, Tech Lead.
-- **Engineers:** backend, frontend, mobile, data, ML, edge/offline, platform/SRE, database.
+- **Engineers:** backend, frontend, mobile, data, ML, edge/offline, platform/SRE, database. A new task for
+  a plain `engineer` gets one of these specialities. jazari takes it from the words of the task, such as
+  "migration" or "endpoint". If no word fits, it takes the speciality of the role that built the work
+  before. The task stays `engineer` only when neither one gives a speciality.
 - **Design:** UX, UI, accessibility, technical writing.
 - **Quality:** QA, bug hunter, performance, code review.
 - **Security:** AppSec, red team, blue team, supply chain, cryptography, privacy, compliance, incident response.
