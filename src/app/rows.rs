@@ -109,7 +109,8 @@ impl App {
 
     /// The keys that work in every view: `ctrl+o` moves the focus between the sidebar and the
     /// content, `alt+↑↓` move between rows, `ctrl+b` hides or shows the sidebar, and
-    /// `pgup`/`pgdn` scroll the conversation. True when the key was used.
+    /// `shift+↑↓` (or `pgup`/`pgdn`, which many laptops lack) scroll the conversation. True when
+    /// the key was used.
     pub(crate) fn nav_key(&mut self, key: KeyEvent) -> bool {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !alt;
@@ -120,6 +121,9 @@ impl App {
             KeyCode::Char('o') if ctrl => {
                 self.sidebar_focus = !self.sidebar_focus;
                 self.info = Some(if self.sidebar_focus { "↑↓ select a row " } else { "↑↓ move in the content; ctrl+o goes back to the sidebar " }.into());
+            }
+            KeyCode::Up | KeyCode::Down if self.at_base() && crate::keys::shift_scroll(key).is_some() => {
+                return self.scroll_conversation(crate::keys::shift_scroll(key).unwrap_or(0));
             }
             KeyCode::PageUp if self.at_base() => return self.scroll_conversation(-PAGE_STEP),
             KeyCode::PageDown if self.at_base() => return self.scroll_conversation(PAGE_STEP),
@@ -331,6 +335,8 @@ mod tests {
         assert!(app.nav_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)));
         assert!(!app.sidebar_open);
         assert!(!app.nav_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)), "a plain arrow is for the field");
+        app.select_entry(Entry::Watch);
+        assert!(app.nav_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT)), "shift+↑ scrolls jazari watch's chat, with no pgup key");
     }
 
     #[test]

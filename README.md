@@ -100,7 +100,7 @@ in every window, in Telegram and with `jazari ask`. See [docs/control.md](docs/c
 | `↑↓` on an empty field | select the previous or the next row in the sidebar, or move in the content after `ctrl+o` |
 | `ctrl+o` | move the focus between the sidebar and the content, such as jazari watch's inbox or a task list |
 | `ctrl+b` | hide or show the sidebar |
-| `pgup` / `pgdn` | scroll the conversation |
+| `shift+↑↓` | scroll the conversation (`pgup` / `pgdn` too, where the keyboard has them) |
 | `ctrl+v` | paste an image; a dragged image file works too. On a session's screen it goes to the session, elsewhere to Claude |
 | `ctrl+p` / `ctrl+n` | earlier and later requests |
 | `esc` | clear the field. On an empty field: close the open window and go back to the conversation |

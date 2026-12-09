@@ -75,7 +75,7 @@ Keys:
   `option` as Meta.
 - `tab` on an empty field goes to the next item that waits for you (see "The next item that
   waits").
-- `pgup`/`pgdn` scroll the conversation.
+- `shift+↑↓` scroll the conversation. `pgup`/`pgdn` do the same on a keyboard that has them.
 - `ctrl+b` hides or shows the sidebar. In a window narrower than 100 columns, the sidebar hides
   itself, and the title over the conversation names the selected session.
 
@@ -322,7 +322,7 @@ Keys in the input field:
   waits").
 - `shift+tab` with an empty field goes to the open window. For example, it switches the pane in
   jazari build.
-- `pgup`/`pgdn` scroll the conversation.
+- `shift+↑↓` scroll the conversation. `pgup`/`pgdn` do the same on a keyboard that has them.
 - `ctrl+b` hides or shows the sidebar.
 - `ctrl+v` pastes an image from the clipboard.
 - `ctrl+p` and `ctrl+n` bring back your earlier and later requests.
@@ -388,7 +388,7 @@ shows the help of that command.
 The dashboard needs a terminal of at least 100 columns by 24 rows. In a smaller window it draws only the message "Make the window larger". The message shows the size that jazari needs and the size that the window has. A smaller window would cut the session table, the details and the System panel. Keys still work. You cannot make the window that `/pin` opens smaller than one full session row and the machine lines. So its text is never cut.
 
 Select and copy text: the dashboard never captures the mouse. A drag selects text as in any terminal app, and `Cmd+C` copies it (`Ctrl+Shift+C` in most Linux terminals). `/copy` copies the session name and id. `y` copies in the windows that have it: a command or path in the disk view, and the reply in the reply view.
-Some terminals turn the mouse wheel into `↑↓` keys in a full-screen app. macOS Terminal does this by default, and iTerm2 does it with "Scroll wheel sends arrow keys when in alternate screen mode". Then the wheel does what `↑↓` do: in a list or a window it scrolls, and on a row's conversation it moves to another row. To scroll a conversation, use `pgup`/`pgdn`.
+Some terminals turn the mouse wheel into `↑↓` keys in a full-screen app. macOS Terminal does this by default, and iTerm2 does it with "Scroll wheel sends arrow keys when in alternate screen mode". Then the wheel does what `↑↓` do: in a list or a window it scrolls, and on a row's conversation it moves to another row. To scroll a conversation, use `shift+↑↓`, or press `ctrl+o` first so that the wheel scrolls the content.
 Over a text box the wheel arrives as an arrow key. Over a `y/n` confirmation it ends the question and keeps your data.
 Older versions saved `mouse_wheel` in `settings.json`. The dashboard now ignores this setting.
 In session details: `↑↓` scroll · `J`/`K` scroll by 3 lines · `g`/`G` top/bottom · `esc` back.
@@ -813,7 +813,7 @@ An ended session shows its conversation only. `/copy` copies its name and id for
 `claude --resume`, and text goes to jazari. A jazari worker or team row takes no messages. Its
 waiting question docks over the input field, and `/answer` opens it again after `esc`.
 
-`pgup`/`pgdn` scroll the conversation. These commands work on a session's
+`shift+↑↓` scroll the conversation. These commands work on a session's
 row:
 
 | Command | What it does |
