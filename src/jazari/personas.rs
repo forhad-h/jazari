@@ -153,6 +153,46 @@ pub fn find(role: &str) -> Persona {
         .expect("the built-in roster has an engineer")
 }
 
+/// The engineering specialities, and the words in a task that point to each one. The more
+/// specific ones come first. A word that ends in `*` matches every word that starts with it; a
+/// word with a space, `.` or `/` matches anywhere in the text.
+const SPECIALITIES: &[(&str, &[&str])] = &[
+    ("database-engineer", &["migration*", "schema*", "index", "indexes", "sql", "postgres*", "sqlite", "prisma", "database*"]),
+    ("mobile-engineer", &["ios", "android", "swift", "kotlin", "react native", "mobile"]),
+    ("ml-engineer", &["embedding*", "fine-tun*", "llm", "model evaluation", "eval set*", "ml"]),
+    ("data-engineer", &["etl", "ingest*", "data pipeline*", "dataset*", "lineage"]),
+    ("platform-engineer", &["ci", "workflow*", "docker*", "dockerfile", "container*", "egress", "terraform", "kubernetes", ".github/", "github actions", "observability", "backup*", "install*", "release*"]),
+    ("frontend-engineer", &["ui", "css", "html", "react", "component*", "page*", "button*", "screen*", "frontend", "browser", "layout*"]),
+    ("backend-engineer", &["api", "apis", "endpoint*", "server*", "route*", "service*", "backend", "webhook*", "auth*", "login*", "session*"]),
+];
+
+/// The engineering speciality that a task's text points to, if any.
+pub fn speciality(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '-').filter(|w| !w.is_empty()).collect();
+    let hit = |w: &str| match w.strip_suffix('*') {
+        _ if w.contains([' ', '.', '/']) => lower.contains(w),
+        Some(stem) => words.iter().any(|x| x.starts_with(stem)),
+        None => words.contains(&w),
+    };
+    SPECIALITIES.iter().find(|(_, list)| list.iter().any(|w| hit(w))).map(|(key, _)| *key)
+}
+
+/// The role for a new task. A generic `engineer` (or a name that the roster does not know)
+/// becomes a speciality, because each speciality's mandate carries rules that the generic one
+/// lacks, such as authorization checks for an API or reversible migrations. The speciality
+/// comes from the task's text, else from `owner`, the role that built the work the task follows.
+/// A speciality that is missing from the founder's own roster is not used.
+pub fn specialise(role: &str, text: &str, owner: Option<&str>) -> String {
+    let role = resolve(role);
+    if role != "engineer" {
+        return role;
+    }
+    let known = |k: &str| SPECIALITIES.iter().any(|(key, _)| *key == k) && all().iter().any(|p| p.key == k);
+    let from_owner = owner.map(resolve).filter(|o| known(o));
+    speciality(text).filter(|k| known(k)).map(str::to_string).or(from_owner).unwrap_or(role)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,5 +246,20 @@ mod tests {
         assert_eq!(find("support agent").tier, Tier::Triage);
         assert_eq!(find("Game Designer").key, "engineer");
         assert_eq!((resolve("Developer"), resolve("devops"), resolve("QA"), resolve("Backend Engineer")), ("engineer".into(), "platform-engineer".into(), "qa-engineer".into(), "backend-engineer".into()));
+    }
+
+    #[test]
+    fn a_generic_engineer_task_gets_a_speciality_from_its_text_or_its_owner() {
+        assert_eq!(specialise("engineer", "Add a migration for the orders table", None), "database-engineer");
+        assert_eq!(specialise("developer", "Rate-limit the login endpoint", None), "backend-engineer");
+        assert_eq!(specialise("engineer", "Run the checks in CI on Windows", None), "platform-engineer");
+        assert_eq!(specialise("engineer", "Make the settings page keyboard friendly", None), "frontend-engineer");
+        assert_eq!(specialise("Game Designer", "Show the score in the header component", None), "frontend-engineer");
+        assert_eq!(specialise("engineer", "Take the URL host after the last '@'", Some("platform-engineer")), "platform-engineer", "no word matches, so the builder's speciality");
+        assert_eq!(specialise("engineer", "Take the URL host after the last '@'", Some("code-reviewer")), "engineer", "a judge is not a speciality");
+        assert_eq!(specialise("engineer", "Rename a helper", None), "engineer");
+        assert_eq!(specialise("qa-engineer", "Test the login endpoint", None), "qa-engineer", "a named role stays");
+        assert_eq!(speciality("circle the city"), None, "ci matches only the whole word");
+        assert_eq!(speciality("Update .github/workflows/ci.yml"), Some("platform-engineer"));
     }
 }

@@ -1,6 +1,7 @@
 //! Cards: the result of a read-only `/` command, shown in the conversation of the selected row,
 //! the same way as Claude Code shows the result of `/cost`. A card holds the state at the time of
-//! the command.
+//! the command. The one exception is the newest `/system` card in jazari's chat: it updates after
+//! each new reading of the machine while it is the last message (`App::refresh_live_system`).
 //! - `/info` on a session: its name, project, status, model, context, tokens, subagents, the last
 //!   reply in short, and what waits for the user.
 //! - `/system` on jazari watch: disk, memory, CPU, the account's usage, and the dashboard's own

@@ -302,6 +302,12 @@ pub struct App {
     /// The exchanges with jazari typed on each session's row: (when, index into `help.turns`),
     /// so that the session's conversation shows them.
     pub session_turns: HashMap<String, Vec<(String, usize)>>,
+    /// Where jazari's conversations are saved (`crate::chats`). None in tests, which save nothing
+    /// unless they give a folder.
+    pub chats: Option<PathBuf>,
+    /// The turn count and whether the newest turn had its reply, when the conversation was saved
+    /// last: it is saved again only when one of them changes.
+    chat_saved: (usize, bool),
 }
 
 /// A message being typed to one session.
@@ -817,7 +823,7 @@ impl App {
         }
         let hooks_installed = std::fs::read_to_string(crate::claude_dir().join("settings.json"))
             .is_ok_and(|s| s.contains("jazari") && s.contains(" hook"));
-        Self::assemble(Sources {
+        let mut app = Self::assemble(Sources {
             sessions,
             hooks_installed,
             compact_window: crate::model::auto_compact_window(),
@@ -826,7 +832,9 @@ impl App {
             account: crate::account::Watcher::new(crate::account::config_path()),
             update_rx: crate::update::background(),
             clean_hint_rx: crate::clean::daily_scan(),
-        })
+        });
+        app.chats = Some(crate::data_dir().join("chats"));
+        app
     }
 
     /// An app that reads nothing from this machine: no sessions, no settings, no account file, no
@@ -933,6 +941,8 @@ impl App {
             inbox_at: None,
             dock_task: None,
             session_turns: HashMap::new(),
+            chats: None,
+            chat_saved: (0, false),
         }
     }
 
@@ -1652,6 +1662,8 @@ impl App {
             self.refresh_snapshots();
             self.counter.reload_if_due();
             self.sample_system();
+            self.refresh_live_system();
+            self.keep_chat();
             self.refresh_pin();
             if self.view == View::Board {
                 self.refresh_board();

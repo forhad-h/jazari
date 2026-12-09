@@ -236,11 +236,19 @@ pub struct Live {
     store: Store,
     settings: ChatSettings,
     progress: Option<Progress>,
+    /// The thread that the model reads in place of the shared one (`memory::thread`).
+    thread: Option<String>,
 }
 
 impl Live {
     pub fn new(facts: Store, store: Store, settings: ChatSettings) -> Live {
-        Live { brain: brain::Claude, facts: tools::StoreFacts::new(facts, crate::now()), store, settings, progress: None }
+        Live { brain: brain::Claude, facts: tools::StoreFacts::new(facts, crate::now()), store, settings, progress: None, thread: None }
+    }
+
+    /// The engine reads `thread` as the chat so far, in place of the shared thread.
+    pub fn with_thread(mut self, thread: String) -> Live {
+        self.thread = Some(thread);
+        self
     }
 
     /// The engine on jazari's own store, settings and this computer, with the sessions of the
@@ -291,7 +299,7 @@ impl Env for Live {
         crate::usage_guard::run_refused()
     }
     fn memory(&self) -> String {
-        memory::context(&self.store, self.now()).unwrap_or_default()
+        memory::context_with(&self.store, self.now(), self.thread.as_deref()).unwrap_or_default()
     }
     fn rules(&self) -> Vec<String> {
         memory::rules(&self.store).unwrap_or_default()

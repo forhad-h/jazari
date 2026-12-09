@@ -93,7 +93,7 @@ in every window, in Telegram and with `jazari ask`. See [docs/control.md](docs/c
 
 | Key | What it does |
 |---|---|
-| `/` | open the menu of the selected row's commands, such as `/info`, `/system` or `/tasks`; `tab` completes, `enter` runs |
+| `/` | open the menu of the selected row's commands, such as `/info`, `/system`, `/resume` or `/tasks`; `tab` completes, `enter` runs |
 | `enter` | send the request, or the message to the selected session |
 | `shift+enter` | start a new line, as in Claude Code. `\` + `enter`, `option+enter` and `ctrl+j` do the same in every terminal |
 | `tab` on an empty field | go to the next question or approval that waits for you, oldest first, and dock it over the field |

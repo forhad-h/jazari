@@ -2,7 +2,7 @@
 //! 1. jazari watch, a fixed row for the machine and the app itself;
 //! 2. the Claude Code sessions that the user started;
 //! 3. jazari build, a fixed row for jazari's build work;
-//! 4. one row per product of jazari's, indented under jazari build.
+//! 4. one row per product of jazari's, under jazari build and aligned with the session rows.
 //!
 //! The two fixed rows have a background band, a `◆` mark and their own colour, so that they
 //! stand apart from the session rows.
@@ -160,16 +160,12 @@ fn fixed_line(name: &str, color: Color, waiting: usize, selected: bool, width: u
 }
 
 /// A session row: its status mark, its name, and a `?` that blinks while it waits for the user.
-/// A team row of jazari's is indented under jazari build.
+/// A team row of jazari's lines up with the user's own session rows: the rule and the jazari
+/// build band above it show where the group starts.
 fn session_line(s: &Session, selected: bool, width: usize, tick: u64) -> Line<'static> {
     // The selected row starts with `›`, as the selected option of a question does, so it shows
     // without colour too.
-    let indent = match (Group::of(s) == Group::Jazari, selected) {
-        (true, true) => "  ›",
-        (true, false) => "   ",
-        (false, true) => "›",
-        (false, false) => " ",
-    };
+    let indent = if selected { "›" } else { " " };
     let (mark, color) = mark(s.status, tick);
     // A session that waits blinks its own mark; a team row shows a `?` for its workers' questions.
     let waits = !s.status.needs_user() && s.team().is_some_and(|t| t.waiting().is_some());
@@ -246,6 +242,21 @@ mod tests {
         assert_eq!(step(&list, &Entry::Watch, 1), Some(Entry::Session("a".into())));
         assert_eq!(step(&list, &Entry::Build, 5), Some(Entry::Build));
         assert_eq!(step(&list, &Entry::Session("gone".into()), 1), Some(Entry::Session("a".into())));
+    }
+
+    fn text(line: &Line) -> String {
+        line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn team_rows_line_up_with_the_users_own_rows_and_the_selected_one_shows_a_marker() {
+        let own = session("a", Origin::You);
+        let team = session("team", Origin::Team(crate::model::Team { product: "shop".into(), ..Default::default() }));
+        let col = |l: &Line| text(l).chars().position(|c| c == '○').unwrap();
+        assert_eq!(col(&session_line(&own, false, 28, 0)), col(&session_line(&team, false, 28, 0)));
+        assert_eq!(col(&session_line(&own, true, 28, 0)), col(&session_line(&team, true, 28, 0)));
+        assert!(text(&session_line(&team, true, 28, 0)).starts_with("›○ shop"));
+        assert!(text(&session_line(&team, false, 28, 0)).starts_with(" ○ shop"));
     }
 
     #[test]

@@ -48,7 +48,8 @@ The dashboard has a sidebar on the left. Its rows, from top to bottom:
    waits for you, with jazari's chat under it (see "The inbox on jazari watch").
 2. Your own Claude Code sessions. Each row shows the session's status mark and its name.
 3. **jazari build**: jazari's build work. It opens the Build view.
-4. One row for each product of jazari's, under jazari build.
+4. One row for each product of jazari's, under jazari build. These rows start in the same column
+   as your own session rows.
 
 The two jazari rows have a `◆` mark, a grey band and their own colour (cyan and magenta). A
 count such as `1!` on a jazari row says how much waits for you there. On jazari watch it counts
@@ -151,8 +152,20 @@ as in Claude Code:
 | jazari build | every build command, such as `/status`, `/tasks`, `/new` and `/pause`, `/supervisor start\|stop`, and `/connections` |
 | A product's team | `/info`, `/details`, `/reply`, `/answer`, `/stop`, and the build commands |
 
-`/help`, `/quit` and, on jazari watch and jazari build, `/clear` work on every row. A command
-that changes something still asks first, the same as a request in your own words.
+`/help` and `/quit` work on every row. A command that changes something still asks first, the
+same as a request in your own words.
+
+jazari's chat on jazari watch and jazari build has two more commands:
+
+- `/clear` starts a new conversation. jazari saves the old one.
+- `/resume` lists the earlier conversations, newest first: the date, the first question and the
+  number of turns. `/resume 2` loads the second one back. Your next question then continues that conversation.
+  On jazari build the same command is `/chats`, because `/resume` there starts tasks again after
+  `/pause`.
+
+jazari saves each conversation as one file in `~/.jazari/chats/` (or `$JAZARI_HOME/chats/`). It
+keeps the newest 200. The chat engine reads the conversation that shows, so
+after `/resume` it knows the turns of the loaded conversation.
 
 Some commands put a card into the conversation, the same way as Claude Code shows `/cost`:
 
@@ -161,7 +174,10 @@ Some commands put a card into the conversation, the same way as Claude Code show
 - `/system`: disk, memory, swap, CPU, the 5-hour and 7-day usage, and the dashboard's settings.
 - `/sessions`: one line for each session.
 
-A card holds the state at the time of the command. Other commands, such as `/disk` and
+A card holds the state at the time of the command. The `/system` card is the one exception. While
+it is the newest message of the chat, it updates each time the dashboard reads the machine again.
+Its last line says the time of that reading. After a newer message, the card stays as it was.
+Type `/system` again for a new live card. Other commands, such as `/disk` and
 `/settings`, open their window over the conversation. `esc` goes back.
 
 ### A session's conversation
