@@ -460,8 +460,13 @@ fn refused_hosts(d: &Deps, task: &Task, since: f64) {
     let hosts = (d.denied)(&task.product, since);
     for host in &hosts {
         (d.audit)("egress.denied", json!({ "task": task.id, "product": task.product, "role": task.role, "host": host }));
+        let why = if super::egress::blocked(host) {
+            "It is on the list of hard-line hosts: payment, mail and messages to people, deploy, or anonymous uploads. Only you allow one."
+        } else {
+            "The proxy uses the strict allow list (`jazari.egress` is `allowlist`), so only you add a host."
+        };
         let card = Card::new("🌐", format!("Allow `{host}` for {}?", task.product), format!("Task #{} tried to reach it, and the proxy refused it.", task.id))
-            .why("Each allowed host is a way for code and data to leave the container, so only you add one.")
+            .why(why)
             .detail(format!("To allow it, add `{host}` to `{}` on the base branch. Until then it stays blocked, and the task can fail again.", super::egress::FILE));
         once(d, &format!("egress:{}:{host}", task.product), &card); // push: a worker needs a host that only the founder can allow
     }
