@@ -33,12 +33,14 @@ Telegram (`jazari build telegram pair`).
 
 The dashboard has no single-letter keys. Every letter, digit and mark types into the input field. Every action is a `/` command or a request in your own words. See "The sidebar", "`/` commands" and "The input field".
 
-Every key works without `pgup`, `pgdn`, `home`, `end`, `insert`, forward `delete` and the `F` keys, because many laptop keyboards have none of them. Some windows are lists, such as the usage history, disk cleanup, settings, the board and the reply view. A list window hides the input field while it is open. It has its own keys, and these keys do the same job in every such window:
+Every key works without `pgup`, `pgdn`, `home`, `end`, `insert`, forward `delete` and the `F` keys, because many laptop keyboards have none of them. Some windows open over the conversation. Examples are the Launch command window, the share view, the prompt writer, the usage history, disk cleanup, settings, the board, session details and the reply view. These keys do the same job in every such window:
 
-- `J`/`K` scroll a box or a long text by 3 lines, and `g`/`G` jump to the top or the bottom. `pgup`/`pgdn` and `home`/`end` still work as extra keys.
-- `esc` closes the window. Some windows also close with `q`.
+- `↑↓` move or scroll, `enter` opens or runs what is selected, and `esc` closes the window.
+- `/` opens the input field with the window's own commands, such as `/new`, `/edit`, `/save`, `/rescan` or `/close`. `tab` completes a command, and `enter` runs it. A command that takes a number, such as `/tick 3`, also works without the number when it has a default.
+- A letter does nothing in such a window. The status line then says to type `/`.
+- A yes/no question in a window still takes `y`, and a numbered choice still takes its number.
 
-In a text box, `J` and `K` are letters. There `shift+↑↓` scrolls by 3 lines, `ctrl+a` moves the cursor to the start of the line, and `ctrl+e` moves it to the end. `ctrl+d` deletes the character after the cursor. `ctrl+e` keeps its other job in the prompt writer (it opens the editor) and in the chat (it scrolls to the newest turn). The chat also keeps `ctrl+d` for closing the thread.
+In a text box, every letter is text. There `shift+↑↓` scrolls by 3 lines, `ctrl+a` moves the cursor to the start of the line, and `ctrl+e` moves it to the end. `ctrl+d` deletes the character after the cursor. `ctrl+e` keeps its other job in the prompt writer (it opens the editor) and in the chat (it scrolls to the newest turn). The chat also keeps `ctrl+d` for closing the thread.
 
 ### The sidebar
 
@@ -387,12 +389,11 @@ shows the help of that command.
 
 The dashboard needs a terminal of at least 100 columns by 24 rows. In a smaller window it draws only the message "Make the window larger". The message shows the size that jazari needs and the size that the window has. A smaller window would cut the session table, the details and the System panel. Keys still work. You cannot make the window that `/pin` opens smaller than one full session row and the machine lines. So its text is never cut.
 
-Select and copy text: the dashboard never captures the mouse. A drag selects text as in any terminal app, and `Cmd+C` copies it (`Ctrl+Shift+C` in most Linux terminals). `/copy` copies the session name and id. `y` copies in the windows that have it: a command or path in the disk view, and the reply in the reply view.
+Select and copy text: the dashboard never captures the mouse. A drag selects text as in any terminal app, and `Cmd+C` copies it (`Ctrl+Shift+C` in most Linux terminals). `/copy` copies the session name and id. In the disk view, `/how` copies how to free an item by hand. In the reply view, `/copy` copies the reply.
 Some terminals turn the mouse wheel into `↑↓` keys in a full-screen app. macOS Terminal does this by default, and iTerm2 does it with "Scroll wheel sends arrow keys when in alternate screen mode". Then the wheel does what `↑↓` do: in a list or a window it scrolls, and on a row's conversation it moves to another row. To scroll a conversation, use `shift+↑↓`, or press `ctrl+o` first so that the wheel scrolls the content.
 Over a text box the wheel arrives as an arrow key. Over a `y/n` confirmation it ends the question and keeps your data.
 Older versions saved `mouse_wheel` in `settings.json`. The dashboard now ignores this setting.
-In session details: `↑↓` scroll · `J`/`K` scroll by 3 lines · `g`/`G` top/bottom · `esc` back.
-In session details also: `f` filter by event kind · `J`/`K` scroll the selected event's details. For a jazari team, `J`/`K` scroll the Roles box when the team has no run. When it has a run, `shift+tab` moves `J`/`K` between the Roles box and the event's details.
+In session details: `↑↓` scroll · `esc` back · `/filter` shows the next kind of events · `/close` closes the details.
 History lists the newest events first. By default, sessions that are working or waiting on you sit on top. The rest keep their place. So rows don't jump around as sessions run.
 
 ## Window on top
@@ -728,8 +729,9 @@ request too, such as `tell it run the tests`, `stop this` or `answer`.
   and `/answer` says so. Only a prompt that opens after both are on can be answered from the dashboard.
   A prompt then waits for you in the dashboard. The footer shows how many wait. The terminal prompt
   stays open too, and the first answer wins. The old form, `jazari watch answer --on` or `--off`, still works for this release.
-  For a permission prompt, `y` allows. `A` allows and adds the rule that Claude Code suggests.
-  `n` denies. A question (AskUserQuestion) opens a full-screen window that shows what the
+  For a permission prompt, `y` allows and `n` denies. The numbered rows do the same, and one of
+  them allows and adds the rule that Claude Code suggests. A plan prompt lists numbered choices:
+  approve, approve and accept edits, keep planning with a note, and keep planning. A question (AskUserQuestion) opens a full-screen window that shows what the
   session's terminal shows. Each question has a tab with its header. Each option shows its
   description under its name. If the highlighted option has a preview, the preview shows next to
   the options. In a narrow window, it shows under them. `↑↓` or `jk` moves the cursor, and `enter`
@@ -851,7 +853,7 @@ usually holds the next steps. A line such as `… 8,000 characters left out …`
 was cut. A prompt keeps only its start.
 
 `/reply` on a session shows the session's last reply on the whole screen.
-`↑↓`/`jk`, `J`/`K` (3 lines), `g`/`G` and the mouse wheel scroll it. `y` copies the reply. `t` opens the message
+`↑↓` and the mouse wheel scroll it. `/copy` copies the reply. `/message` opens the message
 box for the session, so you can send the next step from there. `esc` goes back. If the session
 has not finished a reply yet, the footer says so.
 
@@ -872,7 +874,7 @@ pane.
 
 When you select a subagent in the history, the pane highlights the same subagent and scrolls to
 it. The pane under the history shows that subagent's model, tokens, skills and final report.
-To go through all subagents, press `f` until the filter shows "subagents", then use `↑↓`.
+To go through all subagents, type `/filter` until the filter shows "agents", then use `↑↓`.
 
 ## Coordinating several sessions
 
@@ -903,19 +905,19 @@ Press `enter` to copy the command. Your choice is remembered, so next time `/lau
 - `ctrl+a` moves the cursor to the start of the idea, and `ctrl+d` deletes the character after it.
 - `esc` cancels.
 
-Claude can take a minute or two to write or revise the draft. In that time, `m` hides the writer, and Claude keeps working. You can use the dashboard as usual. The status row under the header shows how the writer is doing: `◐ prompt: writing 1:05`, then `✓ prompt ready` or `✗ prompt failed`. The footer also says when the draft is ready. On jazari watch, `/prompt` opens the writer again in the state it is in. While a writer is hidden, `/prompt` never starts a new one. It opens the hidden writer instead, so a hidden draft is never lost. If you quit while Claude still works, jazari stops that run, like `esc`. If a hidden draft is ready but not saved, `/quit` asks first, and a second `/quit` quits.
+Claude can take a minute or two to write or revise the draft. In that time, `/hide` hides the writer, and Claude keeps working. You can use the dashboard as usual. The status row under the header shows how the writer is doing: `◐ prompt: writing 1:05`, then `✓ prompt ready` or `✗ prompt failed`. The footer also says when the draft is ready. On jazari watch, `/prompt` opens the writer again in the state it is in. While a writer is hidden, `/prompt` never starts a new one. It opens the hidden writer instead, so a hidden draft is never lost. If you quit while Claude still works, jazari stops that run, like `esc`. If a hidden draft is ready but not saved, `/quit` asks first, and a second `/quit` quits.
 
-Claude turns the idea into a prompt file. It has explicit, checkable rules with their reasons, and it is short enough to follow. The review shows the draft, what Claude assumed, and the questions the idea left open. Keys in the review:
+Claude turns the idea into a prompt file. It has explicit, checkable rules with their reasons, and it is short enough to follow. The review shows the draft, what Claude assumed, and the questions the idea left open. Keys and commands in the review:
 
 - `enter` saves it to your prompts and ticks it.
-- `e` opens it in `$EDITOR`.
-- `r` opens a box under the draft, where you ask Claude for a change in your own words. In that box, `alt+enter` starts a new line and `ctrl+e` opens `$EDITOR`. `enter` sends it, and `esc` goes back to the draft. `shift+↑↓` scrolls the draft while you type.
-- `↑↓`/`jk` scroll the draft by one line, `J`/`K` by 3 lines, and `g`/`G` jump to the top or the bottom.
-- A question's number answers that question in the same box. This also revises the draft.
-- `n` renames it.
+- `/edit` opens it in `$EDITOR`.
+- `/change` opens a box under the draft, where you ask Claude for a change in your own words. In that box, `alt+enter` starts a new line and `ctrl+e` opens `$EDITOR`. `enter` sends it, and `esc` goes back to the draft. `shift+↑↓` scrolls the draft while you type.
+- `↑↓` scroll the draft by one line.
+- `/answer 2` answers question 2 in the same box. This also revises the draft.
+- `/rename` renames it.
 - `esc` discards it. An unsaved draft asks first. Press `esc` again to discard it.
 
-On one of your prompts, `e` opens the same review with that box already open. Type the change and press `enter`. Claude rewrites the prompt with the same model that writes new ones. You review the result before it is saved. `d` deletes one of your prompts after asking. `u` brings back the prompt just deleted.
+On one of your prompts, `/edit` opens the same review with that box already open. Type the change and press `enter`. Claude rewrites the prompt with the same model that writes new ones. You review the result before it is saved. `/delete` deletes one of your prompts after asking. `/undo` brings back the prompt just deleted.
 
 **Versions.** Every edit, rename, restore and delete keeps the text it replaces in `~/.jazari/prompts/.versions/<name>/`, up to the newest 50 per prompt. `v` on one of your prompts lists its earlier versions. Each shows when it was replaced and a preview of the text. `enter` makes the highlighted one the prompt again. The text it replaces is kept as a version too, so you can undo a restore. A built-in prompt can't be changed. `e` on one saves a copy under a new name. Coordination can't be copied, because an agent team recognises it by name to keep it with the lead.
 

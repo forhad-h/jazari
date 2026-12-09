@@ -55,6 +55,29 @@ pub fn ranked<K: Into<String>, L: Into<String>>(pairs: impl IntoIterator<Item = 
     keys
 }
 
+/// A window's keys while its actions are `/` commands: the single-letter keys go, `q/esc`
+/// becomes `esc`, and `/` names the commands.
+pub fn as_slash(keys: Vec<Key>) -> Vec<Key> {
+    let letter = |k: &str| k.chars().count() == 1 && k.chars().all(|c| c.is_ascii_alphabetic());
+    // "↑↓ J/K" keeps "↑↓", "q/esc" keeps "esc", and "n" goes.
+    let strip = |keys: &str| -> String {
+        keys.split(' ')
+            .map(|word| word.split('/').filter(|p| !letter(p)).collect::<Vec<_>>().join("/"))
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mut out: Vec<Key> = keys
+        .into_iter()
+        .filter_map(|mut k| {
+            k.keys = strip(&k.keys);
+            (!k.keys.is_empty()).then_some(k)
+        })
+        .collect();
+    out.insert(0, Key::new("/", "commands", 0));
+    out
+}
+
 /// The footer's keys: the [`FOOTER_MAX`] best by rank, with the leaving key last, and whether the
 /// table has more.
 pub fn footer(keys: &[Key]) -> (Vec<&Key>, bool) {
@@ -256,5 +279,13 @@ mod tests {
         }
         let drill = usage(true, "");
         assert!(named(&drill).contains(&'J') && handled(include_str!("usage.rs"), "KeyCode::Char").contains(&'J'));
+    }
+
+    #[test]
+    fn a_window_with_slash_commands_shows_slash_and_no_letters() {
+        let keys = as_slash(ranked([("↑↓", "move"), ("n", "new prompt"), ("J/K", "scroll"), ("↑↓ J/K", "scroll"), ("space/1-5", "tick"), ("q/esc", "close")]));
+        let shown: Vec<&str> = keys.iter().map(|k| k.keys.as_str()).collect();
+        assert_eq!(shown, ["/", "↑↓", "↑↓", "space/1-5", "esc"]);
+        assert_eq!(keys.last().unwrap().rank, LEAVE, "esc still leaves");
     }
 }

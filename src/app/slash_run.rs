@@ -43,6 +43,8 @@ impl App {
         };
         match cmd.run {
             Run::Quit => return Some(self.quit_action()),
+            // Window commands run through `window_slash`, never from a row's field.
+            Run::Key(..) => {}
             Run::Clear => {
                 self.keep_chat();
                 self.start_chat(crate::help_view::HelpView::default());

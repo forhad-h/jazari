@@ -19,6 +19,9 @@ impl App {
     /// Whether the input field is on the screen: every window shows it, except while a window's
     /// own text box or question has the keys. Then only that box takes text.
     pub(crate) fn bar_shown(&self) -> bool {
+        if self.window_line {
+            return true;
+        }
         let own_box = self.compose.is_some()
             || self.control.is_some()
             || self.answer_view.is_some()
@@ -37,6 +40,9 @@ impl App {
 
     /// The label at the start of the field: where the text goes.
     pub(crate) fn bar_label(&self) -> String {
+        if let (true, Some(w)) = (self.window_line, self.window_commands()) {
+            return w.label().into();
+        }
         match self.view {
             View::Session if self.bar.text.chars.first() == Some(&':') => "jazari".into(),
             View::Session => self.selected_session().map_or_else(|| "jazari".into(), |s| s.name()),

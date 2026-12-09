@@ -235,7 +235,7 @@ fn draw_connections_box(f: &mut Frame, area: Rect, v: &BuildView) {
     f.render_widget(Clear, area);
     let b = block("Connections · what jazari is connected to", true).padding(ratatui::widgets::Padding::horizontal(1));
     let inner = b.inner(area);
-    let keys = crate::keys::ranked(v.keys());
+    let keys = crate::keys::as_slash(crate::keys::ranked(v.keys()));
     let Some(c) = &v.conn else {
         f.render_widget(b.title_bottom(crate::ui::window_keys(&keys, area.width)), area);
         f.render_widget(Paragraph::new(Line::from(dim("Reading the secret store and the service manager…"))), inner);
@@ -693,13 +693,13 @@ mod tests {
             v.conn_open = true;
             let screen = render(&v, w, h);
             let border = |needle: &str| screen.lines().any(|r| r.contains('╰') && r.contains(needle));
-            for needle in ["↑↓ J/K scroll", "r read again", "q/esc close"] {
+            for needle in ["↑↓ scroll", "/ commands", "esc close"] {
                 assert!(border(needle), "{w}x{h}: {needle}\n{screen}");
             }
             // The place in the text keeps its end of the border, and the close key still shows.
             v.conn_scroll = 1;
             let screen = render(&v, w, 24);
-            assert!(screen.lines().any(|r| r.contains('╰') && r.contains("q/esc close") && r.contains(" of ")), "{w}x24\n{screen}");
+            assert!(screen.lines().any(|r| r.contains('╰') && r.contains("esc close") && r.contains(" of ")), "{w}x24\n{screen}");
         }
     }
 }

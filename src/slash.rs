@@ -4,6 +4,7 @@
 
 use crate::jazari::commands;
 use crate::request::registry;
+use ratatui::crossterm::event::KeyCode;
 
 /// The kind of the selected sidebar row.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -13,6 +14,42 @@ pub enum Kind {
     Session,
     Build,
     Team,
+    /// A window over the conversation that has the keys, such as the Launch command window.
+    Window(Window),
+}
+
+/// A window whose actions are `/` commands. Each command passes the window the key of its old
+/// shortcut, so the window's own handler does the work (`App::window_slash_key`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Window {
+    Launch,
+    Share,
+    Prompt,
+    Settings,
+    Clean,
+    Usage,
+    Reply,
+    Connections,
+    Board,
+    Details,
+}
+
+impl Window {
+    /// The name at the start of the input field while the window's menu is open.
+    pub fn label(self) -> &'static str {
+        match self {
+            Window::Launch => "launch",
+            Window::Share => "share",
+            Window::Prompt => "prompt",
+            Window::Settings => "settings",
+            Window::Clean => "disk",
+            Window::Usage => "usage",
+            Window::Reply => "reply",
+            Window::Connections => "connections",
+            Window::Board => "board",
+            Window::Details => "details",
+        }
+    }
 }
 
 /// A card that a command puts into the conversation.
@@ -40,6 +77,9 @@ pub enum Run {
     Connections,
     /// The `attention` setting: `tint`, `frame` or `off`.
     Attention,
+    /// Passes this key to the open window. With `true`, a number after the command, such as
+    /// `/tick 3`, is passed as that digit instead.
+    Key(KeyCode, bool),
     /// Start a new conversation. The old one is saved, and `/resume` loads it back.
     Clear,
     /// List the earlier conversations, or load one back: the argument is its number in the list.
@@ -109,6 +149,119 @@ const RESUME: Cmd = c("resume", "[number]", "list earlier conversations, or load
 const CHATS: Cmd = c("chats", "[number]", "list earlier conversations, or load one back", Run::Resume);
 const QUIT: Cmd = c("quit", "", "quit the dashboard", Run::Quit);
 
+const fn k(name: &'static str, args: &'static str, summary: &'static str, key: char, number: bool) -> Cmd {
+    Cmd { name, args, summary, run: Run::Key(KeyCode::Char(key), number) }
+}
+
+/// A command that only takes a number, such as `/pick 2`.
+const fn n(name: &'static str, summary: &'static str) -> Cmd {
+    Cmd { name, args: "<number>", summary, run: Run::Key(KeyCode::Null, true) }
+}
+
+/// The Launch command window: the list of prompts and skills, and the copy screen after it.
+const LAUNCH: &[Cmd] = &[
+    k("tick", "[number]", "tick or untick the highlighted line, or line <number>", ' ', true),
+    n("pick", "on the copy screen: choose how to copy (1-3)"),
+    k("new", "", "write a new one with Claude, in the highlighted group", 'n', false),
+    k("edit", "", "edit the highlighted one, or copy a built-in", 'e', false),
+    k("delete", "", "delete the highlighted one of yours", 'd', false),
+    k("versions", "", "earlier versions of the highlighted one, to restore", 'v', false),
+    k("undo", "", "bring back the one you just deleted", 'u', false),
+    k("save", "", "save the ticks for this project", 's', false),
+    k("close", "", "close the window", 'c', false),
+];
+
+const SHARE: &[Cmd] = &[
+    k("copy", "", "copy the post's text", 'c', false),
+    k("save", "", "save the card as an image", 's', false),
+    k("edit", "", "edit the line on the card", 'e', false),
+    k("post", "", "edit the whole post in your editor", 'E', false),
+    k("regenerate", "", "ask Claude for a new line", 'r', false),
+    k("variant", "", "show the next variant of the line", 'v', false),
+    k("hide", "", "hide the window while Claude drafts", 'm', false),
+    k("close", "", "close the window", 'q', false),
+];
+
+const PROMPT: &[Cmd] = &[
+    k("edit", "", "edit the draft in your editor", 'e', false),
+    k("change", "", "tell Claude what to change, and get a new draft", 'r', false),
+    k("rename", "", "change the file name", 'n', false),
+    n("answer", "answer one of Claude's questions by its number"),
+    k("hide", "", "hide the window while Claude writes", 'm', false),
+    k("close", "", "close the window", 'q', false),
+];
+
+const SETTINGS: &[Cmd] = &[
+    k("add", "", "add a Claude token or a Telegram bot, on its row", 'a', false),
+    k("pair", "", "pair a chat with the Telegram bot", 'p', false),
+    k("token", "", "replace the token of the chosen bot", 't', false),
+    k("close", "", "close the window", 'q', false),
+];
+
+const CLEAN: &[Cmd] = &[
+    k("group", "", "tick every item of the highlighted group", 'a', false),
+    k("tier-a", "", "tick every tier A item", 'A', false),
+    k("free", "", "free space now: tier A and B", 'F', false),
+    k("rescan", "", "scan the disk again", 'R', false),
+    k("ask", "", "ask Claude about items that hold data (uses usage)", 'c', false),
+    k("auto", "", "turn auto-clean on or off", 'o', false),
+    k("how", "", "copy how to free the highlighted item by hand", 'y', false),
+    k("close", "", "close the window", 'q', false),
+];
+
+const USAGE: &[Cmd] = &[
+    k("sync", "", "read the usage logs again", 'r', false),
+    k("next", "", "show the next period", 'p', false),
+    k("previous", "", "show the previous period", 'P', false),
+    k("close", "", "close the window", 'u', false),
+];
+
+const REPLY: &[Cmd] = &[
+    k("copy", "", "copy the reply", 'y', false),
+    k("message", "", "write a message to the session", 't', false),
+    k("close", "", "close the reply", 'o', false),
+];
+
+const CONNECTIONS_BOX: &[Cmd] = &[
+    k("refresh", "", "check the connections again", 'r', false),
+    k("close", "", "close the box", 'q', false),
+];
+
+const BOARD: &[Cmd] = &[k("close", "", "close the board", 'q', false)];
+
+const DETAILS: &[Cmd] = &[
+    k("filter", "", "show the next kind of events: all, prompts, replies, skills, agents, questions", 'f', false),
+    k("close", "", "close the session details", 'q', false),
+];
+
+/// The commands of a window.
+fn window_list(w: Window) -> &'static [Cmd] {
+    match w {
+        Window::Launch => LAUNCH,
+        Window::Share => SHARE,
+        Window::Prompt => PROMPT,
+        Window::Settings => SETTINGS,
+        Window::Clean => CLEAN,
+        Window::Usage => USAGE,
+        Window::Reply => REPLY,
+        Window::Connections => CONNECTIONS_BOX,
+        Window::Board => BOARD,
+        Window::Details => DETAILS,
+    }
+}
+
+/// The key that a window command passes, with the number typed after it. None when the
+/// command needs a number that is missing.
+pub fn window_key(cmd: &Cmd, rest: &str) -> Option<KeyCode> {
+    let Run::Key(key, number) = cmd.run else { return None };
+    let digit = rest.trim().parse::<u32>().ok().filter(|d| (1..=9).contains(d)).and_then(|d| char::from_digit(d, 10));
+    match (number, digit) {
+        (true, Some(d)) => Some(KeyCode::Char(d)),
+        _ if key == KeyCode::Null => None,
+        _ => Some(key),
+    }
+}
+
 /// The build commands, as the build shell knows them, without `help` and `quit`.
 fn build_list() -> impl Iterator<Item = Cmd> {
     commands::SPECS.iter().filter(|s| s.name != "help" && s.name != "quit").map(|s| c(s.name, s.args, s.summary, Run::Build))
@@ -124,7 +277,11 @@ fn filled(cmd: Cmd) -> Cmd {
 
 /// The commands of a row kind, in menu order.
 pub fn commands(kind: Kind) -> Vec<Cmd> {
+    if let Kind::Window(w) = kind {
+        return window_list(w).to_vec();
+    }
     let mut all: Vec<Cmd> = match kind {
+        Kind::Window(_) => Vec::new(),
         Kind::Watch => WATCH.to_vec(),
         Kind::Session => SESSION.to_vec(),
         Kind::Build => build_list().chain([SUPERVISOR, CONNECTIONS]).collect(),
@@ -213,6 +370,28 @@ mod tests {
         assert_eq!(matches(Kind::Session, ""), commands(Kind::Session));
         assert_eq!(matches(Kind::Session, "/"), commands(Kind::Session));
         assert!(matches(Kind::Watch, "/zzz").is_empty());
+    }
+
+    #[test]
+    fn a_window_command_passes_its_key_or_the_number_after_it() {
+        let launch = Kind::Window(Window::Launch);
+        let (tick, rest) = parse(launch, "/tick").unwrap();
+        assert_eq!(window_key(&tick, &rest), Some(KeyCode::Char(' ')), "the highlighted line");
+        let (tick, rest) = parse(launch, "/tick 3").unwrap();
+        assert_eq!(window_key(&tick, &rest), Some(KeyCode::Char('3')));
+        let (pick, rest) = parse(launch, "/pick").unwrap();
+        assert_eq!(window_key(&pick, &rest), None, "pick needs a number");
+        let (new, rest) = parse(launch, "/new").unwrap();
+        assert_eq!(window_key(&new, &rest), Some(KeyCode::Char('n')));
+        assert!(parse(launch, "/quit").is_none(), "a window has only its own commands");
+        for w in [Window::Launch, Window::Share, Window::Prompt, Window::Settings, Window::Clean, Window::Usage, Window::Reply, Window::Connections, Window::Board, Window::Details] {
+            let all = commands(Kind::Window(w));
+            let mut names: Vec<_> = all.iter().map(|c| c.name).collect();
+            names.sort();
+            names.dedup();
+            assert_eq!(names.len(), all.len(), "{w:?} has a name twice");
+            assert!(all.iter().any(|c| c.name == "close"), "{w:?} has /close");
+        }
     }
 
     #[test]
