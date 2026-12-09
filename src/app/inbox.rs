@@ -135,14 +135,17 @@ impl App {
         self.inbox_at.as_ref().and_then(|k| items.iter().position(|i| &i.key() == k)).unwrap_or(0)
     }
 
-    /// `↑↓` in the inbox: the item above or below, stopping at either end.
-    pub(crate) fn inbox_move(&mut self, delta: isize) {
+    /// `↑↓` in the inbox: the item above or below, stopping at either end. False when the
+    /// selection is already at that end.
+    pub(crate) fn inbox_move(&mut self, delta: isize) -> bool {
         let items = self.inbox();
         if items.is_empty() {
-            return;
+            return false;
         }
-        let at = self.inbox_index(&items).saturating_add_signed(delta).min(items.len() - 1);
+        let from = self.inbox_index(&items);
+        let at = from.saturating_add_signed(delta).min(items.len() - 1);
         self.inbox_at = Some(items[at].key());
+        at != from
     }
 
     /// `enter` in the inbox: goes to the selected item.
@@ -341,6 +344,9 @@ mod tests {
         let mut app = mixed();
         assert!(app.watch_chat());
         let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        // The sidebar has the focus first; ctrl+o gives the arrows to the inbox.
+        app.on_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        assert!(!app.sidebar_focused());
         app.on_key(down);
         app.on_key(down);
         assert_eq!(app.row, Row::Watch, "↑↓ select in the inbox and stay on jazari watch");
@@ -352,6 +358,17 @@ mod tests {
         app.select_entry(Entry::Watch);
         tab(&mut app);
         assert_eq!(named(&app), "build:Some(7)");
+        // With the focus on the content, ↓ stays in the inbox at its last item. ctrl+o gives the
+        // focus back to the sidebar, and ↓ goes to the next row.
+        app.select_entry(Entry::Watch);
+        app.inbox_at = None;
+        for _ in 0..app.inbox().len() + 2 {
+            app.on_key(down);
+        }
+        assert_eq!((app.row, app.inbox_index(&app.inbox())), (Row::Watch, app.inbox().len() - 1));
+        app.on_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        app.on_key(down);
+        assert_ne!(app.row, Row::Watch, "with the sidebar's focus, ↓ moves to the next row");
     }
 
     #[test]

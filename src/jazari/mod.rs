@@ -1103,8 +1103,8 @@ fn run_named(cmd: commands::Command, named: bool) -> anyhow::Result<()> {
 /// the Mac password first where this computer can ask. Where it can't, the command runs as typed,
 /// and the command check asks the founder before a Claude Code session runs it.
 fn run_account_cli(cmd: accounts::AccountCmd) -> anyhow::Result<()> {
-    if cmd.needs_presence() && crate::presence::available() {
-        anyhow::ensure!(crate::presence::confirm(&cmd.reason()), "not changed: Touch ID or the password was not confirmed");
+    if cmd.needs_presence() && crate::presence::strict_available() {
+        anyhow::ensure!(crate::presence::strict_confirm(&cmd.reason()), "not changed: Touch ID or the password was not confirmed");
     }
     let text = run_account(&cmd)?;
     if !text.is_empty() {

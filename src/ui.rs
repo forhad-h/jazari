@@ -252,6 +252,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     f.render_widget(frame, f.area());
     let [header, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inside);
     // The sidebar on the left; everything else goes into the right pane.
+    app.sidebar_drawn.set(crate::sidebar::shown(app.sidebar_open, f.area().width));
     let main = if crate::sidebar::shown(app.sidebar_open, f.area().width) {
         let [side, main] = Layout::horizontal([Constraint::Length(crate::sidebar::WIDTH), Constraint::Min(0)]).areas(rest);
         let visible = app.visible();
@@ -265,6 +266,7 @@ pub fn draw(f: &mut Frame, app: &App) {
             // jazari watch is the inbox of everything that waits.
             watch_waiting: waiting.count(),
             tick: app.tick,
+            focused: app.sidebar_focus && app.at_base(),
         };
         crate::sidebar::draw(f, side, &view);
         main
@@ -427,11 +429,11 @@ pub fn draw(f: &mut Frame, app: &App) {
         crate::help_ui::draw(f, body, &app.help, &keys);
         ranked(app.help.keys().into_iter().chain(app.bar.keys(false)))
     } else if bar && app.view == View::Session {
-        ranked([("enter", "send to the session"), ("/", "commands"), ("shift+enter", "new line"), ("↑↓", "session"), ("pgup/pgdn", "scroll"), ("ctrl+v", "image"), (":", "to jazari"), ("ctrl+b", "sidebar")])
-    } else if bar && app.watch_chat() && !inbox.is_empty() && app.bar.menu().is_empty() {
-        // The inbox has the arrows and enter; alt+↑↓ still move between rows.
+        ranked([("enter", "send to the session"), ("/", "commands"), ("shift+enter", "new line"), ("↑↓", "session"), ("ctrl+o", "sidebar or content"), ("pgup/pgdn", "scroll"), ("ctrl+v", "image"), (":", "to jazari"), ("ctrl+b", "sidebar")])
+    } else if bar && app.watch_chat() && !inbox.is_empty() && app.bar.menu().is_empty() && !app.sidebar_focused() {
+        // The content has the focus: the inbox has the arrows and enter.
         let enter = if app.bar.is_empty() { "go to it" } else { "send" };
-        ranked([("↑↓", "select"), ("enter", enter), ("alt+↑↓", "session"), ("/", "commands"), ("pgup/pgdn", "scroll"), ("shift+enter", "new line"), ("ctrl+b", "sidebar")])
+        ranked([("↑↓", "select"), ("enter", enter), ("ctrl+o", "sidebar"), ("/", "commands"), ("pgup/pgdn", "scroll"), ("shift+enter", "new line"), ("ctrl+b", "sidebar")])
     } else if bar && app.view == View::List {
         ranked(app.bar.keys(true))
     } else if bar {

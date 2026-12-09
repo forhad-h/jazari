@@ -103,7 +103,8 @@ jazari build · shop (normal) · supervisor running · #42 qa-engineer: Test the
   running task and the number of tasks that wait for you. It also shows the usage at the last run.
 - Type the same commands as in Telegram. `/help` lists them. A normal message is sorted as in
   Telegram. You type the number of a choice, such as `1` for "Queue it".
-- The shell asks for Touch ID or the Mac password first.
+- While the Touch ID check is on, the shell asks for Touch ID or the Mac password first. The check is off by
+  default; see "Touch ID" in [watch.md](watch.md).
   It applies to an answer, an approval, an accepted proposal, new work, `/retry`, `/resume_task` and `/close`. The Build view in the dashboard does the same.
   It asks for its `/` commands. A deny, `/cancel`, `/top` and `/pause_task` need no check.
   On a computer that can't ask for Touch ID or the password, an answer is sent without the check,
@@ -354,7 +355,7 @@ You can also type `/answer <task> <text>` to answer, `/approve <task>` to approv
 A task that waits for you stays paused until you answer.
 
 When a task keeps failing and the egress proxy refused a host that is not in `team/EGRESS` yet, the first
-choice is "Allow `<host>`". Add the host to `team/EGRESS` on the base branch, then pick it. Only you can add a host.
+choice is "Allow `<host>`". In the open mode, the proxy refuses only the hosts of the hard lines. Add the host to `team/EGRESS` on the base branch, then pick it. Only you can add a host.
 
 Options come as buttons. A worker that needs a decision asks this way, and you tap a button or reply with
 `/answer`. To deploy, spend money or contact real users, a worker must ask for approval with ✅ Approve and ❌ Deny
@@ -493,19 +494,31 @@ every skill in the library. The checker's report on changed docs goes to the eva
 
 **The network.** Each product has its own internal Docker network (`jazari-net-<name>`), which has no route
 out. Its worker container is only on that network. Its one way out is the product's proxy
-(`jazari-egress-<name>`, a small tinyproxy container). The proxy lets through only these hosts:
-- the Claude API: `api.anthropic.com`
-- the package registries: `registry.npmjs.org`, `pypi.org`, `files.pythonhosted.org`, `crates.io`,
-  `index.crates.io` and `static.crates.io`
-- GitHub: `github.com`, `codeload.github.com` and `objects.githubusercontent.com`
-- the hosts in the product's `team/EGRESS`, one per line. `*.example.com` allows the subdomains of
-  `example.com`.
+(`jazari-egress-<name>`, a small tinyproxy container). The proxy has two modes. You choose the mode with
+`jazari.egress` in `settings.json`:
 
+- `open`, the default: workers can reach every host, except the hosts of the hard lines. The built-in block
+  list (`BLOCKED` in `src/jazari/egress.rs`) has these groups:
+  - payment APIs, such as `api.stripe.com` and `api.paypal.com`
+  - mail, text and chat messages to people, such as `api.sendgrid.com`, `api.twilio.com` and `hooks.slack.com`
+  - deploy and cloud control, such as `api.vercel.com`, `api.fly.io` and `ec2.*.amazonaws.com`
+  - sites that take anonymous uploads or catch requests, such as `pastebin.com` and `webhook.site`.
+
+  A host in the product's `team/EGRESS` is taken off the block list for that product.
+- `allowlist`: workers reach only these hosts:
+  - the Claude API: `api.anthropic.com`
+  - the package registries: `registry.npmjs.org`, `pypi.org`, `files.pythonhosted.org`, `crates.io`,
+    `index.crates.io` and `static.crates.io`
+  - GitHub: `github.com`, `codeload.github.com` and `objects.githubusercontent.com`
+  - the hosts in the product's `team/EGRESS`.
+
+`team/EGRESS` has one host per line. `*.example.com` allows the subdomains of `example.com`.
 jazari reads `team/EGRESS` from the default branch, so a worker's branch can't add a host before it is
 reviewed. A change to the file gets the full code review and security review. The proxy tunnels only to port
 443. The container's DNS server is set to an address where nothing answers. So it can't look up outside
 names, or send data out inside DNS queries. Each host that the proxy refuses goes in the audit record as
-`egress.denied`. Telegram asks you once per product and host whether to add it to `team/EGRESS`.
+`egress.denied`. Telegram asks you once per product and host whether to add it to `team/EGRESS`. In the open
+mode, this happens only for a host of the block list.
 
 Workers run with permissions bypassed, which applies only inside that container. Only the Claude runs get the
 login token. The checks and git commands don't. A run is stopped after 45 minutes.
@@ -530,8 +543,10 @@ and jazari says so when it builds that image.
   token, a worker can send data out through them. A worker has no such token by default. But a token in a
   prompt, an issue or a file of the repo opens that way out. Keep tokens out of what the workers read.
 - **The rule to ask first.** The workers must ask you before a deploy, a spend or contact with users. That is
-  still a rule that they follow. But the proxy makes it hard to break. Production APIs, payment providers and
-  mail services are not on the allow list unless you add them to `team/EGRESS`.
+  still a rule that they follow. The proxy makes it hard to break, but only for the services that it knows.
+  In the open mode, it blocks only the hosts of the built-in block list. A service that is not on that list
+  is reachable. Workers have no tokens for such services by default, so they can't use them. Keep tokens out
+  of what the workers read. For the strict allow list, set `jazari.egress` to `allowlist`.
 - **The audit record's check stays on your Mac.** Someone with access to your Mac can rewrite the record and its
   saved head together, and `jazari build audit` won't notice. A copy that this machine can't change would fix
   that, and it is planned.

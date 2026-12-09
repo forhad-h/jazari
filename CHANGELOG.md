@@ -3,6 +3,13 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## 1.2.7 - 2026-12-09
+
+- Workers reach every host by default; the proxy blocks only payment, mail, deploy and upload hosts
+- `jazari.egress` set to `allowlist` brings back the strict allow list of hosts
+- `ctrl+o` moves the focus between the sidebar and the content; `↑↓` move in the side that has it
+- Touch ID is off by default; turn it on in Settings (Safety, Touch ID) or with `"touch_id": true`
+
 ## 1.2.6 - 2026-12-09
 
 - The product rows under jazari build line up with your own session rows in the sidebar

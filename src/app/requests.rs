@@ -409,18 +409,23 @@ impl App {
                 self.confirm_code(key, code);
                 Action::None
             }
+            // While the sidebar has the focus, the arrows move between its rows (ctrl+o switches).
+            Key::Up | Key::Down if self.sidebar_focused() => {
+                self.move_row(if k == Key::Up { -1 } else { 1 });
+                Action::None
+            }
             // On jazari watch, the arrows select in the inbox while something waits.
             Key::Up | Key::Down if self.watch_chat() && !self.inbox().is_empty() => {
                 self.inbox_move(if k == Key::Up { -1 } else { 1 });
                 Action::None
             }
-            // On a row's own view, the arrows move between the sidebar's rows.
-            Key::Up if rows => {
-                self.move_row(-1);
-                Action::None
-            }
-            Key::Down if rows => {
-                self.move_row(1);
+            // With the focus on the content, the arrows scroll a row's conversation. A row with
+            // nothing to scroll leaves them to the sidebar's rows.
+            Key::Up | Key::Down if rows => {
+                let delta = if k == Key::Up { -1 } else { 1 };
+                if !self.scroll_conversation(delta) {
+                    self.move_row(delta as isize);
+                }
                 Action::None
             }
             Key::Up => forward(self, KeyCode::Up),
