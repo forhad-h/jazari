@@ -321,16 +321,23 @@ impl AnswerView {
             return Key::Close;
         }
         if self.req.is_plan() {
-            return match code {
-                KeyCode::Char('y') if self.can_allow => Key::Send(Answer::ApprovePlan { accept_edits: false }),
-                KeyCode::Char('A') if self.can_allow => Key::Send(Answer::ApprovePlan { accept_edits: true }),
+            // The numbers are the rows as the box lists them; y and n stay as yes and no.
+            let pick = match code {
+                KeyCode::Char(d @ '1'..='9') => self.plan_choices().get(d as usize - '1' as usize).map(|(_, p)| *p),
+                KeyCode::Char('y') if self.can_allow => Some(PlanPick::Approve),
+                KeyCode::Char('n') => Some(PlanPick::KeepPlanning),
+                _ => None,
+            };
+            return match pick {
+                Some(PlanPick::Approve) => Key::Send(Answer::ApprovePlan { accept_edits: false }),
+                Some(PlanPick::ApproveEdits) => Key::Send(Answer::ApprovePlan { accept_edits: true }),
                 // A note is an instruction to Claude, so it needs the presence check like an allow.
-                KeyCode::Char('e') if self.can_allow => {
+                Some(PlanPick::Note) => {
                     self.typing = Some(String::new());
                     Key::Stay
                 }
-                KeyCode::Char('n') => Key::Send(Answer::Deny),
-                _ => Key::Stay,
+                Some(PlanPick::KeepPlanning) => Key::Send(Answer::Deny),
+                None => Key::Stay,
             };
         }
         if !self.is_question() {
@@ -348,6 +355,16 @@ impl AnswerView {
 
     /// The choices of a permission prompt, in the order of their numbers. Without a presence check
     /// only deny is offered, and "always allow" only when the prompt has a rule to add.
+    /// The choices of a plan, in the order of their numbers.
+    fn plan_choices(&self) -> Vec<(&'static str, PlanPick)> {
+        let mut choices = Vec::new();
+        if self.can_allow {
+            choices.extend([("Approve, ask before each edit", PlanPick::Approve), ("Approve, accept edits", PlanPick::ApproveEdits), ("Keep planning with a note", PlanPick::Note)]);
+        }
+        choices.push(("Keep planning", PlanPick::KeepPlanning));
+        choices
+    }
+
     fn permission_choices(&self) -> Vec<(String, Answer)> {
         let mut choices = Vec::new();
         if self.can_allow {
@@ -436,12 +453,8 @@ impl AnswerView {
             };
         }
         if self.req.is_plan() {
-            let mut keys = Vec::new();
-            if self.can_allow {
-                keys.extend([("y", "approve, ask before each edit".to_string()), ("A", "approve, accept edits".into()), ("e", "keep planning with a note".into())]);
-            }
-            keys.extend([("n", "keep planning".into()), leave]);
-            return keys;
+            let last = self.plan_choices().len();
+            return vec![(if last > 1 { "1-4" } else { "1" }, "choose".to_string()), leave];
         }
         if !self.is_question() {
             let mut keys = Vec::new();
@@ -506,7 +519,7 @@ impl AnswerView {
         let muted = Style::new().fg(Color::DarkGray);
         let left = (self.req.until - now).max(0.0) as u64;
         let first = if self.req.is_plan() && self.can_allow {
-            "Approving, or a note for Claude, then asks for Touch ID or your password. n alone does not."
+            "Approving, or a note for Claude, then asks for Touch ID or your password. Keep planning alone does not."
         } else if self.can_allow {
             "An allow or an answer then asks for Touch ID or your password."
         } else if self.is_question() {
@@ -824,11 +837,9 @@ impl AnswerView {
         };
         let mut list: Vec<Line> = Vec::new();
         if plan {
-            let key = |k: &'static str, text: &'static str| Line::from(vec![Span::raw("  "), Span::styled(k, accent.bold()), Span::raw(format!("  {text}"))]);
-            if self.can_allow {
-                list.extend([key("y", "Approve, ask before each edit"), key("A", "Approve, accept edits"), key("e", "Keep planning with a note")]);
+            for (i, (text, _)) in self.plan_choices().iter().enumerate() {
+                list.push(Line::from(vec![Span::raw("  "), Span::styled(format!("{}.", i + 1), accent.bold()), Span::raw(format!(" {text}"))]));
             }
-            list.push(key("n", "Keep planning"));
             if let Some(text) = &self.typing {
                 list.push(input_line(" Your note: ", text, width as u16));
             }
@@ -1122,6 +1133,15 @@ fn input_line(label: &'static str, text: &str, width: u16) -> Line<'static> {
     Line::from(vec![Span::styled(label, Style::new().fg(Color::Cyan).bold()), Span::raw(tail(text, room)), Span::styled("▏", Style::new().fg(Color::Cyan))])
 }
 
+/// A choice of a plan prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlanPick {
+    Approve,
+    ApproveEdits,
+    Note,
+    KeepPlanning,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1338,20 +1358,23 @@ mod tests {
     fn a_plan_is_approved_two_ways_or_sent_back() {
         let mut v = AnswerView::open("s1", "app".into(), plan_req(), 1, true);
         let keys: Vec<&str> = v.keys().iter().map(|(k, _)| *k).collect();
-        assert_eq!(keys, ["y", "A", "e", "n", "q/esc"]);
-        assert_eq!(v.on_key(KeyCode::Char('1')), Key::Stay, "a plan has no options");
-        assert_eq!(v.on_key(KeyCode::Char('y')), Key::Send(Answer::ApprovePlan { accept_edits: false }));
-        assert_eq!(v.on_key(KeyCode::Char('A')), Key::Send(Answer::ApprovePlan { accept_edits: true }));
-        assert_eq!(v.on_key(KeyCode::Char('n')), Key::Send(Answer::Deny));
+        assert_eq!(keys, ["1-4", "q/esc"]);
+        assert_eq!(v.on_key(KeyCode::Char('1')), Key::Send(Answer::ApprovePlan { accept_edits: false }));
+        assert_eq!(v.on_key(KeyCode::Char('2')), Key::Send(Answer::ApprovePlan { accept_edits: true }));
+        assert_eq!(v.on_key(KeyCode::Char('4')), Key::Send(Answer::Deny));
+        assert_eq!(v.on_key(KeyCode::Char('5')), Key::Stay, "there is no fifth choice");
+        assert_eq!(v.on_key(KeyCode::Char('A')), Key::Stay, "the old letter does nothing");
+        assert_eq!(v.on_key(KeyCode::Char('y')), Key::Send(Answer::ApprovePlan { accept_edits: false }), "y stays as yes");
+        assert_eq!(v.on_key(KeyCode::Char('n')), Key::Send(Answer::Deny), "n stays as no");
         for a in [Answer::ApprovePlan { accept_edits: false }, Answer::ApprovePlan { accept_edits: true }, Answer::Deny] {
             assert!(crate::answer::check(&v.req, &a).is_ok());
         }
     }
 
     #[test]
-    fn e_sends_a_note_that_keeps_claude_planning() {
+    fn choice_3_sends_a_note_that_keeps_claude_planning() {
         let mut v = AnswerView::open("s1", "app".into(), plan_req(), 1, true);
-        v.on_key(KeyCode::Char('e'));
+        v.on_key(KeyCode::Char('3'));
         assert_eq!(v.keys()[0], ("enter", "send the note and keep planning".to_string()));
         assert_eq!(v.on_key(KeyCode::Enter), Key::Stay, "an empty note is not sent");
         // y, A and n are text while the note is open
@@ -1360,7 +1383,7 @@ mod tests {
         assert_eq!(sent, Answer::KeepPlanning { text: "Add a test step, yAn".into() });
         assert!(crate::answer::check(&v.req, &sent).is_ok());
         let mut v = AnswerView::open("s1", "app".into(), plan_req(), 1, true);
-        v.on_key(KeyCode::Char('e'));
+        v.on_key(KeyCode::Char('3'));
         assert_eq!(v.on_key(KeyCode::Esc), Key::Stay, "esc leaves the note, not the box");
         assert_eq!(v.on_key(KeyCode::Char('n')), Key::Send(Answer::Deny));
     }
@@ -1368,12 +1391,12 @@ mod tests {
     #[test]
     fn without_a_presence_check_a_plan_can_only_be_sent_back() {
         let mut v = AnswerView::open("s1", "app".into(), plan_req(), 1, false);
-        for k in ['y', 'A', 'e'] {
+        for k in ['y', 'A', 'e', '2', '3'] {
             assert_eq!(v.on_key(KeyCode::Char(k)), Key::Stay, "{k}");
         }
         let keys: Vec<&str> = v.keys().iter().map(|(k, _)| *k).collect();
-        assert_eq!(keys, ["n", "q/esc"]);
-        assert_eq!(v.on_key(KeyCode::Char('n')), Key::Send(Answer::Deny));
+        assert_eq!(keys, ["1", "q/esc"]);
+        assert_eq!(v.on_key(KeyCode::Char('1')), Key::Send(Answer::Deny), "the only choice is to keep planning");
     }
 
     #[test]
@@ -1564,7 +1587,7 @@ mod tests {
     fn a_plan_docks_with_its_keys_and_without_a_presence_check_only_deny_is_listed() {
         let v = AnswerView::open("s1", "app".into(), plan_req(), 1, true);
         let all = docked_rows(&v, 100, 12).join("\n");
-        for part in ["app asks to approve a plan", "Approve the plan plan-hello.md", "Create it.", "y  Approve, ask before each edit", "A  Approve, accept edits", "e  Keep planning with a note", "n  Keep planning"] {
+        for part in ["app asks to approve a plan", "Approve the plan plan-hello.md", "Create it.", "1. Approve, ask before each edit", "2. Approve, accept edits", "3. Keep planning with a note", "4. Keep planning"] {
             assert!(all.contains(part), "{part}\n{all}");
         }
         let v = AnswerView::open("s1", "app".into(), req(vec![], None), 1, false);

@@ -6,6 +6,9 @@ GitHub release. Keep each bullet to one short line.
 ## Unreleased
 
 - `shift+↑↓` scroll the conversation, for keyboards without `pgup`/`pgdn`
+- Windows such as Launch, share, prompt writer, settings and disk cleanup take `/` commands instead of letter keys
+- A plan prompt lists numbered choices: approve, approve and accept edits, keep planning with a note, keep planning
+- The input field drops the row name at its start; an empty field shows a placeholder for the selected row
 
 ## 1.2.7 - 2026-12-09
 

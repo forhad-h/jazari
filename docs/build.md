@@ -1328,7 +1328,7 @@ the build shell and in Telegram. The exception is `/supervisor`, which works onl
 | `/approve <task>` | approves a deploy, a spend or a contact |
 | `/deny <task>` | denies it |
 | `/discuss [product\|#task] [text]` | opens the discussion about a task or a product (see "Discussions") |
-| `/connections` | opens the box that shows what jazari is connected to (see "Connections"). `↑↓` scroll it, `r` reads again, `esc` closes it |
+| `/connections` | opens the box that shows what jazari is connected to (see "Connections"). `↑↓` scroll it, `/refresh` reads again, `esc` closes it |
 | `/use <product>` | chooses the product that commands use when you name none |
 
 Every other build command works the same way, for example `/status`, `/tasks`, `/idea`, `/task`,

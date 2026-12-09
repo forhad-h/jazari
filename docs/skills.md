@@ -49,7 +49,7 @@ Claude Code loads skills from `~/.claude/skills/`. So when you copy a command wi
 
 The footer says which of these happened. The same check runs at the start of every session. A ticked skill that is missing from `~/.claude/skills` is installed again. jazari also brings installed copies of library skills up to date, both there and in the project's `.claude/skills` folders. Claude Code finds a skill installed this way a moment after the session starts. It finds it by its next turn at the latest. The launch prompt tells Claude to run `jazari build skill sync` if a skill it needs is still missing. `JAZARI_CLAUDE_SKILLS` points jazari at another skills folder, for testing.
 
-**Your own skills** are folders in `~/.jazari/skills/<name>/`, each with a `SKILL.md`, tagged `[yours]`. `n` on a skill in the picker writes a new skill from a rough idea. It uses the same text box and review as a prompt. On a prompt, it writes a new prompt. Claude writes the `SKILL.md` frontmatter. The frontmatter has a `name` and a `description`. The description names the concrete moments to load the skill and when not to. Claude also writes the steps, and any scripts the skill needs. The review lists the files the draft changes. `e` on one of your skills opens the review with the change box open. Claude can change `SKILL.md` and the skill's other text files. Large data files are kept as they are. From the review, `e` opens `SKILL.md` in `$EDITOR`. `e` on a built-in skill saves a copy under a new name. The copy's `name` and its paths (`~/.claude/skills/<name>/…`) follow the new name. When you save an edit, jazari also updates the installed copy in `~/.claude/skills/`. It does this only if it installed that copy and nobody changed it. Otherwise it tells you and leaves it alone. Every edit, rename, restore and delete keeps the whole folder it replaces in `~/.jazari/skills/.versions/<name>/`. It keeps up to the newest 20 per skill. `v` lists them and `enter` restores one. Deleting a skill leaves its installed copy in `~/.claude/skills/`.
+**Your own skills** are folders in `~/.jazari/skills/<name>/`, each with a `SKILL.md`, tagged `[yours]`. `/new` on a skill in the picker writes a new skill from a rough idea. It uses the same text box and review as a prompt. On a prompt, it writes a new prompt. Claude writes the `SKILL.md` frontmatter. The frontmatter has a `name` and a `description`. The description names the concrete moments to load the skill and when not to. Claude also writes the steps, and any scripts the skill needs. The review lists the files the draft changes. `/edit` on one of your skills opens the review with the change box open. Claude can change `SKILL.md` and the skill's other text files. Large data files are kept as they are. From the review, `/edit` opens `SKILL.md` in `$EDITOR`. `/edit` on a built-in skill saves a copy under a new name. The copy's `name` and its paths (`~/.claude/skills/<name>/…`) follow the new name. When you save an edit, jazari also updates the installed copy in `~/.claude/skills/`. It does this only if it installed that copy and nobody changed it. Otherwise it tells you and leaves it alone. Every edit, rename, restore and delete keeps the whole folder it replaces in `~/.jazari/skills/.versions/<name>/`. It keeps up to the newest 20 per skill. `/versions` lists them and `enter` restores one. Deleting a skill leaves its installed copy in `~/.claude/skills/`.
 
 ```sh
 jazari build skill list                                     # built-in and your own skills, and which are installed
@@ -70,9 +70,9 @@ Claude Code reads only the last `--append-system-prompt-file` it is given. So ja
 
 The prompts are added to the session's system prompt, so they survive `/clear` and compaction. They apply to new conversations only: a resumed conversation keeps the system prompt it started with. The coordination rules add about 2k tokens to each request of those sessions.
 
-Over SSH, `c` sends the command through your terminal and also shows it so you can copy it by hand. It uses OSC 52, which kitty, WezTerm, Alacritty and iTerm2 with clipboard access allow. tmux needs `set-clipboard on`. `jazari build rules` lists the prompts. `jazari build rules coordination output-hygiene` prints the command. Add `--team` for an agent team. Add `--path` for only the file's path to paste into a running session. Add `--format json` for scripts. `jazari build coordination` is short for `jazari build rules coordination`.
+Over SSH, `/launch` sends the command through your terminal and also shows it so you can copy it by hand. It uses OSC 52, which kitty, WezTerm, Alacritty and iTerm2 with clipboard access allow. tmux needs `set-clipboard on`. `jazari build rules` lists the prompts. `jazari build rules coordination output-hygiene` prints the command. Add `--team` for an agent team. Add `--path` for only the file's path to paste into a running session. Add `--format json` for scripts. `jazari build coordination` is short for `jazari build rules coordination`.
 
-`b` on a session opens its repo's board, read-only and live. It shows agents with their last-seen times, claims, decisions, messages, conflicts and handoff notes. Agents and their claims not seen for more than 2 hours are marked `[stale]`. `needs-human` conflicts are tagged in yellow. A relation map at the top shows how the agents are linked. It shows messages one sent another (or everyone), conflicts between them, and claims that cover the same file. jazari never edits the board. The sessions own it. To change output hygiene, save a copy (`e` in the picker, or `jazari build prompt copy`) and tick that instead.
+`/board` on a session opens its repo's board, read-only and live. It shows agents with their last-seen times, claims, decisions, messages, conflicts and handoff notes. Agents and their claims not seen for more than 2 hours are marked `[stale]`. `needs-human` conflicts are tagged in yellow. A relation map at the top shows how the agents are linked. It shows messages one sent another (or everyone), conflicts between them, and claims that cover the same file. jazari never edits the board. The sessions own it. To change output hygiene, save a copy (`/edit` in the picker, or `jazari build prompt copy`) and tick that instead.
 
 ## Prompts and skills per project
 
@@ -112,14 +112,14 @@ coordination, as with `c`.
 A handoff (`jazari resume`) starts the new session with the old session's set plus the
 project's set.
 
-`c` still copies a launch command, or only the path of the prompts' file. You paste that path into
+`/launch` still copies a launch command, or only the path of the prompts' file. You paste that path into
 a session that is already running. The picker works with the project of the selected session's
 folder:
 
-- When that project has a saved set, the picker ticks it at the start, in every mode. So `c`,
+- When that project has a saved set, the picker ticks it at the start, in every mode. So `/launch`,
   `enter`, `3`, `enter` copies the path of the project's set for a running session.
-- `s` saves the ticked prompts and skills as the project's set. The teammates' set stays as it is.
-- A copy for a project with a saved set also saves the ticks as that set. The next `c` there
+- `/save` saves the ticked prompts and skills as the project's set. The teammates' set stays as it is.
+- A copy for a project with a saved set also saves the ticks as that set. The next `/launch` there
   starts with them. The copy does not change the defaults of other folders.
 
 The session details (`enter`) show a "started" line with the set that jazari started the session

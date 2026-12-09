@@ -569,8 +569,8 @@ cleanup never make it.
 The cleanup view lists only what can be freed, so it doesn't show the space map; `jazari watch
 clean` does. The view still measures the home folder for the top line. The plan shows at once, and
 the "not explained" split into the home folder and the rest follows when jazari has measured the
-home folder. `R` scans again and also measures the home folder again. While the home folder is
-being measured, `R` waits.
+home folder. `/rescan` scans again and also measures the home folder again. While the home folder
+is being measured, `/rescan` waits.
 `--format json` gives the line as `summary`, the numbers as `used_bytes`, `found_bytes` and
 `not_explained_bytes`, and the map as items with tier `unknown`.
 
