@@ -286,10 +286,11 @@ fn classify(s: &Session, c: &Ctx) -> Option<Reason> {
     if s.context(c.compact_window).is_some_and(|x| x.limit > 0 && (x.left() as f64) <= x.limit as f64 * FULL_LEFT) {
         return Some(reason(Tone::Stopped, "The context is full. The session cannot take much more work before it compacts.", "context full").go("Type /compact in the session, or hand the work to a fresh session."));
     }
+    // The field's placeholder already says where the next step goes, so these have no "To go on".
     Some(match s.idle_cause {
-        IdleCause::Finished => reason(Tone::Done, "It finished its turn.", "done").go("Type the next step in the input field."),
-        IdleCause::Interrupted => reason(Tone::Idle, "You interrupted the turn.", "interrupted").go("Type what it should do now in the input field."),
-        IdleCause::Other => reason(Tone::Idle, "It waits at its prompt.", "waits for a prompt").go("Type the next step in the input field."),
+        IdleCause::Finished => reason(Tone::Done, "It finished its turn.", "done"),
+        IdleCause::Interrupted => reason(Tone::Idle, "You interrupted the turn.", "interrupted"),
+        IdleCause::Other => reason(Tone::Idle, "It waits at its prompt.", "waits for a prompt"),
     })
 }
 
@@ -475,7 +476,7 @@ mod tests {
         assert_eq!((w.tone, w.reason.as_str(), w.short.as_str()), (Tone::Done, "It finished its turn.", "done"));
         assert_eq!(w.stands, ["Report", "The tests pass."], "the question is not repeated");
         assert_eq!(w.waiting, ["Should I merge it?"]);
-        assert!(w.go_on.as_deref().unwrap().starts_with("Type the next step"));
+        assert_eq!(w.go_on, None, "the field's placeholder says where the next step goes");
     }
 
     #[test]
@@ -668,7 +669,9 @@ mod tests {
     fn the_lines_follow_the_order_reason_stands_waiting_go_on() {
         let mut s = idle(true);
         reply(&mut s, "All green.\nShould I push?");
-        let w = of_session(&s, &ctx(None)).unwrap();
+        let mut w = of_session(&s, &ctx(None)).unwrap();
+        // A finished turn has no "To go on" of its own; a specific one, as for a full context, goes last.
+        w.go_on = Some("Type /compact in the session.".into());
         let text = w.text(Parts::ALL);
         let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("{needle} in {text}"));
         assert!(at("Why it stopped") < at("Where the work stands") && at("Where the work stands") < at("Waiting for you") && at("Waiting for you") < at("To go on"));

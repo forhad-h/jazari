@@ -76,7 +76,7 @@ pub fn draw_watch(f: &mut Frame, area: Rect, v: &HelpView, inbox: &[Item], selec
     let rows = list.line_count(inner.width).min(usize::from(inner.height / 2)) as u16;
     let [list_area, rule, transcript, status] = Layout::vertical([Constraint::Length(rows), Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)]).areas(inner);
     f.render_widget(list, list_area);
-    let rule_block = Block::new().borders(Borders::TOP).border_style(FRAME).title(Line::from(vec![Span::styled(" jazari ", Style::new().fg(ACCENT).bold()), dim("· type in the field below ")]));
+    let rule_block = Block::new().borders(Borders::TOP).border_style(FRAME).title(Line::from(vec![Span::styled(" jazari ", Style::new().fg(ACCENT).bold())]));
     f.render_widget(rule_block, rule);
     if v.turns.is_empty() {
         let hint = vec![
@@ -100,8 +100,6 @@ fn inbox_lines(inbox: &[Item], selected: usize, width: usize, height: u16, now: 
     if inbox.is_empty() {
         return vec![
             Line::from(Span::styled("Nothing waits for you.", Style::new().bold())),
-            Line::from(dim("No session or worker needs an answer now.")),
-            Line::from(dim("On any row, start the text with : to ask jazari.")),
             Line::default(),
         ];
     }
