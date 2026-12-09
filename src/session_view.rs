@@ -260,7 +260,8 @@ pub fn waiting_lines(req: Option<&Request>, answering_on: bool, ended: bool) -> 
     if req.questions.is_empty() {
         lines.push(Line::from(vec![Span::styled(format!("{}: ", req.tool), Style::new().add_modifier(Modifier::BOLD)), Span::raw(req.summary.clone())]));
         let always = if req.rule.is_some() { " · always" } else { "" };
-        lines.push(muted(&format!("type: yes{always} · no      (yes asks for Touch ID)")));
+        let check = if crate::presence::on() { "      (yes asks for Touch ID)" } else { "" };
+        lines.push(muted(&format!("type: yes{always} · no{check}")));
         return Some(("Waiting for you · permission".into(), lines));
     }
     for q in &req.questions {
@@ -451,7 +452,7 @@ mod tests {
         let (title, lines) = waiting_lines(Some(&permission()), true, false).unwrap();
         assert_eq!(title, "Waiting for you · permission");
         let text: String = lines.iter().flat_map(|l| l.spans.iter().map(|s| s.content.to_string())).collect();
-        assert!(text.contains("Bash: git push") && text.contains("yes asks for Touch ID"), "{text}");
+        assert!(text.contains("Bash: git push") && text.contains("type: yes") && !text.contains("Touch ID"), "Touch ID is off: {text}");
         let (title, _) = waiting_lines(None, false, false).unwrap();
         assert_eq!(title, "Answering is off");
         assert!(waiting_lines(None, true, false).is_none());

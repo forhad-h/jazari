@@ -214,7 +214,11 @@ pub fn session(rows: &[Row], key: &str, telegram: bool, now: f64) -> Result<Stri
     }
     let mut out = vec![line(r, now)];
     if let Some(w) = &r.waits_for {
-        let how = if w.starts_with("permission prompt") { "\nThe founder answers allow or deny. An allow asks for Touch ID." } else { "" };
+        let how = match (w.starts_with("permission prompt"), crate::presence::on()) {
+            (true, true) => "\nThe founder answers allow or deny. An allow asks for Touch ID.",
+            (true, false) => "\nThe founder answers allow or deny.",
+            (false, _) => "",
+        };
         out.push(format!("Waits for the founder:\n{}{how}", crate::hook::truncate(w, 1_000)));
     }
     if let Some(t) = &r.reply {
@@ -670,7 +674,7 @@ mod tests {
         assert!(all.contains("#119 Add the cart · jazari · active for 1m · jazari worker"));
         assert_eq!(sessions(&rows, true, false, 1_060.0).lines().count(), 1);
         let one = session(&rows, "LOGIN FIX", false, 1_060.0).unwrap();
-        assert!(one.contains("An allow asks for Touch ID."), "{one}");
+        assert!(one.contains("The founder answers allow or deny.") && !one.contains("Touch ID"), "Touch ID is off: {one}");
         assert!(session(&rows, "2b7c", false, 1_060.0).unwrap().contains("Next: the docs."));
         assert!(resolve("old one", &rows).is_err(), "an ended session is not open");
         assert!(resolve("1fe", &rows).is_err(), "a prefix needs 4 characters");
