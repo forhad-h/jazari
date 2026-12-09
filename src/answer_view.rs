@@ -148,7 +148,7 @@ pub struct AnswerView {
     /// box follows the highlighted option (after `↑↓`) instead.
     top: std::cell::Cell<usize>,
     follow: std::cell::Cell<bool>,
-    /// Whether the last drawn box was taller than its room, so the keys name pgup/pgdn.
+    /// Whether the last drawn box was taller than its room, so the keys name `shift+↑↓`.
     scrolls: std::cell::Cell<bool>,
 }
 
@@ -437,6 +437,11 @@ impl AnswerView {
     }
 
     /// Whether the input line is open, so letters are text.
+    /// Whether the last drawn box was taller than its room, so `shift+↑↓` scroll it.
+    pub fn overflows(&self) -> bool {
+        self.scrolls.get()
+    }
+
     pub fn typing(&self) -> bool {
         self.typing.is_some()
     }
@@ -484,7 +489,7 @@ impl AnswerView {
         let on_option = self.cursor[self.step] < q.options.len();
         keys.push(("↑↓", "move".to_string()));
         if self.scrolls.get() {
-            keys.push(("pgup/pgdn", "scroll".to_string()));
+            keys.push(("shift+↑↓", "scroll".to_string()));
         }
         if self.can_allow && q.multi {
             let enter = if on_option { "mark" } else if several { "next" } else { "send the marked" };
@@ -1780,7 +1785,7 @@ mod tests {
             v.top.set(0);
             let first = docked_rows(&v, w, h).join("\n");
             assert!(first.contains("Production list: Which list of production hosts"), "{first}");
-            assert!(v.keys().iter().any(|(k, _)| *k == "pgup/pgdn"), "the footer names the scroll keys");
+            assert!(v.keys().iter().any(|(k, _)| *k == "shift+↑↓"), "the footer names the scroll keys");
             // Every part can be reached, and nothing shows cut.
             let mut seen = first.clone();
             for _ in 0..12 {

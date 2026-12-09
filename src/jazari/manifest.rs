@@ -84,7 +84,7 @@ pub struct Manifest {
 fn cli(name: &str) -> Option<String> {
     match name {
         // `/clean` has no `jazari build` form: `jazari watch clean` is the full disk cleanup.
-        "help" | "team" | "quit" | "clean" => None,
+        "help" | "team" | "exit" | "clean" => None,
         "add" => Some("jazari build product add".into()),
         "run" => Some("jazari build job".into()),
         "autoanswer" => Some("jazari build auto-answer".into()),

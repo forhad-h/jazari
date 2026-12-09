@@ -1985,6 +1985,13 @@ impl App {
             self.on_compose_key(key);
             return Action::None;
         }
+        // shift+↑↓ scroll a question box that is taller than its room; pgup/pgdn do the same.
+        if let (Some(v), Some(d)) = (self.answer_view.as_ref(), crate::keys::shift_scroll(key))
+            && v.overflows()
+        {
+            self.on_answer_key(if d < 0 { KeyCode::PageUp } else { KeyCode::PageDown });
+            return Action::None;
+        }
         // ctrl+o, alt+↑↓ and ctrl+b still work while a question is docked.
         let docked = self.view == View::Session || self.answer_view.as_ref().is_some_and(|v| v.task.is_some());
         if self.answer_view.is_some() && docked && self.nav_key(key) {
@@ -2174,9 +2181,9 @@ fn unsaved_note(prompt: Option<&crate::prompt_view::PromptView>, share: Option<&
     let prompt = prompt.filter(|v| v.background() == crate::prompt_view::Background::Ready).map(|v| v.kind().noun());
     let share = share.is_some_and(|v| v.background() == crate::share_view::Background::Ready);
     Some(match (prompt, share) {
-        (Some(noun), true) => format!("the {noun} draft and the share line aren't saved: /prompt and /share open them, /quit again quits"),
-        (Some(noun), false) => format!("the {noun} draft isn't saved: /prompt opens it, /quit again quits"),
-        (None, true) => "the share line isn't posted: /share opens it, /quit again quits".into(),
+        (Some(noun), true) => format!("the {noun} draft and the share line aren't saved: /prompt and /share open them, /exit again exits"),
+        (Some(noun), false) => format!("the {noun} draft isn't saved: /prompt opens it, /exit again exits"),
+        (None, true) => "the share line isn't posted: /share opens it, /exit again exits".into(),
         (None, false) => return None,
     })
 }
@@ -2688,9 +2695,9 @@ fn step_selection(visible: &[&Session], current: Option<&str>, delta: isize) -> 
         let mut ready = Some(share("app-quit", Duration::ZERO));
         finished(&mut ready).unwrap();
 
-        assert_eq!(unsaved_note(prompt.as_ref(), ready.as_ref()).as_deref(), Some("the prompt draft and the share line aren't saved: /prompt and /share open them, /quit again quits"));
-        assert_eq!(unsaved_note(None, ready.as_ref()).as_deref(), Some("the share line isn't posted: /share opens it, /quit again quits"));
-        assert_eq!(unsaved_note(prompt.as_ref(), None).as_deref(), Some("the prompt draft isn't saved: /prompt opens it, /quit again quits"));
+        assert_eq!(unsaved_note(prompt.as_ref(), ready.as_ref()).as_deref(), Some("the prompt draft and the share line aren't saved: /prompt and /share open them, /exit again exits"));
+        assert_eq!(unsaved_note(None, ready.as_ref()).as_deref(), Some("the share line isn't posted: /share opens it, /exit again exits"));
+        assert_eq!(unsaved_note(prompt.as_ref(), None).as_deref(), Some("the prompt draft isn't saved: /prompt opens it, /exit again exits"));
 
         // A share still drafting has nothing to lose, so q quits at once and stops the run.
         let mut running = share("app-quit-running", Duration::from_secs(20));

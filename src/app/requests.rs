@@ -463,8 +463,8 @@ impl App {
         }
     }
 
-    /// `/quit`: quits, unless a hidden prompt writer or share holds unsaved work; then a second
-    /// `/quit` quits.
+    /// `/exit`: exits, unless a hidden prompt writer or share holds unsaved work; then a second
+    /// `/exit` exits.
     pub(super) fn quit_action(&mut self) -> Action {
         let armed = std::mem::take(&mut self.quit_armed);
         if self.quit_held(armed) { Action::None } else { Action::Quit }
