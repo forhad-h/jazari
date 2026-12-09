@@ -128,6 +128,20 @@ pub fn set_skill_check(on: bool) -> anyhow::Result<()> {
     save("skill_check", json!(on))
 }
 
+fn touch_id_at(path: &Path) -> bool {
+    load_at(path).get("touch_id").and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// Whether jazari asks for Touch ID or the password before an approval, an answer for a session,
+/// or a change that loosens a guard (`crate::presence`). Off unless turned on.
+pub fn touch_id() -> bool {
+    touch_id_at(&path())
+}
+
+pub fn set_touch_id(on: bool) -> anyhow::Result<()> {
+    save("touch_id", json!(on))
+}
+
 fn attention_at(path: &Path) -> crate::attention::Mode {
     load_at(path).get("attention").and_then(Value::as_str).and_then(crate::attention::Mode::parse).unwrap_or_default()
 }
@@ -399,6 +413,18 @@ mod tests {
         set_at(&file, "attention", json!("nonsense")).unwrap();
         assert_eq!(attention_at(&file), crate::attention::Mode::Tint, "an unknown value keeps the default");
         std::fs::remove_dir_all(file.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn touch_id_defaults_to_off() {
+        let dir = std::env::temp_dir().join(format!("jazari-touch-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+        assert!(!touch_id_at(&file));
+        set_at(&file, "touch_id", json!(true)).unwrap();
+        assert!(touch_id_at(&file));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -46,6 +46,8 @@ pub struct Snapshot {
     pub handoff_pick: bool,
     pub handoff_close: bool,
     pub skill_check: bool,
+    /// Whether jazari asks for Touch ID or the password (`crate::presence`).
+    pub touch_id: bool,
     pub auto_clean: bool,
     pub auto_clean_b: bool,
     /// The disk level at which automatic cleanup starts: warning, or the earlier notice.
@@ -104,6 +106,7 @@ impl Snapshot {
             handoff_pick: crate::handoff::pick_on(),
             handoff_close: crate::handoff::auto_close(),
             skill_check: crate::settings::skill_check(),
+            touch_id: crate::settings::touch_id(),
             auto_clean: crate::clean::auto_enabled(),
             auto_clean_b: crate::clean::auto_b_enabled(),
             auto_clean_from: crate::clean::auto_from(),
@@ -154,6 +157,7 @@ pub enum Id {
     HandoffPick,
     HandoffClose,
     SkillCheck,
+    Presence,
     AutoClean,
     AutoCleanB,
     AutoCleanFrom,
@@ -194,6 +198,7 @@ pub const ROWS: &[Row] = &[
     Row { id: Id::Scanner, area: "Safety", name: "File scanner", help: "Scans files that a session downloaded before they run. It needs ClamAV, so it is set from a terminal." },
     Row { id: Id::DiskGuard, area: "Safety", name: "Disk guard", help: "Stops sessions when the disk is almost full. When it is off, sessions only get a warning. Turning it off asks for Touch ID or your password." },
     Row { id: Id::ResourcesGuard, area: "Safety", name: "Memory and CPU guard", help: "Refuses heavy commands, such as builds, when memory or CPU is at the critical level. Turning it off asks for Touch ID or your password." },
+    Row { id: Id::Presence, area: "Safety", name: "Touch ID", help: "Asks for Touch ID or your password (a password dialog on Linux) before an approval, an answer for a session, or a change that loosens a guard. A session can't pass it, even when it types into the dashboard. Off by default. Turning it off asks for Touch ID or your password." },
     Row { id: Id::Pause, area: "Safety", name: "Pause jazari", help: "When paused, jazari does not interrupt or end sessions, clean up or update on its own. Warnings and the command check still work. Pausing asks for Touch ID or your password." },
     Row { id: Id::Warn, area: "Context and handoff", name: "Handoff warning", help: "Tells a session to hand off when its context reaches this share of the auto-compact point. Each press makes it earlier, then off. Turning it off asks for Touch ID or your password." },
     Row { id: Id::Block, area: "Context and handoff", name: "Context block", help: "Refuses a session's tool calls at this share of the auto-compact point until it hands off. Each press makes it earlier, then off. Turning it off asks for Touch ID or your password." },
@@ -248,6 +253,7 @@ pub enum Write {
     HandoffPick(bool),
     HandoffClose(bool),
     SkillCheck(bool),
+    TouchId(bool),
     AutoClean(bool),
     AutoCleanB(bool),
     AutoCleanFrom(crate::disk::Level),
@@ -480,6 +486,7 @@ fn plain_value(id: Id, s: &Snapshot) -> String {
         Id::HandoffPick => on_off(s.handoff_pick).into(),
         Id::HandoffClose => on_off(s.handoff_close).into(),
         Id::SkillCheck => on_off(s.skill_check).into(),
+        Id::Presence => on_off(s.touch_id).into(),
         Id::AutoClean => on_off(s.auto_clean).into(),
         Id::AutoCleanB => on_off(s.auto_clean_b).into(),
         Id::AutoCleanFrom => if s.auto_clean_from == crate::disk::Level::Notice { "notice level (earlier)" } else { "warning level" }.into(),
@@ -532,6 +539,7 @@ pub fn next(id: Id, s: &Snapshot) -> Option<Write> {
         Id::HandoffPick => Write::HandoffPick(!s.handoff_pick),
         Id::HandoffClose => Write::HandoffClose(!s.handoff_close),
         Id::SkillCheck => Write::SkillCheck(!s.skill_check),
+        Id::Presence => Write::TouchId(!s.touch_id),
         Id::AutoClean => Write::AutoClean(!s.auto_clean),
         Id::AutoCleanB => Write::AutoCleanB(!s.auto_clean_b),
         Id::AutoCleanFrom => Write::AutoCleanFrom(if s.auto_clean_from == crate::disk::Level::Notice { crate::disk::Level::Warning } else { crate::disk::Level::Notice }),
@@ -557,7 +565,7 @@ fn later(now: Option<u32>, new: Option<u32>) -> bool {
 /// own.
 pub fn needs_presence(w: Write, s: &Snapshot) -> bool {
     match w {
-        Write::CommandCheck(on) | Write::Osv(on) | Write::DiskGuard(on) | Write::ResourcesGuard(on) | Write::SkillCheck(on) => !on,
+        Write::CommandCheck(on) | Write::Osv(on) | Write::DiskGuard(on) | Write::ResourcesGuard(on) | Write::SkillCheck(on) | Write::TouchId(on) => !on,
         Write::Pause | Write::HandoffClose(_) => true,
         // Auto-clean deletes files on its own, so turning it on is the change that needs the check.
         Write::AutoClean(on) | Write::AutoCleanB(on) => on,
@@ -589,6 +597,7 @@ pub fn write_command(w: Write) -> String {
         Write::DiskGuard(on) => format!("jazari watch disk --guard {}", on_off(on)),
         Write::ResourcesGuard(on) => format!("set \"resources\": {{ \"guard\": {on} }} in {}", crate::settings::path().display()),
         Write::SkillCheck(on) => format!("set \"skill_check\": {on} in {}", crate::settings::path().display()),
+        Write::TouchId(on) => format!("set \"touch_id\": {on} in {}", crate::settings::path().display()),
         Write::Pause => "jazari watch pause".into(),
         Write::Resume => "jazari watch resume".into(),
         Write::Warn(p) => format!("jazari watch context --warn {}", p.map_or("off".into(), |p| p.to_string())),
@@ -713,6 +722,7 @@ pub(crate) fn apply(w: Write) -> anyhow::Result<()> {
         Write::HandoffPick(on) => crate::settings::set(crate::handoff::PICK_SETTING, json!(on)),
         Write::HandoffClose(on) => crate::settings::set(crate::handoff::CLOSE_SETTING, json!(on)),
         Write::SkillCheck(on) => crate::settings::set_skill_check(on),
+        Write::TouchId(on) => crate::settings::set_touch_id(on),
         Write::AutoClean(on) => crate::clean::set_auto(on),
         Write::AutoCleanB(on) => crate::clean::set_auto_b(on),
         Write::AutoCleanFrom(level) => crate::clean::set_auto_from(level),
@@ -1409,6 +1419,7 @@ fn after(id: Id, w: Write, s: &Snapshot) -> String {
         Write::HandoffPick(v) => s.handoff_pick = v,
         Write::HandoffClose(v) => s.handoff_close = v,
         Write::SkillCheck(v) => s.skill_check = v,
+        Write::TouchId(v) => s.touch_id = v,
         Write::AutoClean(v) => s.auto_clean = v,
         Write::AutoCleanB(v) => s.auto_clean_b = v,
         Write::AutoCleanFrom(v) => s.auto_clean_from = v,
@@ -1489,7 +1500,7 @@ pub fn draw(f: &mut Frame, area: Rect, v: &SettingsView) {
         lines.push(Line::from(vec![
             Span::styled(format!("   {:<name_w$}", row.name), style),
             Span::styled(format!("{:<value_w$}", crate::hook::truncate(val, value_w - 2)), Style::new().fg(color)),
-            dim(hint(row.id, &v.snap, v.env.presence)),
+            dim(if crate::presence::on() { hint(row.id, &v.snap, v.env.presence) } else { hint(row.id, &v.snap, v.env.presence).replace(" · asks for Touch ID", "") }),
         ]));
     }
     // Scrolls only when the selected row would leave the list, with one line of room below it.
@@ -1505,7 +1516,7 @@ pub fn draw(f: &mut Frame, area: Rect, v: &SettingsView) {
         (None, Some(n)) => Span::styled(format!(" {n}"), Style::new().fg(ACCENT)),
         (None, None) => Span::raw(""),
     };
-    let text = vec![Line::from(Span::styled(format!(" {}", row.help), Style::new().fg(MUTED))), Line::from(status)];
+    let text = vec![Line::from(Span::styled(format!(" {}", if row.id == Id::Presence { row.help.to_string() } else { crate::presence::text(row.help) }), Style::new().fg(MUTED))), Line::from(status)];
     f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(Block::new().borders(ratatui::widgets::Borders::TOP).border_style(FRAME)), detail);
 
     let keys = crate::keys::ranked(v.keys());

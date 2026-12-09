@@ -514,10 +514,13 @@ impl AnswerView {
         } else {
             "Allowing or answering needs Touch ID (macOS); here you can only deny."
         };
-        vec![
-            Line::from(Span::styled(first, muted)),
-            Line::from(Span::styled(format!("The terminal prompt stays open too; the first answer wins. {left} s left."), muted)),
-        ]
+        let mut out = Vec::new();
+        // While the presence check is off, an allow or an answer asks for nothing.
+        if crate::presence::on() || !self.can_allow {
+            out.push(Line::from(Span::styled(first, muted)));
+        }
+        out.push(Line::from(Span::styled(format!("The terminal prompt stays open too; the first answer wins. {left} s left."), muted)));
+        out
     }
 
     /// The small centered box of a permission prompt or a plan.

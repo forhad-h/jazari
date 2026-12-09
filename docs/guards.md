@@ -165,7 +165,8 @@ each window (`null` when the rate is unknown). In settings.json the handoff leve
 `usage_handoff_left`.
 
 A session that runs `usage-guard` with any option other than `--format` is asked for your yes first. In the Settings view, a
-later level or `off` asks for Touch ID or your password.
+later level or `off` asks for Touch ID or your password, while the Touch ID check is on (see "Touch
+ID" in [watch.md](watch.md)).
 
 ### Going on after the reset
 

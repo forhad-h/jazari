@@ -253,8 +253,8 @@ pub fn run(words: &[String]) -> anyhow::Result<()> {
                     }
                 }
                 let proof = match ask {
-                    gate::Ask::Presence if !crate::presence::available() => gate::Proof::NoPresence,
-                    gate::Ask::Presence => gate::Proof::Presence(crate::presence::confirm(&out)),
+                    gate::Ask::Presence if !crate::presence::strict_available() => gate::Proof::NoPresence,
+                    gate::Ask::Presence => gate::Proof::Presence(crate::presence::strict_confirm(&out)),
                     gate::Ask::Code => {
                         print!("Authenticator code: ");
                         let _ = std::io::stdout().flush();
@@ -330,7 +330,7 @@ fn decision(d: &crate::control::memory::Decision, store: &crate::jazari::store::
         let rows = rows(live);
         let factor = Env::factor(env);
         let proof = match sessions::Card::from_ask(&d.ask, &rows).map(|c| (c.rule(from, factor), c.question())) {
-            Ok((gate::Ruling::Confirm { ask: gate::Ask::Presence, .. }, q)) if d.yes => gate::Proof::Presence(crate::presence::available() && crate::presence::confirm(&q)),
+            Ok((gate::Ruling::Confirm { ask: gate::Ask::Presence, .. }, q)) if d.yes => gate::Proof::Presence(crate::presence::strict_available() && crate::presence::strict_confirm(&q)),
             _ => gate::Proof::Tapped,
         };
         return match sessions::answer_card(d, &rows, from, factor, proof, &mut |action, args, ticket| text(run_window(action, args, Some(ticket), live))) {
@@ -349,8 +349,8 @@ fn decision(d: &crate::control::memory::Decision, store: &crate::jazari::store::
         return "That choice is too old or was already used. Ask again.".into();
     };
     let proof = match super::asks(&pending, env) {
-        gate::Ask::Presence if !crate::presence::available() => gate::Proof::NoPresence,
-        gate::Ask::Presence => gate::Proof::Presence(crate::presence::confirm(&super::reason(&pending, env))),
+        gate::Ask::Presence if !crate::presence::strict_available() => gate::Proof::NoPresence,
+        gate::Ask::Presence => gate::Proof::Presence(crate::presence::strict_confirm(&super::reason(&pending, env))),
         gate::Ask::Code => {
             use std::io::Write;
             print!("Authenticator code: ");
