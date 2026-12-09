@@ -133,12 +133,11 @@ impl App {
     fn system_text(&self) -> String {
         let d = crate::cards::Dashboard { alerts_on: self.alerts_on, attention: self.attention };
         let card = crate::cards::system(self.system.as_ref(), self.rate_limits(), &d);
-        let time = chrono::Local::now().format("%H:%M:%S");
-        format!("{}\nAs of {time}. It updates while it is the newest message.", card.text())
+        card.text()
     }
 
     /// Updates the newest `/system` card after a new reading of the machine, while it is still
-    /// the last message of jazari's chat. An older card stays as it was, as a snapshot.
+    /// the last message of jazari's chat. After a newer message, the card stays as it was.
     pub(crate) fn refresh_live_system(&mut self) {
         if !self.help.turns.last().is_some_and(|t| t.question == "/system" && t.answer.is_some()) {
             return;
@@ -272,12 +271,17 @@ mod tests {
     fn the_newest_system_card_updates_and_an_older_one_stays_a_snapshot() {
         let mut app = app_with_session();
         app.run_slash("/system");
-        assert!(app.help.last().unwrap().answer.as_deref().unwrap().contains("no reading yet"));
+        assert!(app.help.last().unwrap().answer.as_deref().unwrap().contains("No reading yet"));
         app.system = Some(crate::system::Snapshot { mem_total: 16 << 30, mem_available: 4 << 30, ..Default::default() });
         app.refresh_live_system();
         let live = app.help.last().unwrap().answer.clone().unwrap();
-        assert!(live.contains("Memory") && live.contains("As of "), "{live}");
+        assert!(live.contains("Memory") && !live.contains("updated") && !live.contains("As of"), "the card has no time line: {live}");
+        app.system = Some(crate::system::Snapshot { mem_total: 16 << 30, mem_available: 8 << 30, ..Default::default() });
+        app.refresh_live_system();
+        assert_ne!(app.help.last().unwrap().answer.as_deref(), Some(live.as_str()), "the newest card follows the reading");
+        let live = app.help.last().unwrap().answer.clone().unwrap();
         app.run_slash("/sessions");
+        app.system = Some(crate::system::Snapshot { mem_total: 16 << 30, mem_available: 2 << 30, ..Default::default() });
         app.refresh_live_system();
         assert_eq!(app.help.turns[0].answer.as_deref(), Some(live.as_str()), "a card that is not the newest message stays as it was");
     }

@@ -178,13 +178,14 @@ Some commands put a card into the conversation, the same way as Claude Code show
 
 - `/info`: the session's name, project, status, model, context, tokens, subagents, what waits
   for you, and the start of its last reply.
-- `/system`: disk, memory, swap, CPU, the 5-hour and 7-day usage, and the dashboard's settings.
+- `/system`: three groups with a blank line between them. "This computer" has the disk,
+  memory, swap and CPU. "Claude usage" has the 5-hour and 7-day usage. "jazari" has jazari's own
+  CPU, memory and data folder, and the dashboard's alert settings.
 - `/sessions`: one line for each session.
 
 A card holds the state at the time of the command. The `/system` card is the one exception. While
 it is the newest message of the chat, it updates each time the dashboard reads the machine again.
-Its last line says the time of that reading. After a newer message, the card stays as it was.
-Type `/system` again for a new live card. Other commands, such as `/disk` and
+After a newer message, the card stays as it was. Type `/system` again for a new live card. Other commands, such as `/disk` and
 `/settings`, open their window over the conversation. `esc` goes back.
 
 ### A session's conversation

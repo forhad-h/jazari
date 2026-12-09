@@ -3,6 +3,10 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- `/system` groups the computer, the Claude usage and jazari's own CPU, memory and data, with no time line
+
 ## 1.2.8 - 2026-12-09
 
 - `shift+↑↓` scroll the conversation, for keyboards without `pgup`/`pgdn`
