@@ -549,7 +549,7 @@ const LEAVING: &str = "Leaving after the running task finishes. Press Ctrl-D aga
 #[cfg(not(unix))]
 const LEAVING: &str = "Leaving now. The running task stops and goes back in the queue.";
 
-const INTRO: &str = "jazari build shell. Type /help for the commands. /quit or Ctrl-D leaves.";
+const INTRO: &str = "jazari build shell. Type /help for the commands. /exit or Ctrl-D leaves.";
 
 /// Opens the shell. When the input is not a terminal, each line runs as a command, and the
 /// shell starts no supervisor.
@@ -583,7 +583,7 @@ pub fn run() -> anyhow::Result<()> {
     }
     let result = shell_loop(&tx, &rx, &mut child, &mut supervisor, &notes);
     if let Some(c) = child.as_mut() {
-        // An error left the loop: ask the supervisor to stop, as /quit does.
+        // An error left the loop: ask the supervisor to stop, as /exit does.
         if c.try_wait().ok().flatten().is_none() {
             ask_to_stop(c);
             let _ = c.wait();
@@ -693,7 +693,7 @@ fn shell_loop(tx: &Sender<Msg>, rx: &Receiver<Msg>, child: &mut Option<std::proc
                 }
                 Key::Quit => true,
                 Key::Interrupt => {
-                    term.print("Type /quit or press Ctrl-D to leave.");
+                    term.print("Type /exit or press Ctrl-D to leave.");
                     false
                 }
                 Key::None => false,

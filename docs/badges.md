@@ -45,12 +45,12 @@ rank. You see the whole post beside your badges first. These keys and commands w
 - `/copy` copies the whole post. It works again on the Done screen.
 - `/save` saves the badge image.
 - `/edit` edits the line.
-- `/post` opens the whole post in `$VISUAL`/`$EDITOR`.
+- `/edit-post` opens the whole post in `$VISUAL`/`$EDITOR`.
 - `/regenerate` drafts a new line.
 - `/variant` shows the next of three variants of the line.
 - `esc` or `/close` cancels without writing or opening anything.
 
-Claude Code can take a while to draft the line. While it drafts, `/hide` hides the share view, and Claude keeps working. `/hide` works for the first line and for a new line after `/regenerate`. You can use the dashboard as usual. The status row under the header shows how the share is doing: `◐ share: drafting 0:20`, then `✓ share ready` or `✗ share failed`. The footer also says when the line is ready. On jazari watch, `/share` opens the share again in the state it is in. While a share is hidden, `/share` never starts a new one. If you quit while Claude still drafts, jazari stops that run, like `/close`. If a hidden line is ready but not shared or copied, `/quit` asks first, and a second `/quit` quits.
+Claude Code can take a while to draft the line. While it drafts, `/hide` hides the share view, and Claude keeps working. `/hide` works for the first line and for a new line after `/regenerate`. You can use the dashboard as usual. The status row under the header shows how the share is doing: `◐ share: drafting 0:20`, then `✓ share ready` or `✗ share failed`. The footer also says when the line is ready. On jazari watch, `/share` opens the share again in the state it is in. While a share is hidden, `/share` never starts a new one. If you quit while Claude still drafts, jazari stops that run, like `/close`. If a hidden line is ready but not shared or copied, `/exit` asks first, and a second `/exit` exits.
 
 Each variant names the features you worked on that day. It uses your busiest session titles, with
 project names taken out. jazari keeps lines you shared or copied in the last 10 days in

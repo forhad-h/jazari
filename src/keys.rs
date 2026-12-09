@@ -251,7 +251,7 @@ mod tests {
 
     #[test]
     fn only_slash_quit_quits_and_no_key_does() {
-        // Only the run loop ends on a quit; `/quit` asks for it.
+        // Only the run loop ends on a quit; `/exit` asks for it.
         assert_eq!(APP.matches("Action::Quit").count(), 1);
         let bar = include_str!("input_bar.rs");
         assert!(!bar.contains("Key::Quit"), "the field has no quit key");
