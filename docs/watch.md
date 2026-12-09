@@ -68,8 +68,8 @@ Keys:
 - `ctrl+o` moves the focus between the sidebar and the content. The sidebar starts with the
   focus. While it has the focus, its border has the accent colour.
 - `↑↓` on an empty field select the previous or the next row while the sidebar has the focus.
-  While the content has the focus, `↑↓` move in the content: they select an item of jazari
-  watch's inbox, a task in jazari build, or scroll a session's conversation. A window that opens
+  While the content has the focus, `↑↓` move in the content. For example, they select an item of
+  jazari watch's inbox or a task in jazari build, or they scroll a session's conversation. A window that opens
   over the conversation, such as `/settings`, always gets the arrows.
 - `alt+↑↓` select the previous or the next row in every window, in a terminal that sends
   `option` as Meta.
