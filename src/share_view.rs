@@ -493,6 +493,11 @@ impl ShareView {
         }
     }
 
+    /// Whether the line under the card is being edited, so that every key is text.
+    pub fn takes_text(&self) -> bool {
+        matches!(self.phase, Phase::Editing { .. })
+    }
+
     pub fn on_key(&mut self, key: KeyEvent) -> Outcome {
         let code = key.code;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT);

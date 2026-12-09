@@ -608,7 +608,7 @@ pub fn write_command(w: Write) -> String {
         Write::UsageResume(on) => format!("jazari watch usage-guard --resume {}", on_off(on)),
         Write::HandoffPick(on) => format!("jazari handoff --pick {}", on_off(on)),
         Write::HandoffClose(on) => format!("jazari handoff --auto-close {}", on_off(on)),
-        Write::AutoClean(on) => format!("type /disk, then press o in the disk view to turn auto-clean {}", on_off(on)),
+        Write::AutoClean(on) => format!("type /disk, then /auto in the disk view to turn auto-clean {}", on_off(on)),
         Write::AutoCleanB(on) => format!("jazari watch clean --auto-clean-tier-b {}", on_off(on)),
         Write::AutoCleanFrom(level) => format!("jazari watch clean --auto-from {}", level.key()),
         Write::FocusAuto(on) => format!("jazari watch focus --auto {}", on_off(on)),
@@ -992,6 +992,12 @@ impl SettingsView {
     /// letter.
     pub fn popup_open(&self) -> bool {
         self.popup.is_some()
+    }
+
+    /// Whether a form or a pairing has the keys, so that every key is text. A list of tokens or
+    /// bots keeps its `/` commands.
+    pub fn takes_text(&self) -> bool {
+        matches!(self.popup, Some(Popup::Add(_) | Popup::Cap(_) | Popup::Pair(_)))
     }
 
     /// Handles a key; false closes the view.
@@ -1392,7 +1398,7 @@ fn done(cmd: &AccountCmd, text: &str) -> String {
         AccountCmd::AddToken { name, .. } => format!("Saved the Claude token {name}. Press enter on this row to choose the token in use."),
         AccountCmd::AddBot(name) => {
             let saved = text.split(" Next:").next().unwrap_or(text);
-            format!("{saved} Next: press enter on this row, select {name} and press p to pair a chat with it.")
+            format!("{saved} Next: press enter on this row, select {name} and type /pair to pair a chat with it.")
         }
         _ => text.to_string(),
     }
@@ -1439,10 +1445,10 @@ const FRAME: Style = Style::new().fg(Color::Indexed(240));
 /// The short hint at the end of a row: how enter changes it.
 fn hint(id: Id, s: &Snapshot, presence: bool) -> String {
     match id {
-        Id::ClaudeTokens if presence => return "enter · choose · a · add · asks for Touch ID".into(),
+        Id::ClaudeTokens if presence => return "enter · choose · /add · asks for Touch ID".into(),
         Id::ClaudeTokens => return "needs Touch ID · run: jazari build claude add|use".into(),
-        Id::TelegramBot if presence => return "enter · choose · a · add · p · pair".into(),
-        Id::TelegramBot => return "a · add · p · pair · choose: jazari build telegram use".into(),
+        Id::TelegramBot if presence => return "enter · choose · /add · /pair".into(),
+        Id::TelegramBot => return "/add · /pair · choose: jazari build telegram use".into(),
         Id::Telegram => return "enter · pair a chat".into(),
         Id::Cap5h | Id::Cap7d | Id::Tokens5h | Id::Tokens7d => return "enter · type a value".into(),
         _ => {}
@@ -1519,7 +1525,7 @@ pub fn draw(f: &mut Frame, area: Rect, v: &SettingsView) {
     let text = vec![Line::from(Span::styled(format!(" {}", if row.id == Id::Presence { row.help.to_string() } else { crate::presence::text(row.help) }), Style::new().fg(MUTED))), Line::from(status)];
     f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(Block::new().borders(ratatui::widgets::Borders::TOP).border_style(FRAME)), detail);
 
-    let keys = crate::keys::ranked(v.keys());
+    let keys = if v.takes_text() { crate::keys::ranked(v.keys()) } else { crate::keys::as_slash(crate::keys::ranked(v.keys())) };
     match &v.popup {
         Some(Popup::Add(form)) => draw_form(f, area, form, &keys),
         Some(Popup::Cap(form)) => draw_cap_form(f, area, v, form, &keys),
@@ -2450,7 +2456,7 @@ mod tests {
             select(&mut v, Id::TelegramBot);
             v.on_key(KeyCode::Enter);
             let text = screen(&v, w, h);
-            assert!(border(&text, "p pair") && border(&text, "t new token") && border(&text, "esc back"), "{w}x{h}\n{text}");
+            assert!(border(&text, "/ commands") && border(&text, "esc back"), "{w}x{h}\n{text}");
             v.on_key(KeyCode::Char('t'));
             let text = screen(&v, w, h);
             assert!(text.contains("New token for the bot default") && border(&text, "enter save") && border(&text, "esc cancel"), "{w}x{h}\n{text}");
