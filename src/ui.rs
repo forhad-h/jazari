@@ -531,7 +531,7 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App, visible: &[&Session], waiti
     let active = visible.iter().filter(|s| s.status == Status::Active).count();
     let mut left = vec![
         Span::styled(" jazari ", Style::new().fg(Color::Black).bg(ACCENT).bold()),
-        Span::raw(format!("  {} sessions", visible.len())),
+        Span::raw(format!("  {} session{}", visible.len(), if visible.len() == 1 { "" } else { "s" })),
         Span::styled(format!(" · {active} active"), Style::new().fg(Color::Green)),
     ];
     // What waits for the user, on an amber band that is hard to miss.
