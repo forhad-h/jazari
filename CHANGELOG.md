@@ -3,6 +3,10 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- `↓` on the last item of jazari watch's inbox goes on to the next row, so the arrows reach every session
+
 ## 1.2.6 - 2026-12-09
 
 - The product rows under jazari build line up with your own session rows in the sidebar
