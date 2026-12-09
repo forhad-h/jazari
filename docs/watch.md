@@ -178,9 +178,9 @@ Some commands put a card into the conversation, the same way as Claude Code show
 
 - `/info`: the session's name, project, status, model, context, tokens, subagents, what waits
   for you, and the start of its last reply.
-- `/system`: three groups with a blank line between them. "This computer" has the disk,
-  memory, swap and CPU. "Claude usage" has the 5-hour and 7-day usage. "jazari" has jazari's own
-  CPU, memory and data folder, and the dashboard's alert settings.
+- `/system`: two groups with a blank line between them. "This computer" has the disk, memory,
+  swap and CPU. "jazari" has jazari's own CPU, memory and data folder, and the dashboard's alert
+  settings. The status line under the field shows the 5-hour and 7-day usage.
 - `/sessions`: one line for each session.
 
 A card holds the state at the time of the command. The `/system` card is the one exception. While

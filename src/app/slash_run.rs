@@ -132,7 +132,7 @@ impl App {
     /// The `/system` card's text with the time of its reading.
     fn system_text(&self) -> String {
         let d = crate::cards::Dashboard { alerts_on: self.alerts_on, attention: self.attention };
-        let card = crate::cards::system(self.system.as_ref(), self.rate_limits(), &d);
+        let card = crate::cards::system(self.system.as_ref(), &d);
         card.text()
     }
 

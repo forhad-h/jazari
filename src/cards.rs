@@ -4,11 +4,11 @@
 //! each new reading of the machine while it is the last message (`App::refresh_live_system`).
 //! - `/info` on a session: its name, project, status, model, context, tokens, subagents, the last
 //!   reply in short, and what waits for the user.
-//! - `/system` on jazari watch: disk, memory, CPU, the account's usage, and the dashboard's own
+//! - `/system` on jazari watch: disk, memory, CPU, jazari's own use, and the dashboard's own
 //!   settings that change what it shows.
 //! - `/sessions` on jazari watch: every session in a short table.
 
-use crate::model::{RateWindow, Session, Status, fmt_tokens};
+use crate::model::{Session, Status, fmt_tokens};
 
 /// The lines of the last reply that `/info` shows.
 const REPLY_LINES: usize = 3;
@@ -90,21 +90,15 @@ fn gib(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / 1_073_741_824.0)
 }
 
-fn limit(label: &str, w: Option<RateWindow>) -> Option<String> {
-    let w = w?;
-    let reset = w.resets_at.map(|t| format!(", resets {}", crate::model::fmt_reset(t))).unwrap_or_default();
-    Some(format!("{label:<10}{:.0}% used{reset}", w.used_pct))
-}
-
 /// What `/system` shows besides the machine's figures.
 pub struct Dashboard {
     pub alerts_on: bool,
     pub attention: crate::attention::Mode,
 }
 
-/// `/system`: the machine, the account's usage and jazari itself now, in three groups with a
-/// blank line between them.
-pub fn system(snap: Option<&crate::system::Snapshot>, limits: Option<(Option<RateWindow>, Option<RateWindow>)>, d: &Dashboard) -> Card {
+/// `/system`: the machine and jazari itself now, in two groups with a blank line between them.
+/// The account's usage is in the status line under the field, so the card leaves it out.
+pub fn system(snap: Option<&crate::system::Snapshot>, d: &Dashboard) -> Card {
     let mut lines = vec!["This computer".to_string()];
     match snap {
         Some(s) => {
@@ -120,17 +114,6 @@ pub fn system(snap: Option<&crate::system::Snapshot>, limits: Option<(Option<Rat
             }
         }
         None => lines.push("No reading yet; it comes in a second.".to_string()),
-    }
-    lines.extend([String::new(), "Claude usage".to_string()]);
-    match limits {
-        Some((five, seven)) => {
-            let parts: Vec<String> = [limit("5 hours", five), limit("7 days", seven)].into_iter().flatten().collect();
-            if parts.is_empty() {
-                lines.push("No session has reported it yet.".to_string());
-            }
-            lines.extend(parts);
-        }
-        None => lines.push("No session has reported it yet.".to_string()),
     }
     lines.extend([String::new(), "jazari".to_string()]);
     if let Some(s) = snap {
@@ -186,25 +169,21 @@ mod tests {
     #[test]
     fn system_says_when_nothing_is_known_yet() {
         let d = Dashboard { alerts_on: true, attention: crate::attention::Mode::Frame };
-        let text = system(None, None, &d).text();
+        let text = system(None, &d).text();
         assert!(text.contains("No reading yet"));
-        assert!(text.contains("No session has reported"));
         assert!(text.contains("attention frame"));
-        let limits = Some((Some(RateWindow { used_pct: 80.4, resets_at: None }), Some(RateWindow { used_pct: 22.0, resets_at: None })));
-        let text = system(None, limits, &d).text();
-        assert!(text.contains("5 hours   80% used\n7 days    22% used"), "{text}");
+        assert!(!text.contains("usage"), "the status line shows the usage: {text}");
     }
 
     #[test]
-    fn system_groups_the_machine_the_usage_and_jazari_with_a_blank_line_between() {
+    fn system_groups_the_machine_and_jazari_with_a_blank_line_between() {
         let d = Dashboard { alerts_on: true, attention: crate::attention::Mode::Tint };
         let snap = crate::system::Snapshot { mem_total: 16 << 30, mem_available: 4 << 30, cores: 10, cpu_pct: Some(15.0), own_cpu: Some(0.4), own_mem: 38_000_000, own_data: Some(12_000_000), ..Default::default() };
-        let text = system(Some(&snap), None, &d).text();
+        let text = system(Some(&snap), &d).text();
         let groups: Vec<&str> = text.split("\n\n").collect();
-        assert_eq!(groups.len(), 3, "{text}");
+        assert_eq!(groups.len(), 2, "{text}");
         assert!(groups[0].starts_with("This computer\n") && groups[0].contains("CPU       15% on 10 cores"));
-        assert!(groups[1].starts_with("Claude usage\n"));
-        assert!(groups[2].starts_with("jazari\n") && groups[2].contains("CPU       0.4% of one core") && groups[2].contains("Memory    38 MB") && groups[2].contains("Data      12 MB"), "{text}");
+        assert!(groups[1].starts_with("jazari\n") && groups[1].contains("CPU       0.4% of one core") && groups[1].contains("Memory    38 MB") && groups[1].contains("Data      12 MB"), "{text}");
     }
 
     #[test]
