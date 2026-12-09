@@ -135,14 +135,17 @@ impl App {
         self.inbox_at.as_ref().and_then(|k| items.iter().position(|i| &i.key() == k)).unwrap_or(0)
     }
 
-    /// `↑↓` in the inbox: the item above or below, stopping at either end.
-    pub(crate) fn inbox_move(&mut self, delta: isize) {
+    /// `↑↓` in the inbox: the item above or below, stopping at either end. False when the
+    /// selection is already at that end.
+    pub(crate) fn inbox_move(&mut self, delta: isize) -> bool {
         let items = self.inbox();
         if items.is_empty() {
-            return;
+            return false;
         }
-        let at = self.inbox_index(&items).saturating_add_signed(delta).min(items.len() - 1);
+        let from = self.inbox_index(&items);
+        let at = from.saturating_add_signed(delta).min(items.len() - 1);
         self.inbox_at = Some(items[at].key());
+        at != from
     }
 
     /// `enter` in the inbox: goes to the selected item.
@@ -352,6 +355,16 @@ mod tests {
         app.select_entry(Entry::Watch);
         tab(&mut app);
         assert_eq!(named(&app), "build:Some(7)");
+        // ↓ on the last item goes on to the next row, so the arrows alone reach every session.
+        app.select_entry(Entry::Watch);
+        app.inbox_at = None;
+        let last = app.inbox().len() - 1;
+        for _ in 0..last {
+            app.on_key(down);
+        }
+        assert_eq!((app.row, app.inbox_index(&app.inbox())), (Row::Watch, last));
+        app.on_key(down);
+        assert_ne!(app.row, Row::Watch, "↓ on the last inbox item leaves jazari watch");
     }
 
     #[test]

@@ -66,8 +66,11 @@ or disk cleanup, open over it. `esc` goes back to the conversation.
 Keys:
 
 - `↑↓` on an empty field selects the previous or the next row. On jazari watch, while something
-  waits, `↑↓` select an item of the inbox instead.
-- `alt+↑↓` does the same in every window.
+  waits, `↑↓` select an item of the inbox first. `↓` on the last item of the inbox goes on to the
+  next row.
+- `alt+↑↓` does the same in every window. The terminal must send `option` as Meta for this key.
+  In macOS Terminal, turn on "Use Option as Meta key" in Settings, Profiles, Keyboard. In iTerm2,
+  set the left Option key to "Esc+" in Settings, Profiles, Keys.
 - `tab` on an empty field goes to the next item that waits for you (see "The next item that
   waits").
 - `pgup`/`pgdn` scroll the conversation.
@@ -110,7 +113,7 @@ The first line shows the session's name or the task, such as `shop #9`. Then it 
 (`question`, `approval`, `plan` or `questions in a file`) and how long the item has waited. The second line shows
 the question. The selected item starts with `›`, and `!` marks an approval or a plan.
 
-- `↑↓` select an item.
+- `↑↓` select an item. `↓` on the last item goes on to the next row of the sidebar.
 - `enter` or `tab` goes to the selected item: it selects the item's row and docks its question
   over the input field.
 
