@@ -5,7 +5,7 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
-- `↓` on the last item of jazari watch's inbox goes on to the next row, so the arrows reach every session
+- `ctrl+o` moves the focus between the sidebar and the content; `↑↓` move in the side that has it
 
 ## 1.2.6 - 2026-12-09
 

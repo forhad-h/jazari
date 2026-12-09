@@ -285,6 +285,12 @@ pub struct App {
     pub row: crate::sidebar::Row,
     /// Whether the sidebar shows; `ctrl+b` toggles it. A narrow window hides it anyway.
     pub sidebar_open: bool,
+    /// Whether the sidebar has the focus: then `↑↓` on an empty field move between its rows.
+    /// `ctrl+o` gives the focus to the content and back.
+    pub sidebar_focus: bool,
+    /// Whether the last frame drew the sidebar. A narrow window hides it, and then the content
+    /// has the focus.
+    pub sidebar_drawn: std::cell::Cell<bool>,
     /// How the dashboard shows that something waits for the user (the `attention` setting).
     pub attention: crate::attention::Mode,
     /// The terminal changes that show that something waits: the tint and the window title.
@@ -934,6 +940,8 @@ impl App {
             session_last: std::cell::Cell::new(0),
             row: crate::sidebar::Row::default(),
             sidebar_open: true,
+            sidebar_focus: true,
+            sidebar_drawn: std::cell::Cell::new(true),
             attention: crate::attention::Mode::default(),
             signals: crate::attention::Signals::default(),
             cards: HashMap::new(),
@@ -1965,7 +1973,7 @@ impl App {
             self.on_compose_key(key);
             return Action::None;
         }
-        // alt+↑↓ and ctrl+b still move between rows while a question is docked.
+        // ctrl+o, alt+↑↓ and ctrl+b still work while a question is docked.
         let docked = self.view == View::Session || self.answer_view.as_ref().is_some_and(|v| v.task.is_some());
         if self.answer_view.is_some() && docked && self.nav_key(key) {
             return Action::None;
