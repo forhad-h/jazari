@@ -163,4 +163,25 @@ mod tests {
         assert_eq!(app.view, View::Usage);
         assert!(app.info.as_deref().unwrap_or("").contains("not a command of this window"));
     }
+
+    #[test]
+    fn disk_cleanup_shows_slash_and_no_letters_and_f_frees_nothing() {
+        for (w, h) in [(182u16, 37u16), (110, 33)] {
+            let mut app = App::for_tests();
+            app.view = View::Clean;
+            app.clean = Some(crate::clean_view::CleanView::for_tests(Vec::new()));
+            assert_eq!(app.window_commands(), Some(Window::Clean));
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            term.draw(|f| crate::ui::draw(f, &app)).unwrap();
+            let b = term.backend().buffer();
+            let footer: String = (0..w).map(|x| b[(x, h - 2)].symbol()).collect();
+            assert!(footer.contains("/ commands") && footer.contains("esc"), "{w}x{h}: {footer}");
+            for old in ["F free", "a tick group", "q/esc"] {
+                assert!(!footer.contains(old), "{w}x{h}: {old} in {footer}");
+            }
+            app.on_key(key(KeyCode::Char('F')));
+            assert!(app.info.as_deref().unwrap_or("").contains("type /"), "F only points to / now");
+            assert_eq!(app.view, View::Clean);
+        }
+    }
 }
