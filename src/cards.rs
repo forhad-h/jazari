@@ -4,8 +4,7 @@
 //! each new reading of the machine while it is the last message (`App::refresh_live_system`).
 //! - `/info` on a session: its name, project, status, model, context, tokens, subagents, the last
 //!   reply in short, and what waits for the user.
-//! - `/system` on jazari watch: disk, memory, CPU, jazari's own use, and the dashboard's own
-//!   settings that change what it shows.
+//! - `/system` on jazari watch: the computer's disk, memory, swap and CPU, and jazari's own use.
 //! - `/sessions` on jazari watch: every session in a short table.
 
 use crate::model::{Session, Status, fmt_tokens};
@@ -90,15 +89,9 @@ fn gib(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / 1_073_741_824.0)
 }
 
-/// What `/system` shows besides the machine's figures.
-pub struct Dashboard {
-    pub alerts_on: bool,
-    pub attention: crate::attention::Mode,
-}
-
 /// `/system`: the machine and jazari itself now, in two groups with a blank line between them.
 /// The account's usage is in the status line under the field, so the card leaves it out.
-pub fn system(snap: Option<&crate::system::Snapshot>, d: &Dashboard) -> Card {
+pub fn system(snap: Option<&crate::system::Snapshot>) -> Card {
     let mut lines = vec!["This computer".to_string()];
     match snap {
         Some(s) => {
@@ -125,8 +118,6 @@ pub fn system(snap: Option<&crate::system::Snapshot>, d: &Dashboard) -> Card {
         let cpu = s.own_cpu.map_or_else(|| "measuring".to_string(), |c| format!("{c:.1}% of one core"));
         lines.push(format!("CPU       {cpu}"));
     }
-    let on = |b: bool| if b { "on" } else { "off" };
-    lines.push(format!("Alerts    {} · attention {}", on(d.alerts_on), d.attention.as_str()));
     Card::new("/system", lines)
 }
 
@@ -169,22 +160,20 @@ mod tests {
 
     #[test]
     fn system_says_when_nothing_is_known_yet() {
-        let d = Dashboard { alerts_on: true, attention: crate::attention::Mode::Frame };
-        let text = system(None, &d).text();
+        let text = system(None).text();
         assert!(text.contains("No reading yet"));
-        assert!(text.contains("attention frame"));
+        assert!(!text.contains("Alerts"), "settings are in /settings, not here: {text}");
         assert!(!text.contains("usage"), "the status line shows the usage: {text}");
     }
 
     #[test]
     fn system_groups_the_machine_and_jazari_with_a_blank_line_between() {
-        let d = Dashboard { alerts_on: true, attention: crate::attention::Mode::Tint };
         let snap = crate::system::Snapshot { mem_total: 16 << 30, mem_available: 4 << 30, cores: 10, cpu_pct: Some(15.0), own_cpu: Some(0.4), own_mem: 38_000_000, own_data: Some(12_000_000), ..Default::default() };
-        let text = system(Some(&snap), &d).text();
+        let text = system(Some(&snap)).text();
         let groups: Vec<&str> = text.split("\n\n").collect();
         assert_eq!(groups.len(), 2, "{text}");
         assert!(groups[0].starts_with("This computer\n") && groups[0].contains("CPU       15% on 10 cores"));
-        assert!(groups[1].starts_with("jazari\nDisk      12 MB in its data folder\nMemory    38 MB\nCPU       0.4% of one core\n"), "the same order as the computer's lines: {text}");
+        assert_eq!(groups[1], "jazari\nDisk      12 MB in its data folder\nMemory    38 MB\nCPU       0.4% of one core", "the same order as the computer's lines");
     }
 
     #[test]

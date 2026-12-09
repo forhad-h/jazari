@@ -180,7 +180,7 @@ Some commands put a card into the conversation, the same way as Claude Code show
   for you, and the start of its last reply.
 - `/system`: two groups with a blank line between them. "This computer" has the disk, memory,
   swap and CPU. "jazari" has jazari's own disk (its data folder), memory and CPU, in the same
-  order, and the dashboard's alert settings. The status line under the field shows the 5-hour and 7-day usage.
+  order. The status line under the field shows the 5-hour and 7-day usage.
 - `/sessions`: one line for each session.
 
 A card holds the state at the time of the command. The `/system` card is the one exception. While
