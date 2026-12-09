@@ -3,7 +3,7 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## Unreleased
+## 1.2.9 - 2026-12-09
 
 - `/exit` exits jazari and the build shell, as in Claude Code; `/quit` still works
 - Clearer window commands: `/toggle`, `/toggle-group`, `/copy`, `/refresh`, `/edit-post`, `/replace-token`; old names still work
