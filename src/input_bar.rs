@@ -499,16 +499,18 @@ impl InputBar {
 }
 
 /// The label at the start of the field's first row: where the text goes.
-fn field_label(bar: &InputBar, label: &str) -> String {
-    format!(" {} › ", if bar.code() { "code" } else { label })
+/// The mark at the start of the field: `›`, as Claude Code's prompt has `>`. The code prompt
+/// says what it takes, because it hides the digits.
+fn field_label(bar: &InputBar) -> &'static str {
+    if bar.code() { " code › " } else { " › " }
 }
 
 /// The field's rows of text at `width` columns inside its border: the label on the first row, the
 /// text wrapped after it, and each cell with whether the cursor is on it. The cursor at the end of
 /// a line is a cell of its own.
-fn field_rows(bar: &InputBar, label: &str, width: u16) -> Vec<Vec<(char, bool)>> {
+fn field_rows(bar: &InputBar, width: u16) -> Vec<Vec<(char, bool)>> {
     use unicode_width::UnicodeWidthChar;
-    let room = (width as usize).saturating_sub(unicode_width::UnicodeWidthStr::width(field_label(bar, label).as_str())).max(1);
+    let room = (width as usize).saturating_sub(unicode_width::UnicodeWidthStr::width(field_label(bar))).max(1);
     let chars: Vec<char> = if bar.code() { vec!['•'; bar.text.chars.len()] } else { bar.text.chars.clone() };
     let cursor = bar.text.cursor.min(chars.len());
     let mut rows: Vec<Vec<(char, bool)>> = vec![Vec::new()];
@@ -549,13 +551,14 @@ fn field_rows(bar: &InputBar, label: &str, width: u16) -> Vec<Vec<(char, bool)>>
 
 /// The rows that the field needs at `width`, its border included: 3 for one line of text, and
 /// up to [`FIELD_MAX`] rows of text.
-pub fn field_height(bar: &InputBar, label: &str, width: u16) -> u16 {
-    field_rows(bar, label, width.saturating_sub(2)).len().min(FIELD_MAX) as u16 + 2
+pub fn field_height(bar: &InputBar, width: u16) -> u16 {
+    field_rows(bar, width.saturating_sub(2)).len().min(FIELD_MAX) as u16 + 2
 }
 
-/// The field, in a box as Claude Code's prompt: the label, then the text with its cursor. An
-/// empty field says how to use it. A note shows on the box's bottom border.
-pub fn draw_field(f: &mut Frame, area: Rect, bar: &InputBar, label: &str) {
+/// The field, in a box as Claude Code's prompt: `›`, then the text with its cursor. An empty
+/// field shows `placeholder`, which says where the text goes. A note shows on the box's bottom
+/// border.
+pub fn draw_field(f: &mut Frame, area: Rect, bar: &InputBar, placeholder: &str) {
     let muted = Style::new().fg(MUTED);
     // The accent colour sets the field apart from the panels over it.
     let mut block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(ACCENT));
@@ -564,18 +567,18 @@ pub fn draw_field(f: &mut Frame, area: Rect, bar: &InputBar, label: &str) {
     }
     let inner = block.inner(area);
     f.render_widget(block, area);
-    let rows = field_rows(bar, label, inner.width);
+    let rows = field_rows(bar, inner.width);
     let at = rows.iter().position(|r| r.iter().any(|(_, c)| *c)).unwrap_or(0);
     let skip = (at + 1).saturating_sub(inner.height.max(1) as usize);
-    let head = field_label(bar, label);
-    let indent = " ".repeat(unicode_width::UnicodeWidthStr::width(head.as_str()));
+    let head = field_label(bar);
+    let indent = " ".repeat(unicode_width::UnicodeWidthStr::width(head));
     let cursor = Style::new().fg(Color::Black).bg(ACCENT);
     let lines: Vec<Line> = rows
         .iter()
         .enumerate()
         .skip(skip)
         .map(|(i, row)| {
-            let mut spans = vec![if i == 0 { Span::styled(head.clone(), Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)) } else { Span::raw(indent.clone()) }];
+            let mut spans = vec![if i == 0 { Span::styled(head, Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)) } else { Span::raw(indent.clone()) }];
             let mut plain = String::new();
             for (c, on) in row {
                 if *on {
@@ -587,13 +590,13 @@ pub fn draw_field(f: &mut Frame, area: Rect, bar: &InputBar, label: &str) {
             }
             spans.push(Span::raw(plain));
             if i == 0 && bar.is_empty() {
+                // The conversation shows what jazari is doing, so the field keeps its placeholder.
                 let hint = match () {
                     _ if bar.code() => "the code from your authenticator app",
                     _ if bar.waiting.is_some() => "1 runs it · 2 drops it",
-                    _ if bar.thinking.is_some() => "reading your request…",
-                    _ => "type here · / for commands",
+                    _ => placeholder,
                 };
-                spans.push(Span::styled(format!(" {hint}"), muted));
+                spans.push(Span::styled(hint.to_string(), muted));
             }
             Line::from(spans)
         })
@@ -991,9 +994,9 @@ mod tests {
     }
 
     fn field_screen(b: &InputBar, w: u16) -> (u16, String) {
-        let h = field_height(b, "watch", w);
+        let h = field_height(b, w);
         let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
-        t.draw(|f| draw_field(f, f.area(), b, "watch")).unwrap();
+        t.draw(|f| draw_field(f, f.area(), b, "ask jazari · / for commands")).unwrap();
         let buf = t.backend().buffer().clone();
         (h, (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n"))
     }
@@ -1004,7 +1007,7 @@ mod tests {
         for w in [182, 110] {
             let (h, s) = field_screen(&b, w);
             assert_eq!(h, 3, "one line of text in a border");
-            assert!(s.contains("╭") && s.contains("watch ›") && s.contains("/ for commands"), "{s}");
+            assert!(s.contains("╭") && s.contains("│ › ") && s.contains("ask jazari · / for commands") && !s.contains("jazari ›"), "the mark and the placeholder, no row name: {s}");
         }
         let mut b = InputBar::default();
         b.paste("a\nb\nc");
@@ -1012,18 +1015,18 @@ mod tests {
         assert_eq!(h, 5);
         assert!(!s.contains("for commands"), "the hint shows only while the field is empty");
         let rows: Vec<&str> = s.lines().collect();
-        assert!(rows[1].contains("watch › a") && rows[2].trim_start_matches('│').trim_start().starts_with('b'), "{s}");
+        assert!(rows[1].contains("│ › a") && rows[2].trim_start_matches('│').trim_start().starts_with('b'), "{s}");
         // A long line wraps under the text, not under the label.
         let mut b = InputBar::default();
         typed(&mut b, &"word ".repeat(40));
         let (h, s) = field_screen(&b, 110);
-        assert_eq!(h, 5, "200 columns of text take 3 rows:\n{s}");
-        let words: Vec<&str> = s.lines().skip(1).take(3).flat_map(|r| r.trim_matches(|c| c == '│' || c == ' ').trim_start_matches("watch ›").split_whitespace()).collect();
+        assert_eq!(h, 4, "200 columns of text take 2 rows after the short mark:\n{s}");
+        let words: Vec<&str> = s.lines().skip(1).take(2).flat_map(|r| r.trim_matches(|c| c == '│' || c == ' ').trim_start_matches("›").split_whitespace()).collect();
         assert!(words.iter().all(|w| *w == "word"), "a word never breaks: {words:?}");
         let mut b = InputBar::default();
         b.paste(&"x\n".repeat(20));
         let (h, s) = field_screen(&b, 110);
         assert_eq!(h, FIELD_MAX as u16 + 2, "at most {FIELD_MAX} rows of text");
-        assert!(!s.contains("watch ›"), "the first rows scrolled away so the cursor shows");
+        assert!(!s.lines().any(|r| r.contains("│ › ")), "the first rows scrolled away so the cursor shows");
     }
 }

@@ -16,6 +16,7 @@ pub(crate) mod inbox;
 mod requests;
 mod rows;
 mod slash_run;
+mod window_slash;
 pub(crate) mod workers;
 
 /// Marks sessions whose Claude Code process is gone (crash, closed terminal) as ended. A jazari
@@ -288,6 +289,11 @@ pub struct App {
     /// Whether the sidebar has the focus: then `↑↓` on an empty field move between its rows.
     /// `ctrl+o` gives the focus to the content and back.
     pub sidebar_focus: bool,
+    /// The input field shows the `/` commands of the window that has the keys
+    /// (`window_slash`).
+    pub window_line: bool,
+    /// A window command passes its key to the window: the letter is not stopped.
+    window_passing: bool,
     /// Whether the last frame drew the sidebar. A narrow window hides it, and then the content
     /// has the focus.
     pub sidebar_drawn: std::cell::Cell<bool>,
@@ -941,6 +947,8 @@ impl App {
             row: crate::sidebar::Row::default(),
             sidebar_open: true,
             sidebar_focus: true,
+            window_line: false,
+            window_passing: false,
             sidebar_drawn: std::cell::Cell::new(true),
             attention: crate::attention::Mode::default(),
             signals: crate::attention::Signals::default(),
@@ -1110,7 +1118,7 @@ impl App {
             Outcome::Hide => {
                 let noun = view.kind().noun();
                 hide_prompt(&mut self.prompt_view, &mut self.prompt_hidden);
-                self.info = Some(format!("Claude keeps writing the {noun} · n opens it "));
+                self.info = Some(format!("Claude keeps writing the {noun} · /prompt opens it "));
             }
             Outcome::Saved { key, replaced } => {
                 let kind = view.kind();
@@ -1948,6 +1956,10 @@ impl App {
     /// Handles one key press. The share view gets keys first, so `q` there cancels the share;
     /// then a window's own box or question, then the input field.
     fn on_key(&mut self, key: KeyEvent) -> Action {
+        // A window's actions are `/` commands; its old letters do nothing.
+        if let Some(action) = self.window_slash_key(key) {
+            return action;
+        }
         if let Some(share) = self.share.as_mut() {
             match share.on_key(key) {
                 Outcome::Stay => {}
@@ -1955,7 +1967,7 @@ impl App {
                 Outcome::EditPost(text) => return Action::EditPost(text),
                 Outcome::Hide => {
                     hide_share(&mut self.share, &mut self.share_hidden);
-                    self.info = Some("Claude keeps drafting your line · p opens it ".into());
+                    self.info = Some("Claude keeps drafting your line · /share opens it ".into());
                 }
             }
             return Action::None;
@@ -2137,7 +2149,7 @@ fn tick_hidden_share(hidden: &mut Option<ShareView>) -> Option<Result<String, St
     view.tick();
     match view.background() {
         Background::Running { .. } => None,
-        Background::Ready => Some(Ok("your share line is ready · p opens it ".into())),
+        Background::Ready => Some(Ok("your share line is ready · /share opens it ".into())),
         Background::Failed => Some(Err("Claude couldn't draft the share line · p shows why".into())),
     }
 }
@@ -2162,9 +2174,9 @@ fn unsaved_note(prompt: Option<&crate::prompt_view::PromptView>, share: Option<&
     let prompt = prompt.filter(|v| v.background() == crate::prompt_view::Background::Ready).map(|v| v.kind().noun());
     let share = share.is_some_and(|v| v.background() == crate::share_view::Background::Ready);
     Some(match (prompt, share) {
-        (Some(noun), true) => format!("the {noun} draft and the share line aren't saved: n and p open them, q again quits"),
-        (Some(noun), false) => format!("the {noun} draft isn't saved: n opens it, q again quits"),
-        (None, true) => "the share line isn't posted: p opens it, q again quits".into(),
+        (Some(noun), true) => format!("the {noun} draft and the share line aren't saved: /prompt and /share open them, /quit again quits"),
+        (Some(noun), false) => format!("the {noun} draft isn't saved: /prompt opens it, /quit again quits"),
+        (None, true) => "the share line isn't posted: /share opens it, /quit again quits".into(),
         (None, false) => return None,
     })
 }
@@ -2178,7 +2190,7 @@ fn tick_hidden_prompt(hidden: &mut Option<crate::prompt_view::PromptView>) -> Op
     let noun = view.kind().noun();
     match view.background() {
         Background::Running { .. } => None,
-        Background::Ready => Some(Ok(format!("the {noun} draft is ready · n opens it "))),
+        Background::Ready => Some(Ok(format!("the {noun} draft is ready · /prompt opens it "))),
         Background::Failed => Some(Err(format!("Claude couldn't write the {noun} · n shows why"))),
     }
 }
@@ -2577,7 +2589,7 @@ fn step_selection(visible: &[&Session], current: Option<&str>, delta: isize) -> 
             assert!(start.elapsed() < Duration::from_secs(5), "the hidden run never finished");
             std::thread::sleep(Duration::from_millis(2));
         };
-        assert_eq!(note, Ok("the prompt draft is ready · n opens it ".to_string()));
+        assert_eq!(note, Ok("the prompt draft is ready · /prompt opens it ".to_string()));
         assert_eq!(tick_hidden_prompt(&mut hidden), None, "the note is posted once");
         assert_eq!(hidden.as_ref().unwrap().background(), Background::Ready);
 
@@ -2641,7 +2653,7 @@ fn step_selection(visible: &[&Session], current: Option<&str>, delta: isize) -> 
         assert!(open.is_none() && hidden.as_ref().is_some_and(|v| v.drafting()), "hidden, still drafting");
         assert_eq!(tick_hidden_share(&mut hidden), None, "no note while it drafts");
 
-        assert_eq!(finished(&mut hidden), Ok("your share line is ready · p opens it ".to_string()));
+        assert_eq!(finished(&mut hidden), Ok("your share line is ready · /share opens it ".to_string()));
         assert_eq!(tick_hidden_share(&mut hidden), None, "the note is posted once");
         assert!(hidden.as_mut().unwrap().take_prepared().is_some(), "the share's badges still reach the dashboard");
 
@@ -2676,9 +2688,9 @@ fn step_selection(visible: &[&Session], current: Option<&str>, delta: isize) -> 
         let mut ready = Some(share("app-quit", Duration::ZERO));
         finished(&mut ready).unwrap();
 
-        assert_eq!(unsaved_note(prompt.as_ref(), ready.as_ref()).as_deref(), Some("the prompt draft and the share line aren't saved: n and p open them, q again quits"));
-        assert_eq!(unsaved_note(None, ready.as_ref()).as_deref(), Some("the share line isn't posted: p opens it, q again quits"));
-        assert_eq!(unsaved_note(prompt.as_ref(), None).as_deref(), Some("the prompt draft isn't saved: n opens it, q again quits"));
+        assert_eq!(unsaved_note(prompt.as_ref(), ready.as_ref()).as_deref(), Some("the prompt draft and the share line aren't saved: /prompt and /share open them, /quit again quits"));
+        assert_eq!(unsaved_note(None, ready.as_ref()).as_deref(), Some("the share line isn't posted: /share opens it, /quit again quits"));
+        assert_eq!(unsaved_note(prompt.as_ref(), None).as_deref(), Some("the prompt draft isn't saved: /prompt opens it, /quit again quits"));
 
         // A share still drafting has nothing to lose, so q quits at once and stops the run.
         let mut running = share("app-quit-running", Duration::from_secs(20));

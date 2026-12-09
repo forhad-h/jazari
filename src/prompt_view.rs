@@ -389,6 +389,12 @@ impl PromptView {
         }
     }
 
+    /// Whether the writer takes every key as it is: a text box has the keys, or the y/n
+    /// question about discarding the draft waits.
+    pub fn takes_text(&self) -> bool {
+        self.discarding || matches!(self.phase, Phase::Idea | Phase::Line(..))
+    }
+
     /// Whether a text box has the keys: the idea form or a line under the draft.
     #[cfg(test)]
     pub fn typing(&self) -> bool {

@@ -43,6 +43,8 @@ impl App {
         };
         match cmd.run {
             Run::Quit => return Some(self.quit_action()),
+            // Window commands run through `window_slash`, never from a row's field.
+            Run::Key(..) => {}
             Run::Clear => {
                 self.keep_chat();
                 self.start_chat(crate::help_view::HelpView::default());
@@ -278,6 +280,17 @@ mod tests {
         app.run_slash("/sessions");
         app.refresh_live_system();
         assert_eq!(app.help.turns[0].answer.as_deref(), Some(live.as_str()), "a card that is not the newest message stays as it was");
+    }
+
+    #[test]
+    fn the_empty_field_says_where_the_text_goes_on_each_row() {
+        let mut app = app_with_session();
+        assert_eq!(app.bar_placeholder(), "ask jazari · / for commands");
+        app.move_row(1);
+        let name = app.selected_session().unwrap().name();
+        assert_eq!(app.bar_placeholder(), format!("message {name} · / for commands"));
+        app.move_row(1);
+        assert_eq!(app.bar_placeholder(), "tell the build team · / for commands");
     }
 
     #[test]
