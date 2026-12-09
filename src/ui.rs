@@ -299,7 +299,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         Constraint::Length(dock),
         Constraint::Length(menu),
         Constraint::Length(strip.as_ref().map_or(0, |s| s.1)),
-        Constraint::Length(if bar { crate::input_bar::field_height(&app.bar, &app.bar_label(), main.width) } else { 0 }),
+        Constraint::Length(if bar { crate::input_bar::field_height(&app.bar, main.width) } else { 0 }),
         Constraint::Length(u16::from(status.is_some())),
         Constraint::Length(1),
     ])
@@ -308,7 +308,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         crate::input_bar::draw_strip(f, strip_area, lines);
     }
     if bar {
-        crate::input_bar::draw_field(f, field, &app.bar, &app.bar_label());
+        crate::input_bar::draw_field(f, field, &app.bar, &app.bar_placeholder());
     }
     if menu > 0 {
         crate::input_bar::draw_menu(f, menu_area, &app.bar);

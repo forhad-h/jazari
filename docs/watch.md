@@ -268,10 +268,10 @@ The sound and the notification of "Alerts" do not change.
 
 Every window has one input field at the bottom. Type what you want in your own words and press
 `enter`. For example: `stop this`, `pause the build work for 2h`, `sort by tokens` or `how do I
-connect a Telegram bot?`. The label at the start of the field says where the text goes:
-"jazari ›" in the session list, the session's name on a session's screen, "build ›" in the Build
-view, and "usage ›", "settings ›" or "disk ›" in those views. The open window's own actions match
-first, but every action works from every window.
+connect a Telegram bot?`. While the field is empty, its dim placeholder says where the text goes:
+"ask jazari" on jazari watch, "message <session>" on a session's row, "message the <product>
+team" on a team's row, and "tell the build team" on jazari build. The open window's own actions
+match first, but every action works from every window.
 
 jazari finds the action like this:
 
@@ -804,7 +804,7 @@ Text that you type there goes to that session:
   `copy`. The `/` commands do the same: `/stop`, `/interrupt`, `/wake`, `/details`, `/reply` and
   `/copy`. `wake` sends the session the fixed text "Go on with your work." and wakes it when it is
   idle.
-- Text that starts with `:` goes to jazari instead, and the label changes to "jazari ›".
+- Text that starts with `:` goes to jazari instead.
 - Any other text is a message to the session. An idle session gets the wake-up. A message needs no
   command: plain text on a session's row is the message.
 - An image that you paste with `ctrl+v`, or a dragged image file, goes to the session with the

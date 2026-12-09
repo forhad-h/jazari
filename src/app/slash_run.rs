@@ -283,6 +283,17 @@ mod tests {
     }
 
     #[test]
+    fn the_empty_field_says_where_the_text_goes_on_each_row() {
+        let mut app = app_with_session();
+        assert_eq!(app.bar_placeholder(), "ask jazari · / for commands");
+        app.move_row(1);
+        let name = app.selected_session().unwrap().name();
+        assert_eq!(app.bar_placeholder(), format!("message {name} · / for commands"));
+        app.move_row(1);
+        assert_eq!(app.bar_placeholder(), "tell the build team · / for commands");
+    }
+
+    #[test]
     fn clear_starts_a_new_chat() {
         let mut app = app_with_session();
         app.run_slash("/system");

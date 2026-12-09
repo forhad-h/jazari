@@ -34,23 +34,6 @@ pub enum Window {
     Details,
 }
 
-impl Window {
-    /// The name at the start of the input field while the window's menu is open.
-    pub fn label(self) -> &'static str {
-        match self {
-            Window::Launch => "launch",
-            Window::Share => "share",
-            Window::Prompt => "prompt",
-            Window::Settings => "settings",
-            Window::Clean => "disk",
-            Window::Usage => "usage",
-            Window::Reply => "reply",
-            Window::Connections => "connections",
-            Window::Board => "board",
-            Window::Details => "details",
-        }
-    }
-}
 
 /// A card that a command puts into the conversation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

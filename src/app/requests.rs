@@ -38,19 +38,21 @@ impl App {
         !own_box
     }
 
-    /// The label at the start of the field: where the text goes.
-    pub(crate) fn bar_label(&self) -> String {
-        if let (true, Some(w)) = (self.window_line, self.window_commands()) {
-            return w.label().into();
+    /// The dim text in the empty field: where the text goes on the selected row.
+    pub(crate) fn bar_placeholder(&self) -> String {
+        if self.window_line {
+            return "a command for this window".into();
         }
-        match self.view {
-            View::Session if self.bar.text.chars.first() == Some(&':') => "jazari".into(),
-            View::Session => self.selected_session().map_or_else(|| "jazari".into(), |s| s.name()),
-            View::Build => "build".into(),
-            View::Usage => "usage".into(),
-            View::Settings => "settings".into(),
-            View::Clean => "disk".into(),
-            _ => "jazari".into(),
+        match self.row {
+            crate::sidebar::Row::Session => match self.selected_session() {
+                Some(s) => match s.team() {
+                    Some(t) => format!("message the {} team · / for commands", t.product),
+                    None => format!("message {} · / for commands", s.name()),
+                },
+                None => "ask jazari · / for commands".into(),
+            },
+            crate::sidebar::Row::Build => "tell the build team · / for commands".into(),
+            crate::sidebar::Row::Watch => "ask jazari · / for commands".into(),
         }
     }
 
