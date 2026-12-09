@@ -222,7 +222,7 @@ const BUILD: &[BuildRow] = &[
     b("plan", &["plan", "claude plan", "my plan", "set plan"], &[], &[Plan], Read),
     b("claude", &["claude tokens", "claude accounts", "jazari tokens"], &[], &[], Read),
     b("telegram", &["telegram", "telegram bots", "bots"], &[], &[], Read),
-    b("quit", &["quit", "exit", "leave"], &[], &[], Read),
+    b("exit", &["exit", "quit", "leave"], &[], &[], Read),
 ];
 
 const SESSION_VIEWS: &[View] = &[View::List, View::Session, View::Details];
@@ -304,7 +304,7 @@ const OWN: &[ActionSpec] = &[
     w("rules.list", "list the chat's standing rules", &["standing rules", "show standing rules", "list rules", "chat rules"], &[], &[], &[], Read, Reach::Window),
     w("rules.remove", "remove one of the chat's standing rules", &["remove rule", "remove standing rule", "delete rule", "drop rule"], &[], &[Id], &[], Change, Reach::Window),
     w("aliases.forget", "forget the phrases jazari learned", &["forget my phrases", "forget phrases", "clear phrases"], &[], &[], &[], Change, Reach::Computer),
-    w("app.quit", "quit the dashboard", &["quit", "exit", "close jazari"], &[View::List], &[], &[], Read, Reach::Window),
+    w("app.quit", "exit the dashboard", &["exit", "quit", "close jazari"], &[View::List], &[], &[], Read, Reach::Window),
 ];
 
 /// Every action: the build commands first, in the order of `commands::SPECS`, then the others.

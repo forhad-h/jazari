@@ -109,7 +109,7 @@ jazari build · shop (normal) · supervisor running · #42 qa-engineer: Test the
   It asks for its `/` commands. A deny, `/cancel`, `/top` and `/pause_task` need no check.
   On a computer that can't ask for Touch ID or the password, an answer is sent without the check,
   and the actions log (`jazari watch actions`) records it. An approval and new work are still refused there.
-- `/quit` or Ctrl-D leaves after the running task finishes. Press Ctrl-D again to stop at once: the
+- `/exit` or Ctrl-D leaves after the running task finishes. Press Ctrl-D again to stop at once: the
   task then goes back in the queue. Ctrl-C clears the input line.
 - When the input is not a terminal, the shell runs each line as a command and starts no supervisor:
   `echo /status | jazari build`. In this mode the shell does not pause or resume jazari, and it does
@@ -1313,7 +1313,7 @@ jazari's chat. These keys work with an empty field:
 - `↑↓` select a row in the lists.
 - `shift+tab` switches between Needs you, Products and Tasks, and From sessions while a request waits there. `tab` goes to the next item that waits for you.
 - `enter` opens the selected task's details.
-- `pgup`/`pgdn` scroll the open details.
+- `shift+↑↓` scroll the open details. `pgup`/`pgdn` do the same on a keyboard that has them.
 - `alt+↑↓` move to the previous or the next row of the sidebar.
 - `esc` clears the field. With an empty field, it closes an open box or the details.
 
@@ -1578,8 +1578,8 @@ text in the file. If it does not find it, it uses the `Qn` that the question nam
 - The dashboard shows the full text at once, even before the supervisor stores it.
 - Each option keeps its place, so option 2 is the same option in every place.
 
-A question box can be taller than its room. Then `pgup` and `pgdn` move its text, and `↑↓`
-follow the highlighted option. So the box never cuts a long question.
+A question box can be taller than its room. Then `shift+↑↓` (or `pgup` and `pgdn`) move its
+text, and `↑↓` follow the highlighted option. So the box never cuts a long question.
 
 The request `hide jazari` on jazari watch hides the team rows, and `show jazari` shows them again.
 While they are hidden, the `jazari` header stays in the list with its counts. `↑↓` then moves only through your own sessions.

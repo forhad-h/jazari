@@ -61,7 +61,7 @@ pub enum Run {
     /// The `attention` setting: `tint`, `frame` or `off`.
     Attention,
     /// Passes this key to the open window. With `true`, a number after the command, such as
-    /// `/tick 3`, is passed as that digit instead.
+    /// `/toggle 3`, is passed as that digit instead.
     Key(KeyCode, bool),
     /// Start a new conversation. The old one is saved, and `/resume` loads it back.
     Clear,
@@ -130,7 +130,7 @@ const CLEAR: Cmd = c("clear", "", "start a new conversation; the old one is kept
 const RESUME: Cmd = c("resume", "[number]", "list earlier conversations, or load one back", Run::Resume);
 /// `/resume` on jazari build, where `/resume` starts tasks again after `/pause`.
 const CHATS: Cmd = c("chats", "[number]", "list earlier conversations, or load one back", Run::Resume);
-const QUIT: Cmd = c("quit", "", "quit the dashboard", Run::Quit);
+const QUIT: Cmd = c("exit", "", "exit jazari", Run::Quit);
 
 const fn k(name: &'static str, args: &'static str, summary: &'static str, key: char, number: bool) -> Cmd {
     Cmd { name, args, summary, run: Run::Key(KeyCode::Char(key), number) }
@@ -143,7 +143,7 @@ const fn n(name: &'static str, summary: &'static str) -> Cmd {
 
 /// The Launch command window: the list of prompts and skills, and the copy screen after it.
 const LAUNCH: &[Cmd] = &[
-    k("tick", "[number]", "tick or untick the highlighted line, or line <number>", ' ', true),
+    k("toggle", "[number]", "tick or untick the highlighted line, or line <number>", ' ', true),
     n("pick", "on the copy screen: choose how to copy (1-3)"),
     k("new", "", "write a new one with Claude, in the highlighted group", 'n', false),
     k("edit", "", "edit the highlighted one, or copy a built-in", 'e', false),
@@ -158,7 +158,7 @@ const SHARE: &[Cmd] = &[
     k("copy", "", "copy the post's text", 'c', false),
     k("save", "", "save the card as an image", 's', false),
     k("edit", "", "edit the line on the card", 'e', false),
-    k("post", "", "edit the whole post in your editor", 'E', false),
+    k("edit-post", "", "edit the whole post in your editor", 'E', false),
     k("regenerate", "", "ask Claude for a new line", 'r', false),
     k("variant", "", "show the next variant of the line", 'v', false),
     k("hide", "", "hide the window while Claude drafts", 'm', false),
@@ -177,23 +177,23 @@ const PROMPT: &[Cmd] = &[
 const SETTINGS: &[Cmd] = &[
     k("add", "", "add a Claude token or a Telegram bot, on its row", 'a', false),
     k("pair", "", "pair a chat with the Telegram bot", 'p', false),
-    k("token", "", "replace the token of the chosen bot", 't', false),
+    k("replace-token", "", "replace the token of the chosen bot", 't', false),
     k("close", "", "close the window", 'q', false),
 ];
 
 const CLEAN: &[Cmd] = &[
-    k("group", "", "tick every item of the highlighted group", 'a', false),
+    k("toggle-group", "", "tick or untick every item of the highlighted group", 'a', false),
     k("tier-a", "", "tick every tier A item", 'A', false),
     k("free", "", "free space now: tier A and B", 'F', false),
     k("rescan", "", "scan the disk again", 'R', false),
     k("ask", "", "ask Claude about items that hold data (uses usage)", 'c', false),
     k("auto", "", "turn auto-clean on or off", 'o', false),
-    k("how", "", "copy how to free the highlighted item by hand", 'y', false),
+    k("copy", "", "copy how to free the highlighted item by hand", 'y', false),
     k("close", "", "close the window", 'q', false),
 ];
 
 const USAGE: &[Cmd] = &[
-    k("sync", "", "read the usage logs again", 'r', false),
+    k("refresh", "", "read the usage logs again", 'r', false),
     k("next", "", "show the next period", 'p', false),
     k("previous", "", "show the previous period", 'P', false),
     k("close", "", "close the window", 'u', false),
@@ -247,7 +247,7 @@ pub fn window_key(cmd: &Cmd, rest: &str) -> Option<KeyCode> {
 
 /// The build commands, as the build shell knows them, without `help` and `quit`.
 fn build_list() -> impl Iterator<Item = Cmd> {
-    commands::SPECS.iter().filter(|s| s.name != "help" && s.name != "quit").map(|s| c(s.name, s.args, s.summary, Run::Build))
+    commands::SPECS.iter().filter(|s| s.name != "help" && s.name != "exit").map(|s| c(s.name, s.args, s.summary, Run::Build))
 }
 
 /// The summary of the registry action, for a command that has none of its own.
@@ -325,11 +325,21 @@ pub fn matches(kind: Kind, typed: &str) -> Vec<Cmd> {
     ranked.into_iter().map(|(_, c)| c).collect()
 }
 
+/// Earlier names of commands, and the names that took their place.
+const OLD_NAMES: &[(&str, &str)] =
+    &[("quit", "exit"), ("tick", "toggle"), ("post", "edit-post"), ("token", "replace-token"), ("group", "toggle-group"), ("how", "copy"), ("sync", "refresh")];
+
 /// `/name rest` -> the command with exactly that name for this kind, and the rest trimmed. None when no command has that name.
 pub fn parse(kind: Kind, text: &str) -> Option<(Cmd, String)> {
     let line = text.trim().strip_prefix('/')?;
     let (name, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-    let cmd = commands(kind).into_iter().find(|c| c.name == name)?;
+    let all = commands(kind);
+    let cmd = all.iter().find(|c| c.name == name).or_else(|| {
+        // An old name still runs its command, but the menu shows only the new one.
+        let new = OLD_NAMES.iter().find(|(old, _)| *old == name).map(|(_, new)| *new)?;
+        all.iter().find(|c| c.name == new)
+    })?;
+    let cmd = *cmd;
     Some((cmd, rest.trim().to_string()))
 }
 
@@ -358,9 +368,10 @@ mod tests {
     #[test]
     fn a_window_command_passes_its_key_or_the_number_after_it() {
         let launch = Kind::Window(Window::Launch);
-        let (tick, rest) = parse(launch, "/tick").unwrap();
+        let (tick, rest) = parse(launch, "/toggle").unwrap();
         assert_eq!(window_key(&tick, &rest), Some(KeyCode::Char(' ')), "the highlighted line");
         let (tick, rest) = parse(launch, "/tick 3").unwrap();
+        assert_eq!(tick.name, "toggle", "the old name runs the new command");
         assert_eq!(window_key(&tick, &rest), Some(KeyCode::Char('3')));
         let (pick, rest) = parse(launch, "/pick").unwrap();
         assert_eq!(window_key(&pick, &rest), None, "pick needs a number");
@@ -403,7 +414,7 @@ mod tests {
         assert_eq!(t.iter().find(|c| c.name == "answer").unwrap().run, Run::Action("session.answer"), "the team's own answer comes first");
         for kind in KINDS {
             let all = commands(kind);
-            assert_eq!(names(&all[all.len() - 1..]), ["quit"], "{kind:?}");
+            assert_eq!(names(&all[all.len() - 1..]), ["exit"], "{kind:?}");
             assert_eq!(all.iter().filter(|c| c.name == "help").count(), 1, "{kind:?}");
             let mut n = names(&all);
             n.sort();
