@@ -3528,7 +3528,8 @@ mod tests {
             assert!(details.contains("why") && details.contains("It finished its turn."), "{w}x{h}: the details have the reason\n{details}");
             let open = left(&draw_with(Some(&view)));
             let at = |needle: &str| open.find(needle).unwrap_or_else(|| panic!("{w}x{h}: {needle}\n{open}"));
-            assert!(at("Why it stopped") < at("To go on") && at("To go on") < at("Report"), "{w}x{h}: the summary is above the reply\n{open}");
+            assert!(at("Why it stopped") < at("Report"), "{w}x{h}: the summary is above the reply\n{open}");
+            assert!(!open.contains("To go on"), "{w}x{h}: the field's placeholder says where the next step goes\n{open}");
             assert!(!open.contains("Where the work stands"), "{w}x{h}: the reply under it has the report, so it is not repeated");
         }
     }

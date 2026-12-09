@@ -6,7 +6,7 @@ GitHub release. Keep each bullet to one short line.
 ## Unreleased
 
 - `/system` lists jazari's disk, memory and CPU in the same order as the computer's, without the alert settings
-- jazari watch and an empty session drop hint lines that repeat the field's placeholder; the top bar says "1 session"
+- jazari watch, an empty session and a session's summary drop hint lines that repeat the field's placeholder; the top bar says "1 session"
 
 ## 1.2.9 - 2026-12-09
 
