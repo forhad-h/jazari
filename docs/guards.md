@@ -129,7 +129,8 @@ usage is near 0% before the reset time. Usage in one window only grows until its
 guard counts a reset when a figure is at least 20 points lower than the highest figure, and the
 lower figure was taken after the highest one. From then on, only the figures taken after the
 reset count. The lower figure can come from any session, or from jazari's own runs. So the block
-ends at the first status report after the reset.
+ends at the first status report after the reset. jazari's build work reads the same figures, so a
+reset also lets its tasks start again (see [build.md](build.md)).
 
 A report that only shows old figures again cannot end the block. Its figures keep the time when
 they were first taken. Some reports were written by a jazari version without the history. These

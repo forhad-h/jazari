@@ -271,9 +271,17 @@ pub fn spent(store: &Store, l: &Limits, now: f64) -> anyhow::Result<Spent> {
 /// task runs and its own model calls on the host ([`Store::tokens_since_on`]). Cached reads are
 /// not counted.
 pub fn spent_on(store: &Store, l: &Limits, token: &str, now: f64) -> anyhow::Result<Spent> {
+    // A window that was reset early on claude.ai counts jazari's tokens from that reset.
+    let start = |w: Option<Window>, span: f64, kind: crate::usage_guard::Kind| {
+        let start = window_start(w, span, now);
+        match w.and_then(|w| reset_mark(store, token, kind, w.resets_at)) {
+            Some(reset) => start.max(reset),
+            None => start,
+        }
+    };
     Ok(Spent {
-        tokens_5h: store.tokens_since_on(window_start(l.five_hour, FIVE_HOURS, now), token)?,
-        tokens_7d: store.tokens_since_on(window_start(l.seven_day, SEVEN_DAYS, now), token)?,
+        tokens_5h: store.tokens_since_on(start(l.five_hour, FIVE_HOURS, crate::usage_guard::Kind::FiveHour), token)?,
+        tokens_7d: store.tokens_since_on(start(l.seven_day, SEVEN_DAYS, crate::usage_guard::Kind::SevenDay), token)?,
     })
 }
 
@@ -297,9 +305,56 @@ fn put_for(store: &Store, name: &str, token: &str, value: &str) -> anyhow::Resul
     Ok(())
 }
 
-/// The last usage reading that a run on `token` reported.
+/// The usage reading on `token`: the last one that a run on it reported, brought up to date by
+/// the live figures of the founder's sessions ([`with_live`]). Only a run updates the saved
+/// reading, and no run starts while a window is over its cap, so without the live figures a reset
+/// on claude.ai would not reach the scheduler until the old reset time.
 pub fn reading_on(store: &Store, token: &str) -> Limits {
+    let saved = saved_reading(store, token);
+    if cfg!(test) {
+        // Tests never read the machine's status line reports.
+        return saved;
+    }
+    with_live(store, token, saved, &crate::usage_guard::windows_now(), crate::now())
+}
+
+fn saved_reading(store: &Store, token: &str) -> Limits {
     get_for(store, "limits", token).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+/// Two reset times this close name the same window of the same account. Another account's window
+/// resets at another time, so its figures never mix in.
+const SAME_RESET_SECS: f64 = 60.0;
+
+/// `saved` with the live figures of each window that has the same reset time: the live figure is
+/// newer, because the status line reports after every reply of the founder's sessions. A live
+/// figure [`crate::usage_guard::RESET_DROP_PTS`] lower than the saved one means that the usage was
+/// reset on claude.ai: the window is allowed again, and jazari's own token budget for it counts
+/// from the reset ([`reset_mark`]).
+pub fn with_live(store: &Store, token: &str, saved: Limits, live: &[crate::usage_guard::Window], now: f64) -> Limits {
+    let update = |w: Option<Window>, kind: crate::usage_guard::Kind| -> Option<Window> {
+        let mut w = w?;
+        let Some(l) = live.iter().find(|l| l.kind == kind && l.resets_at.is_some_and(|r| (r - w.resets_at).abs() < SAME_RESET_SECS)) else {
+            return Some(w);
+        };
+        if l.used_pct <= w.used_pct - crate::usage_guard::RESET_DROP_PTS {
+            w.allowed = true;
+            let key = format!("limits_reset:{}:{token}", kind.key());
+            if reset_mark(store, token, kind, w.resets_at).is_none() {
+                let _ = store.put(&key, &serde_json::json!({ "resets_at": w.resets_at, "at": l.at.min(now) }).to_string());
+            }
+        }
+        w.used_pct = l.used_pct;
+        Some(w)
+    };
+    Limits { five_hour: update(saved.five_hour, crate::usage_guard::Kind::FiveHour), seven_day: update(saved.seven_day, crate::usage_guard::Kind::SevenDay) }
+}
+
+/// When the usage of the window that resets at `resets_at` was reset early on claude.ai, as
+/// [`with_live`] saw it. None when it was not.
+fn reset_mark(store: &Store, token: &str, kind: crate::usage_guard::Kind, resets_at: f64) -> Option<f64> {
+    let v: serde_json::Value = serde_json::from_str(&store.get(&format!("limits_reset:{}:{token}", kind.key())).ok()??).ok()?;
+    (v["resets_at"].as_f64()? - resets_at).abs().lt(&SAME_RESET_SECS).then(|| v["at"].as_f64()).flatten()
 }
 
 pub fn save_reading(store: &Store, token: &str, l: &Limits) -> anyhow::Result<()> {
@@ -1003,6 +1058,42 @@ mod tests {
         let Decision::Sleep { key: cap, .. } = decide_capped(&l, &p, &caps, &Spent::default(), now) else { panic!() };
         assert_eq!(reserve, "5-hour:10000");
         assert_eq!(cap, "cap-5-hour:10000");
+    }
+
+    fn live(kind: crate::usage_guard::Kind, used: f64, resets: f64, at: f64) -> crate::usage_guard::Window {
+        crate::usage_guard::Window { kind, used_pct: used, resets_at: Some(resets), at, rate: None }
+    }
+
+    #[test]
+    fn a_reset_on_claude_ai_reaches_the_scheduler_through_the_live_figures() {
+        use crate::usage_guard::Kind::{FiveHour, SevenDay};
+        use super::super::store::{NewTask, Run};
+        let store = Store::memory();
+        let now = 1_000_000.0;
+        let friday = now + 3.0 * 86_400.0;
+        // The last run saw 95% of the 7-day window, and it refused nothing yet.
+        let saved = Limits {
+            five_hour: Some(Window { used_pct: 60.0, resets_at: now + 3600.0, allowed: true }),
+            seven_day: Some(Window { used_pct: 95.0, resets_at: friday, allowed: false }),
+        };
+        // The founder's sessions now show 24% and 4%: the usage was reset early, with the same reset times.
+        let l = with_live(&store, "default", saved, &[live(FiveHour, 24.0, now + 3600.0 + 5.0, now - 30.0), live(SevenDay, 4.0, friday, now - 30.0)], now);
+        assert_eq!(l.seven_day.unwrap().used_pct, 4.0, "the live figure counts");
+        assert!(l.seven_day.unwrap().allowed, "a reset clears the refusal of the old window");
+        assert_eq!(l.five_hour.unwrap().used_pct, 24.0);
+        // jazari's own tokens count from the reset: the runs before it leave the 7-day budget.
+        store.add_product("shop", "/repos/shop", 0.0).unwrap();
+        let id = store.add_task(&NewTask { product: "shop", role: "engineer", title: "t", brief: "", ..Default::default() }, 0.0).unwrap();
+        store.add_run(&Run { task: id, started: now - 3700.0, ended: now - 3600.0, outcome: "done".into(), input: 5000, output: 0, ..Default::default() }).unwrap();
+        store.add_run(&Run { task: id, started: now - 20.0, ended: now - 10.0, outcome: "done".into(), input: 300, output: 0, ..Default::default() }).unwrap();
+        assert_eq!(spent(&store, &l, now).unwrap().tokens_7d, 300, "only the run after the reset");
+        // A figure of another window, or of another account (another reset time), changes nothing.
+        let other = with_live(&store, "work", saved, &[live(SevenDay, 4.0, friday + 7200.0, now)], now);
+        assert_eq!(other, saved);
+        // A live figure close to the saved one is no reset: it only brings the newer figure.
+        let close = with_live(&store, "close", saved, &[live(SevenDay, 96.0, friday, now)], now);
+        assert_eq!((close.seven_day.unwrap().used_pct, close.seven_day.unwrap().allowed), (96.0, false));
+        assert_eq!(reset_mark(&store, "close", SevenDay, friday), None);
     }
 
     #[test]
