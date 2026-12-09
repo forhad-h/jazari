@@ -117,12 +117,13 @@ pub fn system(snap: Option<&crate::system::Snapshot>, d: &Dashboard) -> Card {
     }
     lines.extend([String::new(), "jazari".to_string()]);
     if let Some(s) = snap {
+        // The same order as the computer's lines: disk, memory, CPU.
+        if let Some(data) = s.own_data {
+            lines.push(format!("Disk      {} in its data folder", crate::clean::fmt_bytes(data)));
+        }
+        lines.push(format!("Memory    {}", crate::clean::fmt_bytes(s.own_mem)));
         let cpu = s.own_cpu.map_or_else(|| "measuring".to_string(), |c| format!("{c:.1}% of one core"));
         lines.push(format!("CPU       {cpu}"));
-        lines.push(format!("Memory    {}", crate::clean::fmt_bytes(s.own_mem)));
-        if let Some(data) = s.own_data {
-            lines.push(format!("Data      {} in its data folder", crate::clean::fmt_bytes(data)));
-        }
     }
     let on = |b: bool| if b { "on" } else { "off" };
     lines.push(format!("Alerts    {} · attention {}", on(d.alerts_on), d.attention.as_str()));
@@ -183,7 +184,7 @@ mod tests {
         let groups: Vec<&str> = text.split("\n\n").collect();
         assert_eq!(groups.len(), 2, "{text}");
         assert!(groups[0].starts_with("This computer\n") && groups[0].contains("CPU       15% on 10 cores"));
-        assert!(groups[1].starts_with("jazari\n") && groups[1].contains("CPU       0.4% of one core") && groups[1].contains("Memory    38 MB") && groups[1].contains("Data      12 MB"), "{text}");
+        assert!(groups[1].starts_with("jazari\nDisk      12 MB in its data folder\nMemory    38 MB\nCPU       0.4% of one core\n"), "the same order as the computer's lines: {text}");
     }
 
     #[test]

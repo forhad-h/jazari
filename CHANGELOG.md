@@ -3,6 +3,10 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- `/system` lists jazari's disk, memory and CPU in the same order as the computer's
+
 ## 1.2.9 - 2026-12-09
 
 - `/exit` exits jazari and the build shell, as in Claude Code; `/quit` still works
