@@ -425,7 +425,7 @@ impl Point {
 /// means the usage was reset (claude.ai offers "Limit resets"), because usage in one window only
 /// grows until its reset. A reset brings the usage near 0, so the margin can be wide. It keeps
 /// small differences in how two readings round apart from a reset.
-const RESET_DROP_PTS: f64 = 20.0;
+pub(crate) const RESET_DROP_PTS: f64 = 20.0;
 /// The rate is measured over the figures of the last this many seconds...
 const RATE_SPAN_SECS: f64 = 10.0 * 60.0;
 /// ...and only when they are at least this far apart, because the figures move in whole percents.
@@ -526,7 +526,8 @@ fn limit_text(w: &Window) -> String {
     format!("the Claude usage limit is at {:.0}% ({}{})", w.used_pct, w.kind.label(), resets(w))
 }
 
-fn windows_now() -> Vec<Window> {
+/// The trusted windows now, from the status line reports of the signed-in account.
+pub(crate) fn windows_now() -> Vec<Window> {
     let now = crate::now();
     trusted(&readings(&crate::statusline::status_dir(), now, &crate::account::Filter::now()), now)
 }
