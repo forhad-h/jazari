@@ -1,5 +1,9 @@
-//! The only way out of a product's worker container: an egress proxy that lets through an allow
-//! list of hosts.
+//! The only way out of a product's worker container: an egress proxy. It has two modes
+//! (`jazari.egress` in `settings.json`):
+//! - `open`, the default: every host on port 443, except the hosts of the hard lines in
+//!   [`BLOCKED`] (payment, mail and messages to people, deploy and cloud control, and sites that
+//!   take anonymous uploads). A host in `team/EGRESS` is taken off that block list.
+//! - `allowlist`: only [`BASE_HOSTS`] and the hosts in `team/EGRESS`.
 //!
 //! Each product has its own internal Docker network (`jazari-net-<product>`), which has no route
 //! out, and its own proxy container (`jazari-egress-<product>`), which is on that network and on
@@ -8,9 +12,8 @@
 //! it can't resolve outside names or send data out in DNS queries. Container names still resolve
 //! through Docker's own DNS.
 //!
-//! The allow list is [`BASE_HOSTS`] plus the hosts in the base branch's `team/EGRESS`, so a
-//! worker's branch can't add a host before it is reviewed. The proxy logs each host it refuses;
-//! the supervisor reads them after a run.
+//! jazari reads `team/EGRESS` from the base branch, so a worker's branch can't add a host before
+//! it is reviewed. The proxy logs each host it refuses; the supervisor reads them after a run.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -36,6 +39,59 @@ pub const BASE_HOSTS: &[&str] = &[
     "codeload.github.com",
     "objects.githubusercontent.com",
 ];
+
+/// The hosts of the hard lines, which the open mode still refuses: a worker needs the founder to
+/// spend money, contact people or deploy, and a site that takes anonymous uploads could carry
+/// data out. Each line is a tinyproxy `fnmatch` pattern, matched against the whole host name.
+pub const BLOCKED: &[&str] = &[
+    // Payment.
+    "api.stripe.com", "connect.stripe.com", "checkout.stripe.com", "api.paypal.com", "api-m.paypal.com", "api.braintreegateway.com",
+    "connect.squareup.com", "api.lemonsqueezy.com", "api.paddle.com",
+    // Mail, text messages and chat messages to people.
+    "api.sendgrid.com", "api.mailgun.net", "api.eu.mailgun.net", "api.postmarkapp.com", "api.resend.com", "api.brevo.com",
+    "api.sparkpost.com", "api.mailchimp.com", "mandrillapp.com", "email.*.amazonaws.com", "api.twilio.com", "hooks.slack.com",
+    // Deploy and cloud control.
+    "api.vercel.com", "api.netlify.com", "api.heroku.com", "api.fly.io", "api.machines.dev", "api.render.com", "api.railway.app",
+    "backboard.railway.app", "api.cloudflare.com", "api.digitalocean.com", "management.azure.com", "cloudformation.*.amazonaws.com",
+    "ec2.*.amazonaws.com", "lambda.*.amazonaws.com", "ecs.*.amazonaws.com", "iam.amazonaws.com", "run.googleapis.com",
+    "compute.googleapis.com", "cloudbuild.googleapis.com", "appengine.googleapis.com",
+    // Sites that take anonymous uploads or catch requests.
+    "pastebin.com", "paste.ee", "transfer.sh", "file.io", "0x0.st", "webhook.site", "requestbin.com", "*.requestcatcher.com",
+    "*.m.pipedream.net", "*.ngrok.io", "*.ngrok-free.app",
+];
+
+/// How the proxy decides which hosts a worker reaches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Every host except [`BLOCKED`].
+    Open,
+    /// Only [`BASE_HOSTS`] and `team/EGRESS`.
+    AllowList,
+}
+
+impl Mode {
+    /// `jazari.egress` in `settings.json`: `allowlist` for the strict list. Anything else is open.
+    pub fn from_settings() -> Mode {
+        Mode::parse(crate::settings::get("jazari").and_then(|j| j["egress"].as_str().map(str::to_string)).as_deref())
+    }
+
+    fn parse(value: Option<&str>) -> Mode {
+        if value.is_some_and(|v| v.trim().eq_ignore_ascii_case("allowlist")) { Mode::AllowList } else { Mode::Open }
+    }
+}
+
+/// Whether the open mode refuses `host`: it matches a pattern of [`BLOCKED`].
+pub fn blocked(host: &str) -> bool {
+    BLOCKED.iter().any(|p| matches(p, host))
+}
+
+/// tinyproxy's `fnmatch` for these patterns: `*` stands for one or more labels.
+fn matches(pattern: &str, host: &str) -> bool {
+    match pattern.split_once('*') {
+        None => pattern == host,
+        Some((head, tail)) => host.len() > head.len() + tail.len() && host.starts_with(head) && host.ends_with(tail),
+    }
+}
 
 pub fn network(product: &str) -> String {
     format!("jazari-net-{product}")
@@ -65,17 +121,24 @@ pub fn hosts(file: Option<&str>) -> Vec<String> {
     all
 }
 
-/// tinyproxy's config: refuse every host that the filter doesn't list, and tunnel only to port 443.
-fn config() -> String {
+/// tinyproxy's config. With the allow list it refuses every host that the filter doesn't list;
+/// in the open mode the filter lists the hosts that it refuses. It tunnels only to port 443.
+fn config(mode: Mode) -> String {
+    let deny = if mode == Mode::AllowList { "Yes" } else { "No" };
     format!(
         "Port {PORT}\nListen 0.0.0.0\nTimeout 600\nMaxClients 50\nLogLevel Notice\nFilter \"{CONFIG_DIR}/filter\"\nFilterType fnmatch\n\
-         FilterDefaultDeny Yes\nConnectPort 443\nDisableViaHeader Yes\n"
+         FilterDefaultDeny {deny}\nConnectPort 443\nDisableViaHeader Yes\n"
     )
 }
 
 /// The filter file: one host or `*.` pattern per line, each matched against the whole host name.
-fn filter(hosts: &[String]) -> String {
-    hosts.iter().map(|h| format!("{h}\n")).collect()
+/// With the allow list, these are the allowed hosts. In the open mode, they are the hosts of
+/// [`BLOCKED`] that `hosts` (the base hosts and `team/EGRESS`) does not allow.
+fn filter(mode: Mode, hosts: &[String]) -> String {
+    match mode {
+        Mode::AllowList => hosts.iter().map(|h| format!("{h}\n")).collect(),
+        Mode::Open => BLOCKED.iter().filter(|b| !hosts.iter().any(|h| h == *b)).map(|b| format!("{b}\n")).collect(),
+    }
 }
 
 /// The environment of a product's worker container: the proxy for every tool that reads these
@@ -150,12 +213,14 @@ fn ensure_image() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Makes sure the product's internal network and its proxy run with the allow list `hosts`. A
-/// changed list restarts the proxy, which reads it again.
+/// Makes sure the product's internal network and its proxy run with `hosts` (the base hosts and
+/// `team/EGRESS`), in the mode of the settings. A changed list or mode restarts the proxy, which
+/// reads it again.
 pub fn ensure(product: &str, hosts: &[String]) -> anyhow::Result<()> {
     let dir = config_dir(product);
     std::fs::create_dir_all(&dir)?;
-    let changed = write_if_changed(&dir.join("tinyproxy.conf"), &config())? | write_if_changed(&dir.join("filter"), &filter(hosts))?;
+    let mode = Mode::from_settings();
+    let changed = write_if_changed(&dir.join("tinyproxy.conf"), &config(mode))? | write_if_changed(&dir.join("filter"), &filter(mode, hosts))?;
     let net = network(product);
     if !docker(&["network", "inspect", &net])?.status.success() {
         let out = docker(&["network", "create", "--internal", "--label", "jazari.jazari=1", &net])?;
@@ -214,11 +279,32 @@ mod tests {
     }
 
     #[test]
-    fn the_proxy_refuses_unlisted_hosts_and_tunnels_only_to_443() {
-        let c = config();
+    fn the_allow_list_refuses_unlisted_hosts_and_tunnels_only_to_443() {
+        let c = config(Mode::AllowList);
         assert!(c.contains("FilterDefaultDeny Yes") && c.contains("FilterType fnmatch") && c.contains("ConnectPort 443\n"));
         assert!(c.contains(&format!("Filter \"{CONFIG_DIR}/filter\"")));
-        assert_eq!(filter(&["a.com".into(), "*.b.io".into()]), "a.com\n*.b.io\n");
+        assert_eq!(filter(Mode::AllowList, &["a.com".into(), "*.b.io".into()]), "a.com\n*.b.io\n");
+    }
+
+    #[test]
+    fn the_open_mode_refuses_only_the_hard_line_hosts_that_team_egress_does_not_allow() {
+        let c = config(Mode::Open);
+        assert!(c.contains("FilterDefaultDeny No") && c.contains("ConnectPort 443\n"), "{c}");
+        let f = filter(Mode::Open, &hosts(Some("api.stripe.com\n")));
+        assert!(f.contains("api.vercel.com\n") && f.contains("hooks.slack.com\n") && f.contains("paste.ee\n"));
+        assert!(!f.contains("api.stripe.com\n"), "a host in team/EGRESS is allowed");
+        assert!(!f.contains("registry.npmjs.org") && !f.contains("github.com\n"));
+        assert!(blocked("api.vercel.com") && blocked("email.us-east-1.amazonaws.com") && blocked("abc.ngrok-free.app"));
+        assert!(!blocked("docs.rs") && !blocked("s3.amazonaws.com") && !blocked("ngrok-free.app") && !blocked("dl.k6.io"));
+        assert!(BLOCKED.iter().all(|b| b.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-.*".contains(c))), "plain fnmatch patterns only");
+    }
+
+    #[test]
+    fn the_mode_is_open_unless_the_settings_ask_for_the_allow_list() {
+        assert_eq!(Mode::parse(None), Mode::Open);
+        assert_eq!(Mode::parse(Some("open")), Mode::Open);
+        assert_eq!(Mode::parse(Some(" AllowList ")), Mode::AllowList);
+        assert_eq!(Mode::parse(Some("strict")), Mode::Open);
     }
 
     #[test]
