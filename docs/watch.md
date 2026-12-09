@@ -36,7 +36,7 @@ The dashboard has no single-letter keys. Every letter, digit and mark types into
 Every key works without `pgup`, `pgdn`, `home`, `end`, `insert`, forward `delete` and the `F` keys, because many laptop keyboards have none of them. Some windows open over the conversation. Examples are the Launch command window, the share view, the prompt writer, the usage history, disk cleanup, settings, the board, session details and the reply view. These keys do the same job in every such window:
 
 - `↑↓` move or scroll, `enter` opens or runs what is selected, and `esc` closes the window.
-- `/` opens the input field with the window's own commands, such as `/new`, `/edit`, `/save`, `/rescan` or `/close`. `tab` completes a command, and `enter` runs it. A command that takes a number, such as `/tick 3`, also works without the number when it has a default.
+- `/` opens the input field with the window's own commands, such as `/new`, `/edit`, `/save`, `/rescan` or `/close`. `tab` completes a command, and `enter` runs it. A command that takes a number, such as `/toggle 3`, also works without the number when it has a default.
 - A letter does nothing in such a window. The status line then says to type `/`.
 - A yes/no question in a window still takes `y`, and a numbered choice still takes its number.
 
@@ -159,7 +159,7 @@ as in Claude Code:
 | jazari build | every build command, such as `/status`, `/tasks`, `/new` and `/pause`, `/supervisor start\|stop`, and `/connections` |
 | A product's team | `/info`, `/details`, `/reply`, `/answer`, `/stop`, and the build commands |
 
-`/help` and `/quit` work on every row. A command that changes something still asks first, the
+`/help` and `/exit` work on every row. A command that changes something still asks first, the
 same as a request in your own words.
 
 jazari's chat on jazari watch and jazari build has two more commands:
@@ -335,7 +335,7 @@ Keys in the input field:
   word before the cursor.
 - `esc` clears the text. With an empty field, `esc` closes the open window and goes back to the
   row's conversation. `←` with an empty field goes back too.
-- `/quit` quits the dashboard.
+- `/exit` exits the dashboard. The old name, `/quit`, still works.
 
 To open a session's details, type `/details`. To read its last reply, type `/reply`. To copy its
 name and id, type `/copy`. To stop it, type `/stop`.
@@ -390,7 +390,7 @@ shows the help of that command.
 
 The dashboard needs a terminal of at least 100 columns by 24 rows. In a smaller window it draws only the message "Make the window larger". The message shows the size that jazari needs and the size that the window has. A smaller window would cut the session table, the details and the System panel. Keys still work. You cannot make the window that `/pin` opens smaller than one full session row and the machine lines. So its text is never cut.
 
-Select and copy text: the dashboard never captures the mouse. A drag selects text as in any terminal app, and `Cmd+C` copies it (`Ctrl+Shift+C` in most Linux terminals). `/copy` copies the session name and id. In the disk view, `/how` copies how to free an item by hand. In the reply view, `/copy` copies the reply.
+Select and copy text: the dashboard never captures the mouse. A drag selects text as in any terminal app, and `Cmd+C` copies it (`Ctrl+Shift+C` in most Linux terminals). `/copy` copies the session name and id. In the disk view, `/copy` copies how to free an item by hand. In the reply view, `/copy` copies the reply.
 Some terminals turn the mouse wheel into `↑↓` keys in a full-screen app. macOS Terminal does this by default, and iTerm2 does it with "Scroll wheel sends arrow keys when in alternate screen mode". Then the wheel does what `↑↓` do: in a list or a window it scrolls, and on a row's conversation it moves to another row. To scroll a conversation, use `shift+↑↓`, or press `ctrl+o` first so that the wheel scrolls the content.
 Over a text box the wheel arrives as an arrow key. Over a `y/n` confirmation it ends the question and keeps your data.
 Older versions saved `mouse_wheel` in `settings.json`. The dashboard now ignores this setting.
@@ -906,7 +906,7 @@ Press `enter` to copy the command. Your choice is remembered, so next time `/lau
 - `ctrl+a` moves the cursor to the start of the idea, and `ctrl+d` deletes the character after it.
 - `esc` cancels.
 
-Claude can take a minute or two to write or revise the draft. In that time, `/hide` hides the writer, and Claude keeps working. You can use the dashboard as usual. The status row under the header shows how the writer is doing: `◐ prompt: writing 1:05`, then `✓ prompt ready` or `✗ prompt failed`. The footer also says when the draft is ready. On jazari watch, `/prompt` opens the writer again in the state it is in. While a writer is hidden, `/prompt` never starts a new one. It opens the hidden writer instead, so a hidden draft is never lost. If you quit while Claude still works, jazari stops that run, like `esc`. If a hidden draft is ready but not saved, `/quit` asks first, and a second `/quit` quits.
+Claude can take a minute or two to write or revise the draft. In that time, `/hide` hides the writer, and Claude keeps working. You can use the dashboard as usual. The status row under the header shows how the writer is doing: `◐ prompt: writing 1:05`, then `✓ prompt ready` or `✗ prompt failed`. The footer also says when the draft is ready. On jazari watch, `/prompt` opens the writer again in the state it is in. While a writer is hidden, `/prompt` never starts a new one. It opens the hidden writer instead, so a hidden draft is never lost. If you quit while Claude still works, jazari stops that run, like `esc`. If a hidden draft is ready but not saved, `/exit` asks first, and a second `/exit` exits.
 
 Claude turns the idea into a prompt file. It has explicit, checkable rules with their reasons, and it is short enough to follow. The review shows the draft, what Claude assumed, and the questions the idea left open. Keys and commands in the review:
 

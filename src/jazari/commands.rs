@@ -93,7 +93,7 @@ pub const SPECS: &[Spec] = &[
     spec("plan", "[pro|max5|max20]", "show your Claude plan; set it at your computer", "/plan", Scope::Both, "Settings"),
     spec("claude", "tokens|use|order|skip|remove|auto-switch", "the Claude tokens that jazari's work runs on, and their order", "/claude use work", Scope::Terminal, "Settings"),
     spec("telegram", "bots|use|remove", "the Telegram bots, and the one jazari talks through", "/telegram bots", Scope::Terminal, "Settings"),
-    spec("quit", "", "leave the build shell after the running task finishes", "/quit", Scope::Shell, "Settings"),
+    spec("exit", "", "leave the build shell after the running task finishes", "/exit", Scope::Shell, "Settings"),
 ];
 
 /// The command table row for a name.
@@ -294,7 +294,7 @@ impl Command {
             Command::Discuss { .. } => "discuss",
             Command::Threads => "threads",
             Command::Done { .. } => "done",
-            Command::Quit => "quit",
+            Command::Quit => "exit",
             Command::HostOnly | Command::Confirm { .. } | Command::Plain(_) | Command::Unknown(_) => return None,
         };
         find(name)
@@ -818,7 +818,7 @@ fn cli_name(name: &str) -> Option<&'static str> {
         "pause_task" => "pause-task",
         "resume_task" => "resume-task",
         "help" => "--help",
-        "quit" | "team" => return None,
+        "exit" | "quit" | "team" => return None,
         _ => find(name)?.name,
     })
 }
@@ -982,7 +982,7 @@ fn run(cmd: Command, surface: Surface, ops: &dyn Ops, tapped: bool) -> Result<St
         }
         Command::Threads => done(ops.threads()),
         Command::Done { settled } => done(ops.close_thread(settled)),
-        Command::Quit => Ok("Type /quit in the build shell to leave it.".into()),
+        Command::Quit => Ok("Type /exit in the build shell to leave it.".into()),
         Command::HostOnly => Err("To send a message to a session that you started, use `jazari watch tell`. To stop it, use the jazari dashboard.".into()),
         Command::Plain(_) | Command::Confirm { .. } => Ok(reply(cmd, surface, ops, tapped).text),
         Command::Unknown(why) => Err(why),
@@ -1760,7 +1760,7 @@ pub(crate) mod tests {
             assert!(tg.contains(&format!("/{}", s.name)), "{} is missing in Telegram:\n{tg}", s.name);
         }
         assert!(tg.contains("/accept") && tg.contains("/ignore"));
-        assert!(!tg.contains("/quit") && !tg.contains("/tell") && !tg.contains("/stop"));
+        assert!(!tg.contains("/exit") && !tg.contains("/tell") && !tg.contains("/stop"));
         for topic in ["new", "existing", "answer", "feedback", "status"] {
             assert!(!help(Some(topic), Surface::Telegram).contains("There is no guide"), "{topic}");
             assert!(help(None, Surface::Telegram).contains(&format!("/help {topic}")), "{topic}");
@@ -1970,7 +1970,7 @@ pub(crate) mod tests {
     fn telegram_refuses_the_commands_for_the_computer_and_replies_name_the_product() {
         let ops = FakeOps { ctx: ctx(&["shop"], Some("shop")), ..Default::default() };
         let run = |t: &str, s: Surface| reply(parse(t, &ops.ctx), s, &ops, false).text;
-        for t in ["/add shop ~/code/shop", "/report 3", "/reports", "/team", "/plan max5", "/ci on", "/quit"] {
+        for t in ["/add shop ~/code/shop", "/report 3", "/reports", "/team", "/plan max5", "/ci on", "/exit"] {
             let reply = run(t, Surface::Telegram);
             assert!(reply.contains("at your computer") || reply.contains("build shell"), "{t}: {reply}");
         }

@@ -142,7 +142,7 @@ impl App {
             self.scroll_session(delta);
             return true;
         }
-        // On jazari build, pgup/pgdn scroll a task's open details.
+        // On jazari build, shift+↑↓ and pgup/pgdn scroll a task's open details.
         self.view == View::Build && self.build.as_mut().is_some_and(|b| b.scroll_details(delta))
     }
 

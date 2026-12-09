@@ -491,9 +491,9 @@ impl InputBar {
             return vec![("↑↓", "choose"), ("tab", "complete"), ("enter", "run"), ("esc", "clear")];
         }
         if rows {
-            vec![("enter", "send"), ("/", "commands"), ("↑↓", "session"), ("pgup/pgdn", "scroll"), ("shift+enter", "new line"), ("ctrl+b", "sidebar"), ("ctrl+v", "image")]
+            vec![("enter", "send"), ("/", "commands"), ("↑↓", "session"), ("shift+↑↓", "scroll"), ("shift+enter", "new line"), ("ctrl+b", "sidebar"), ("ctrl+v", "image")]
         } else {
-            vec![("enter", "send"), ("/", "commands"), ("↑↓", "move"), ("alt+↑↓", "session"), ("shift+enter", "new line"), ("ctrl+p/n", "earlier"), ("ctrl+v", "image"), ("esc", "back")]
+            vec![("enter", "send"), ("/", "commands"), ("↑↓", "move"), ("ctrl+o", "sidebar"), ("shift+enter", "new line"), ("ctrl+p/n", "earlier"), ("ctrl+v", "image"), ("esc", "back")]
         }
     }
 }

@@ -34,7 +34,7 @@ Ingenious Mechanical Devices* describes machines that work on their own.
 │                                             ││jazari   cpu 0.4% · mem 38 MB · data 12 MB    │
 ╰─────────────────────────────────────────────╯╰──────────────────────────────────────────────╯
  ctx 45% · 552.6k left · 5h 23% ↻7:20pm · 7d 41% ↻Sat 9:00am
- ↑↓ select  enter details  o last reply  y copy name+id  u usage  t/x message/stop  …  q quit
+ enter send  / commands  ↑↓ session  shift+↑↓ scroll  shift+enter new line  ctrl+b sidebar
 ```
 
 ## Install
