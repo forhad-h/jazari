@@ -582,6 +582,11 @@ and jazari says so when it builds that image.
   median rise of the window over those runs instead. The task keeps its model and shows why it waits, for
   example `paused: Opus needed, 5h window resets in 1h 20m`. A smaller task that fits can start first.
 - `jazari build limits` shows the last reading, your caps, jazari's own tokens and whether it would start a task.
+- A run saves its reading, but no run starts while a window is over its cap. So the scheduler also reads the
+  live figures of your own sessions' status lines, the same figures as the usage guard. A live figure counts
+  for a window with the same reset time, so the figures of another account's token never mix in. When the live
+  figure is at least 20 points lower, the usage was reset on claude.ai: the scheduler can start tasks again at
+  once, and jazari's own token budget for that window counts from the reset.
 - `jazari build limits` also shows the share of the 5-hour window of each model that the token can use. A reading
   has only the 5-hour and the 7-day window of the account, so the share of a model is what one run of that model
   takes from the 5-hour window. The line says whether a run fits in the points left before work stops. When it

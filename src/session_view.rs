@@ -187,7 +187,7 @@ pub fn conversation(entries: &[TimelineEntry], cards: &[crate::cards::Card], las
         card_lines(c, &mut out);
     }
     if out.is_empty() {
-        out.push(Line::from(Span::styled("Nothing said yet. Type a message for the session below, or / for commands.", Style::new().fg(MUTED))));
+        out.push(Line::from(Span::styled("Nothing said yet.", Style::new().fg(MUTED))));
     }
     out
 }

@@ -531,7 +531,7 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App, visible: &[&Session], waiti
     let active = visible.iter().filter(|s| s.status == Status::Active).count();
     let mut left = vec![
         Span::styled(" jazari ", Style::new().fg(Color::Black).bg(ACCENT).bold()),
-        Span::raw(format!("  {} sessions", visible.len())),
+        Span::raw(format!("  {} session{}", visible.len(), if visible.len() == 1 { "" } else { "s" })),
         Span::styled(format!(" · {active} active"), Style::new().fg(Color::Green)),
     ];
     // What waits for the user, on an amber band that is hard to miss.
@@ -3528,7 +3528,8 @@ mod tests {
             assert!(details.contains("why") && details.contains("It finished its turn."), "{w}x{h}: the details have the reason\n{details}");
             let open = left(&draw_with(Some(&view)));
             let at = |needle: &str| open.find(needle).unwrap_or_else(|| panic!("{w}x{h}: {needle}\n{open}"));
-            assert!(at("Why it stopped") < at("To go on") && at("To go on") < at("Report"), "{w}x{h}: the summary is above the reply\n{open}");
+            assert!(at("Why it stopped") < at("Report"), "{w}x{h}: the summary is above the reply\n{open}");
+            assert!(!open.contains("To go on"), "{w}x{h}: the field's placeholder says where the next step goes\n{open}");
             assert!(!open.contains("Where the work stands"), "{w}x{h}: the reply under it has the report, so it is not repeated");
         }
     }

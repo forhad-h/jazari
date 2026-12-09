@@ -431,7 +431,7 @@ mod tests {
                 "approval",
                 "The team wants to deploy: v1 to production",
                 "tab 4 waiting",
-                "jazari · type in the field below",
+                " jazari ─",
             ] {
                 assert!(s.contains(want), "{w}x{h}: {want:?} missing:\n{s}");
             }
@@ -455,7 +455,8 @@ mod tests {
         let app = app(&[session("c", Origin::You, Status::Idle, 1.0)], Vec::new());
         for (w, h) in [(182, 37), (110, 33)] {
             let s = screen(&app, w, h);
-            assert!(s.contains("Nothing waits for you.") && s.contains("start the text with : to ask jazari.") && s.contains("Ask jazari about this machine"), "{w}x{h}:\n{s}");
+            assert!(s.contains("Nothing waits for you.") && s.contains("Ask jazari about this machine"), "{w}x{h}:\n{s}");
+            assert!(!s.contains("No session or worker needs") && !s.contains("type in the field below"), "no line repeats another: {w}x{h}:\n{s}");
             assert!(!s.contains("waiting"), "no tab hint when nothing waits:\n{s}");
         }
     }
