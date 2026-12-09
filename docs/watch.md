@@ -65,12 +65,14 @@ or disk cleanup, open over it. `esc` goes back to the conversation.
 
 Keys:
 
-- `↑↓` on an empty field selects the previous or the next row. On jazari watch, while something
-  waits, `↑↓` select an item of the inbox first. `↓` on the last item of the inbox goes on to the
-  next row.
-- `alt+↑↓` does the same in every window. The terminal must send `option` as Meta for this key.
-  In macOS Terminal, turn on "Use Option as Meta key" in Settings, Profiles, Keyboard. In iTerm2,
-  set the left Option key to "Esc+" in Settings, Profiles, Keys.
+- `ctrl+o` moves the focus between the sidebar and the content. The sidebar starts with the
+  focus. While it has the focus, its border has the accent colour.
+- `↑↓` on an empty field select the previous or the next row while the sidebar has the focus.
+  While the content has the focus, `↑↓` move in the content. For example, they select an item of
+  jazari watch's inbox or a task in jazari build, or they scroll a session's conversation. A window that opens
+  over the conversation, such as `/settings`, always gets the arrows.
+- `alt+↑↓` select the previous or the next row in every window, in a terminal that sends
+  `option` as Meta.
 - `tab` on an empty field goes to the next item that waits for you (see "The next item that
   waits").
 - `pgup`/`pgdn` scroll the conversation.
@@ -113,7 +115,7 @@ The first line shows the session's name or the task, such as `shop #9`. Then it 
 (`question`, `approval`, `plan` or `questions in a file`) and how long the item has waited. The second line shows
 the question. The selected item starts with `›`, and `!` marks an approval or a plan.
 
-- `↑↓` select an item. `↓` on the last item goes on to the next row of the sidebar.
+- `↑↓` select an item while the content has the focus (`ctrl+o`).
 - `enter` or `tab` goes to the selected item: it selects the item's row and docks its question
   over the input field.
 
@@ -219,8 +221,8 @@ same way as Claude Code shows it:
 - A permission prompt offers `1` Allow, `2` Always allow (when a rule applies) and `3` Deny. An
   allow still asks for Touch ID or your password.
 
-`esc` closes the box until another prompt comes, and `/answer` opens it again. `alt+↑↓` still
-moves to another row while the box is open. Answering needs `jazari watch answering on`.
+`esc` closes the box until another prompt comes, and `/answer` opens it again. `ctrl+o` and
+`↑↓` still move to another row while the box is open. Answering needs `jazari watch answering on`.
 
 The questions and approvals of jazari's workers dock in the same box:
 
@@ -314,7 +316,8 @@ Keys in the input field:
   you ran Claude Code's `/terminal-setup`, your terminal sends `shift+enter` as `option+enter`, so
   it works here too.
 - `↑↓` move between the lines of the text. On its first or last line, and with an empty field,
-  they select the previous or the next row of the sidebar. `alt+↑↓` do the same in every window.
+  they select the previous or the next row of the sidebar, or move in the content after
+  `ctrl+o` (see "The sidebar").
 - `tab` with an empty field goes to the next item that waits for you (see "The next item that
   waits").
 - `shift+tab` with an empty field goes to the open window. For example, it switches the pane in

@@ -79,8 +79,8 @@ fn base_keys() -> Vec<Key> {
     vec![
         Key::new("enter", "send", 1),
         Key::new("/", "commands", 2),
-        Key::new("↑↓ on empty", "previous or next row", 3),
-        Key::new("alt+↑↓", "previous or next row, in every window", 4),
+        Key::new("↑↓ on empty", "previous or next row, or move in the content", 3),
+        Key::new("ctrl+o", "move the focus between the sidebar and the content", 4),
         Key::new("pgup/pgdn", "scroll the conversation", 5),
         Key::new("ctrl+b", "hide or show the sidebar", 6),
         Key::new("ctrl+v", "paste an image", 7),

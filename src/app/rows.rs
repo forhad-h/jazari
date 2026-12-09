@@ -93,6 +93,12 @@ impl App {
         self.dock_answer();
     }
 
+    /// Whether `↑↓` on an empty field move between the sidebar's rows: the sidebar shows, has
+    /// the focus, and the row's own view is open, with no window over it.
+    pub(crate) fn sidebar_focused(&self) -> bool {
+        self.sidebar_focus && self.sidebar_open && self.sidebar_drawn.get() && self.at_base()
+    }
+
     /// Selects the line `delta` lines away from the selected one.
     pub(crate) fn move_row(&mut self, delta: isize) {
         let entries = self.sidebar_entries();
@@ -101,8 +107,9 @@ impl App {
         }
     }
 
-    /// The keys that work in every view: `alt+↑↓` move between rows, `ctrl+b` hides or shows the
-    /// sidebar, and `pgup`/`pgdn` scroll the conversation. True when the key was used.
+    /// The keys that work in every view: `ctrl+o` moves the focus between the sidebar and the
+    /// content, `alt+↑↓` move between rows, `ctrl+b` hides or shows the sidebar, and
+    /// `pgup`/`pgdn` scroll the conversation. True when the key was used.
     pub(crate) fn nav_key(&mut self, key: KeyEvent) -> bool {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !alt;
@@ -110,6 +117,10 @@ impl App {
             KeyCode::Up if alt => self.move_row(-1),
             KeyCode::Down if alt => self.move_row(1),
             KeyCode::Char('b') if ctrl => self.sidebar_open = !self.sidebar_open,
+            KeyCode::Char('o') if ctrl => {
+                self.sidebar_focus = !self.sidebar_focus;
+                self.info = Some(if self.sidebar_focus { "↑↓ select a row " } else { "↑↓ move in the content; ctrl+o goes back to the sidebar " }.into());
+            }
             KeyCode::PageUp if self.at_base() => return self.scroll_conversation(-PAGE_STEP),
             KeyCode::PageDown if self.at_base() => return self.scroll_conversation(PAGE_STEP),
             _ => return false,

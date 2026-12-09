@@ -97,8 +97,8 @@ in every window, in Telegram and with `jazari ask`. See [docs/control.md](docs/c
 | `enter` | send the request, or the message to the selected session |
 | `shift+enter` | start a new line, as in Claude Code. `\` + `enter`, `option+enter` and `ctrl+j` do the same in every terminal |
 | `tab` on an empty field | go to the next question or approval that waits for you, oldest first, and dock it over the field |
-| `↑↓` on an empty field | select the previous or the next row in the sidebar, or move in the open window. On jazari watch, select an item of its inbox |
-| `alt+↑↓` | select the previous or the next row in the sidebar, in every window |
+| `↑↓` on an empty field | select the previous or the next row in the sidebar, or move in the content after `ctrl+o` |
+| `ctrl+o` | move the focus between the sidebar and the content, such as jazari watch's inbox or a task list |
 | `ctrl+b` | hide or show the sidebar |
 | `pgup` / `pgdn` | scroll the conversation |
 | `ctrl+v` | paste an image; a dragged image file works too. On a session's screen it goes to the session, elsewhere to Claude |

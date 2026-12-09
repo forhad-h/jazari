@@ -94,6 +94,8 @@ pub struct View<'a> {
     /// Everything that waits for the user: jazari watch is its inbox.
     pub watch_waiting: usize,
     pub tick: u64,
+    /// The sidebar has the focus: its border takes the accent colour.
+    pub focused: bool,
 }
 
 /// Draws the sidebar.
@@ -101,9 +103,14 @@ pub fn draw(f: &mut Frame, area: Rect, v: &View) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(FRAME))
-        .title(Span::styled(" Sessions ", Style::new().fg(MUTED)))
-        .title_bottom(Line::from(vec![Span::styled(" ctrl+b ", Style::new().bold()), Span::styled("hide ", Style::new().fg(MUTED))]));
+        .border_style(Style::new().fg(if v.focused { WATCH_COLOR } else { FRAME }))
+        .title(Span::styled(" Sessions ", if v.focused { Style::new().fg(WATCH_COLOR).bold() } else { Style::new().fg(MUTED) }))
+        .title_bottom(Line::from(vec![
+            Span::styled(" ctrl+o ", Style::new().bold()),
+            Span::styled(if v.focused { "content " } else { "sidebar " }, Style::new().fg(MUTED)),
+            Span::styled("ctrl+b ", Style::new().bold()),
+            Span::styled("hide ", Style::new().fg(MUTED)),
+        ]));
     let inner = block.inner(area);
     f.render_widget(block, area);
     let width = inner.width as usize;
