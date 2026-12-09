@@ -409,9 +409,14 @@ impl App {
                 self.confirm_code(key, code);
                 Action::None
             }
-            // On jazari watch, the arrows select in the inbox while something waits.
+            // On jazari watch, the arrows select in the inbox while something waits. ↓ on the
+            // last item goes on to the next row, because `alt+↑↓` don't reach the dashboard in
+            // every terminal.
             Key::Up | Key::Down if self.watch_chat() && !self.inbox().is_empty() => {
-                self.inbox_move(if k == Key::Up { -1 } else { 1 });
+                let down = k == Key::Down;
+                if !self.inbox_move(if down { 1 } else { -1 }) && down {
+                    self.move_row(1);
+                }
                 Action::None
             }
             // On a row's own view, the arrows move between the sidebar's rows.
