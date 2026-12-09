@@ -404,6 +404,29 @@ The window doesn't take focus when clicked. Drag it anywhere. `/pin` again or it
 it, and it closes with the dashboard. It works on macOS only, because it runs through `osascript`.
 On other systems, use your terminal's own "always on top" setting.
 
+## Touch ID
+
+jazari can ask for Touch ID or your password before these steps:
+- an allow or an answer for a session's prompt
+- an approval of a build task
+- a change that turns a protection off or makes it looser.
+
+On Linux, a password dialog takes the place of Touch ID. A session can type into the dashboard,
+for example with `tmux send-keys`, but it can't pass this check.
+
+The check is off by default, so these steps run at once. To turn it on, select the "Touch ID" row
+in the Safety group of the Settings view and press `enter`, or set `"touch_id": true` in
+`~/.jazari/settings.json`. Turning it off again asks for Touch ID or your password.
+
+Paths that a Claude session can run itself keep the check even while it is off. These paths are
+an instruction from a session (such as `jazari build approve`), `jazari ask`, a piped build shell
+and `jazari build claude|telegram`. While the check is off, they act as on a computer without Touch
+ID: the request waits for you outside the session, or the command check asks you first.
+
+While the check is off, only the text rules of the risk check stop a session that types into the
+dashboard or writes to jazari's answer files. Those rules match the text of a command, so a
+variable or base64 can get past them. The other docs describe what happens while the check is on.
+
 ## Settings view
 
 `/settings` (or the request `settings`) opens the Settings view. It lists jazari's settings in groups, such as Safety, Disk and

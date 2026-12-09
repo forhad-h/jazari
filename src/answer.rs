@@ -571,7 +571,11 @@ pub fn run(a: AnswerArgs) -> anyhow::Result<()> {
     if !cfg!(unix) {
         println!("Answering from the dashboard works on macOS and Linux only.");
     } else if enabled() {
-        let how = if crate::presence::available() { "an allow or an answer asks for Touch ID or your password" } else { "only a deny can be sent from here" };
+        let how = match (crate::presence::on(), crate::presence::available()) {
+            (false, _) => "an allow or an answer is sent at once (Touch ID is off)",
+            (true, true) => "an allow or an answer asks for Touch ID or your password",
+            (true, false) => "only a deny can be sent from here",
+        };
         if !crate::install::answer_hook_present() {
             println!("jazari's answer hook is missing from Claude Code's settings, so no prompt reaches the dashboard. `jazari watch answering on` adds it back.");
         }

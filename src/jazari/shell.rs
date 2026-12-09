@@ -558,7 +558,7 @@ pub fn run() -> anyhow::Result<()> {
     let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     if crate::request::cli_from_here(tty) != (crate::request::From::Cli { tty: true }) {
         for line in std::io::stdin().lock().lines() {
-            match run_piped_line(&line?, &commands::Machine::default(), &super::dashboard::presence) {
+            match run_piped_line(&line?, &commands::Machine::default(), &super::dashboard::strict_presence) {
                 Outcome::Reply(r) => println!("{}", show(&r)),
                 Outcome::Quit => break,
             }

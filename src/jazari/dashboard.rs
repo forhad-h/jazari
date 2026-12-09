@@ -212,6 +212,18 @@ pub fn presence_available() -> bool {
     crate::presence::available()
 }
 
+/// [`presence`] for a path that a session can drive, such as a piped build shell: it never
+/// passes only because the check is off (`crate::presence::strict_available`).
+pub fn strict_presence(reason: &str) -> Presence {
+    if !crate::presence::strict_available() {
+        Presence::Unavailable
+    } else if crate::presence::strict_confirm(reason) {
+        Presence::Confirmed
+    } else {
+        Presence::Failed
+    }
+}
+
 /// Asks for Touch ID or the Mac password. It blocks for up to 2 minutes, so only the worker thread
 /// calls it.
 pub fn presence(reason: &str) -> Presence {

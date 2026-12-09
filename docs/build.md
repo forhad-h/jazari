@@ -103,7 +103,8 @@ jazari build · shop (normal) · supervisor running · #42 qa-engineer: Test the
   running task and the number of tasks that wait for you. It also shows the usage at the last run.
 - Type the same commands as in Telegram. `/help` lists them. A normal message is sorted as in
   Telegram. You type the number of a choice, such as `1` for "Queue it".
-- The shell asks for Touch ID or the Mac password first.
+- While the Touch ID check is on, the shell asks for Touch ID or the Mac password first. The check is off by
+  default; see "Touch ID" in [watch.md](watch.md).
   It applies to an answer, an approval, an accepted proposal, new work, `/retry`, `/resume_task` and `/close`. The Build view in the dashboard does the same.
   It asks for its `/` commands. A deny, `/cancel`, `/top` and `/pause_task` need no check.
   On a computer that can't ask for Touch ID or the password, an answer is sent without the check,

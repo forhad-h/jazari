@@ -3,17 +3,74 @@
 //! dialog on Linux. A session can type into the dashboard (for example
 //! with `tmux send-keys`), but it cannot pass this check. A deny needs no check, because a deny is
 //! always safe.
+//!
+//! The check is off unless `touch_id` is true in `settings.json` ([`on`]). While it is off, every
+//! check passes at once, and the screens leave out the sentences about it ([`text`]). Then only
+//! the text rules of the risk check stop a session that writes to jazari's answer files or types
+//! into the dashboard.
+
+/// Whether the check is turned on (`touch_id` in `settings.json`). Tests never read the
+/// machine's settings, so for them it is off.
+pub fn on() -> bool {
+    !cfg!(test) && crate::settings::touch_id()
+}
 
 /// Whether this machine can check that the user is present. Where it can't, the dashboard offers
-/// only deny.
+/// only deny. While the check is off, it is true: every check passes at once.
 pub fn available() -> bool {
-    imp::available()
+    !on() || imp::available()
 }
 
 /// Asks for Touch ID or the password, showing `reason`. Blocks until the user answers, so run it
 /// on a thread. True only when the check passed; a cancel, a failure or a timeout is false.
+/// While the check is off, it is true at once.
 pub fn confirm(reason: &str) -> bool {
-    imp::confirm(reason)
+    !on() || imp::confirm(reason)
+}
+
+/// The check for a path that a Claude session can run itself: an instruction from a session,
+/// `jazari ask`, a piped build shell, or `jazari build claude|telegram`. It ignores the off
+/// setting, because there it is the user's own step: while the check is off, these paths act as
+/// on a computer that can't ask, so the request waits for the user outside the session.
+pub fn strict_available() -> bool {
+    on() && imp::available()
+}
+
+/// [`confirm`] for the paths of [`strict_available`]: false while the check is off.
+pub fn strict_confirm(reason: &str) -> bool {
+    on() && imp::confirm(reason)
+}
+
+/// A screen text as the user should read it: while the check is off, the sentences about Touch ID
+/// or the password are left out.
+pub fn text(s: &str) -> String {
+    if on() { s.to_string() } else { without_check(s) }
+}
+
+/// `s` without its sentences that name Touch ID.
+fn without_check(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while !rest.is_empty() {
+        let end = rest.find(". ").map_or(rest.len(), |i| i + 2);
+        let (sentence, tail) = rest.split_at(end);
+        if !sentence.contains("Touch ID") {
+            out.push_str(sentence);
+        }
+        rest = tail;
+    }
+    out.trim_end().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_text_without_the_check_drops_only_the_sentences_about_it() {
+        let s = "Checks each tool call. Turning it off asks for Touch ID or your password. It runs fast.";
+        assert_eq!(super::without_check(s), "Checks each tool call. It runs fast.");
+        assert_eq!(super::without_check("Turning it off asks for Touch ID or your password."), "");
+        assert_eq!(super::without_check("No check here."), "No check here.");
+    }
 }
 
 #[cfg(target_os = "macos")]
