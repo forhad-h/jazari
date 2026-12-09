@@ -3,6 +3,10 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- `shift+↑↓` scroll the conversation, for keyboards without `pgup`/`pgdn`
+
 ## 1.2.7 - 2026-12-09
 
 - Workers reach every host by default; the proxy blocks only payment, mail, deploy and upload hosts
