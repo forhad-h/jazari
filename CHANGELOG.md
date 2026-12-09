@@ -5,6 +5,8 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- Workers reach every host by default; the proxy blocks only payment, mail, deploy and upload hosts
+- `jazari.egress` set to `allowlist` brings back the strict allow list of hosts
 - `↓` on the last item of jazari watch's inbox goes on to the next row, so the arrows reach every session
 
 ## 1.2.6 - 2026-12-09
