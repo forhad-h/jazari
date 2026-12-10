@@ -310,6 +310,10 @@ pub fn draw(f: &mut Frame, area: Rect, s: &Session, entries: &[TimelineEntry], n
     let inner = block.inner(talk);
     f.render_widget(block, talk);
     let mut lines = conversation(entries, cards, last.as_ref());
+    if lines.is_empty() {
+        let empty = if s.team().is_some() { "No worker has run for this product yet. /details shows its roles and tasks." } else { "Nothing in this session yet." };
+        lines.push(Line::from(Span::styled(empty, Style::new().fg(MUTED))));
+    }
     if let Some(w) = working {
         lines.push(Line::default());
         lines.push(w);

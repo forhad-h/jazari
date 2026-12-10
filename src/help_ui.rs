@@ -1,7 +1,7 @@
 //! Draws the conversation with jazari over the current window: the window's keys at the top, then
 //! every request and reply, and a status line. The input field under it takes the text. The
-//! footer keys come from `HelpView::keys()`. Also jazari watch's pane: the inbox of what waits
-//! for the user, and the conversation under it.
+//! footer keys come from `HelpView::keys()`. Also the chat panes of jazari watch and jazari
+//! build, and jazari watch's inbox of what waits for the user.
 
 use crate::app::inbox::Item;
 use crate::help_view::HelpView;
@@ -60,29 +60,50 @@ pub fn draw(f: &mut Frame, area: Rect, v: &HelpView, keys: &[Key]) {
     draw_status(f, status, v);
 }
 
-/// jazari watch's pane: the inbox of what waits for the user at the top, oldest first, and
-/// jazari's chat under it, so a reply shows where the request was typed. `selected` is the
-/// inbox's selected item, and `now` the time the waits are counted to.
-pub fn draw_watch(f: &mut Frame, area: Rect, v: &HelpView, inbox: &[Item], selected: usize, step: Option<&str>, now: f64) {
-    let title = match inbox.len() {
-        0 => vec![Span::styled(" jazari watch ", Style::new().fg(ACCENT).bold())],
-        n => vec![Span::styled(" jazari watch ", Style::new().fg(ACCENT).bold()), Span::styled(format!("· {n} wait{} for you ", if n == 1 { "s" } else { "" }), Style::new().fg(ATTENTION).bold())],
-    };
+/// What a row's chat pane shows: jazari watch's or jazari build's.
+pub struct Pane<'a> {
+    /// The row's name, such as `jazari watch`.
+    pub title: &'static str,
+    /// How many things wait for the user, said in the title.
+    pub waiting: usize,
+    /// The inbox and its selected item, while `/inbox` has it open.
+    pub inbox: Option<(&'a [Item], usize)>,
+    /// The command that lists what waits, said in the title while the list is closed.
+    pub list_with: &'static str,
+    /// The two lines that show before the first request.
+    pub hint: [&'static str; 2],
+}
+
+/// A row's chat pane: jazari's chat and nothing else, so a reply shows where the request was
+/// typed. On jazari watch, `/inbox` opens the inbox of what waits for the user over the chat,
+/// oldest first. `now` is the time the waits are counted to.
+pub fn draw_chat(f: &mut Frame, area: Rect, v: &HelpView, pane: Pane, step: Option<&str>, now: f64) {
+    let mut title = vec![Span::styled(format!(" {} ", pane.title), Style::new().fg(ACCENT).bold())];
+    if pane.waiting > 0 {
+        title.push(Span::styled(format!("· {} wait{} for you ", pane.waiting, if pane.waiting == 1 { "s" } else { "" }), Style::new().fg(ATTENTION).bold()));
+        if pane.inbox.is_none() {
+            title.push(dim(format!("· {} ", pane.list_with)));
+        }
+    }
     let outer = Block::bordered().border_type(BorderType::Rounded).border_style(FRAME).title(Line::from(title));
     let inner = outer.inner(area);
     f.render_widget(outer, area);
     let inner = Rect { x: inner.x + 1, width: inner.width.saturating_sub(2), ..inner };
-    let list = Paragraph::new(inbox_lines(inbox, selected, inner.width as usize, inner.height, now)).wrap(Wrap { trim: false });
-    let rows = list.line_count(inner.width).min(usize::from(inner.height / 2)) as u16;
-    let [list_area, rule, transcript, status] = Layout::vertical([Constraint::Length(rows), Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)]).areas(inner);
-    f.render_widget(list, list_area);
-    let rule_block = Block::new().borders(Borders::TOP).border_style(FRAME).title(Line::from(vec![Span::styled(" jazari ", Style::new().fg(ACCENT).bold())]));
-    f.render_widget(rule_block, rule);
+    let chat = match pane.inbox {
+        Some((inbox, selected)) => {
+            let list = Paragraph::new(inbox_lines(inbox, selected, inner.width as usize, inner.height, now)).wrap(Wrap { trim: false });
+            let rows = list.line_count(inner.width).min(usize::from(inner.height / 2)) as u16;
+            let [list_area, rule, chat] = Layout::vertical([Constraint::Length(rows), Constraint::Length(1), Constraint::Min(1)]).areas(inner);
+            f.render_widget(list, list_area);
+            let rule_block = Block::new().borders(Borders::TOP).border_style(FRAME).title(Line::from(vec![Span::styled(" jazari ", Style::new().fg(ACCENT).bold()), dim("· esc closes the inbox ")]));
+            f.render_widget(rule_block, rule);
+            chat
+        }
+        None => inner,
+    };
+    let [transcript, status] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(chat);
     if v.turns.is_empty() {
-        let hint = vec![
-            Line::from(dim("Ask jazari about this machine and its sessions, in your own words.")),
-            Line::from(dim("For example: \"how full is the disk?\" or \"which session uses the most tokens?\"")),
-        ];
+        let hint: Vec<Line> = pane.hint.iter().map(|h| Line::from(dim(*h))).collect();
         f.render_widget(Paragraph::new(hint).wrap(Wrap { trim: false }), transcript);
     } else {
         draw_transcript(f, transcript, v);

@@ -5,6 +5,10 @@ GitHub release. Keep each bullet to one short line.
 
 ## 1.2.11 - 2026-12-10
 
+- The right pane shows only the conversation, also on jazari watch, jazari build and a product's team row
+- A product's team row shows its newest run's conversation also after the run ended
+- A product's team conversation scrolls with `↑↓`, `shift+↑↓` and `pgup`/`pgdn`; `/details` opens its roles and history
+- `/inbox` on jazari watch lists what waits for you; `/dashboard` on jazari build opens the products and tasks
 - A session's conversation shows each turn's own last reply and Claude Code's recap, in time order
 - A command that only reads a transcript path no longer asks before it runs
 - `/config` opens the settings (was `/settings`)

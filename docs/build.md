@@ -1276,7 +1276,9 @@ Two parts of jazari send the manifest to Claude:
 
 ## Build view
 
-The jazari build row in the dashboard's sidebar is the Build view. The request `build` opens it too. It shows jazari's own work: products, tasks and the
+The jazari build row in the dashboard's sidebar shows only jazari's chat, the same chat as on
+jazari watch. Type
+`/dashboard` there to open the Build view, and `esc` to close it. The request `build` opens it too. It shows jazari's own work: products, tasks and the
 questions that workers ask you. Each product's team also shows in the session list. See
 "jazari's teams in the session list".
 
@@ -1479,7 +1481,9 @@ After the name, the row shows in grey how many tasks are queued and blocked. CON
 and TOKENS come from the run that the row shows. This run is the newest run that works now. If no
 run works, it is the newest run that waits for you. When the team has no such run, these columns are empty.
 
-`/details` opens the team's details. A separate Roles box shows:
+A team's row shows only the team's conversation: the run's prompts and replies, and your
+exchanges with jazari on that row. `↑↓` scroll it. Text that you type there goes to jazari's build
+team. `/details` opens the team's details, and `esc` closes them. A separate Roles box shows:
 
 - each role that ran or runs now, with `ACTIVE` or `IDLE`
 - its current task or its last task, with that task's status

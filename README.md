@@ -98,7 +98,7 @@ in every window, in Telegram and with `jazari ask`. See [docs/control.md](docs/c
 | `shift+enter` | start a new line, as in Claude Code. `\` + `enter`, `option+enter` and `ctrl+j` do the same in every terminal |
 | `tab` on an empty field | go to the next question or approval that waits for you, oldest first, and dock it over the field |
 | `↑↓` on an empty field | select the previous or the next row in the sidebar, or move in the content after `ctrl+o` |
-| `ctrl+o` | move the focus between the sidebar and the content, such as jazari watch's inbox or a task list |
+| `ctrl+o` | move the focus between the sidebar and the content, such as the conversation or the inbox |
 | `ctrl+b` | hide or show the sidebar |
 | `shift+↑↓` | scroll the conversation (`pgup` / `pgdn` too, where the keyboard has them) |
 | `ctrl+v` | paste an image; a dragged image file works too. On a session's screen it goes to the session, elsewhere to Claude |
@@ -109,8 +109,14 @@ The dashboard has no single-letter keys: every letter types into the field. Acti
 last reply, copy and stop are `/` commands: `/reply`, `/id` and `/stop`.
 
 The sidebar on the left lists jazari watch, your sessions, then jazari build and its products.
-The right pane shows the conversation of the selected row. On jazari watch it is the inbox of
-everything that waits for you, with jazari's chat under it. When something waits for your answer,
+The right pane shows only the conversation of the selected row, and `↑↓` scroll it. Other
+information opens with a `/` command, and `esc` goes back to the conversation:
+
+- `/inbox` on jazari watch lists everything that waits for you.
+- `/dashboard` on jazari build shows the products and tasks.
+- `/details` on a session or a team shows its history, and a team's roles.
+
+When something waits for your answer,
 the frame and the terminal turn amber. The question docks over the input field, and number keys
 pick an option. This works for your sessions and for the tasks of jazari's workers. See
 [The sidebar](docs/watch.md#the-sidebar).

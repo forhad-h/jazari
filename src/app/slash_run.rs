@@ -59,8 +59,18 @@ impl App {
                 "start" => self.send_request("start the supervisor"),
                 _ => self.info = Some("type /supervisor start or /supervisor stop ".into()),
             },
+            Run::Inbox => {
+                self.back_to_row();
+                self.inbox_open = true;
+            }
+            Run::Dashboard => {
+                self.back_to_row();
+                self.build_board = true;
+            }
             Run::Connections => {
                 self.back_to_row();
+                // The box shows over the dashboard.
+                self.build_board = true;
                 if let Some(build) = self.build.as_mut() {
                     build.open_connections();
                 }

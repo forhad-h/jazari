@@ -46,12 +46,15 @@ In a text box, every letter is text. There `shift+↑↓` scrolls by 3 lines, `c
 
 The dashboard has a sidebar on the left. Its rows, from top to bottom:
 
-1. **jazari watch**: the machine and the app itself. Its pane is the inbox of everything that
-   waits for you, with jazari's chat under it (see "The inbox on jazari watch").
+1. **jazari watch**: the machine and the app itself. Its pane shows only jazari's chat. `/inbox`
+   lists everything that waits for you (see "The inbox on jazari watch").
 2. Your own Claude Code sessions. Each row shows the session's status mark and its name.
-3. **jazari build**: jazari's build work. It opens the Build view.
+3. **jazari build**: jazari's build work. Its pane shows only jazari's chat. This chat is the same
+   one as on jazari watch, so `/clear` on either row starts a new one for both. `/dashboard`
+   opens the Build view.
 4. One row for each product of jazari's, under jazari build. These rows start in the same column
-   as your own session rows.
+   as your own session rows. A product's row shows the team's conversation, which scrolls like a
+   session's conversation. `/details` opens its roles and history.
 
 The two jazari rows have a `◆` mark, a grey band and their own colour (cyan and magenta). A
 count such as `1!` on a jazari row says how much waits for you there. On jazari watch it counts
@@ -98,7 +101,8 @@ Linux terminals).
 
 ### The inbox on jazari watch
 
-The pane of jazari watch lists everything that waits for you, oldest first:
+Type `/inbox` on jazari watch to open the inbox over the chat. The inbox lists everything that
+waits for you, oldest first:
 
 - Your sessions that wait at a permission prompt, a question or a plan.
 - The questions and approvals of jazari's workers, for every product.
@@ -120,8 +124,11 @@ the question. The selected item starts with `›`, and `!` marks an approval or 
 - `↑↓` select an item while the content has the focus (`ctrl+o`).
 - `enter` or `tab` goes to the selected item: it selects the item's row and docks its question
   over the input field.
+- `esc` closes the inbox. Then the pane shows only the chat again.
 
 When nothing waits, the inbox says "Nothing waits for you." jazari's chat stays under the inbox.
+While the inbox is closed, the pane's title says how many things wait, for example
+`jazari watch · 2 wait for you · /inbox`.
 Text that you type on jazari watch goes to the chat, and the reply shows there. On any other row,
 text that starts with `:` goes to the chat too.
 
@@ -154,9 +161,9 @@ as in Claude Code:
 
 | Row | Commands |
 |---|---|
-| jazari watch | `/system`, `/sessions`, `/usage`, `/disk`, `/config`, `/launch`, `/prompt`, `/share`, `/pin`, `/alerts on\|off`, `/ended`, `/sort`, `/attention tint\|frame\|off`, `/handoff`, `/notes`, `/chat` |
+| jazari watch | `/inbox`, `/system`, `/sessions`, `/usage`, `/disk`, `/config`, `/launch`, `/prompt`, `/share`, `/pin`, `/alerts on\|off`, `/ended`, `/sort`, `/attention tint\|frame\|off`, `/handoff`, `/notes`, `/chat` |
 | A session | `/info`, `/details`, `/reply`, `/id`, `/answer`, `/wake`, `/stop`, `/interrupt`, `/cancel-resume`, `/board` |
-| jazari build | every build command, such as `/status`, `/tasks`, `/new` and `/pause`, `/supervisor start\|stop`, and `/connections` |
+| jazari build | `/dashboard`, every build command, such as `/status`, `/tasks`, `/new` and `/pause`, `/supervisor start\|stop`, and `/connections` |
 | A product's team | `/info`, `/details`, `/reply`, `/answer`, `/stop`, and the build commands |
 
 `/help` and `/exit` work on every row. A small change that is easy to undo, such as `/pin`,
