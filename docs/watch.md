@@ -155,7 +155,7 @@ as in Claude Code:
 | Row | Commands |
 |---|---|
 | jazari watch | `/system`, `/sessions`, `/usage`, `/disk`, `/settings`, `/launch`, `/prompt`, `/share`, `/pin`, `/alerts on\|off`, `/ended`, `/sort`, `/attention tint\|frame\|off`, `/handoff`, `/notes`, `/chat` |
-| A session | `/info`, `/details`, `/reply`, `/copy`, `/answer`, `/wake`, `/stop`, `/interrupt`, `/cancel-resume`, `/board` |
+| A session | `/info`, `/details`, `/reply`, `/id`, `/answer`, `/wake`, `/stop`, `/interrupt`, `/cancel-resume`, `/board` |
 | jazari build | every build command, such as `/status`, `/tasks`, `/new` and `/pause`, `/supervisor start\|stop`, and `/connections` |
 | A product's team | `/info`, `/details`, `/reply`, `/answer`, `/stop`, and the build commands |
 
@@ -336,10 +336,10 @@ Keys in the input field:
   word before the cursor.
 - `esc` clears the text. With an empty field, `esc` closes the open window and goes back to the
   row's conversation. `←` with an empty field goes back too.
-- `/exit` exits the dashboard. The old name, `/quit`, still works.
+- `/exit` exits the dashboard.
 
 To open a session's details, type `/details`. To read its last reply, type `/reply`. To copy its
-name and id, type `/copy`. To stop it, type `/stop`.
+name and id, type `/id`. To stop it, type `/stop`.
 
 These Ctrl keys need Ctrl without Alt. On many keyboards, Ctrl+Alt (AltGr) types characters such
 as `@`, and those characters still type.
@@ -391,7 +391,7 @@ shows the help of that command.
 
 The dashboard needs a terminal of at least 100 columns by 24 rows. In a smaller window it draws only the message "Make the window larger". The message shows the size that jazari needs and the size that the window has. A smaller window would cut the session table, the details and the System panel. Keys still work. You cannot make the window that `/pin` opens smaller than one full session row and the machine lines. So its text is never cut.
 
-Select and copy text: the dashboard never captures the mouse. A drag selects text as in any terminal app, and `Cmd+C` copies it (`Ctrl+Shift+C` in most Linux terminals). `/copy` copies the session name and id. In the disk view, `/copy` copies how to free an item by hand. In the reply view, `/copy` copies the reply.
+Select and copy text: the dashboard never captures the mouse. A drag selects text as in any terminal app, and `Cmd+C` copies it (`Ctrl+Shift+C` in most Linux terminals). `/id` copies the session name and id. In the disk view, `/copy` copies how to free an item by hand. In the reply view, `/copy` copies the reply.
 Some terminals turn the mouse wheel into `↑↓` keys in a full-screen app. macOS Terminal does this by default, and iTerm2 does it with "Scroll wheel sends arrow keys when in alternate screen mode". Then the wheel does what `↑↓` do: in a list or a window it scrolls, and on a row's conversation it moves to another row. To scroll a conversation, use `shift+↑↓`, or press `ctrl+o` first so that the wheel scrolls the content.
 Over a text box the wheel arrives as an arrow key. Over a `y/n` confirmation it ends the question and keeps your data.
 Older versions saved `mouse_wheel` in `settings.json`. The dashboard now ignores this setting.
@@ -804,7 +804,7 @@ Text that you type there goes to that session:
   `/answer` does.
 - The whole name of a session action runs it: `stop`, `interrupt`, `wake`, `details`, `last reply`,
   `copy`. The `/` commands do the same: `/stop`, `/interrupt`, `/wake`, `/details`, `/reply` and
-  `/copy`. `wake` sends the session the fixed text "Go on with your work." and wakes it when it is
+  `/id`. `wake` sends the session the fixed text "Go on with your work." and wakes it when it is
   idle.
 - Text that starts with `:` goes to jazari instead.
 - Any other text is a message to the session. An idle session gets the wake-up. A message needs no
@@ -813,7 +813,7 @@ Text that you type there goes to that session:
   message. Claude opens it with its Read tool. With `:` first, the image goes to jazari's
   conversation instead.
 
-An ended session shows its conversation only. `/copy` copies its name and id for
+An ended session shows its conversation only. `/id` copies its name and id for
 `claude --resume`, and text goes to jazari. A jazari worker or team row takes no messages. Its
 waiting question docks over the input field, and `/answer` opens it again after `esc`.
 
@@ -824,7 +824,7 @@ row:
 |---|---|
 | `/details` | opens the session's details (see "Session details") |
 | `/reply` | shows the last reply on the whole screen (see "Session details") |
-| `/copy` | copies the session's name and id |
+| `/id` | copies the session's name and id |
 | `/answer` | answers the session's permission prompt, question or plan |
 | `/wake` | tells an idle session to go on |
 | `/stop` | stops the session before its next tool call |

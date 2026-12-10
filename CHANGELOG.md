@@ -5,6 +5,7 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- `/id` copies a session's name and id (was `/copy`); earlier command names such as `/quit` are gone, so use `/exit`
 - `/pin`, `/ended`, `/sort` and other small `/` commands run at once, without a y/n
 
 ## 1.2.10 - 2026-12-09

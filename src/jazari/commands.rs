@@ -552,7 +552,7 @@ pub fn parse(text: &str, ctx: &Ctx) -> Command {
             [key, choice] => Command::Confirm { key: key.to_string(), choice: choice.to_ascii_lowercase() },
             _ => Command::Unknown("That button is broken. Send the message again.".into()),
         },
-        "quit" | "exit" => Command::Quit,
+        "exit" => Command::Quit,
         "tell" | "stop" => Command::HostOnly,
         _ => Command::Unknown(format!("I don't know {head:?}. Send /help for the commands.")),
     }
@@ -818,7 +818,7 @@ fn cli_name(name: &str) -> Option<&'static str> {
         "pause_task" => "pause-task",
         "resume_task" => "resume-task",
         "help" => "--help",
-        "exit" | "quit" | "team" => return None,
+        "exit" | "team" => return None,
         _ => find(name)?.name,
     })
 }
