@@ -2,7 +2,8 @@
 //! per row kind are in `crate::slash`. Each command goes one of these ways:
 //! - a card: the result goes into the row's conversation (`crate::cards`);
 //! - a dashboard action: it runs through the request layer, with the same checks as a typed
-//!   request, so an action that changes something still asks first;
+//!   request. A small change that is easy to undo, such as `/pin`, runs at once; an action that
+//!   starts, answers or stops work still asks first;
 //! - a build command: the text goes to the request layer unchanged.
 
 use super::{Action, App};
@@ -101,7 +102,7 @@ impl App {
             };
             args.insert(slot.into(), rest.to_string());
         }
-        self.key_action(name, args, text);
+        self.typed_action(name, args, text);
     }
 
     /// Makes a card and puts it into the selected row's conversation.
@@ -257,6 +258,17 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_small_change_runs_at_once_and_a_stop_still_asks() {
+        let mut app = app_with_session();
+        app.run_slash("/ended");
+        assert!(app.show_ended, "no y/n for a change that is easy to undo");
+        assert!(!app.help.last().and_then(|e| e.answer.as_deref()).unwrap_or("").contains("Same as"));
+        app.move_row(1);
+        app.run_slash("/stop");
+        assert!(app.help.last().and_then(|e| e.answer.as_deref()).unwrap_or("").contains("Same as"), "a stop asks first");
+    }
+
+    #[test]
     fn a_command_of_another_row_is_not_run_and_plain_text_passes_on() {
         let mut app = app_with_session();
         assert!(matches!(app.run_slash("/stop"), Some(Action::None)), "watch has no /stop");
@@ -264,7 +276,7 @@ mod tests {
         assert!(app.run_slash("hello there").is_none());
         assert!(app.run_slash("/home/me/code").is_none(), "a path is not a command");
         assert!(matches!(app.run_slash("/exit"), Some(Action::Quit)));
-        assert!(matches!(app.run_slash("/quit"), Some(Action::Quit)), "the old name still works");
+        assert!(matches!(app.run_slash("/quit"), Some(Action::None)), "only /exit exits");
     }
 
     #[test]

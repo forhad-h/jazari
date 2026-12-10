@@ -190,6 +190,13 @@ impl TranscriptReader {
                 self.estimated_secs = 0.0;
                 self.open_turn = None;
                 self.turn_ended_at = unix_ts(e);
+                // The turn's reply is complete: a later turn's reply is a new one.
+                self.reply = None;
+            }
+            Some("system") if e["subtype"] == "away_summary" => {
+                if let Some(text) = e["content"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
+                    self.push(EventKind::Recap(clip(text)), e);
+                }
             }
             // A background shell finishing mid-turn is recorded only as a queued command.
             Some("queue-operation") => self.close_task(e["content"].as_str().unwrap_or("")),
@@ -302,6 +309,10 @@ impl TranscriptReader {
                 } else {
                     *prev = keep_ends(text, len, MAX_REPLY);
                     (*id, *full) = (msg_id.to_string(), len);
+                    // The reply is from when its last text was written.
+                    if let Some(at) = e["timestamp"].as_str() {
+                        self.timeline[*i].at = Some(at.to_string());
+                    }
                 }
                 return;
             }
@@ -989,6 +1000,30 @@ mod tests {
         ]);
         assert_eq!(interrupted.stats().turn_ended_at, Some(at("2026-10-11T10:00:09Z")));
         assert_eq!(reader_for(&[r#"{"type":"user","timestamp":"2026-10-11T10:00:00Z","message":{"content":"go"}}"#]).stats().turn_ended_at, None);
+    }
+
+    #[test]
+    fn each_turn_keeps_its_reply_with_the_time_of_its_last_text_and_the_recap_follows() {
+        let text = |at: &str, id: &str, t: &str| format!(r#"{{"type":"assistant","timestamp":"{at}","message":{{"id":"{id}","content":[{{"type":"text","text":"{t}"}}]}}}}"#);
+        let r = reader_for(&[
+            r#"{"type":"user","timestamp":"2026-12-10T06:56:36Z","message":{"content":"remove the old one"}}"#,
+            &text("2026-12-10T06:56:40Z", "m1", "Got it."),
+            r#"{"type":"system","subtype":"turn_duration","durationMs":4000,"timestamp":"2026-12-10T06:56:41Z"}"#,
+            // Another session's message starts a turn: it is not a prompt.
+            r#"{"type":"user","isMeta":true,"origin":{"kind":"peer"},"timestamp":"2026-12-10T08:24:36Z","message":{"content":"Another Claude session sent a message"}}"#,
+            &text("2026-12-10T08:25:00Z", "m2", "Checking."),
+            &text("2026-12-10T08:38:33Z", "m3", "Two of the three changes are merged."),
+            r#"{"type":"system","subtype":"turn_duration","durationMs":800000,"timestamp":"2026-12-10T08:38:34Z"}"#,
+            r#"{"type":"system","subtype":"away_summary","content":"I'm preparing the release.","timestamp":"2026-12-10T08:41:35Z"}"#,
+        ]);
+        let t = r.stats().timeline;
+        let got: Vec<(&str, &EventKind)> = t.iter().map(|e| (e.at.as_deref().unwrap_or(""), &e.kind)).collect();
+        assert_eq!(got, [
+            ("2026-12-10T06:56:36Z", &EventKind::Prompt("remove the old one".into())),
+            ("2026-12-10T06:56:40Z", &EventKind::Response("Got it.".into())),
+            ("2026-12-10T08:38:33Z", &EventKind::Response("Two of the three changes are merged.".into())),
+            ("2026-12-10T08:41:35Z", &EventKind::Recap("I'm preparing the release.".into())),
+        ]);
     }
 
     #[test]

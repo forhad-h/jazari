@@ -882,10 +882,10 @@ mod tests {
         assert_eq!(b.menu(), slash::commands(slash::Kind::Watch), "a bare slash lists every command");
         typed(&mut b, "se");
         let names: Vec<&str> = b.menu().iter().map(|c| c.name).collect();
-        assert_eq!(&names[..2], ["sessions", "settings"], "{names:?}");
+        assert_eq!(&names[..2], ["sessions", "system"], "{names:?}");
         assert_eq!(b.on_key(key(KeyCode::Down)), Key::None, "↓ moves in the menu, not the list");
         assert_eq!(b.menu_selected(), 1);
-        assert_eq!(b.on_key(key(KeyCode::Enter)), Key::Send("/settings".into()));
+        assert_eq!(b.on_key(key(KeyCode::Enter)), Key::Send("/system".into()));
         assert!(b.is_empty());
         // ↑ on the first line wraps to the last, and a typed letter goes back to the first.
         typed(&mut b, "/se");

@@ -88,7 +88,7 @@ const WATCH: &[Cmd] = &[
     c("sessions", "", "all sessions in a short table", Run::Card(Card::Sessions)),
     c("usage", "", "", Run::Action("view.usage")),
     c("disk", "", "", Run::Action("view.disk")),
-    c("settings", "", "", Run::Action("view.settings")),
+    c("config", "", "", Run::Action("view.settings")),
     c("launch", "", "copy a launch command with prompts and skills", Run::Action("view.launch")),
     c("prompt", "", "", Run::Action("view.prompt")),
     c("share", "", "", Run::Action("view.share")),
@@ -106,7 +106,7 @@ const SESSION: &[Cmd] = &[
     c("info", "", "this session's state in a card", Run::Card(Card::Info)),
     c("details", "", "", Run::Action("session.details")),
     c("reply", "", "", Run::Action("session.reply")),
-    c("copy", "", "", Run::Action("session.copy")),
+    c("id", "", "", Run::Action("session.copy")),
     c("answer", "", "", Run::Action("session.answer")),
     c("wake", "", "", Run::Action("session.wake")),
     c("stop", "", "", Run::Action("session.stop")),
@@ -325,21 +325,12 @@ pub fn matches(kind: Kind, typed: &str) -> Vec<Cmd> {
     ranked.into_iter().map(|(_, c)| c).collect()
 }
 
-/// Earlier names of commands, and the names that took their place.
-const OLD_NAMES: &[(&str, &str)] =
-    &[("quit", "exit"), ("tick", "toggle"), ("post", "edit-post"), ("token", "replace-token"), ("group", "toggle-group"), ("how", "copy"), ("sync", "refresh")];
-
 /// `/name rest` -> the command with exactly that name for this kind, and the rest trimmed. None when no command has that name.
 pub fn parse(kind: Kind, text: &str) -> Option<(Cmd, String)> {
     let line = text.trim().strip_prefix('/')?;
     let (name, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
     let all = commands(kind);
-    let cmd = all.iter().find(|c| c.name == name).or_else(|| {
-        // An old name still runs its command, but the menu shows only the new one.
-        let new = OLD_NAMES.iter().find(|(old, _)| *old == name).map(|(_, new)| *new)?;
-        all.iter().find(|c| c.name == new)
-    })?;
-    let cmd = *cmd;
+    let cmd = *all.iter().find(|c| c.name == name)?;
     Some((cmd, rest.trim().to_string()))
 }
 
@@ -355,7 +346,8 @@ mod tests {
 
     #[test]
     fn matches_put_prefixes_first_then_contains_then_letters_in_order() {
-        assert_eq!(names(&matches(Kind::Watch, "/se")), ["sessions", "settings", "system", "usage", "share", "resume"]);
+        assert_eq!(names(&matches(Kind::Watch, "/se")), ["sessions", "system", "usage", "share", "resume"]);
+        assert_eq!(names(&matches(Kind::Watch, "/co")), ["config"], "/config opens the settings");
         assert_eq!(names(&matches(Kind::Watch, "ue")), ["usage", "resume"], "letters in order, without the slash");
         assert_eq!(names(&matches(Kind::Session, "/re")), ["reply", "cancel-resume"]);
         // Only the first word counts, and case does not.
@@ -370,9 +362,9 @@ mod tests {
         let launch = Kind::Window(Window::Launch);
         let (tick, rest) = parse(launch, "/toggle").unwrap();
         assert_eq!(window_key(&tick, &rest), Some(KeyCode::Char(' ')), "the highlighted line");
-        let (tick, rest) = parse(launch, "/tick 3").unwrap();
-        assert_eq!(tick.name, "toggle", "the old name runs the new command");
+        let (tick, rest) = parse(launch, "/toggle 3").unwrap();
         assert_eq!(window_key(&tick, &rest), Some(KeyCode::Char('3')));
+        assert!(parse(launch, "/tick").is_none(), "an earlier name is gone");
         let (pick, rest) = parse(launch, "/pick").unwrap();
         assert_eq!(window_key(&pick, &rest), None, "pick needs a number");
         let (new, rest) = parse(launch, "/new").unwrap();
@@ -394,6 +386,8 @@ mod tests {
         assert_eq!((cmd.name, cmd.run, rest.as_str()), ("sort", Run::Action("list.sort"), "tokens"));
         let (cmd, rest) = parse(Kind::Session, "/stop").unwrap();
         assert_eq!((cmd.run, rest.as_str()), (Run::Action("session.stop"), ""));
+        assert_eq!(parse(Kind::Session, "/id").map(|(c, _)| c.run), Some(Run::Action("session.copy")));
+        assert_eq!(parse(Kind::Session, "/copy"), None, "/id copies a session's name and id");
         let (cmd, rest) = parse(Kind::Build, "/task shop Add gift cards").unwrap();
         assert_eq!((cmd.run, rest.as_str()), (Run::Build, "shop Add gift cards"));
         assert_eq!(parse(Kind::Watch, "/so"), None, "a prefix is not a name");

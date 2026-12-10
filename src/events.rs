@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 /// A prompt this soon after a stop at the usage limit is the prompt that the stop's note came with.
-const PROMPT_SLACK_SECS: f64 = 5.0;
+pub(crate) const PROMPT_SLACK_SECS: f64 = 5.0;
 
 /// A plan for after the usage reset, or what became of the stop.
 fn after_reset(session: &mut Session, ev: &Value, event: &str, stop: crate::usage_guard::LimitStop, ts: f64) {
@@ -389,6 +389,11 @@ mod tests {
         // The user typed a new prompt after the stop.
         let typed = run(&[limit_stop(), tool.clone(), stop.clone(), tool.clone(), tool.clone(), tool.clone(), tool.clone(), tool.clone(), prompt.clone(), stop.clone()]);
         assert_eq!(typed.limit_stop, None);
+        // A new prompt that the guard refuses again: its new stop makes the session wait again.
+        let mut late = vec![limit_stop(), stop.clone()];
+        late.extend(std::iter::repeat_n(tool.clone(), 6));
+        late.extend([prompt.clone(), tool.clone(), limit_stop(), stop.clone()]);
+        assert!(run(&late).waits_for_reset().is_some(), "still waits for the reset");
         // Stopped from jazari, or for the disk; or the session ended or was resumed by hand.
         let halt = json!({"hook_event_name": crate::disk::HALTED_EVENT, "reason": "stopped from jazari"});
         assert_eq!(run(&[limit_stop(), stop.clone(), halt]).limit_stop, None);

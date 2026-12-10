@@ -72,7 +72,7 @@ Keys:
 - `↑↓` on an empty field select the previous or the next row while the sidebar has the focus.
   While the content has the focus, `↑↓` move in the content. For example, they select an item of
   jazari watch's inbox or a task in jazari build, or they scroll a session's conversation. A window that opens
-  over the conversation, such as `/settings`, always gets the arrows.
+  over the conversation, such as `/config`, always gets the arrows.
 - `alt+↑↓` select the previous or the next row in every window, in a terminal that sends
   `option` as Meta.
 - `tab` on an empty field goes to the next item that waits for you (see "The next item that
@@ -154,13 +154,14 @@ as in Claude Code:
 
 | Row | Commands |
 |---|---|
-| jazari watch | `/system`, `/sessions`, `/usage`, `/disk`, `/settings`, `/launch`, `/prompt`, `/share`, `/pin`, `/alerts on\|off`, `/ended`, `/sort`, `/attention tint\|frame\|off`, `/handoff`, `/notes`, `/chat` |
-| A session | `/info`, `/details`, `/reply`, `/copy`, `/answer`, `/wake`, `/stop`, `/interrupt`, `/cancel-resume`, `/board` |
+| jazari watch | `/system`, `/sessions`, `/usage`, `/disk`, `/config`, `/launch`, `/prompt`, `/share`, `/pin`, `/alerts on\|off`, `/ended`, `/sort`, `/attention tint\|frame\|off`, `/handoff`, `/notes`, `/chat` |
+| A session | `/info`, `/details`, `/reply`, `/id`, `/answer`, `/wake`, `/stop`, `/interrupt`, `/cancel-resume`, `/board` |
 | jazari build | every build command, such as `/status`, `/tasks`, `/new` and `/pause`, `/supervisor start\|stop`, and `/connections` |
 | A product's team | `/info`, `/details`, `/reply`, `/answer`, `/stop`, and the build commands |
 
-`/help` and `/exit` work on every row. A command that changes something still asks first, the
-same as a request in your own words.
+`/help` and `/exit` work on every row. A small change that is easy to undo, such as `/pin`,
+`/ended` or `/sort`, runs at once. A command that starts, answers or stops work, such as `/stop`,
+still asks first.
 
 jazari's chat on jazari watch and jazari build has two more commands:
 
@@ -186,12 +187,13 @@ Some commands put a card into the conversation, the same way as Claude Code show
 A card holds the state at the time of the command. The `/system` card is the one exception. While
 it is the newest message of the chat, it updates each time the dashboard reads the machine again.
 After a newer message, the card stays as it was. Type `/system` again for a new live card. Other commands, such as `/disk` and
-`/settings`, open their window over the conversation. `esc` goes back.
+`/config`, open their window over the conversation. `esc` goes back.
 
 ### A session's conversation
 
-The conversation shows your prompts, Claude's replies, the messages that jazari passed on, and the
-cards of your commands, in time order.
+The conversation shows your prompts, Claude's replies, Claude Code's recap (`※ recap`), the
+messages that jazari passed on, and the cards of your commands, in time order. Each turn keeps its
+own reply, also a turn that another session's message started.
 
 While the session works, the last line has a spinner. It says what the session does now, for how
 long, and what runs in the background, such as `⠋ working · 3m · Bash: cargo test`.
@@ -335,10 +337,10 @@ Keys in the input field:
   word before the cursor.
 - `esc` clears the text. With an empty field, `esc` closes the open window and goes back to the
   row's conversation. `←` with an empty field goes back too.
-- `/exit` exits the dashboard. The old name, `/quit`, still works.
+- `/exit` exits the dashboard.
 
 To open a session's details, type `/details`. To read its last reply, type `/reply`. To copy its
-name and id, type `/copy`. To stop it, type `/stop`.
+name and id, type `/id`. To stop it, type `/stop`.
 
 These Ctrl keys need Ctrl without Alt. On many keyboards, Ctrl+Alt (AltGr) types characters such
 as `@`, and those characters still type.
@@ -390,7 +392,7 @@ shows the help of that command.
 
 The dashboard needs a terminal of at least 100 columns by 24 rows. In a smaller window it draws only the message "Make the window larger". The message shows the size that jazari needs and the size that the window has. A smaller window would cut the session table, the details and the System panel. Keys still work. You cannot make the window that `/pin` opens smaller than one full session row and the machine lines. So its text is never cut.
 
-Select and copy text: the dashboard never captures the mouse. A drag selects text as in any terminal app, and `Cmd+C` copies it (`Ctrl+Shift+C` in most Linux terminals). `/copy` copies the session name and id. In the disk view, `/copy` copies how to free an item by hand. In the reply view, `/copy` copies the reply.
+Select and copy text: the dashboard never captures the mouse. A drag selects text as in any terminal app, and `Cmd+C` copies it (`Ctrl+Shift+C` in most Linux terminals). `/id` copies the session name and id. In the disk view, `/copy` copies how to free an item by hand. In the reply view, `/copy` copies the reply.
 Some terminals turn the mouse wheel into `↑↓` keys in a full-screen app. macOS Terminal does this by default, and iTerm2 does it with "Scroll wheel sends arrow keys when in alternate screen mode". Then the wheel does what `↑↓` do: in a list or a window it scrolls, and on a row's conversation it moves to another row. To scroll a conversation, use `shift+↑↓`, or press `ctrl+o` first so that the wheel scrolls the content.
 Over a text box the wheel arrives as an arrow key. Over a `y/n` confirmation it ends the question and keeps your data.
 Older versions saved `mouse_wheel` in `settings.json`. The dashboard now ignores this setting.
@@ -434,7 +436,7 @@ variable or base64 can get past them. The other docs describe what happens while
 
 ## Settings view
 
-`/settings` (or the request `settings`) opens the Settings view. It lists jazari's settings in groups, such as Safety, Disk and
+`/config` (or the request `settings`) opens the Settings view. It lists jazari's settings in groups, such as Safety, Disk and
 Build. Each row shows the current value, and the selected row shows a line about what the setting
 does. `↑↓` selects a row, `enter` or `space` changes it, and `esc` goes back to the list.
 
@@ -791,7 +793,7 @@ locked row,
 ## A session's screen
 
 The session's row shows the session's screen. It shows the
-conversation: your prompts, Claude's replies, the questions and jazari's messages, oldest first.
+conversation: your prompts, Claude's replies and recaps, the questions and jazari's messages, oldest first.
 Under it, a box shows the permission prompt or the question that waits for you, or why the
 dashboard can't answer it. The input field has the session's name as its label.
 
@@ -803,7 +805,7 @@ Text that you type there goes to that session:
   `/answer` does.
 - The whole name of a session action runs it: `stop`, `interrupt`, `wake`, `details`, `last reply`,
   `copy`. The `/` commands do the same: `/stop`, `/interrupt`, `/wake`, `/details`, `/reply` and
-  `/copy`. `wake` sends the session the fixed text "Go on with your work." and wakes it when it is
+  `/id`. `wake` sends the session the fixed text "Go on with your work." and wakes it when it is
   idle.
 - Text that starts with `:` goes to jazari instead.
 - Any other text is a message to the session. An idle session gets the wake-up. A message needs no
@@ -812,7 +814,7 @@ Text that you type there goes to that session:
   message. Claude opens it with its Read tool. With `:` first, the image goes to jazari's
   conversation instead.
 
-An ended session shows its conversation only. `/copy` copies its name and id for
+An ended session shows its conversation only. `/id` copies its name and id for
 `claude --resume`, and text goes to jazari. A jazari worker or team row takes no messages. Its
 waiting question docks over the input field, and `/answer` opens it again after `esc`.
 
@@ -823,7 +825,7 @@ row:
 |---|---|
 | `/details` | opens the session's details (see "Session details") |
 | `/reply` | shows the last reply on the whole screen (see "Session details") |
-| `/copy` | copies the session's name and id |
+| `/id` | copies the session's name and id |
 | `/answer` | answers the session's permission prompt, question or plan |
 | `/wake` | tells an idle session to go on |
 | `/stop` | stops the session before its next tool call |
