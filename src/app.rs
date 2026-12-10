@@ -312,7 +312,7 @@ pub struct App {
     /// the chat.
     pub(crate) inbox_open: bool,
     /// Whether jazari build shows its dashboard of products, tasks and sessions (`/dashboard`).
-    /// Off, the pane shows only the build team's chat.
+    /// Off, the pane shows only jazari's chat.
     pub(crate) build_board: bool,
     /// The worker task that the selected row docks, in place of its usual one: the task that
     /// `tab` or the inbox went to.

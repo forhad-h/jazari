@@ -254,6 +254,13 @@ fn team(sessions: &HashMap<String, Session>, found: &Found, product: &str) -> Se
     };
     // The row takes the lead run's context, time, tokens and history.
     let mut s = lead.cloned().unwrap_or_else(|| Session::new("", 0.0));
+    // With no lead run, the conversation still shows the newest run's prompts and replies. Its
+    // context, time and tokens stay empty, because no run works now.
+    if lead.is_none()
+        && let Some(newest) = runs.first()
+    {
+        s.stats.timeline = newest.stats.timeline.clone();
+    }
     s.id = team_id(product);
     s.origin = Origin::Team(team);
     s.status = status;
@@ -547,6 +554,9 @@ mod tests {
         let rows = teams(&sessions, &found);
         assert_eq!((rows[0].status, team_of(&rows).lead.as_deref()), (Status::Idle, None));
         assert!(team_of(&rows).roles.iter().all(|r| !r.active));
+        let newest = sessions.values().filter(|s| s.worker().is_some()).max_by(|a, b| a.last_event.total_cmp(&b.last_event)).unwrap();
+        assert_eq!(rows[0].stats.timeline.len(), newest.stats.timeline.len(), "the conversation keeps the newest run");
+        assert_eq!(rows[0].stats.tokens.total(), 0, "no context or tokens without a run");
     }
 
     #[test]

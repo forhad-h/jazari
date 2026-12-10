@@ -330,7 +330,7 @@ pub fn draw(f: &mut Frame, app: &App) {
             draw_usage(f, body, &app.usage);
             crate::keys::usage(false, &app.usage.period_label())
         }
-        // jazari build: the build team's chat; `/dashboard` opens the products and tasks.
+        // jazari build: jazari's chat, the same one as on jazari watch; `/dashboard` opens the products and tasks.
         (View::Build, _) if app.build_chat() => {
             let pane = crate::help_ui::Pane {
                 title: "jazari build",

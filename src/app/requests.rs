@@ -91,7 +91,10 @@ impl App {
         env.place = self.place().to_string();
         env.history = self.help.exchanges();
         env.offline = !self.requests_online;
-        if let (View::Build, Some(b)) = (&self.view, &self.build) {
+        // The chat on jazari build names no product: the dashboard's selection is hidden.
+        if let (View::Build, Some(b)) = (&self.view, &self.build)
+            && !self.build_chat()
+        {
             env.machine = std::sync::Arc::new(crate::jazari::commands::Machine { current: b.selected_product() });
         }
         env
@@ -765,9 +768,11 @@ impl App {
                 Some("Starting the newest handoff in a new terminal.".into())
             }
             ("supervisor.start" | "supervisor.stop", Some(_)) => {
+                // The Build view shows the supervisor's state and its notes, so it opens.
                 if self.view != View::Build {
                     self.open_build();
                 }
+                self.build_board = true;
                 let on = action == "supervisor.start";
                 match self.build.as_mut().map(|b| b.set_supervisor(on)) {
                     Some(true) if on => Some("Starting the supervisor. Confirm it with Touch ID or your password.".into()),

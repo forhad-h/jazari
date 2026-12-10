@@ -5,7 +5,7 @@
 //! - jazari watch: jazari's chat;
 //! - a session of the user's: the session screen;
 //! - a team row of jazari's: the team's conversation, on the same screen;
-//! - jazari build: the build team's chat.
+//! - jazari build: jazari's chat, the same one as on jazari watch.
 //!
 //! Everything else opens with a `/` command as a panel over the conversation: `/inbox` on
 //! jazari watch, `/dashboard` on jazari build, `/details` on a session or a team. `esc` goes back
@@ -53,7 +53,7 @@ impl App {
         self.row == Row::Watch && self.view == View::List && self.reply.is_none() && !self.help.open
     }
 
-    /// Whether jazari build's own pane shows the build team's chat: no dashboard (`/dashboard`)
+    /// Whether jazari build's own pane shows jazari's chat: no dashboard (`/dashboard`)
     /// and no panel over it.
     pub(crate) fn build_chat(&self) -> bool {
         self.row == Row::Build && self.view == View::Build && !self.build_board && self.reply.is_none() && !self.help.open

@@ -62,7 +62,6 @@ impl App {
             Run::Inbox => {
                 self.back_to_row();
                 self.inbox_open = true;
-                self.inbox_at = None;
             }
             Run::Dashboard => {
                 self.back_to_row();

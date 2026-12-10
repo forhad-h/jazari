@@ -49,8 +49,9 @@ The dashboard has a sidebar on the left. Its rows, from top to bottom:
 1. **jazari watch**: the machine and the app itself. Its pane shows only jazari's chat. `/inbox`
    lists everything that waits for you (see "The inbox on jazari watch").
 2. Your own Claude Code sessions. Each row shows the session's status mark and its name.
-3. **jazari build**: jazari's build work. Its pane shows only the chat with the build team.
-   `/dashboard` opens the Build view.
+3. **jazari build**: jazari's build work. Its pane shows only jazari's chat. This chat is the same
+   one as on jazari watch, so `/clear` on either row starts a new one for both. `/dashboard`
+   opens the Build view.
 4. One row for each product of jazari's, under jazari build. These rows start in the same column
    as your own session rows. A product's row shows the team's conversation, which scrolls like a
    session's conversation. `/details` opens its roles and history.

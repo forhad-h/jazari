@@ -1276,7 +1276,8 @@ Two parts of jazari send the manifest to Claude:
 
 ## Build view
 
-The jazari build row in the dashboard's sidebar shows only the chat with the build team. Type
+The jazari build row in the dashboard's sidebar shows only jazari's chat, the same chat as on
+jazari watch. Type
 `/dashboard` there to open the Build view, and `esc` to close it. The request `build` opens it too. It shows jazari's own work: products, tasks and the
 questions that workers ask you. Each product's team also shows in the session list. See
 "jazari's teams in the session list".

@@ -157,14 +157,14 @@ impl App {
     }
 
     /// `tab`: the next item that waits, after the one on screen, and the first after the last.
-    /// On jazari watch it is the inbox's selected item.
+    /// In jazari watch's open inbox it is the selected item.
     pub(crate) fn next_waiting(&mut self) {
         let items = self.inbox();
         if items.is_empty() {
             self.info = Some("nothing waits for you ".into());
             return;
         }
-        let at = if self.watch_chat() {
+        let at = if self.watch_chat() && self.inbox_open {
             self.inbox_index(&items)
         } else {
             self.current_item().and_then(|k| items.iter().position(|i| i.key() == k)).map_or(0, |i| (i + 1) % items.len())
@@ -355,8 +355,9 @@ mod tests {
         assert_eq!(app.inbox_index(&app.inbox()), 1);
         app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(named(&app), "build:Some(7)");
-        // Back on jazari watch, tab goes to the selected item, like enter.
+        // Back on jazari watch with the inbox open, tab goes to the selected item, like enter.
         app.select_entry(Entry::Watch);
+        app.run_slash("/inbox");
         tab(&mut app);
         assert_eq!(named(&app), "build:Some(7)");
         // With the focus on the content, ↓ stays in the inbox at its last item. ctrl+o gives the
