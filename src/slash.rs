@@ -56,6 +56,10 @@ pub enum Run {
     Build,
     /// Start or stop the supervisor: the argument is `start` or `stop`.
     Supervisor,
+    /// jazari watch's inbox of what waits for the user, over the chat.
+    Inbox,
+    /// jazari build's dashboard of products, tasks and sessions, over the chat.
+    Dashboard,
     /// The box that says what jazari is connected to: Telegram, the supervisor, the services.
     Connections,
     /// The `attention` setting: `tint`, `frame` or `off`.
@@ -84,6 +88,7 @@ const fn c(name: &'static str, args: &'static str, summary: &'static str, run: R
 }
 
 const WATCH: &[Cmd] = &[
+    c("inbox", "", "what waits for you: questions, approvals and plans; enter goes to one", Run::Inbox),
     c("system", "", "disk, memory, CPU and usage now", Run::Card(Card::System)),
     c("sessions", "", "all sessions in a short table", Run::Card(Card::Sessions)),
     c("usage", "", "", Run::Action("view.usage")),
@@ -124,6 +129,7 @@ const TEAM: &[Cmd] = &[
 ];
 
 const SUPERVISOR: Cmd = c("supervisor", "start|stop", "start or stop the supervisor", Run::Supervisor);
+const DASHBOARD: Cmd = c("dashboard", "", "products, tasks and sessions; enter opens a task's details", Run::Dashboard);
 const CONNECTIONS: Cmd = c("connections", "", "what jazari is connected to: Telegram, the supervisor, the services", Run::Connections);
 const HELP: Cmd = c("help", "", "how jazari works, or ask a question", Run::Action("help"));
 const CLEAR: Cmd = c("clear", "", "start a new conversation; the old one is kept", Run::Clear);
@@ -267,7 +273,7 @@ pub fn commands(kind: Kind) -> Vec<Cmd> {
         Kind::Window(_) => Vec::new(),
         Kind::Watch => WATCH.to_vec(),
         Kind::Session => SESSION.to_vec(),
-        Kind::Build => build_list().chain([SUPERVISOR, CONNECTIONS]).collect(),
+        Kind::Build => [DASHBOARD].into_iter().chain(build_list()).chain([SUPERVISOR, CONNECTIONS]).collect(),
         Kind::Team => TEAM.to_vec(),
     };
     if kind == Kind::Team {

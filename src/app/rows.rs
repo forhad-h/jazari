@@ -1,13 +1,15 @@
 //! The sidebar's side of the dashboard: which row is selected, the view that belongs to it, and
 //! the keys that move between rows.
 //!
-//! Each row has one base view, its conversation:
-//! - jazari watch: the inbox of what waits for the user, and jazari's chat under it;
+//! Each row has one base view, and it shows only the row's conversation:
+//! - jazari watch: jazari's chat;
 //! - a session of the user's: the session screen;
-//! - a team row of jazari's: the team's details;
-//! - jazari build: the Build view.
+//! - a team row of jazari's: the team's conversation, on the same screen;
+//! - jazari build: the build team's chat.
 //!
-//! Every other view opens as a panel over the base view, and `esc` goes back to the base view.
+//! Everything else opens with a `/` command as a panel over the conversation: `/inbox` on
+//! jazari watch, `/dashboard` on jazari build, `/details` on a session or a team. `esc` goes back
+//! to the conversation.
 
 use super::{App, View};
 use crate::model::{Group, Status};
@@ -34,7 +36,6 @@ impl App {
             Row::Watch => View::List,
             Row::Build => View::Build,
             Row::Session => match self.selected_session() {
-                Some(s) if Group::of(s) == Group::Jazari => View::History,
                 Some(_) => View::Session,
                 None => View::List,
             },
@@ -46,15 +47,30 @@ impl App {
         self.view == self.base_view() && self.reply.is_none()
     }
 
-    /// Whether jazari watch's own pane shows, with no panel over it: the inbox of what waits for
-    /// the user, and jazari's chat under it.
+    /// Whether jazari watch's own pane shows, with no panel over it: jazari's chat, and the inbox
+    /// of what waits for the user over it while `/inbox` has it open.
     pub(crate) fn watch_chat(&self) -> bool {
         self.row == Row::Watch && self.view == View::List && self.reply.is_none() && !self.help.open
+    }
+
+    /// Whether jazari build's own pane shows the build team's chat: no dashboard (`/dashboard`)
+    /// and no panel over it.
+    pub(crate) fn build_chat(&self) -> bool {
+        self.row == Row::Build && self.view == View::Build && !self.build_board && self.reply.is_none() && !self.help.open
+    }
+
+    /// Whether the selected row is a team row of jazari's: its text goes to jazari's build team,
+    /// not to a Claude Code session.
+    pub(crate) fn on_team_row(&self) -> bool {
+        self.row == Row::Session && self.selected_session().is_some_and(|s| Group::of(s) == Group::Jazari)
     }
 
     /// Goes back to the selected row's own view.
     pub(crate) fn back_to_row(&mut self) {
         let view = self.base_view();
+        // A panel over the conversation closes with it.
+        self.inbox_open = false;
+        self.build_board = false;
         if view == View::Build && self.build.is_none() {
             self.build = Some(crate::build_view::BuildView::open());
         }
@@ -134,7 +150,7 @@ impl App {
 
     /// Scrolls the conversation of the selected row, when it has one that scrolls.
     pub(crate) fn scroll_conversation(&mut self, delta: i32) -> bool {
-        if self.watch_chat() {
+        if self.watch_chat() || self.build_chat() {
             self.help.scroll_by(delta);
             return true;
         }
@@ -223,7 +239,7 @@ impl App {
     /// Whether the right pane's conversation already shows the exchanges with jazari, so that the
     /// box under it stays hidden: jazari watch's chat, or a session's conversation.
     pub(crate) fn conversation_shows_chat(&self) -> bool {
-        self.watch_chat() || (self.row == Row::Session && self.view == View::Session && self.reply.is_none())
+        self.watch_chat() || self.build_chat() || (self.row == Row::Session && self.view == View::Session && self.reply.is_none())
     }
 
     /// The selected session's cards: the `/` command cards and its exchanges with jazari, by time.
@@ -464,7 +480,7 @@ mod tests {
         let (b, rx) = build_with(vec![task(7, Some(PROVIDER), None), task(9, None, Some("Deploy"))], false);
         app.build = Some(b);
         app.select_entry(Entry::Session("team-shop".into()));
-        assert_eq!(app.view, View::History);
+        assert_eq!(app.view, View::Session, "a team row shows its conversation");
         assert_eq!(app.answer_view.as_ref().and_then(|v| v.task), Some(9), "the team's own task, not the oldest");
         assert!(app.waiting().names.contains(&"shop #9 (approval)".to_string()), "{:?}", app.waiting().names);
         let s = screen(&app, 110, 33);
@@ -476,5 +492,38 @@ mod tests {
         assert!(app.answer_view.is_some());
         app.select_entry(Entry::Watch);
         assert!(app.answer_view.is_none(), "the box belongs to its row");
+    }
+
+    #[test]
+    fn a_team_row_shows_only_its_conversation_which_scrolls_and_details_open_with_a_command() {
+        use crate::model::{Event, EventKind, Team};
+        let mut s = session("team-shop", Origin::Team(Team { product: "shop".into(), ..Default::default() }), Status::Idle);
+        let reply: String = (1..=80).map(|n| format!("line {n} of the report\n")).collect();
+        s.stats.timeline = vec![
+            Event { at: Some("2026-12-10T10:00:00Z".into()), kind: EventKind::Prompt("Product: shop Task #1".into()), tokens: Default::default() },
+            Event { at: Some("2026-12-10T10:01:00Z".into()), kind: EventKind::Response(reply), tokens: Default::default() },
+        ];
+        let mut app = app_with(&[s]);
+        app.select_entry(Entry::Session("team-shop".into()));
+        assert_eq!(app.view, View::Session);
+        for (w, h) in [(182, 37), (110, 33)] {
+            let screen = screen(&app, w, h);
+            assert!(screen.contains("Conversation") && screen.contains("line 80 of the report"), "{w}x{h}:\n{screen}");
+            assert!(!screen.contains(" Roles ") && !screen.contains(" History ") && !screen.contains(" Details "), "only the conversation: {w}x{h}:\n{screen}");
+        }
+        // The content has the focus: ↑ scrolls the conversation up.
+        if app.sidebar_focused() {
+            app.on_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        }
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.row, Row::Session, "↑ stays on the team row");
+        assert!(app.session_scroll.is_some(), "↑ scrolls the conversation");
+        let before = app.session_scroll.unwrap();
+        press(&mut app, KeyCode::PageUp);
+        assert_eq!(app.session_scroll, Some(before - 10), "pgup scrolls a page up");
+        app.run_slash("/details");
+        assert_eq!(app.view, View::History);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.view, View::Session, "esc goes back to the conversation");
     }
 }

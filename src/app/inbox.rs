@@ -343,6 +343,7 @@ mod tests {
     fn the_inbox_arrows_select_and_enter_goes_to_the_selected_item() {
         let mut app = mixed();
         assert!(app.watch_chat());
+        app.run_slash("/inbox");
         let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
         // The sidebar has the focus first; ctrl+o gives the arrows to the inbox.
         app.on_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
@@ -361,6 +362,7 @@ mod tests {
         // With the focus on the content, ↓ stays in the inbox at its last item. ctrl+o gives the
         // focus back to the sidebar, and ↓ goes to the next row.
         app.select_entry(Entry::Watch);
+        app.run_slash("/inbox");
         app.inbox_at = None;
         for _ in 0..app.inbox().len() + 2 {
             app.on_key(down);
@@ -413,7 +415,8 @@ mod tests {
 
     #[test]
     fn the_inbox_shows_each_kind_its_question_and_its_wait_at_both_sizes() {
-        let app = four_kinds();
+        let mut app = four_kinds();
+        app.run_slash("/inbox");
         let kinds: Vec<&str> = app.inbox().iter().map(|i| i.kind).collect();
         assert_eq!(kinds, ["approval", "question", "question", "approval"]);
         for (w, h) in [(182, 37), (110, 33)] {
@@ -431,7 +434,7 @@ mod tests {
                 "approval",
                 "The team wants to deploy: v1 to production",
                 "tab 4 waiting",
-                " jazari ─",
+                " jazari · esc closes the inbox",
             ] {
                 assert!(s.contains(want), "{w}x{h}: {want:?} missing:\n{s}");
             }
@@ -452,7 +455,8 @@ mod tests {
 
     #[test]
     fn the_empty_inbox_says_so_and_points_to_jazaris_chat() {
-        let app = app(&[session("c", Origin::You, Status::Idle, 1.0)], Vec::new());
+        let mut app = app(&[session("c", Origin::You, Status::Idle, 1.0)], Vec::new());
+        app.run_slash("/inbox");
         for (w, h) in [(182, 37), (110, 33)] {
             let s = screen(&app, w, h);
             assert!(s.contains("Nothing waits for you.") && s.contains("Ask jazari about this machine"), "{w}x{h}:\n{s}");
@@ -466,6 +470,7 @@ mod tests {
         let mut app = four_kinds();
         app.help.asked("how full is the disk?");
         app.help.replied("The disk is 61% full.");
+        app.run_slash("/inbox");
         let s = screen(&app, 110, 33);
         assert!(s.contains("› ! clean build") && s.contains("The disk is 61% full."), "{s}");
         if std::env::var_os("JAZARI_PRINT_INBOX").is_some() {
@@ -482,9 +487,53 @@ mod tests {
         app.select_entry(Entry::Build);
         app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.answer_view.is_none());
+        app.run_slash("/dashboard");
         assert_eq!(app.build.as_ref().unwrap().focus, crate::build_view::Pane::Needs);
         app.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
         assert_eq!((app.row, app.view), (Row::Build, View::Build), "shift+tab stays on jazari build");
         assert_eq!(app.build.as_ref().unwrap().focus, crate::build_view::Pane::Products);
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.build_chat(), "esc closes the dashboard, back to the chat");
+    }
+
+    #[test]
+    fn jazari_watch_shows_only_the_chat_until_inbox_opens_it() {
+        let mut app = four_kinds();
+        app.help.asked("how full is the disk?");
+        app.help.replied("The disk is 61% full.");
+        for (w, h) in [(182, 37), (110, 33)] {
+            let s = screen(&app, w, h);
+            assert!(s.contains("jazari watch · 4 wait for you · /inbox") && s.contains("The disk is 61% full."), "{w}x{h}:\n{s}");
+            assert!(!s.contains("Bash: rm -rf target") && !s.contains("Which SMS provider?"), "no inbox before /inbox: {w}x{h}:\n{s}");
+        }
+        let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        app.on_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.row, Row::Watch, "enter on the chat goes nowhere");
+        app.run_slash("/inbox");
+        assert!(screen(&app, 110, 33).contains("Bash: rm -rf target"));
+        app.on_key(down);
+        assert_eq!(app.inbox_index(&app.inbox()), 1, "the open inbox has the arrows");
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.inbox_open && app.watch_chat(), "esc closes the inbox");
+    }
+
+    #[test]
+    fn jazari_build_shows_only_the_chat_until_dashboard_opens_it() {
+        let mut app = app(&[], vec![task(7, "blog", Some(PROVIDER), None, 1.0)]);
+        app.select_entry(Entry::Build);
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.build_chat() && app.bar_shown());
+        app.help.asked("what is the blog team doing?");
+        app.help.replied("It waits for your answer on #7.");
+        for (w, h) in [(182, 37), (110, 33)] {
+            let s = screen(&app, w, h);
+            assert!(s.contains("jazari build") && s.contains("It waits for your answer on #7."), "{w}x{h}:\n{s}");
+            assert!(!s.contains("sandbox work") && !s.contains("supervisor"), "no dashboard before /dashboard: {w}x{h}:\n{s}");
+        }
+        app.run_slash("/dashboard");
+        assert!(!app.build_chat());
+        let s = screen(&app, 182, 37);
+        assert!(s.contains("Build · jazari's sandbox work"), "{s}");
     }
 }

@@ -33,7 +33,7 @@ impl App {
             // its letters, and esc to go back.
             || matches!(self.view, View::Usage | View::Clean | View::Settings | View::Board)
             || (self.view == View::History && !self.at_base())
-            || (self.view == View::Build && self.build.as_ref().is_some_and(|b| b.owns_keys()))
+            || (self.view == View::Build && !self.build_chat() && self.build.as_ref().is_some_and(|b| b.owns_keys()))
             || (self.view == View::Settings && self.settings.as_ref().is_some_and(|s| s.popup_open()));
         !own_box
     }
@@ -73,7 +73,7 @@ impl App {
     /// Where a request is made: the window, and the session, product and task selected in it.
     pub(crate) fn request_place(&self) -> Place {
         let (product, task) = match (&self.view, &self.build) {
-            (View::Build, Some(b)) => (b.selected_product(), b.selected_task()),
+            (View::Build, Some(b)) if !self.build_chat() => (b.selected_product(), b.selected_task()),
             _ => (None, None),
         };
         // "this" is a session only on a session's own row. On jazari watch and jazari build the
@@ -133,7 +133,7 @@ impl App {
     /// starts with `:`. Elsewhere, and after `:`, it goes to the model with its images, in the
     /// conversation with jazari.
     pub(crate) fn send_images(&mut self, text: &str, images: Vec<(usize, std::path::PathBuf)>) {
-        if self.view == View::Session && !text.starts_with(':') {
+        if self.view == View::Session && !self.on_team_row() && !text.starts_with(':') {
             let Some(s) = self.selected_session() else { return self.send_request_with(text, images) };
             if s.status == Status::Ended {
                 self.help.asked(text);
@@ -409,7 +409,7 @@ impl App {
     /// A key that the field passed on.
     pub(super) fn on_bar_key(&mut self, k: Key) -> Action {
         let list = self.view == View::List;
-        let rows = list || (self.at_base() && self.view == View::Session);
+        let rows = list || (self.at_base() && self.view == View::Session) || self.build_chat();
         let forward = |app: &mut App, code: KeyCode| app.view_key(KeyEvent::new(code, KeyModifiers::NONE));
         match k {
             Key::None => Action::None,
@@ -419,7 +419,8 @@ impl App {
                 }
                 let images = self.bar.take_images(&text);
                 match (self.view, images.is_empty()) {
-                    (View::Session, true) => self.session_text(&text),
+                    // A team row's text goes to jazari's build team, as on jazari build.
+                    (View::Session, true) if !self.on_team_row() => self.session_text(&text),
                     (_, true) => self.send_request(&text),
                     (_, false) => self.send_images(&text, images),
                 }
@@ -438,8 +439,8 @@ impl App {
                 self.move_row(if k == Key::Up { -1 } else { 1 });
                 Action::None
             }
-            // On jazari watch, the arrows select in the inbox while something waits.
-            Key::Up | Key::Down if self.watch_chat() && !self.inbox().is_empty() => {
+            // On jazari watch, the arrows select in the open inbox while something waits.
+            Key::Up | Key::Down if self.watch_chat() && self.inbox_open && !self.inbox().is_empty() => {
                 self.inbox_move(if k == Key::Up { -1 } else { 1 });
                 Action::None
             }
@@ -456,15 +457,23 @@ impl App {
             Key::Down => forward(self, KeyCode::Down),
             // jazari watch goes to the inbox's selected item.
             Key::Open if list && self.row == crate::sidebar::Row::Watch => {
-                self.open_inbox_item();
+                if self.inbox_open {
+                    self.open_inbox_item();
+                }
                 Action::None
             }
+            // jazari build's chat has nothing to open or close; the dashboard is `/dashboard`.
+            Key::Open | Key::Back if self.build_chat() => Action::None,
+            Key::Window(key) if self.build_chat() && key.code != KeyCode::Tab => Action::None,
             Key::Open if list => {
                 self.open_session_screen();
                 Action::None
             }
             Key::Open => forward(self, KeyCode::Enter),
-            Key::Back if list => Action::None,
+            Key::Back if list => {
+                self.inbox_open = false;
+                Action::None
+            }
             // In jazari build, esc first closes the Build view's own box or task details.
             Key::Back if self.view == View::Build => forward(self, KeyCode::Esc),
             Key::Back => {

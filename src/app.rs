@@ -308,6 +308,12 @@ pub struct App {
     answer_dismissed: Option<(String, f64)>,
     /// The inbox's selected item on jazari watch, by its key ([`inbox::Item::key`]).
     inbox_at: Option<String>,
+    /// Whether jazari watch shows its inbox over the chat (`/inbox`). Off, the pane shows only
+    /// the chat.
+    pub(crate) inbox_open: bool,
+    /// Whether jazari build shows its dashboard of products, tasks and sessions (`/dashboard`).
+    /// Off, the pane shows only the build team's chat.
+    pub(crate) build_board: bool,
     /// The worker task that the selected row docks, in place of its usual one: the task that
     /// `tab` or the inbox went to.
     dock_task: Option<i64>,
@@ -955,6 +961,8 @@ impl App {
             cards: HashMap::new(),
             answer_dismissed: None,
             inbox_at: None,
+            inbox_open: false,
+            build_board: false,
             dock_task: None,
             session_turns: HashMap::new(),
             chats: None,
@@ -1388,6 +1396,7 @@ impl App {
         self.build = Some(crate::build_view::BuildView::open());
         self.row = crate::sidebar::Row::Build;
         self.view = View::Build;
+        self.build_board = true;
     }
 
     /// Opens the Build view on a worker task's question or approval, where it is answered with
@@ -2045,6 +2054,10 @@ impl App {
     /// A key for the open window itself: its own keys in window focus, or every key while its own
     /// text box or question is open.
     fn view_key(&mut self, key: KeyEvent) -> Action {
+        // jazari build's chat has no window keys: the dashboard opens with `/dashboard`.
+        if self.build_chat() {
+            return Action::None;
+        }
         // `S` starts or stops the supervisor through the gate, which asks first.
         if self.view == View::Build
             && key.code == KeyCode::Char('S')

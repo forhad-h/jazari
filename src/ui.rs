@@ -274,7 +274,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         rest
     };
     let listed = app.listed();
-    let inbox = if app.watch_chat() { app.inbox() } else { Vec::new() };
+    let inbox = if app.watch_chat() && app.inbox_open { app.inbox() } else { Vec::new() };
     let note_height = if app.copy_note.is_some() { 4 } else { 0 };
     let status = status_row(app);
     // The input field under every window, and the reply strip over it.
@@ -330,6 +330,18 @@ pub fn draw(f: &mut Frame, app: &App) {
             draw_usage(f, body, &app.usage);
             crate::keys::usage(false, &app.usage.period_label())
         }
+        // jazari build: the build team's chat; `/dashboard` opens the products and tasks.
+        (View::Build, _) if app.build_chat() => {
+            let pane = crate::help_ui::Pane {
+                title: "jazari build",
+                waiting: waiting.build + waiting.teams,
+                inbox: None,
+                list_with: "/dashboard",
+                hint: ["Tell the build team what to build or change, in your own words.", "/dashboard shows the products, tasks and sessions; /status sums them up."],
+            };
+            crate::help_ui::draw_chat(f, body, &app.help, pane, app.bar.step.as_deref(), crate::now());
+            Vec::new()
+        }
         (View::Build, _) if app.build.is_some() => {
             let build = app.build.as_ref().unwrap();
             crate::build_ui::draw_with(f, body, build, &crate::build_ui::resume_lines(app.sessions.values(), crate::after_reset::resume_on()));
@@ -368,9 +380,16 @@ pub fn draw(f: &mut Frame, app: &App) {
             draw_board(f, body, app);
             crate::keys::board()
         }
-        // jazari watch: the inbox of what waits, and jazari's chat under it.
+        // jazari watch: jazari's chat, and the inbox of what waits over it after `/inbox`.
         _ if app.watch_chat() => {
-            crate::help_ui::draw_watch(f, body, &app.help, &inbox, app.inbox_index(&inbox), app.bar.step.as_deref(), crate::now());
+            let pane = crate::help_ui::Pane {
+                title: "jazari watch",
+                waiting: waiting.count(),
+                inbox: app.inbox_open.then(|| (inbox.as_slice(), app.inbox_index(&inbox))),
+                list_with: "/inbox",
+                hint: ["Ask jazari about this machine and its sessions, in your own words.", "For example: \"how full is the disk?\" or \"which session uses the most tokens?\""],
+            };
+            crate::help_ui::draw_chat(f, body, &app.help, pane, app.bar.step.as_deref(), crate::now());
             Vec::new()
         }
         _ => {
@@ -428,13 +447,15 @@ pub fn draw(f: &mut Frame, app: &App) {
     let keys = if app.help.open {
         crate::help_ui::draw(f, body, &app.help, &keys);
         ranked(app.help.keys().into_iter().chain(app.bar.keys(false)))
+    } else if bar && app.view == View::Session && app.on_team_row() {
+        ranked([("enter", "send to the team"), ("/", "commands"), ("shift+enter", "new line"), ("↑↓", "scroll"), ("ctrl+o", "sidebar or content"), ("/details", "roles and history"), ("ctrl+b", "sidebar")])
     } else if bar && app.view == View::Session {
         ranked([("enter", "send to the session"), ("/", "commands"), ("shift+enter", "new line"), ("↑↓", "session"), ("ctrl+o", "sidebar or content"), ("shift+↑↓", "scroll"), ("ctrl+v", "image"), (":", "to jazari"), ("ctrl+b", "sidebar")])
-    } else if bar && app.watch_chat() && !inbox.is_empty() && app.bar.menu().is_empty() && !app.sidebar_focused() {
+    } else if bar && app.watch_chat() && app.inbox_open && !inbox.is_empty() && app.bar.menu().is_empty() && !app.sidebar_focused() {
         // The content has the focus: the inbox has the arrows and enter.
         let enter = if app.bar.is_empty() { "go to it" } else { "send" };
-        ranked([("↑↓", "select"), ("enter", enter), ("ctrl+o", "sidebar"), ("/", "commands"), ("shift+↑↓", "scroll"), ("shift+enter", "new line"), ("ctrl+b", "sidebar")])
-    } else if bar && app.view == View::List {
+        ranked([("↑↓", "select"), ("enter", enter), ("esc", "close"), ("ctrl+o", "sidebar"), ("/", "commands"), ("shift+↑↓", "scroll"), ("shift+enter", "new line"), ("ctrl+b", "sidebar")])
+    } else if bar && (app.view == View::List || app.build_chat()) {
         ranked(app.bar.keys(true))
     } else if bar {
         ranked(app.bar.keys(false))
