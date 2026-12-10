@@ -5,6 +5,8 @@ GitHub release. Keep each bullet to one short line.
 
 ## Unreleased
 
+- A session's conversation shows each turn's own last reply and Claude Code's recap, in time order
+- A command that only reads a transcript path no longer asks before it runs
 - `/config` opens the settings (was `/settings`)
 - A session that the usage limit stopped is woken after the reset, also after you sent it a new prompt at the limit
 - `/id` copies a session's name and id (was `/copy`); earlier command names such as `/quit` are gone, so use `/exit`

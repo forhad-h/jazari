@@ -145,6 +145,8 @@ pub enum EventKind {
     Question { question: String, answer: Option<String> },
     /// Claude's reply that ended a turn.
     Response(String),
+    /// Claude Code's recap of the session, written while the user was away.
+    Recap(String),
     /// A message sent to the session from jazari, and whether the session has read it.
     Message { text: String, state: MessageState },
 }

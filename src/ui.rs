@@ -2593,6 +2593,7 @@ fn event_style(kind: &EventKind, last: bool) -> (&'static str, Style) {
         EventKind::Agent { .. } => ("agent", Style::new().fg(ACCENT)),
         EventKind::Question { .. } => ("question", Style::new().fg(Color::Yellow)),
         EventKind::Message { .. } => ("› message", Style::new().fg(ACCENT).bold()),
+        EventKind::Recap(_) => ("※ recap", Style::new().fg(MUTED)),
     }
 }
 
@@ -2623,7 +2624,7 @@ fn message_state(state: MessageState) -> Span<'static> {
 /// One-line summary of an event, for the DETAIL column.
 fn event_summary(e: &TimelineEntry, s: &Session, tick: u64) -> Line<'static> {
     match &e.event.kind {
-        EventKind::Prompt(text) | EventKind::Response(text) => Line::from(one_line(text)),
+        EventKind::Prompt(text) | EventKind::Response(text) | EventKind::Recap(text) => Line::from(one_line(text)),
         EventKind::Skill(_) => match e.skill_run() {
             Some(r) => Line::from(vec![
                 Span::styled(r.name.clone(), Style::new().fg(Color::Magenta)),
@@ -2673,7 +2674,7 @@ fn event_detail(e: &TimelineEntry, s: &Session, app: &App) -> Vec<Line<'static>>
             }
             lines.extend(text(prompt));
         }
-        EventKind::Response(reply) => lines.extend(text(reply)),
+        EventKind::Response(reply) | EventKind::Recap(reply) => lines.extend(text(reply)),
         EventKind::Skill(_) => {
             if let Some(r) = e.skill_run() {
                 let how = match r.via {

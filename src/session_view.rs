@@ -161,6 +161,7 @@ pub fn conversation(entries: &[TimelineEntry], cards: &[crate::cards::Card], las
         let (head, text, note) = match &e.event.kind {
             EventKind::Prompt(t) => (who("you", ACCENT), format!("› {t}"), None),
             EventKind::Response(t) => (who("claude", Color::Green), t.clone(), None),
+            EventKind::Recap(t) => (who("recap", MUTED), format!("※ {t}"), None),
             EventKind::Question { question, answer } => (who("asked", Color::Yellow), question.clone(), Some(answer.clone().map_or_else(|| "waits".to_string(), |a| format!("→ {a}")))),
             EventKind::Message { text, state } => {
                 let state = match state {
