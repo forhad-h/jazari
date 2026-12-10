@@ -191,8 +191,9 @@ After a newer message, the card stays as it was. Type `/system` again for a new 
 
 ### A session's conversation
 
-The conversation shows your prompts, Claude's replies, the messages that jazari passed on, and the
-cards of your commands, in time order.
+The conversation shows your prompts, Claude's replies, Claude Code's recap (`※ recap`), the
+messages that jazari passed on, and the cards of your commands, in time order. Each turn keeps its
+own reply, also a turn that another session's message started.
 
 While the session works, the last line has a spinner. It says what the session does now, for how
 long, and what runs in the background, such as `⠋ working · 3m · Bash: cargo test`.
@@ -792,7 +793,7 @@ locked row,
 ## A session's screen
 
 The session's row shows the session's screen. It shows the
-conversation: your prompts, Claude's replies, the questions and jazari's messages, oldest first.
+conversation: your prompts, Claude's replies and recaps, the questions and jazari's messages, oldest first.
 Under it, a box shows the permission prompt or the question that waits for you, or why the
 dashboard can't answer it. The input field has the session's name as its label.
 

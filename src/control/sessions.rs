@@ -103,6 +103,7 @@ impl Row {
             EventKind::Agent { description, .. } => format!("subagent: {}", one_line(description, 120)),
             EventKind::Question { question, answer } => format!("question: {}{}", one_line(question, 100), answer.as_deref().map(|a| format!(" (answer: {})", one_line(a, 60))).unwrap_or_default()),
             EventKind::Response(t) => format!("reply: {}", one_line(t, 120)),
+            EventKind::Recap(t) => format!("recap: {}", one_line(t, 120)),
             EventKind::Message { text, .. } => format!("message from jazari: {}", one_line(text, 120)),
         };
         let skip = entries.len().saturating_sub(10);

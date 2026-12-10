@@ -1520,7 +1520,7 @@ impl App {
         let lines = self.selected_session().map_or(0, |s| {
             let events = self.history(s);
             events.get(self.history_scroll.min(events.len().saturating_sub(1))).map_or(0, |e| match &e.event.kind {
-                EventKind::Prompt(t) | EventKind::Response(t) => t.lines().count(),
+                EventKind::Prompt(t) | EventKind::Response(t) | EventKind::Recap(t) => t.lines().count(),
                 EventKind::Agent { result, .. } => result.as_deref().map_or(0, |r| r.lines().count()) + 6,
                 EventKind::Question { question, answer } => question.lines().count() + answer.as_deref().map_or(1, |a| a.lines().count()) + 3,
                 EventKind::Message { text, .. } => text.lines().count() + 2,
