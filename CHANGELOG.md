@@ -3,6 +3,10 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- `/pin`, `/ended`, `/sort` and other small `/` commands run at once, without a y/n
+
 ## 1.2.10 - 2026-12-09
 
 - A usage reset on claude.ai reaches jazari's build work at once; tasks no longer wait for the old reset time

@@ -159,8 +159,9 @@ as in Claude Code:
 | jazari build | every build command, such as `/status`, `/tasks`, `/new` and `/pause`, `/supervisor start\|stop`, and `/connections` |
 | A product's team | `/info`, `/details`, `/reply`, `/answer`, `/stop`, and the build commands |
 
-`/help` and `/exit` work on every row. A command that changes something still asks first, the
-same as a request in your own words.
+`/help` and `/exit` work on every row. A small change that is easy to undo, such as `/pin`,
+`/ended` or `/sort`, runs at once. A command that starts, answers or stops work, such as `/stop`,
+still asks first.
 
 jazari's chat on jazari watch and jazari build has two more commands:
 
