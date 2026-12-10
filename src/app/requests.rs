@@ -113,6 +113,22 @@ impl App {
         self.take_turn(t);
     }
 
+    /// An action from a typed `/` command. A small change that is easy to undo, such as `/pin`,
+    /// runs at once, as the same words typed in full do. A command that starts, answers or stops
+    /// work still asks y/n, because the `/` menu can pick it from a few typed letters.
+    pub(crate) fn typed_action(&mut self, action: &str, args: Args, text: &str) {
+        use crate::request::registry::{self, Risk};
+        if !registry::find(action).is_some_and(|a| matches!(a.risk, Risk::Read | Risk::Change)) {
+            return self.key_action(action, args, text);
+        }
+        self.help.asked(text);
+        self.bar.strip = true;
+        let req = Request { text: text.to_string(), from: From::Dashboard, place: self.request_place(), images: Vec::new() };
+        let env = self.request_env();
+        let t = request::direct(action, args, &req, &env);
+        self.take_turn(t);
+    }
+
     /// Text with pasted images. On a session's screen, it is a message to the session, unless it
     /// starts with `:`. Elsewhere, and after `:`, it goes to the model with its images, in the
     /// conversation with jazari.
