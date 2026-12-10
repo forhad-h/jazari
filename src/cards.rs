@@ -162,7 +162,7 @@ mod tests {
     fn system_says_when_nothing_is_known_yet() {
         let text = system(None).text();
         assert!(text.contains("No reading yet"));
-        assert!(!text.contains("Alerts"), "settings are in /settings, not here: {text}");
+        assert!(!text.contains("Alerts"), "settings are in /config, not here: {text}");
         assert!(!text.contains("usage"), "the status line shows the usage: {text}");
     }
 

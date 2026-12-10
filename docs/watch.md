@@ -72,7 +72,7 @@ Keys:
 - `↑↓` on an empty field select the previous or the next row while the sidebar has the focus.
   While the content has the focus, `↑↓` move in the content. For example, they select an item of
   jazari watch's inbox or a task in jazari build, or they scroll a session's conversation. A window that opens
-  over the conversation, such as `/settings`, always gets the arrows.
+  over the conversation, such as `/config`, always gets the arrows.
 - `alt+↑↓` select the previous or the next row in every window, in a terminal that sends
   `option` as Meta.
 - `tab` on an empty field goes to the next item that waits for you (see "The next item that
@@ -154,7 +154,7 @@ as in Claude Code:
 
 | Row | Commands |
 |---|---|
-| jazari watch | `/system`, `/sessions`, `/usage`, `/disk`, `/settings`, `/launch`, `/prompt`, `/share`, `/pin`, `/alerts on\|off`, `/ended`, `/sort`, `/attention tint\|frame\|off`, `/handoff`, `/notes`, `/chat` |
+| jazari watch | `/system`, `/sessions`, `/usage`, `/disk`, `/config`, `/launch`, `/prompt`, `/share`, `/pin`, `/alerts on\|off`, `/ended`, `/sort`, `/attention tint\|frame\|off`, `/handoff`, `/notes`, `/chat` |
 | A session | `/info`, `/details`, `/reply`, `/id`, `/answer`, `/wake`, `/stop`, `/interrupt`, `/cancel-resume`, `/board` |
 | jazari build | every build command, such as `/status`, `/tasks`, `/new` and `/pause`, `/supervisor start\|stop`, and `/connections` |
 | A product's team | `/info`, `/details`, `/reply`, `/answer`, `/stop`, and the build commands |
@@ -187,7 +187,7 @@ Some commands put a card into the conversation, the same way as Claude Code show
 A card holds the state at the time of the command. The `/system` card is the one exception. While
 it is the newest message of the chat, it updates each time the dashboard reads the machine again.
 After a newer message, the card stays as it was. Type `/system` again for a new live card. Other commands, such as `/disk` and
-`/settings`, open their window over the conversation. `esc` goes back.
+`/config`, open their window over the conversation. `esc` goes back.
 
 ### A session's conversation
 
@@ -435,7 +435,7 @@ variable or base64 can get past them. The other docs describe what happens while
 
 ## Settings view
 
-`/settings` (or the request `settings`) opens the Settings view. It lists jazari's settings in groups, such as Safety, Disk and
+`/config` (or the request `settings`) opens the Settings view. It lists jazari's settings in groups, such as Safety, Disk and
 Build. Each row shows the current value, and the selected row shows a line about what the setting
 does. `↑↓` selects a row, `enter` or `space` changes it, and `esc` goes back to the list.
 

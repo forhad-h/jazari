@@ -270,7 +270,7 @@ const OWN: &[ActionSpec] = &[
     w("view.list", "go back to the session list", &["list", "sessions", "back", "home", "session list"], &[], &[], &[], Read, Reach::Window),
     w("view.usage", "open the usage history", &["usage", "usage history", "show usage", "token usage"], &[View::List], &[], &[], Read, Reach::Window),
     w("view.disk", "open the disk cleanup", &["disk", "disk cleanup", "clean disk", "free disk space", "free space"], &[View::List], &[], &[], Read, Reach::Window),
-    w("view.settings", "open the settings", &["settings", "open settings", "options"], &[View::List], &[], &[], Read, Reach::Window),
+    w("view.settings", "open the settings", &["settings", "open settings", "options", "config", "open config"], &[View::List], &[], &[], Read, Reach::Window),
     w("view.build", "open the Build view", &["build", "build view", "open build", "builder"], &[View::List], &[], &[], Read, Reach::Window),
     w("view.share", "open sharing and badges", &["share", "badges", "share badges"], &[View::List], &[], &[], Read, Reach::Window),
     w("view.board", "open the agent board", &["board", "agent board", "show board"], &[View::List], &[], &[], Read, Reach::Window),
