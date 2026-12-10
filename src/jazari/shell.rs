@@ -784,7 +784,7 @@ mod tests {
         }
         assert_eq!(run_line("/approve 3", &ops, &|_| Presence::Confirmed), Outcome::Reply("ok".to_string().into()));
         assert_eq!(ops.log.borrow().last().unwrap(), "decide 3 true");
-        assert_eq!(run_line("/quit", &ops, &|_| panic!()), Outcome::Quit);
+        assert_eq!(run_line("/exit", &ops, &|_| panic!()), Outcome::Quit);
         let Outcome::Reply(r) = run_line("/tell abcd hi", &ops, &|_| panic!()) else { panic!() };
         assert!(r.text.contains("jazari watch tell"), "{r:?}");
     }

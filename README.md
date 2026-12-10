@@ -106,7 +106,7 @@ in every window, in Telegram and with `jazari ask`. See [docs/control.md](docs/c
 | `esc` | clear the field. On an empty field: close the open window and go back to the conversation |
 
 The dashboard has no single-letter keys: every letter types into the field. Actions such as the
-last reply, copy and stop are `/` commands: `/reply`, `/copy` and `/stop`.
+last reply, copy and stop are `/` commands: `/reply`, `/id` and `/stop`.
 
 The sidebar on the left lists jazari watch, your sessions, then jazari build and its products.
 The right pane shows the conversation of the selected row. On jazari watch it is the inbox of

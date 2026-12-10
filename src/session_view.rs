@@ -251,7 +251,7 @@ fn card_lines(c: &crate::cards::Card, out: &mut Vec<Line<'static>>) {
 pub fn waiting_lines(req: Option<&Request>, answering_on: bool, ended: bool) -> Option<(String, Vec<Line<'static>>)> {
     let muted = |t: &str| Line::from(Span::styled(t.to_string(), Style::new().fg(MUTED)));
     if ended {
-        return Some(("Ended".into(), vec![muted("This session has ended. /copy copies its name and id for claude --resume. Text goes to jazari.")]));
+        return Some(("Ended".into(), vec![muted("This session has ended. /id copies its name and id for claude --resume. Text goes to jazari.")]));
     }
     let Some(req) = req else {
         return (!answering_on).then(|| ("Answering is off".into(), vec![muted("Answering from the dashboard is off. Turn it on with: jazari watch answering on")]));

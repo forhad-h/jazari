@@ -276,7 +276,7 @@ mod tests {
         assert!(app.run_slash("hello there").is_none());
         assert!(app.run_slash("/home/me/code").is_none(), "a path is not a command");
         assert!(matches!(app.run_slash("/exit"), Some(Action::Quit)));
-        assert!(matches!(app.run_slash("/quit"), Some(Action::Quit)), "the old name still works");
+        assert!(matches!(app.run_slash("/quit"), Some(Action::None)), "only /exit exits");
     }
 
     #[test]
