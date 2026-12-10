@@ -26,6 +26,18 @@ jazari watch say --attention "need the staging API key to go on"      # also sou
 
 Post a line when you start a long step, finish a milestone, or get blocked. Use `--attention` only when you can't go on without the user, and say exactly what you need.
 
+## Saving a note for later
+
+When the user asks you to save a note, a handoff or anything else "to jazari" for later, save it with `jazari note`. Use this command when the work goes on later, for example after a review. Use `jazari handoff` only when a fresh session must go on now, because this context is nearly full.
+
+```sh
+jazari note --title "PR #312 orders migration: after the merge, deploy to staging" <<'EOF'
+Goal, what is done, what waits for whom, the next steps (first step first), decisions and why, files and branch, how to check the work.
+EOF
+```
+
+The title must say what the work is and what comes next. Include the PR, issue or ticket number when there is one. jazari adds the date to the file name. The command prints the note's full path, so give that path to the user. When the user names a saved note, read it with `jazari note show <name or words from the title>`, or read the path that the user mentions with `@`. `jazari note list <words>` finds notes. Then continue the work from the note. When the user asks you to add to a note, run `jazari note add <name or words> <<'EOF'` with the new text. jazari adds the text at the end, under a heading with the time.
+
 ## Checking before heavy work
 
 Before a build, a test run, a package install, a Docker build or pull, or a long unattended job:

@@ -42,6 +42,7 @@ mod keys;
 mod launch;
 mod live;
 mod model;
+mod note;
 mod pick_term;
 mod peer;
 mod pin;
@@ -99,6 +100,7 @@ const TOP_HELP: &str = "Start here:
   jazari ask       does what you ask in plain English: jazari ask \"pause the build work for 2h\"
   jazari build     opens the build shell, where a team of AI roles builds your products
   jazari handoff   saves a handoff (prompt on stdin); jazari resume starts it in a fresh session
+  jazari note      saves a note with a dated title, to find days later (jazari note list)
 
 More help: `jazari watch --help` for sessions, usage and disk, and `jazari <command> --help`.
 Ask a question: `jazari ask \"how do I connect Telegram?\"` answers from jazari's docs.";
@@ -157,6 +159,8 @@ enum Top {
     Handoff(handoff::SaveArgs),
     /// Start a Claude Code session from a saved handoff: the newest one for this folder, or an id.
     Resume(handoff::ResumeArgs),
+    /// Save a note (stdin or --file) with a dated title, then find, show or mention it days later.
+    Note(note::NoteArgs),
     /// Update jazari to the latest release (or turn automatic updates on/off with --auto).
     Update(update::UpdateArgs),
     /// Remove jazari's hooks from ~/.claude/settings.json.
@@ -209,6 +213,7 @@ impl Top {
             Top::Claude(a) => Some(Cmd::Claude(a)),
             Top::Handoff(a) => Some(Cmd::Handoff(a)),
             Top::Resume(a) => Some(Cmd::ResumeHandoff(a)),
+            Top::Note(a) => Some(Cmd::Note(a)),
             Top::Install { no_statusline, refresh, exe } => Some(Cmd::Install { no_statusline, refresh, exe }),
             Top::Uninstall => Some(Cmd::Uninstall),
             Top::Help { eval: true, only, judge, .. } => Some(Cmd::HelpEval { only, judge }),
@@ -353,6 +358,9 @@ enum Cmd {
     /// is [`Cmd::Resume`], which turns jazari's own actions back on.)
     #[command(skip)]
     ResumeHandoff(handoff::ResumeArgs),
+    /// Never parsed: `jazari note` reaches it through [`Top::Note`] only.
+    #[command(skip)]
+    Note(note::NoteArgs),
     /// Never parsed: `jazari ask` reaches it through [`Top::Ask`] only.
     #[command(skip)]
     Ask(Vec<String>),
@@ -501,6 +509,7 @@ fn dispatch(cmd: Option<Cmd>) -> anyhow::Result<()> {
         Some(Cmd::Claude(args)) => launch::run(args),
         Some(Cmd::Handoff(args)) => handoff::save_run(args),
         Some(Cmd::ResumeHandoff(args)) => handoff::resume_run(args),
+        Some(Cmd::Note(args)) => note::run(args),
         Some(Cmd::Help(words)) => help(&words),
         Some(Cmd::Ask(words)) => request::cli::run(&words),
         Some(Cmd::HelpEval { only, judge }) => help_eval::run_cli(only.as_deref(), judge),

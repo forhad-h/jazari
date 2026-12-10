@@ -3,6 +3,13 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
+## Unreleased
+
+- `jazari note` saves a note with a dated title; `jazari note list`, `show`, `path` and `add` work on it later
+- Ask any session to "save a note to jazari"; jazari's chat also takes notes ("take a note: ...")
+- `/notes` on every row lists your saved notes: show one, copy its @path, add to it or delete it
+- The dashboard's list of recent events moved from `/notes` to `/recent`
+
 ## 1.2.11 - 2026-12-10
 
 - The right pane shows only the conversation, also on jazari watch, jazari build and a product's team row

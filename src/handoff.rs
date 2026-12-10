@@ -481,7 +481,7 @@ fn first_line(prompt: &str) -> String {
 
 /// Whether two folders are one: the paths as given, or after links and `..` are resolved. A
 /// handoff keeps the folder as Claude Code gave it, which can differ from the shell's.
-fn same_folder(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_folder(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
 }
 

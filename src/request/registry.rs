@@ -300,7 +300,10 @@ const OWN: &[ActionSpec] = &[
     w("service.restart", "restart jazari's background services on this version of the binary", &["restart the services", "restart services", "restart the supervisor"], &[View::Build], &[], &[], Act, Reach::Computer),
     // Opens a new terminal that starts the newest saved handoff, as `jazari resume` does in one.
     w("handoff.resume", "start the newest saved handoff in a new terminal", &["resume my last handoff", "resume last handoff", "resume the last handoff", "continue my last handoff", "start my last handoff"], &[], &[], &[], Act, Reach::Computer),
-    w("notes.list", "list the notes of this dashboard: blocked tasks, waits and sessions that wait for you", &["what happened", "show notes", "notes", "what did i miss"], &[], &[], &[], Read, Reach::Window),
+    w("notes.list", "list what happened recently on this dashboard: blocked tasks, waits and sessions that wait for you", &["what happened", "recent", "what did i miss", "recent events"], &[], &[], &[], Read, Reach::Window),
+    // Saved notes (`jazari note`): the chat takes a note for later, and lists the saved notes.
+    w("note.save", "save a note for later as a dated file; the text's first line is its title, so start with what the work is and what comes next", &["take a note", "take note", "save a note", "save note", "note this", "note down", "write a note"], &[], &[Text], &[], Change, Reach::Computer),
+    w("notes.saved", "list the saved notes, newest first; words find notes", &["notes", "my notes", "saved notes", "show notes", "show my notes", "list notes", "find note"], &[], &[], &[Text], Read, Reach::Computer),
     w("rules.list", "list the chat's standing rules", &["standing rules", "show standing rules", "list rules", "chat rules"], &[], &[], &[], Read, Reach::Window),
     w("rules.remove", "remove one of the chat's standing rules", &["remove rule", "remove standing rule", "delete rule", "drop rule"], &[], &[Id], &[], Change, Reach::Window),
     w("aliases.forget", "forget the phrases jazari learned", &["forget my phrases", "forget phrases", "clear phrases"], &[], &[], &[], Change, Reach::Computer),
@@ -370,6 +373,8 @@ pub fn same_as(spec: &ActionSpec, args: &Args) -> String {
         "branch.update" => format!("update the branch of #{}", a("task")),
         "supervisor.wake" => "wake the supervisor".into(),
         "service.restart" => "restart the services".into(),
+        "note.save" => "jazari note".into(),
+        "notes.saved" => args.get("text").map_or("/notes".into(), |t| format!("/notes {t}")),
         "messages" => args.get("id").map_or("/messages".into(), |id| format!("/messages {id}")),
         "plan" => args.get("plan").map_or("/plan".into(), |p| format!("/plan {p}")),
         "tasks" | "reports" => args.get("product").map_or(format!("/{}", spec.name), |p| format!("/{} {p}", spec.name)),
@@ -436,6 +441,7 @@ pub fn what(spec: &ActionSpec, args: &Args, session_name: &dyn Fn(&str) -> Strin
         "session.answer" => format!("answer the prompt of '{}': {}", session(), a("reply")),
         "list.sort" => args.get("sort").map_or("sort the list by the next key".into(), |k| format!("sort the list by {k}")),
         "rules.remove" => format!("remove the chat's standing rule {}", a("id")),
+        "note.save" => "save the note as a dated file in jazari's notes".into(),
         _ if args.contains_key("line") => format!("run {}", a("line")),
         _ => spec.summary.to_string(),
     }

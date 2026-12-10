@@ -52,6 +52,12 @@ impl App {
                 self.info = Some("new conversation; /resume brings back the old one ".into());
             }
             Run::Resume => self.resume(cmd.name, &rest),
+            Run::Notes => {
+                let reply = self.saved_notes(&rest);
+                self.help.asked(text);
+                self.help.replied(&reply);
+                self.back_to_row();
+            }
             Run::Card(card) => self.show_card(card),
             Run::Build => self.send_request(text),
             Run::Supervisor => match rest.as_str() {
@@ -220,6 +226,25 @@ impl App {
         }
     }
 
+    /// `/notes <rest>`, or the same request from jazari's chat: runs it on the saved notes and
+    /// returns the reply. A copy runs here, on the main thread, because it can write to the terminal.
+    pub(crate) fn saved_notes(&mut self, rest: &str) -> String {
+        let Some(dir) = self.saved_notes.clone() else { return "This dashboard reads no saved notes.".into() };
+        let folder = self.note_folder();
+        let out = crate::note::command(&dir, rest, &mut self.notes_listed, &folder);
+        let Some(text) = out.copy else { return out.reply };
+        match crate::clipboard::copy(&text) {
+            crate::clipboard::Copied::Native(_) => format!("Copied {text}"),
+            crate::clipboard::Copied::Terminal => format!("Sent {text} to your terminal's clipboard"),
+            crate::clipboard::Copied::Failed => format!("Couldn't reach a clipboard. {}", out.reply),
+        }
+    }
+
+    /// The folder that a note taken now is about: the selected session's folder, else jazari's own.
+    pub(crate) fn note_folder(&self) -> std::path::PathBuf {
+        self.selected_session().map(|s| std::path::PathBuf::from(&s.cwd)).filter(|p| p.is_dir()).unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+    }
+
     /// A card in jazari's chat: the command as the question, the card as the answer.
     fn chat_card(&mut self, card: &crate::cards::Card) {
         self.help.asked(&card.title);
@@ -359,6 +384,33 @@ mod tests {
         app.run_slash("/chats");
         let listing = app.help.last().unwrap().answer.clone().unwrap();
         assert!(listing.contains("Type /chats 1"), "jazari build keeps /resume for its tasks: {listing}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notes_saves_lists_adds_to_and_deletes_a_saved_note_on_every_row() {
+        let mut app = app_with_session();
+        let dir = std::env::temp_dir().join(format!("jazari-notes-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let last = |app: &App| app.help.last().unwrap().answer.clone().unwrap();
+        app.run_slash("/notes");
+        assert_eq!(last(&app), "This dashboard reads no saved notes.");
+        app.saved_notes = Some(dir.clone());
+        app.run_slash("/notes new PR 12 waits for review\nThen deploy.");
+        assert!(last(&app).starts_with("Saved the note \"PR 12 waits for review\""), "{}", last(&app));
+        app.run_slash("/notes");
+        assert!(last(&app).contains(" 1  ") && last(&app).contains("PR 12 waits for review"), "{}", last(&app));
+        app.run_slash("/notes add 1 review done");
+        app.run_slash("/notes 1");
+        assert!(last(&app).contains("Then deploy.") && last(&app).contains("review done"), "{}", last(&app));
+        let listed = app.run_window("notes.saved", &Args::new(), None);
+        assert!(matches!(listed, Action::None) && last(&app).contains("PR 12 waits for review"), "jazari's chat lists the notes too");
+        app.run_slash("/notes rm 1");
+        assert!(last(&app).starts_with("Deleted the note"), "{}", last(&app));
+        for kind in [Kind::Watch, Kind::Session, Kind::Build, Kind::Team] {
+            assert!(crate::slash::commands(kind).iter().any(|c| c.name == "notes" && c.run == Run::Notes), "{kind:?}");
+        }
+        assert!(crate::slash::commands(Kind::Watch).iter().any(|c| c.name == "recent"), "the dashboard's own notes moved to /recent");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

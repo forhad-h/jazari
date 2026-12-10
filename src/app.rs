@@ -323,6 +323,11 @@ pub struct App {
     /// Where jazari's conversations are saved (`crate::chats`). None in tests, which save nothing
     /// unless they give a folder.
     pub chats: Option<PathBuf>,
+    /// Where the saved notes are (`crate::note`). None in tests, which read none unless they give
+    /// a folder.
+    pub saved_notes: Option<PathBuf>,
+    /// The notes of the last `/notes` list, in its order, so that `/notes 2` names its second line.
+    notes_listed: Vec<PathBuf>,
     /// The turn count and whether the newest turn had its reply, when the conversation was saved
     /// last: it is saved again only when one of them changes.
     chat_saved: (usize, bool),
@@ -852,6 +857,7 @@ impl App {
             clean_hint_rx: crate::clean::daily_scan(),
         });
         app.chats = Some(crate::data_dir().join("chats"));
+        app.saved_notes = Some(crate::note::dir());
         app
     }
 
@@ -966,6 +972,8 @@ impl App {
             dock_task: None,
             session_turns: HashMap::new(),
             chats: None,
+            saved_notes: None,
+            notes_listed: Vec::new(),
             chat_saved: (0, false),
         }
     }

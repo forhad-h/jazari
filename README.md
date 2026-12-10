@@ -54,10 +54,11 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/forhad-h/jazari/re
 Or download a binary from [Releases](https://github.com/forhad-h/jazari/releases), or build from
 source with `cargo install --git https://github.com/forhad-h/jazari`.
 
-`jazari --help` lists install, claude, watch, build, handoff, resume, update and ask, with a "Start here" line.
+`jazari --help` lists install, claude, watch, build, handoff, resume, note, update and ask, with a "Start here" line.
 `jazari watch --help` and `jazari build --help` list their commands, the most used first.
 `jazari handoff` saves a handoff from a session or a builder task, and `jazari resume` starts it in a
-fresh session. [docs/guards.md](docs/guards.md) has the details.
+fresh session. [docs/guards.md](docs/guards.md) has the details. `jazari note` saves a note with a
+dated title, for work that goes on days later. See [docs/watch.md](docs/watch.md#saved-notes).
 
 ## Quick start: watch
 
