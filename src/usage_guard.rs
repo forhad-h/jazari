@@ -917,6 +917,9 @@ pub fn hook(raw: &Value, event: &str, session: &str) -> (Option<String>, Option<
         None
     };
     let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "jazari".into());
+    if event == "UserPromptSubmit" && !crate::context::from_subagent(raw) {
+        reopen_stop(&stopped_dir(), session, now);
+    }
     let (note, refuse, mark) = guard(raw, event, session, &windows, levels, context_left, &warned_dir(), &exe);
     if let Some(ev) = mark.and_then(|(w, cause)| mark_stop(&stopped_dir(), session, &w, cause, now)) {
         log_event(ev);
@@ -1134,6 +1137,16 @@ fn mark_stop(dir: &Path, session: &str, w: &Window, cause: Cause, now: f64) -> O
     let mark = Mark { kind: w.kind, resets_at, cause, at: now, logged: was_logged || cause.logs_at_once() };
     write_mark(dir, session, &mark);
     (cause.logs_at_once() && !was_logged).then(|| mark.event(session, now, Some(w.used_pct)))
+}
+
+/// A new prompt after a logged stop: the dashboard no longer counts the stop
+/// (`events::PROMPT_SLACK_SECS`), so the marker goes too. A refusal in the new turn then logs a new
+/// stop, and the session waits for the reset again. A prompt within the slack is the one that the
+/// stop's note came with, and keeps its marker.
+fn reopen_stop(dir: &Path, session: &str, now: f64) {
+    if read_mark(dir, session).is_some_and(|m| m.logged && now > m.at + crate::events::PROMPT_SLACK_SECS) {
+        let _ = std::fs::remove_file(dir.join(session));
+    }
 }
 
 /// Words that show that a reply ends the turn to wait for the usage reset.
@@ -1979,6 +1992,15 @@ mod tests {
         std::fs::write(dir.join("s5"), format!("five_hour {}", NOW + 3600.0)).unwrap();
         assert_eq!(read_mark(&dir, "s5").map(|m| (m.cause, m.logged)), Some((Cause::Note, true)));
         assert_eq!(mark_stop(&dir, "s5", &w, Cause::Reserve, NOW), None);
+        // A new prompt after the stop: a refusal in the new turn is a new stop.
+        assert!(mark_stop(&dir, "s6", &w, Cause::Reserve, NOW).is_some());
+        reopen_stop(&dir, "s6", NOW + 3.0);
+        assert_eq!(mark_stop(&dir, "s6", &w, Cause::Reserve, NOW + 4.0), None, "the prompt that the note came with");
+        reopen_stop(&dir, "s6", NOW + 130.0);
+        assert!(mark_stop(&dir, "s6", &w, Cause::Reserve, NOW + 131.0).is_some(), "the refusal after a new prompt");
+        assert_eq!(mark_stop(&dir, "s7", &w, Cause::Note, NOW), None);
+        reopen_stop(&dir, "s7", NOW + 130.0);
+        assert!(read_mark(&dir, "s7").is_some(), "a marker not logged yet stays");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
