@@ -161,12 +161,14 @@ as in Claude Code:
 
 | Row | Commands |
 |---|---|
-| jazari watch | `/inbox`, `/system`, `/sessions`, `/usage`, `/disk`, `/config`, `/launch`, `/prompt`, `/share`, `/pin`, `/alerts on\|off`, `/ended`, `/sort`, `/attention tint\|frame\|off`, `/handoff`, `/notes`, `/chat` |
+| jazari watch | `/inbox`, `/system`, `/sessions`, `/usage`, `/disk`, `/config`, `/launch`, `/prompt`, `/share`, `/pin`, `/alerts on\|off`, `/ended`, `/sort`, `/attention tint\|frame\|off`, `/handoff`, `/recent`, `/chat` |
 | A session | `/info`, `/details`, `/reply`, `/id`, `/answer`, `/wake`, `/stop`, `/interrupt`, `/cancel-resume`, `/board` |
 | jazari build | `/dashboard`, every build command, such as `/status`, `/tasks`, `/new` and `/pause`, `/supervisor start\|stop`, and `/connections` |
 | A product's team | `/info`, `/details`, `/reply`, `/answer`, `/stop`, and the build commands |
 
-`/help` and `/exit` work on every row. A small change that is easy to undo, such as `/pin`,
+`/recent` lists what happened recently on this dashboard: blocked tasks, waits and sessions that
+wait for you. `/notes` (your saved notes, see [Saved notes](#saved-notes)), `/help` and `/exit`
+work on every row. A small change that is easy to undo, such as `/pin`,
 `/ended` or `/sort`, runs at once. A command that starts, answers or stops work, such as `/stop`,
 still asks first.
 
@@ -885,6 +887,75 @@ pane.
 When you select a subagent in the history, the pane highlights the same subagent and scrolls to
 it. The pane under the history shows that subagent's model, tokens, skills and final report.
 To go through all subagents, type `/filter` until the filter shows "agents", then use `↑↓`.
+
+## Saved notes
+
+A saved note keeps what a session knows when the work goes on days later. For example, a session
+opens a PR, and the next step waits until a reviewer merges it. A handoff is for a fresh session
+that goes on now. A note is for later, and you find it again by its title.
+
+In a session, ask Claude to "save a note to jazari". Claude writes the note and runs `jazari note`.
+You can also run the command yourself:
+
+```sh
+jazari note --title "PR #312 orders migration: after the merge, deploy to staging" <<'EOF'
+Goal, what is done, what waits for whom, the next steps, decisions, files and branch.
+EOF
+jazari note --file notes.md --title "Billing webhook retries"   # the note from a file
+```
+
+jazari saves each note as one Markdown file in `~/.jazari/notes/` (or `$JAZARI_HOME/notes/`). The
+file name starts with the date, and the words of the title follow, such as
+`2026-12-10-pr-312-orders-migration-after-the-merge-deploy-to-staging.md`. A save never overwrites
+another note: a second note with the same name gets `-2` at the end. Without `--title`, the note's
+first heading, or else its first line, is the title. The file starts with a header that records the
+title, the time, the folder, the git branch and the session.
+
+```sh
+jazari note list                  # every note, newest first, with its full path
+jazari note list orders --here    # notes that contain "orders", saved in this folder
+jazari note find staging          # the same as list
+jazari note show 312              # print the note whose name or title contains "312"
+jazari note show                  # print the newest note of this folder
+jazari note path billing          # print the note's full path
+jazari note rm 2026-12-10-billing-webhook-retries   # delete a note by its exact name
+```
+
+`show` and `path` accept the exact name, the full path, or words. With words, jazari first looks in
+the names, titles, folders and branches. If no note fits, it looks in the text. If several notes
+fit, the command lists them and stops, so that you can name one exactly. `--format json` on `list`
+gives every field.
+
+To add to a note, ask the session, or run `jazari note add <name or words>` with the text on stdin.
+jazari adds the text at the end, under a heading with the time. `jazari note rm` moves the file to
+the `deleted` folder next to the notes, so you can bring it back by hand. A session that runs
+`jazari note rm` asks you first.
+
+To give a note to a new session, mention its path in Claude Code: `@` and the path that
+`jazari note path` prints. Or tell the session the note's name, and the session reads the note with
+`jazari note show`.
+
+### Notes in the dashboard
+
+Type `/notes` on any row of the dashboard. jazari lists your notes with numbers, newest first. The
+numbers refer to the list that `/notes` showed last.
+
+| Command | What it does |
+|---|---|
+| `/notes` | List every note |
+| `/notes <words>` | List the notes that contain all the words |
+| `/notes 2` | Show note 2 |
+| `/notes copy 2` | Copy `@<path>` of note 2, to paste into a session |
+| `/notes add 2 <text>` | Add text at the end of note 2 |
+| `/notes rm 2` | Delete note 2 (the file moves to `deleted`) |
+| `/notes new <text>` | Save a new note; its first line is the title |
+
+jazari's chat understands plain English, such as "take a note: PR 312 waits for review",
+"show my notes", "add to note 2: …" or "delete note 2". The chat lists and shows notes at once.
+It asks you before it saves, changes or deletes a note. A note that jazari's chat saves is about the
+selected session's folder. `jazari note show`, `path` and `add` with no name use the newest note of
+this folder, and stop when this folder has none. From
+a Claude Code session, `jazari ask` does not save notes. The session runs `jazari note` instead.
 
 ## Coordinating several sessions
 

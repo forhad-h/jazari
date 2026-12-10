@@ -71,6 +71,8 @@ pub enum Run {
     Clear,
     /// List the earlier conversations, or load one back: the argument is its number in the list.
     Resume,
+    /// The saved notes (`crate::note`): list or find them, show, copy, add to or delete one.
+    Notes,
     Quit,
 }
 
@@ -103,7 +105,7 @@ const WATCH: &[Cmd] = &[
     c("sort", "status|project|context|time|tokens", "", Run::Action("list.sort")),
     c("attention", "tint|frame|off", "how a session that waits for you shows", Run::Attention),
     c("handoff", "", "", Run::Action("handoff.resume")),
-    c("notes", "", "", Run::Action("notes.list")),
+    c("recent", "", "", Run::Action("notes.list")),
     c("chat", "", "", Run::Action("view.chat")),
 ];
 
@@ -137,6 +139,7 @@ const RESUME: Cmd = c("resume", "[number]", "list earlier conversations, or load
 /// `/resume` on jazari build, where `/resume` starts tasks again after `/pause`.
 const CHATS: Cmd = c("chats", "[number]", "list earlier conversations, or load one back", Run::Resume);
 const QUIT: Cmd = c("exit", "", "exit jazari", Run::Quit);
+const NOTES: Cmd = c("notes", "[number|words]", "your saved notes: show one, copy its @path, add to it or delete it", Run::Notes);
 
 const fn k(name: &'static str, args: &'static str, summary: &'static str, key: char, number: bool) -> Cmd {
     Cmd { name, args, summary, run: Run::Key(KeyCode::Char(key), number) }
@@ -284,6 +287,7 @@ pub fn commands(kind: Kind) -> Vec<Cmd> {
             }
         }
     }
+    all.push(NOTES);
     all.push(HELP);
     if matches!(kind, Kind::Watch | Kind::Build) {
         all.push(CLEAR);

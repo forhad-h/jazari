@@ -1045,6 +1045,7 @@ fn acting(sub: &str, args: &[&str]) -> Option<&'static str> {
         "handoff" if has("--session") => Some("hands off a session other than this one"),
         "handoff" if args.first() == Some(&"close") => Some("ends a session"),
         "handoff" if args.first() == Some(&"resume") && names_account(args) => Some("starts a session on another saved Claude account"),
+        "note" if args.first() == Some(&"rm") => Some("deletes a saved note"),
         "update" if !has("--check") => Some("installs or changes jazari updates"),
         "prompt" if matches!(args.first(), Some(&("rm" | "restore"))) => Some("deletes or restores a saved prompt"),
         "pause" | "resume" => Some("pauses or resumes what jazari does on its own"),
@@ -1230,6 +1231,14 @@ mod tests {
             assert!(asks(cmd), "{cmd}");
         }
         assert!(!asks("jazari build desk"), "showing the setting only reads");
+    }
+
+    #[test]
+    fn only_deleting_a_saved_note_is_asked_about() {
+        assert!(asks("jazari note rm 2026-12-10-pr-312"));
+        for cmd in ["jazari note --title \"PR 312\" < n.md", "jazari note list orders", "jazari note show 312", "jazari note path 312", "jazari build note 14 --quote \"use Stripe, not PayPal\""] {
+            assert!(!asks(cmd), "{cmd}");
+        }
     }
 
     #[test]

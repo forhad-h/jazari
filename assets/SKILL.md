@@ -30,7 +30,8 @@ Live data is not in the usage database; use `jazari watch status` for it.
 ## Talking to jazari and to other sessions
 
 jazari has two parts: `jazari watch …` (these commands) and `jazari build …` (products, tasks, prompts,
-skills). `jazari handoff` and `jazari resume` save and start a handoff. Use the lines below as written. Most `jazari build` commands and some `jazari watch` commands are hidden from
+skills). `jazari handoff` and `jazari resume` save and start a handoff. `jazari note` saves a note for
+work that goes on days later (see "Saved notes"). Use the lines below as written. Most `jazari build` commands and some `jazari watch` commands are hidden from
 `--help` now, but they still work as written here.
 
 ```sh
@@ -214,6 +215,30 @@ status|diff|log`, `jazari watch context|usage-guard|status|system|say` and the h
 Bash call in the form shown in the previous code block, with the quoted `'EOF'`. Only if the user told you to keep going here, run
 `"{{JAZARI_EXE}}" watch context --allow <session>`. It asks the user first, and it lasts until the
 next compact.
+
+## Saved notes
+
+When the user asks you to save a note, a handoff or anything else "to jazari" for later, use
+`jazari note`. A note is for work that goes on later, for example after a PR review. A handoff is for
+a fresh session that goes on now.
+
+```sh
+"{{JAZARI_EXE}}" note --title "PR #312 orders migration: after the merge, deploy to staging" <<'EOF'
+Goal: ...
+EOF
+jazari note list [words] [--here] [--format json]   # newest first, with each note's full path; find is the same
+jazari note show [name or words]                    # print a note (alone: the newest note of this folder)
+jazari note path [name or words]                    # print a note's full path, for an @ mention
+jazari note add [name or words] < more.md           # add text at the end, under a heading with the time
+```
+
+The title must say what the work is and what comes next, with the PR, issue or ticket number when
+there is one. jazari saves the note as `<data dir>/notes/<date>-<words from the title>.md`, with a
+header that records the title, the time, the folder, the branch and the session. Give the user the
+path that the command prints. With words, `show` and `path` look first in the names and titles, then
+in the text. When several notes fit, they list them and stop. `jazari note rm <exact name>` deletes a
+note: the file moves to the `deleted` folder next to the notes. From a session, rm asks the user
+first. The user sees the notes with `/notes` in the dashboard.
 
 ## The usage limit guard
 
