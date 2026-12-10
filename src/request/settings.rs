@@ -997,6 +997,6 @@ pub(crate) mod tests {
         assert_eq!((spec.name, a.get("value").map(String::as_str), a.get("until").map(String::as_str)), ("setting.usage_block", Some("95%"), Some("13:00")));
         assert_eq!(line(spec, &a), "/setting usage_block 95% until 13:00");
         assert!(matches!(parse_line("/setting nothing 1"), Some(Err(_))));
-        assert!(parse_line("/settings").is_none() && parse_line("/status").is_none());
+        assert!(parse_line("/config").is_none() && parse_line("/status").is_none());
     }
 }
