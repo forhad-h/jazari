@@ -810,7 +810,10 @@ impl App {
                 Some("The sort is reversed.".into())
             }
             ("notes.list", _) => Some(self.notes_text()),
-            ("notes.saved", _) => Some(self.saved_notes(args.get("text").map_or("", String::as_str))),
+            ("notes.saved", _) => Some(self.saved_notes(args.get("text").map_or("", String::as_str), crate::note::Mode::Read)),
+            // Changes to a note run only with a ticket, that is after the user's yes.
+            ("note.add", Some(_)) => Some(self.saved_notes(&format!("add {} {}", args.get("id").map_or("", String::as_str), args.get("text").map_or("", String::as_str)), crate::note::Mode::All)),
+            ("note.remove", Some(_)) => Some(self.saved_notes(&format!("rm {}", args.get("id").map_or("", String::as_str)), crate::note::Mode::All)),
             ("note.save", Some(_)) => match self.saved_notes.clone() {
                 Some(dir) => Some(match crate::note::save_text(&dir, args.get("text").map_or("", String::as_str), &self.note_folder(), "jazari") {
                     Ok(n) => format!("Saved the note \"{}\" as {}.\n/notes lists your notes.", n.title, n.path.display()),

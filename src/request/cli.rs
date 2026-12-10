@@ -176,6 +176,11 @@ fn run_window(action: &str, args: &super::Args, ticket: Option<gate::Ticket>, li
         "note.save" => crate::note::save_text(&crate::note::dir(), args.get("text").map_or("", String::as_str), &std::env::current_dir().unwrap_or_default(), "jazari")
             .map(|n| format!("Saved the note \"{}\" as {}", n.title, n.path.display()))
             .map_err(|e| format!("Couldn't save the note: {e:#}")),
+        "note.add" | "note.remove" => {
+            let id = args.get("id").map_or("", String::as_str);
+            let rest = if action == "note.add" { format!("add {id} {}", args.get("text").map_or("", String::as_str)) } else { format!("rm {id}") };
+            Ok(crate::note::command(&crate::note::dir(), &rest, &mut Vec::new(), &std::env::current_dir().unwrap_or_default(), crate::note::Mode::All).reply)
+        }
         "session.message" => match crate::channel::tell_and_wake(&id, args.get("text").map_or("", String::as_str)) {
             Ok(true) => Ok(format!("Queued for {name}, and sent a wake-up to the idle session.")),
             Ok(false) => Ok(format!("Queued for {name}: Claude reads it at the next tool call or when its turn ends.")),

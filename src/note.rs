@@ -215,13 +215,29 @@ pub(crate) struct Outcome {
 /// How to use `/notes`, under each list.
 const NOTES_HELP: &str = "/notes 2 shows note 2 · /notes copy 2 copies its @path · /notes add 2 <text> adds to it · /notes rm 2 deletes it · /notes <words> finds notes · /notes new <text> saves a note";
 
+/// What a `/notes` request may do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// Everything: the user typed `/notes` in the dashboard, or said yes to a note action.
+    All,
+    /// Only list, find and show. jazari's chat reads notes this way with no yes, so its free text
+    /// can never save, change, copy or delete a note.
+    Read,
+}
+
+/// The words of `/notes` that change a note or copy one.
+const WRITES: [&str; 7] = ["new", "save", "add", "rm", "delete", "copy", "ref"];
+
 /// Runs `/notes <rest>` from the dashboard, or the same request from jazari's chat, on the notes in
 /// `dir`. A number means a line of the list that was shown last (`listed`, which a list updates);
 /// before any list, it means a line of the full list. `folder` is where a new note is about.
-pub(crate) fn command(dir: &Path, rest: &str, listed: &mut Vec<PathBuf>, folder: &Path) -> Outcome {
+pub(crate) fn command(dir: &Path, rest: &str, listed: &mut Vec<PathBuf>, folder: &Path, mode: Mode) -> Outcome {
     let rest = rest.trim();
     let (verb, after) = rest.split_once(char::is_whitespace).map_or((rest, ""), |(v, a)| (v, a.trim()));
     let text = |reply: String| Outcome { reply, copy: None };
+    if mode == Mode::Read && WRITES.contains(&verb.to_lowercase().as_str()) {
+        return text(format!("Reading notes here only lists, finds and shows them. To {verb} a note, type /notes {verb} … in the dashboard, or ask for it in your own words, and jazari asks you first."));
+    }
     let notes = all(dir);
     // The note of the number `n` in the list shown last.
     let pick = |n: &str, listed: &mut Vec<PathBuf>| -> Result<Note, String> {
@@ -250,8 +266,8 @@ pub(crate) fn command(dir: &Path, rest: &str, listed: &mut Vec<PathBuf>, folder:
             }
         }
         "rm" | "delete" => pick(after, listed).and_then(|note| {
+            // The list keeps its numbers: the deleted note's line is now "no longer there".
             let moved = remove(&note).map_err(|e| format!("Couldn't delete the note: {e:#}"))?;
-            listed.clear();
             Ok(text(format!("Deleted the note \"{}\". The file is kept in {}.", note.title, moved.display())))
         }),
         n if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && after.is_empty() => pick(n, listed).map(|note| text(format!("{}\n\n{}  ({})", note.body, note.path.display(), note.created))),
@@ -341,10 +357,10 @@ fn clean_title(t: &str) -> String {
     t.chars().take(MAX_TITLE).collect::<String>().trim_end().to_string()
 }
 
-/// The title of a note that was saved without one: its first heading, else its first line.
+/// The title of a note that was saved without one: its first line that has text. A heading mark
+/// at its start is removed later ([`clean_title`]).
 fn title_from(body: &str) -> String {
-    let lines = || body.lines().map(str::trim).filter(|l| !l.is_empty());
-    lines().find(|l| l.starts_with('#')).or_else(|| lines().next()).unwrap_or("").to_string()
+    body.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string()
 }
 
 /// The part of the file name that comes from the title: lowercase ASCII letters and digits, with
@@ -430,7 +446,7 @@ fn parse(path: &Path, text: &str) -> Note {
 }
 
 /// Every note in `dir`, newest first.
-fn all(dir: &Path) -> Vec<Note> {
+pub(crate) fn all(dir: &Path) -> Vec<Note> {
     let mut out: Vec<Note> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -489,8 +505,9 @@ fn list_line(n: &Note) -> String {
     format!("{:<16}  {}{place}\n    {}", n.created, n.title, n.path.display())
 }
 
-/// The note that `query` names. An empty query gives the newest note of `here`, else the newest of
-/// all. Otherwise these are tried in order:
+/// The note that `query` names. An empty query gives the newest note of `here`, and an error when
+/// this folder has none, so that a command never works on another folder's note by chance.
+/// Otherwise these are tried in order:
 /// 1. the exact name, with or without `.md`, or the note's full path;
 /// 2. the notes whose name, title, folder or branch hold every word;
 /// 3. the notes whose text holds every word.
@@ -503,7 +520,7 @@ fn resolve(notes: &[Note], query: &str, here: &Path) -> anyhow::Result<Note> {
     }
     let q = query.trim();
     if q.is_empty() {
-        return Ok(notes.iter().find(|n| in_folder(n, here)).unwrap_or(&notes[0]).clone());
+        return notes.iter().find(|n| in_folder(n, here)).cloned().ok_or_else(|| anyhow::anyhow!("no note was saved in this folder; name the note, or give words from its title (`jazari note list` shows them all)"));
     }
     if let Some(n) = notes.iter().find(|n| n.name == q.trim_end_matches(".md") || n.path == Path::new(q)) {
         return Ok(n.clone());
@@ -566,12 +583,14 @@ mod tests {
     }
 
     #[test]
-    fn without_a_title_the_first_heading_or_line_is_the_title() {
+    fn without_a_title_the_first_line_is_the_title_and_a_later_heading_is_not() {
         let d = temp("untitled");
-        let n = save(&d, None, "Some intro\n\n## Orders: wait for review\nmore", &meta(10, 9)).unwrap();
-        assert_eq!(n.title, "Orders: wait for review");
+        let n = save(&d, None, "PR 312 waits for review\n## Steps\n- deploy", &meta(10, 9)).unwrap();
+        assert_eq!(n.title, "PR 312 waits for review", "a heading further down is part of the text");
         let text = std::fs::read_to_string(&n.path).unwrap();
-        assert!(text.contains("# Orders: wait for review\n\nSome intro"), "{text}");
+        assert!(text.contains("# PR 312 waits for review\n\nPR 312 waits for review\n## Steps"), "{text}");
+        let n = save(&d, None, "\n## Orders: wait for review\nmore", &meta(10, 9)).unwrap();
+        assert_eq!(n.title, "Orders: wait for review", "a heading that starts the note is the title");
         let n = save(&d, Some("  "), "# Own heading\nbody", &meta(10, 9)).unwrap();
         assert_eq!(n.title, "Own heading");
         assert!(!std::fs::read_to_string(&n.path).unwrap().contains("# Own heading\n\n# Own heading"), "no second heading");
@@ -614,7 +633,8 @@ mod tests {
         let here = Path::new("/w/shop");
         let title = |q: &str| resolve(&notes, q, here).map(|n| n.title);
         assert_eq!(title("").unwrap(), "Billing webhook retries", "empty: the newest note of this folder");
-        assert_eq!(resolve(&notes, "", Path::new("/elsewhere")).unwrap().title, "Blog theme colours", "else the newest of all");
+        let e = resolve(&notes, "", Path::new("/w/api")).unwrap_err().to_string();
+        assert!(e.contains("no note was saved in this folder") && e.contains("name the note"), "never another folder's note: {e}");
         assert_eq!(title("2026-12-08-pr-312-orders-migration-review.md").unwrap(), "PR #312 orders migration review");
         assert_eq!(title(&notes[2].path.to_string_lossy()).unwrap(), "PR #312 orders migration review", "the full path");
         assert_eq!(title("312").unwrap(), "PR #312 orders migration review");
@@ -633,7 +653,7 @@ mod tests {
         three(&d);
         let here = Path::new("/w/shop");
         let mut listed = Vec::new();
-        let run = |rest: &str, listed: &mut Vec<PathBuf>| command(&d, rest, listed, here);
+        let run = |rest: &str, listed: &mut Vec<PathBuf>| command(&d, rest, listed, here, Mode::All);
         // Before any list, a number means a line of the full list, newest first.
         assert!(run("1", &mut listed).reply.starts_with("# Blog theme colours\n\nPick the dark theme.\n\n/"));
         let list = run("", &mut listed).reply;
@@ -660,9 +680,40 @@ mod tests {
     }
 
     #[test]
+    fn deleting_by_number_keeps_the_numbers_of_the_list() {
+        let d = temp("rm-numbers");
+        three(&d);
+        let mut listed = Vec::new();
+        let run = |rest: &str, listed: &mut Vec<PathBuf>| command(&d, rest, listed, Path::new("/w/shop"), Mode::All).reply;
+        run("", &mut listed);
+        assert!(run("rm 1", &mut listed).contains("\"Blog theme colours\""));
+        assert!(run("rm 2", &mut listed).contains("\"Billing webhook retries\""), "2 is still the second line that was shown");
+        assert!(run("1", &mut listed).contains("Note 1 is no longer there"));
+        assert_eq!(all(&d).iter().map(|n| n.title.as_str()).collect::<Vec<_>>(), ["PR #312 orders migration review"]);
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn the_read_mode_only_lists_finds_and_shows() {
+        let d = temp("read-mode");
+        three(&d);
+        let mut listed = Vec::new();
+        let run = |rest: &str, listed: &mut Vec<PathBuf>| command(&d, rest, listed, Path::new("/w/shop"), Mode::Read);
+        for rest in ["rm 1", "delete 1", "add 1 more", "new A note", "save A note", "copy 1", "ref 1", "RM 1"] {
+            let out = run(rest, &mut listed);
+            assert!(out.reply.starts_with("Reading notes here only lists") && out.copy.is_none(), "{rest}: {}", out.reply);
+        }
+        assert_eq!(all(&d).len(), 3, "nothing changed");
+        assert!(run("", &mut listed).reply.contains("Your notes, newest first"));
+        assert!(run("devops", &mut listed).reply.contains("Billing webhook retries"));
+        assert!(run("1", &mut listed).reply.starts_with("# Billing webhook retries"));
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
     fn no_notes_says_how_to_save_one() {
         let d = temp("empty");
-        let r = command(&d, "", &mut Vec::new(), Path::new("/w"));
+        let r = command(&d, "", &mut Vec::new(), Path::new("/w"), Mode::All);
         assert!(r.reply.starts_with("No notes yet") && r.copy.is_none(), "{}", r.reply);
         assert!(list_text(&d, &[]).starts_with("No notes yet"));
     }

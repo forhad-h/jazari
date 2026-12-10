@@ -303,7 +303,9 @@ const OWN: &[ActionSpec] = &[
     w("notes.list", "list what happened recently on this dashboard: blocked tasks, waits and sessions that wait for you", &["what happened", "recent", "what did i miss", "recent events"], &[], &[], &[], Read, Reach::Window),
     // Saved notes (`jazari note`): the chat takes a note for later, and lists the saved notes.
     w("note.save", "save a note for later as a dated file; the text's first line is its title, so start with what the work is and what comes next", &["take a note", "take note", "save a note", "save note", "note this", "note down", "write a note"], &[], &[Text], &[], Change, Reach::Computer),
-    w("notes.saved", "list the saved notes, newest first; words find notes", &["notes", "my notes", "saved notes", "show notes", "show my notes", "list notes", "find note"], &[], &[], &[Text], Read, Reach::Computer),
+    w("notes.saved", "list the saved notes, newest first; words find notes, and a number shows that note; it never changes a note", &["notes", "my notes", "saved notes", "show notes", "show my notes", "list notes", "find note"], &[], &[], &[Text], Read, Reach::Computer),
+    w("note.add", "add text at the end of a saved note; the id is the note's number in the list of notes", &["add to note", "add to the note", "append to note"], &[], &[Id, Text], &[], Change, Reach::Computer),
+    w("note.remove", "delete a saved note; the id is the note's number in the list of notes, and the file moves to the deleted folder", &["delete note", "remove note", "delete the note", "remove the note"], &[], &[Id], &[], Destroy, Reach::Computer),
     w("rules.list", "list the chat's standing rules", &["standing rules", "show standing rules", "list rules", "chat rules"], &[], &[], &[], Read, Reach::Window),
     w("rules.remove", "remove one of the chat's standing rules", &["remove rule", "remove standing rule", "delete rule", "drop rule"], &[], &[Id], &[], Change, Reach::Window),
     w("aliases.forget", "forget the phrases jazari learned", &["forget my phrases", "forget phrases", "clear phrases"], &[], &[], &[], Change, Reach::Computer),
@@ -374,6 +376,8 @@ pub fn same_as(spec: &ActionSpec, args: &Args) -> String {
         "supervisor.wake" => "wake the supervisor".into(),
         "service.restart" => "restart the services".into(),
         "note.save" => "jazari note".into(),
+        "note.add" => format!("/notes add {} <text>", a("id")),
+        "note.remove" => format!("/notes rm {}", a("id")),
         "notes.saved" => args.get("text").map_or("/notes".into(), |t| format!("/notes {t}")),
         "messages" => args.get("id").map_or("/messages".into(), |id| format!("/messages {id}")),
         "plan" => args.get("plan").map_or("/plan".into(), |p| format!("/plan {p}")),
@@ -442,6 +446,8 @@ pub fn what(spec: &ActionSpec, args: &Args, session_name: &dyn Fn(&str) -> Strin
         "list.sort" => args.get("sort").map_or("sort the list by the next key".into(), |k| format!("sort the list by {k}")),
         "rules.remove" => format!("remove the chat's standing rule {}", a("id")),
         "note.save" => "save the note as a dated file in jazari's notes".into(),
+        "note.add" => format!("add the text to saved note {}", a("id")),
+        "note.remove" => format!("delete saved note {}; its file moves to the deleted folder", a("id")),
         _ if args.contains_key("line") => format!("run {}", a("line")),
         _ => spec.summary.to_string(),
     }

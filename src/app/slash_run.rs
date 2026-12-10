@@ -53,7 +53,7 @@ impl App {
             }
             Run::Resume => self.resume(cmd.name, &rest),
             Run::Notes => {
-                let reply = self.saved_notes(&rest);
+                let reply = self.saved_notes(&rest, crate::note::Mode::All);
                 self.help.asked(text);
                 self.help.replied(&reply);
                 self.back_to_row();
@@ -228,10 +228,10 @@ impl App {
 
     /// `/notes <rest>`, or the same request from jazari's chat: runs it on the saved notes and
     /// returns the reply. A copy runs here, on the main thread, because it can write to the terminal.
-    pub(crate) fn saved_notes(&mut self, rest: &str) -> String {
+    pub(crate) fn saved_notes(&mut self, rest: &str, mode: crate::note::Mode) -> String {
         let Some(dir) = self.saved_notes.clone() else { return "This dashboard reads no saved notes.".into() };
         let folder = self.note_folder();
-        let out = crate::note::command(&dir, rest, &mut self.notes_listed, &folder);
+        let out = crate::note::command(&dir, rest, &mut self.notes_listed, &folder, mode);
         let Some(text) = out.copy else { return out.reply };
         match crate::clipboard::copy(&text) {
             crate::clipboard::Copied::Native(_) => format!("Copied {text}"),
@@ -405,6 +405,19 @@ mod tests {
         assert!(last(&app).contains("Then deploy.") && last(&app).contains("review done"), "{}", last(&app));
         let listed = app.run_window("notes.saved", &Args::new(), None);
         assert!(matches!(listed, Action::None) && last(&app).contains("PR 12 waits for review"), "jazari's chat lists the notes too");
+        // jazari's chat reads notes with no yes, so its text can't change one, and a change waits for a ticket.
+        let mut rm = Args::new();
+        rm.insert("text".into(), "rm 1".into());
+        app.run_window("notes.saved", &rm, None);
+        assert!(last(&app).starts_with("Reading notes here only lists"), "{}", last(&app));
+        let mut one = Args::new();
+        one.insert("id".into(), "1".into());
+        app.run_window("note.remove", &one, None);
+        assert_eq!(last(&app), "That needs a confirmation first.");
+        one.insert("text".into(), "more".into());
+        app.run_window("note.add", &one, None);
+        assert_eq!(last(&app), "That needs a confirmation first.");
+        assert_eq!(crate::note::all(&dir).len(), 1, "the note is still there");
         app.run_slash("/notes rm 1");
         assert!(last(&app).starts_with("Deleted the note"), "{}", last(&app));
         for kind in [Kind::Watch, Kind::Session, Kind::Build, Kind::Team] {

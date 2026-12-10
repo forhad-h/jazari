@@ -950,8 +950,11 @@ numbers refer to the list that `/notes` showed last.
 | `/notes rm 2` | Delete note 2 (the file moves to `deleted`) |
 | `/notes new <text>` | Save a new note; its first line is the title |
 
-jazari's chat understands the same in plain English, such as "take a note: PR 312 waits for review"
-or "show my notes". A note that jazari's chat saves is about the selected session's folder. From
+jazari's chat understands plain English, such as "take a note: PR 312 waits for review",
+"show my notes", "add to note 2: …" or "delete note 2". The chat lists and shows notes at once.
+It asks you before it saves, changes or deletes a note. A note that jazari's chat saves is about the
+selected session's folder. `jazari note show`, `path` and `add` with no name use the newest note of
+this folder, and stop when this folder has none. From
 a Claude Code session, `jazari ask` does not save notes. The session runs `jazari note` instead.
 
 ## Coordinating several sessions
