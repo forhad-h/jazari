@@ -3,7 +3,7 @@
 `jazari update` shows the bullets under a version as "What's new", and `dist` copies them into the
 GitHub release. Keep each bullet to one short line.
 
-## Unreleased
+## 1.2.11 - 2026-12-10
 
 - A session's conversation shows each turn's own last reply and Claude Code's recap, in time order
 - A command that only reads a transcript path no longer asks before it runs
