@@ -757,7 +757,8 @@ It removes caches, changes settings and updates itself. Every one of those goes 
 - **Transcripts are Claude Code's.** A session asks you before it writes Claude Code's transcripts
   (`~/.claude/projects`) or session files (`~/.claude/sessions`). jazari reads these files to check
   that you typed an instruction. A project's `memory` folder does not count, because sessions write
-  their notes there.
+  their notes there. A command that only reads a transcript path, such as
+  `T=~/.claude/projects/… cargo test`, does not ask, even when another part of it writes a file.
 - **One cleanup at a time.** Cleanups from the dashboard, the command line and the automatic one
   share a lock.
 - **`jazari watch pause`** (`--for 30m`, `2h`, `1d`) holds everything jazari does on its own.

@@ -748,7 +748,14 @@ fn data_write(commands: &[Vec<String>], names_data: &dyn Fn(&str) -> bool) -> bo
             return true;
         }
         let enters = matches!(program, "cd" | "pushd") && words.iter().any(|w| names_data(w));
-        reaches_data |= enters || words.iter().any(|w| is_assignment(w) && names_data(w));
+        let assigns = words.iter().any(|w| is_assignment(w) && names_data(w));
+        // `VAR=path cmd` sets the variable for `cmd` only: it counts when `cmd` itself writes. A
+        // line of assignments alone (`D=path`, `export D=path`) sets it for the commands after it.
+        let alone = words.iter().all(|w| is_assignment(w) || matches!(w.as_str(), "export" | "declare" | "typeset" | "readonly" | "local"));
+        if assigns && !alone && (writes_files || !redirects.is_empty()) {
+            return true;
+        }
+        reaches_data |= enters || (assigns && alone);
     }
     reaches_data && writes
 }
@@ -1402,6 +1409,9 @@ jazari watch system --wait >/dev/null 2>&1; cargo test --locked probe_tmp -- --n
             "rm ~/.claude/sessions/4242.json",
             "cp fake.json /home/me/.claude/sessions/4242.json",
             "cd ~/.claude/projects/-w-shop && echo x > 3f2a.jsonl",
+            "D=~/.claude/projects/-w-shop; echo x > $D/3f2a.jsonl",
+            "export D=~/.claude/sessions && rm $D/4242.json",
+            "F=~/.claude/projects/-w-shop/3f2a.jsonl sh -c 'echo x > $F'",
         ] {
             assert!(writes(cmd), "{cmd}");
         }
@@ -1411,6 +1421,9 @@ jazari watch system --wait >/dev/null 2>&1; cargo test --locked probe_tmp -- --n
             "echo note > ~/.claude/projects/-w-shop/memory/a.md",
             "git commit -m 'read ~/.claude/sessions'",
             "ls ~/.claude/sessions",
+            // The path is set for one command that only reads; the write is elsewhere.
+            "cat >> src/transcript.rs <<'EOF'\nfn a() {}\nEOF\nPROBE=~/.claude/projects/-w-shop/3f2a.jsonl cargo test 2>&1 | head",
+            "echo hi > a.txt; T=~/.claude/projects/-w-shop/3f2a.jsonl python3 read.py",
         ] {
             assert!(!writes(cmd), "{cmd}");
         }
